@@ -17,7 +17,7 @@ Counts are from the main unit executable on each configuration. Architecture-spe
 | QEMU RVV 1.0, VLEN=256 | 1,403 / 1,403 | 103,363 | Same complete guest observations and dirty-Q recovery at twice the vector length |
 | Native RV64 (K3 X100), RVA23 LTO | 1,403 / 1,403 | 103,352 | RV64 JIT, Direct-VA protection faults, SMC, RAS, 32 dirty Q registers, LSE atomics, thunks and desktop Linux calls |
 
-Native RV64 and each emulated RV64 tier observed 1,096 interpreter/JIT comparisons at 1,140 instruction boundaries across 294/294 registered helper forms. The host and RV64 decoder registry dumps matched for all 73 scalar IDs. Each vector fault probe recorded one direct fault, two vector configuration changes and 33 retired guest instructions. [Unit harness](../../tests/unit/main.c) · [RVV probes](../../tests/unit/rvv.c) · [Cross configurations](cross.md)
+Native RV64 and each emulated RV64 tier observed 1,096 interpreter/JIT comparisons at 1,140 instruction boundaries across 296/296 registered helper forms. The host and RV64 decoder registry dumps matched for all 73 scalar IDs. Each vector fault probe recorded one direct fault, two vector configuration changes and 33 retired guest instructions. [Unit harness](../../tests/unit/main.c) · [RVV probes](../../tests/unit/rvv.c) · [Cross configurations](cross.md)
 
 ## AArch64 ISA coverage matrix
 
@@ -40,7 +40,7 @@ Instruction coverage is audited against the ARM A-profile machine-readable ISA s
 
 ## Per-capability records
 
-The instruction ledger contains one row per corpus word. Use the case name to find initial-state overrides, assembly and the specified observation in the corpus. The row records encoding, scalar ID or helper form, native eligibility, IR operation sequence, exit tag and full expected observation SHA-256. D0 declares an expected classification. D1/D2 rows share the digest of the complete case, including the commit frontier. These execution observations were verified on x86-64, the four emulated RV64 tiers and native RV64 hardware. A helper fallback is included in those end-to-end results. [1,208 instruction rows](instructions.tsv) · [Input corpus](../../tests/oracle/corpus.tsv) · [Source classifiers](../../src/aarch64/lift.c)
+The instruction ledger contains one row per corpus word. Use the case name to find initial-state overrides, assembly and the specified observation in the corpus. The row records encoding, scalar ID or helper form, native eligibility, IR operation sequence, exit tag and full expected observation SHA-256. D0 declares an expected classification. D1/D2 rows share the digest of the complete case, including the commit frontier. These execution observations were verified on x86-64, the four emulated RV64 tiers and native RV64 hardware. A helper fallback is included in those end-to-end results. [1,211 instruction rows](instructions.tsv) · [Input corpus](../../tests/oracle/corpus.tsv) · [Source classifiers](../../src/aarch64/lift.c)
 
 The contract ledger indexes individual IR operations and terminators, dispatched syscall numbers, CLI controls, native encodings, recovery paths and IPC/disk formats. Each row names its source, test anchor, expected behavior, executed tiers and test-source SHA-256. Encoder rows have an encoding/model result. The RV64 execution evidence comes from the native boundary suites and guest workloads. The documentation gate regenerates the instruction inventory, checks the contract anchors and verifies the test-source hashes. [Contract ledger](contracts.tsv) · [IR numbering](../specs/decode-ir.md) · [CLI details](../cli.md)
 
@@ -51,7 +51,7 @@ The corpus SHA-256 is `1cadd6e86c605e26b2321aff9efa8f1e1537601e3a40f9f82a9d0ff17
 | Gate or capability | Observed result | Reproduction source |
 | --- | --- | --- |
 | Strict host and LTO release builds | Library, CLI and sibling worker linked with the selected C23 driver | [Root Makefile](../../Makefile) |
-| D0–D2 oracle | 75 assembled decode cases, 1,070 D1 and 26 D2 comparisons, 294/294 helper forms, 1,094 exact observations and two specified pair frontiers | [Oracle driver](../../tests/oracle/main.c) |
+| D0–D2 oracle | 75 assembled decode cases, 1,073 D1 and 26 D2 comparisons, 296/296 helper forms, 1,097 exact observations and two specified pair frontiers | [Oracle driver](../../tests/oracle/main.c) |
 | RVV arithmetic, memory and immediates | 73 Q arrangements plus 73 overlap cases, 40 Q-memory forms and 12 immediate masks | [RVV catalogue check](../../tests/unit/rvv.c) |
 | Profile limits | Single guest task, rooted file inputs, bounded scratch writes, implemented AArch64 EL0 subset. Guest threads, full Linux signals, SVE and SME outside profile. | [Guest profile](../guest-profile.md) |
 | Linux ELF fixtures | 12/12 matched golden exit and both streams on AArch64 QEMU, x86 interpreter and RV64 interp/JIT/auto, 60 executions | [Fixture checks](../../tests/integration/fixtures.sh) |

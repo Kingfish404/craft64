@@ -28,10 +28,11 @@ def check(data, name):
     data = data.lower().replace(project, b"!")
     # Standard OpenGL ES 3.0 symbol whose suffix happens to contain the legacy token.
     data = data.replace(b"glgetinteger64" + b"v", b"!")
-    # The system C library and sanitizer export directory iteration functions.
+    # The system C library and sanitizer expose directory-iteration symbols.
     # Their 64-bit suffix is part of the system ABI.
     if elf:
-        for symbol in (b"readdir64" + b"_r", b"scandir64" + b"_filter", b"scandir64" + b"_compar"):
+        for symbol in (b"readdir64" + b"_r", b"scandir64" + b"_filter", b"scandir64" + b"_compar",
+                       b"__scandir64" + b"_tail"):
             data = data.replace(symbol, b"!")
     if terms.search(data) or legacy.search(data):
         raise SystemExit(f"name audit failed in {name}")

@@ -65,7 +65,7 @@ def run_examples(blocks, temp, kit):
         run = [] if mode == "host" else runner.copy()
         if mode == "kit":
             cli = kit / "bin/craft64"
-            run = [runner[0], "-cpu", "sifive-u54", "-L", str(kit / "host")]
+            run = [runner[0], "-cpu", os.environ.get("QEMU_CPU", "sifive-u54"), "-L", str(kit / "host")]
         wrapper(prefix / "craft64", [*run, cli])
         options = {**env, "PATH": str(prefix) + os.pathsep + env["PATH"], "CRAFT64_BIN": str(prefix / "craft64")}
         # Resolve the manual's default build paths to the selected build root.
