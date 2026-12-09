@@ -257,6 +257,7 @@ static uint64_t integer_lane(const c64_helper *h, uint64_t n, uint64_t m, uint64
         return negative ? c64_sign_extend(n >> r, bits - r) : (n >> r);
     }
     case C64_H_CMEQ_ZERO: return n == 0 ? UINT64_MAX : 0;
+    case C64_H_CMEQ_D:
     case C64_H_CMEQ: return n == m ? UINT64_MAX : 0;
     case C64_H_BSL: return (n & d) | (m & ~d);
     case C64_H_BIF: return (d & m) | (n & ~m);

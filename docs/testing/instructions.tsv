@@ -1207,3 +1207,5 @@ D1	isa.xaflag	0	d500403f	-	XAFLAG	helper	-	-	dfde1c1f2fb3fcff8a296956d9287b6cc29
 D1	isa.rmif	0	ba02842b	-	RMIF	helper	-	-	a89a0a7da8ee2402c31ec77c244edeec06b9d65949c45051738a61990e15fd73
 D1	isa.setf8	0	3a00082d	-	SETF	helper	-	-	a00bfb86fb9ecfa63068fb48a755f456a651053a9594358c1a57a5509f8663db
 D1	isa.setf16	0	3a00482d	-	SETF	helper	-	-	2b8cf8cf5bba1ad8b614046d2c57d3994e4aa97b4a0069884c31fadf9a647d14
+D1	desktop.cmeq.d.equal	0	7ee08c20	-	CMEQ_D	helper	-	-	a3e8e3eb2ee82eeab0285235514bb73c0d53ebc6641bec8c09b0079f46f14f2b
+D1	desktop.cmeq.d.unequal	0	7ee08c20	-	CMEQ_D	helper	-	-	964a0ec4572efd595fc1dda39e6a0f354c167688eed0d71ed9437e4eacbc0020
