@@ -1,0 +1,139 @@
+name: C23 verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-14 pkg-config
+      - run: make -j4 all && make -j4 release LTO=1 LDFLAGS=-fuse-ld=lld
+      - run: make -j4 check
+      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer (Clang 18 and GCC 14)
+        run: |
+          make -j4 sanitize SANITIZE_CC=clang-18
+          make -j4 sanitize BUILD_ROOT=build/gcc14 SANITIZE_CC=gcc-14
+      - name: Run the separate thread sanitizer suite
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          make -j4 tsan
+      - name: Verify staged install, pkg-config and binfmt.d outputs
+        run: |
+          stage=$(mktemp -d)
+          make install DESTDIR="$stage" PREFIX=/usr
+          test -x "$stage/usr/bin/craft64"
+          test -x "$stage/usr/bin/craft64-compiler-worker"
+          test -x "$stage/usr/bin/craft64-binfmt"
+          test -f "$stage/usr/lib/libcraft64.a"
+          test -f "$stage/usr/lib/pkgconfig/craft64.pc"
+          test -f "$stage/usr/lib/binfmt.d/craft64-aarch64.conf"
+          PKG_CONFIG_PATH="$stage/usr/lib/pkgconfig" pkg-config --cflags --libs craft64
+          "$stage/usr/bin/craft64-binfmt" systemd-conf --interpreter /usr/bin/craft64 --flags POCF | grep -q ':craft64-aarch64:M:'
+          make uninstall DESTDIR="$stage" PREFIX=/usr
+          test ! -e "$stage/usr/bin/craft64"
+          rm -rf "$stage"
+      - run: make compiler-throughput && ./tools/check/names.sh
+
+  rv64-simulated:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      AARCH64_CC: clang-18 --target=aarch64-linux-gnu
+      RV64_CC: riscv64-linux-gnu-gcc-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 cross-test
+      - name: Verify desktop parallel runtime on host, RV64GC and RVA23+RVV
+        run: |
+          make -j4 desktop-test
+          make -j4 rv64-desktop-test
+      - name: Verify pthread and IPC concurrency suites on RV64GC and RVA23+RVV
+        run: |
+          make -j4 concurrency-test
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256"
+
+  cross-workloads:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      AARCH64_CC: clang-18 --target=aarch64-linux-gnu
+      RV64_CC: riscv64-linux-gnu-gcc-14
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip
+      - run: make -j4 app-test && make -j4 game-test
+      - run: make -j4 coremark-test && make -j4 embench-test && make -j4 neon-test
+
+  release-package-smoke:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      AARCH64_CC: clang-18 --target=aarch64-linux-gnu
+      RV64_CC: riscv64-linux-gnu-gcc-14
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg
+      - name: Build benchmark results, offline kits, Debian packages and verify docs
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          make -j4 bench
+          make -j4 release-bundle
+          (cd build/package && sha256sum --strict -c SHA256SUMS)
+          make -j4 package-test
+          make -j4 doc-check
+          ./tools/check/names.sh
+      - name: Publish benchmark summary
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          results = Path("build/bench/results")
+          print("## RV64 RVA23+RVV benchmark summary\n")
+          if not results.is_dir():
+              print("Benchmarks did not produce results.")
+          else:
+              print("| Suite | Metric | Value |")
+              print("| --- | --- | --- |")
+              cm = results / "coremark.json"
+              if cm.is_file():
+                  d = json.loads(cm.read_text())["iterations_per_second"]
+                  print(f"| CoreMark | median iter/s | {d['median']:.2f} (min {d['min']:.2f}, max {d['max']:.2f}) |")
+              em = results / "embench.json"
+              if em.is_file():
+                  d = json.loads(em.read_text())["geomean_of_median_ns"]
+                  print(f"| Embench | geomean fresh / reused | {d['fresh_wall_ns']/1e6:.2f} ms / {d['reused_run_ns']/1e6:.2f} ms |")
+              ne = results / "neon.json"
+              if ne.is_file():
+                  d = json.loads(ne.read_text())["distribution_ns"]
+                  print(f"| NEON | median wall | {d['median']/1e6:.2f} ms |")
+              st = results / "startup.json"
+              if st.is_file():
+                  s = json.loads(st.read_text())["samples"][0]
+                  print(f"| Startup | cold / fresh_hit / reuse | {s['cold']['wall_ns']/1e6:.2f} ms / {s['fresh_hit']['wall_ns']/1e6:.2f} ms / {s['reuse']['wall_ns']/1e6:.2f} ms |")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rv64-distributions-and-measurements
+          path: |
+            build/package/*.tar.gz*
+            build/package/*.deb*
+            build/package/SHA256SUMS
+            build/bench/results/*.json

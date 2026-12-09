@@ -1,0 +1,165 @@
+#define _GNU_SOURCE
+#include "linux/desktop.h"
+#include "linux/desktop_memory.h"
+#include "elf/elf.h"
+#include <fcntl.h>
+#include <string.h>
+#include "executor/executor.h"
+#include "host/linux/host.h"
+#include <stdlib.h>
+#include <unistd.h>
+
+void c64_gate_init(c64_process *p) {
+    pthread_mutex_init(&p->gate_writer_lock, nullptr);
+    pthread_cond_init(&p->gate_cond, nullptr);
+    __atomic_store_n(&p->gate_writers, 0u, __ATOMIC_RELAXED);
+}
+
+void c64_gate_destroy(c64_process *p) {
+    pthread_cond_destroy(&p->gate_cond);
+    pthread_mutex_destroy(&p->gate_writer_lock);
+}
+
+void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
+                      const c64_run_config *config) {
+    *p = (c64_process){.engine = engine,
+                       .vm = c64_engine_memory(engine),
+                       .root = root,
+                       .exe_fd = -1,
+                       .launcher_fd = -1,
+                       .heap_floor = heap,
+                       .brk = heap,
+                       .mmap_cursor = 0x80000000,
+                       .random = C64_REPLAY_SEED,
+                       .name = "craft64",
+                       .altstack = {[8] = 2},
+                       .services = config->services,
+                       .desktop = config->desktop,
+                       .run = *config,
+                       .trace = config->syscall_trace};
+    pthread_mutex_init(&p->fd_lock, nullptr);
+    c64_gate_init(p);
+    pthread_mutex_init(&p->thread_lock, nullptr);
+    pthread_cond_init(&p->thread_cond, nullptr);
+    p->locks_ready = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (p->desktop && (!i || !p->services.output)) {
+            int fd = fcntl((int)i, F_GETFD) == 0 ? fcntl((int)i, F_DUPFD_CLOEXEC, 3) : -1;
+            if (fd >= 0) {
+                if (c64_desktop_install(p, fd, false, i) >= 0)
+                    p->initial_stdio[i] = p->fds[i].file;
+                else
+                    close(fd);
+            }
+            continue;
+        }
+        p->stdio[i] = (c64_file){.host = -1, .refs = 1, .flags = i ? 1u : 0u,
+                                 .kind = i == 0 ? C64_INPUT : i == 1 ? C64_OUTPUT : C64_ERROR};
+        p->fds[i].file = &p->stdio[i];
+    }
+    if (p->desktop) {
+        /* Keep one read-only zeroed page above C64_STACK_TOP so aligned 16-byte
+           string scans over argv/envp never fault past the end of the stack. */
+        (void)c64_vm_map(p->vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
+        if (!p->services.clock) {
+            c64_vm_register_thunk_pc(p->vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
+                                     C64_LIBC_CLOCK_GETTIME, false);
+            c64_vm_register_thunk_pc(p->vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,
+                                     C64_LIBC_GETTIMEOFDAY, false);
+            c64_vm_register_thunk_pc(p->vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETRES_OFF,
+                                     C64_LIBC_CLOCK_GETRES, false);
+        }
+        if (config->launcher_path && *config->launcher_path) {
+            p->launcher_path = strdup(config->launcher_path);
+        } else {
+            char path[C64_PATH_LIMIT];
+            ssize_t n = readlink("/proc/self/exe", path, sizeof(path));
+            if (n > 0 && (size_t)n < sizeof(path))
+                p->launcher_path = strndup(path, (size_t)n);
+        }
+        int self_fd = p->launcher_path ? open(p->launcher_path, O_RDONLY | O_CLOEXEC) : -1;
+        if (self_fd < 0)
+            self_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        if (self_fd >= 0) {
+            int high = fcntl(self_fd, F_DUPFD_CLOEXEC, C64_FD_LIMIT);
+            if (high >= 0) {
+                close(self_fd);
+                p->launcher_fd = high;
+            } else
+                p->launcher_fd = self_fd;
+        }
+        for (unsigned i = 3; i < C64_FD_LIMIT; ++i)
+            if (fcntl((int)i, F_GETFD) == 0 && fcntl((int)i, F_SETFD, FD_CLOEXEC) == 0)
+                (void)c64_desktop_install(p, (int)i, false, i);
+    }
+    if (!p->services.clock)
+        p->started = c64_host_time(1, &p->started_sec, &p->started_nsec);
+}
+
+void c64_process_destroy(c64_process *p) {
+    c64_fds_destroy(p);
+    c64_sparse_destroy(p);
+    free(p->launcher_path);
+    if (p->launcher_fd >= 0) {
+        close(p->launcher_fd);
+        p->launcher_fd = -1;
+    }
+    if (p->locks_ready) {
+        pthread_cond_destroy(&p->thread_cond);
+        pthread_mutex_destroy(&p->thread_lock);
+        c64_gate_destroy(p);
+        pthread_mutex_destroy(&p->fd_lock);
+    }
+    for (size_t i = 0; i < 2; ++i)
+        free(p->streams[i].data);
+}
+
+static c64_report_view sandbox_run(c64_process *p, c64_budget budget) {
+    uint64_t total = 0;
+    c64_report_view view;
+    c64_guest_context *ctx = c64_engine_context(p->engine);
+    for (;;) {
+        view = p->vm->remote ? c64_remote_run(p->vm->remote, p->engine, budget) : c64_engine_run(p->engine, budget);
+        total += view.instructions;
+        if (budget.present)
+            budget.instructions -= view.instructions;
+        if (view.kind != C64_EXIT_SYSCALL)
+            break;
+        ctx->x[0] = (uint64_t)c64_syscall(p, view.svc_immediate, ctx->x[8], ctx->x);
+        if (p->exited) {
+            view.kind = C64_EXIT_PROCESS;
+            view.process_status = p->exit_status;
+            break;
+        }
+    }
+    view.instructions = total;
+    return view;
+}
+
+void c64_process_run(c64_process *p, c64_budget budget, c64_run_report *report) {
+    c64_report_view view = p->desktop ? c64_desktop_run(p, budget) : sandbox_run(p, budget);
+    for (size_t i = 0; i < 2; ++i) {
+        report->streams[i] = p->streams[i];
+        p->streams[i] = (c64_buffer){0};
+    }
+    view.stdout_bytes = (c64_byte_span){report->streams[0].data, report->streams[0].size};
+    view.stderr_bytes = (c64_byte_span){report->streams[1].data, report->streams[1].size};
+    report->view = view;
+    report->stats = c64_engine_jit_stats(p->engine);
+}
+
+c64_jit_stats c64_run_report_jit_stats(const c64_run_report *report) {
+    return report ? report->stats : (c64_jit_stats){0};
+}
+
+c64_report_view c64_run_report_view(const c64_run_report *report) {
+    return report ? report->view : (c64_report_view){.kind = C64_EXIT_INTERNAL};
+}
+
+void c64_run_report_destroy(c64_run_report *report) {
+    if (report) {
+        free(report->streams[0].data);
+        free(report->streams[1].data);
+        free(report);
+    }
+}

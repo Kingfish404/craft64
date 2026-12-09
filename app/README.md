@@ -1,0 +1,168 @@
+# Craft64 Desktop Applications Guide (for Agents & Operators)
+
+This directory standardizes how ARM64 Linux desktop applications are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated under `craft64` on RISC-V (SpacemiT K3 / RV64 Linux). Each application has a dedicated runbook:
+
+| Application | Runbook | Install Directory | Launcher Command | Pre-Setup Warning |
+| --- | --- | --- | --- | --- |
+| Steam Client (ARM64) | [steam.md](steam.md) | `$HOME/Applications/steam` | `craft64-steam` | None |
+| WPS Office (ARM64) | [wps.md](wps.md) | `$HOME/Applications/wps` | `craft64-wps` | None |
+| WeChat / 微信 (ARM64) | [weixin.md](weixin.md) | `$HOME/Applications/weixin` | `craft64-weixin` | **Account-ban risk — confirmation required** |
+| EasyEDA Pro / 嘉立创EDA专业版 (ARM64) | [easyeda-pro.md](easyeda-pro.md) | `$HOME/Applications/easyeda-pro` | `craft64-easyeda-pro` | None |
+
+## 0. Agent Runbook Standards (Mandatory for AI Agents)
+
+These Markdown files under `app/` are designed as authoritative machine-readable runbooks for AI coding/operations agents. Any agent executing a runbook MUST follow these rules:
+
+1. **Mandatory Pre-Setup Risk Confirmation (`AGENT CONFIRMATION REQUIRED`)**:
+   - Before reading past the header or running any install/config/launch commands for an application, check whether its runbook contains a `[!CAUTION]` / `AGENT CONFIRMATION REQUIRED` notice (for example, [weixin.md](weixin.md) warns that logging into WeChat under a binary translator carries an account-ban risk and users should avoid primary accounts).
+   - Whenever such a notice is present, the agent **MUST** explicitly present the warning to the user and receive **explicit confirmation** before setting up the application or launching its login flow.
+2. **No Hardcoded Usernames, Private Hosts, or Display Numbers**:
+   - Always resolve paths dynamically from `$HOME`, `${XDG_CONFIG_HOME:-$HOME/.config}`, `${XDG_DATA_HOME:-$HOME/.local/share}`, `${DISPLAY:-:0}`, and `${XAUTHORITY:-$HOME/.Xauthority}`. Do not hardcode machine-specific hostnames, usernames, or private VNC paths into scripts or documentation.
+3. **Standard Runbook Structure**:
+   - Every per-app runbook (`app/<app>.md`) follows a uniform layout: optional top `[!CAUTION]` confirmation gate -> `Binary Acquisition` -> `Dependencies & Rootfs Requirements` -> `Launcher Script` -> `Desktop Registration` -> `Verification` -> `Clean Termination & Known Pitfalls`.
+4. **Non-Destructive, Reproducible Setup**:
+   - Never install ARM64 payloads into host `/usr`, never overwrite a running `craft64` binary in place, and always use `craft64-appctl` for process cleanup.
+
+## 1. Standard Directory & XDG Layout
+
+Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specification (1.5)**, and **XDG Icon Theme Specification** so applications stay self-contained without requiring `root` privileges:
+
+| Purpose | Standard Path | Notes |
+| --- | --- | --- |
+| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, and symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`. |
+| Self-contained ARM64 app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh`. Never install ARM64 binaries into host `/usr`. |
+| Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (214 packages recorded in `packages.tsv`), passed via `--rootfs`. |
+| Application icons (source) | `$HOME/Applications/icons/` | Canonical PNG (`128x128` / `256x256`) and SVG icons named `craft64-<app>.{png,svg}`. |
+| XDG themed icons | `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/{128x128,256x256,scalable}/apps/` | Copy `craft64-<app>.{png,svg}` here and run `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor`. |
+| XDG application menu entries | `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-<app>.desktop` | Mode `0755`. Refresh index with `update-desktop-database ~/.local/share/applications`. |
+| Desktop shortcuts | `$HOME/Desktop/<App>.desktop` | Exact copies of the `.desktop` entry (mode `0755`) for `pcmanfm-qt` desktop icon rendering. |
+| App user configuration | `${XDG_CONFIG_HOME:-$HOME/.config}/<vendor>/` | Note: some remote desktop sessions override `XDG_CONFIG_HOME` for the window manager while guest apps read `$HOME/.config/<vendor>`. |
+| App persistent data / cache | `${XDG_DATA_HOME:-$HOME/.local/share}/` & `${XDG_CACHE_HOME:-$HOME/.cache}/` | Keep caches/user state out of `$HOME/Applications/<app>/` when possible so payloads remain reproducible. |
+
+## 2. Shared ARM64 Desktop Rootfs (`desktop-rootfs`)
+
+All GUI applications share `$HOME/Applications/desktop-rootfs` (~1.8 GiB, Ubuntu 24.04 ARM64 `ports.ubuntu.com`):
+
+- Contains `/lib/ld-linux-aarch64.so.1`, glibc, libstdc++, X11/XCB, Fontconfig, FreeType, DejaVu/Noto fonts, GTK/GDK/Cairo/Pango, Mesa `25.2.8` (`virpipe` / `llvmpipe` / `swrast` + `libvulkan_virtio.so`), ALSA/PulseAudio, OpenSSL 3, zlib, zstd, pixman, NSS/NSPR, AT-SPI2, and D-Bus client libraries.
+- Package inventory with exact versions and SHA-256 digests is stored in `$HOME/Applications/desktop-rootfs/packages.tsv`.
+- **Adding a missing ARM64 library without `root`**:
+  1. Download the Ubuntu 24.04 `arm64` `.deb` from `http://ports.ubuntu.com/ubuntu-ports/pool/...`.
+  2. Extract directly into `$HOME/Applications/desktop-rootfs` with `dpkg-deb -x <pkg>_arm64.deb "$HOME/Applications/desktop-rootfs"`.
+  3. Record the package name, version, and SHA-256 in `packages.tsv`.
+  4. Never overwrite host RV64 `/usr/lib/riscv64-linux-gnu` files.
+
+## 3. Desktop Registration Standards
+
+### 3.1 `.desktop` Entry Requirements
+
+Every Craft64 desktop application MUST provide a valid XDG `.desktop` entry in `~/.local/share/applications/craft64-<app>.desktop` (and optionally a copy in `~/Desktop/`):
+
+1. **Absolute `Exec=` paths**: Desktop sessions (such as `lxqt-session` / `openbox`) often omit `$HOME/.local/bin` from `PATH`. Always use full paths (`/home/<user>/.local/bin/craft64-<app> %U`).
+2. **Themed `Icon=` name**: Use `Icon=craft64-<app>` matching the file installed in `~/.local/share/icons/hicolor/128x128/apps/craft64-<app>.png` (and `scalable/apps/` when SVG is available).
+3. **`StartupWMClass=`**: Set to the window's X11 `WM_CLASS` (verify with `xprop WM_CLASS`) so taskbars and launchers associate running windows with the entry.
+4. **Right-Click Desktop Actions (`Actions=`)**: Always include at least a `Quit` action (and `Restart` or sub-app actions where useful) backed by `craft64-appctl`, because closing the main window of CEF/Qt apps (Steam, WeChat, WPS) leaves helper or tray daemons running in the background:
+
+```ini
+Actions=Restart;Quit;
+
+[Desktop Action Restart]
+Name=Restart <App>
+Name[zh_CN]=重启 <App>
+Exec=/home/<user>/.local/bin/craft64-appctl restart <app>
+
+[Desktop Action Quit]
+Name=Quit <App> Completely
+Name[zh_CN]=彻底退出 <App>
+Exec=/home/<user>/.local/bin/craft64-appctl quit <app>
+```
+
+After updating `.desktop` files or icons, run:
+
+```sh
+gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor"
+update-desktop-database "$HOME/.local/share/applications"
+```
+
+### 3.2 Panel Launcher (`tint2`) & Window-Frame Right-Click Menu (`openbox`)
+
+On lightweight X11 desktop sessions running `openbox` (`$XDG_CONFIG_HOME/openbox/{rc.xml,menu.xml}`) + `pcmanfm-qt --desktop` + `tint2` (`$XDG_CONFIG_HOME/tint2/tint2rc`):
+
+- **Panel launcher icons (`tint2`)**: Add `launcher_item_app = /home/<user>/.local/share/applications/craft64-<app>.desktop` in `tint2rc`, then reload live with `kill -USR1 "$(pgrep -x tint2)"`.
+- **Window-frame right-click menu (`程序框右键菜单`)**: Openbox's default `client-menu` only sends `WM_DELETE_WINDOW` (`Close`), which does not terminate background helpers (`steamwebhelper`, `wpscloudsvr`, `promecefpluginhost`). Register a custom `craft64-client-menu` in `openbox/menu.xml` and bind Titlebar/Bottom/Icon right-click and `Alt+Space` in `openbox/rc.xml` to `craft64-client-menu`, including:
+  - `Close Window / 关闭窗口` (`<action name="Close"/>`)
+  - `Quit App Completely / 彻底退出应用` (`<action name="Execute"><command>/home/<user>/.local/bin/craft64-appctl kill-active</command></action>`)
+- **Native decorations for frameless CSD apps (fixing window dragging permanently)**: Some frameless CSD applications running in software CEF mode (notably Steam's `CBrowserComposerSystem`, where CEF's native X11 child window intercepts `ButtonPress` before SDL3's `SDL_SetWindowHitTest`) fail to initiate `_NET_WM_MOVERESIZE` drags on Openbox. Even worse, in Openbox 3.6.x a client's `_MOTIF_WM_HINTS` (`decorations=0`) overrides `<application><decor>yes</decor></application>` in `openbox/rc.xml` whenever `steamwebhelper` maps or recreates a window. Deploy the event-driven X11 helper [tools/desktop/craft64-wm-decor](../tools/desktop/craft64-wm-decor) to `$HOME/.local/bin/craft64-wm-decor` (0% idle CPU, blocked in `XNextEvent`) and auto-start it from `run-steam.sh` alongside `<decor>yes</decor>` rules in `openbox/rc.xml`. Whenever a non-override-redirect `steam`/`steamwebhelper` `NORMAL`/`DIALOG` window (`>= 300x200`, not fullscreen) sets `_MOTIF_WM_HINTS` with `decorations == 0`, `craft64-wm-decor` immediately deletes `_MOTIF_WM_HINTS`, keeping native Openbox titlebar dragging, edge resizing, and right-click `Quit App Completely` intact across helper restarts while leaving popup menus and fullscreen games undecorated:
+
+```xml
+  <application class="steam" type="normal">
+    <decor>yes</decor>
+  </application>
+  <application class="Steam" type="normal">
+    <decor>yes</decor>
+  </application>
+  <application class="steam" type="dialog">
+    <decor>yes</decor>
+  </application>
+  <application class="Steam" type="dialog">
+    <decor>yes</decor>
+  </application>
+```
+
+- **Desktop right-click menu (`root-menu`)**: Include a `Craft64 Applications` submenu with launch items and `Quit <App> Completely` / `Quit All Craft64 Apps` entries.
+- **Live Openbox reload** (no X11/VNC session restart required):
+
+```sh
+openbox --reconfigure
+```
+*(If `openbox` is installed in a non-standard prefix or lacks `LD_LIBRARY_PATH`, you can also send an `_OB_CONTROL = 1` X11 `ClientMessage` to the root window.)*
+
+### 3.3 Unified Lifecycle Helper (`craft64-appctl`)
+
+`$HOME/.local/bin/craft64-appctl` provides safe, full-tree lifecycle management for all Craft64 applications:
+
+- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, and `easyeda-pro`.
+- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
+- `craft64-appctl restart <steam|weixin|wps|easyeda-pro>`: Cleanly quits then relaunches the app detached.
+- `craft64-appctl kill-active`: Invoked by Openbox's window-frame right-click menu; inspects `_NET_ACTIVE_WINDOW` via `xprop`, maps `_NET_WM_PID` / process ancestry / `WM_CLASS` to the owning Craft64 application, and terminates the entire process tree while protecting core desktop services (`openbox`, `tint2`, `pcmanfm-qt`, `lxqt-*`, `Xtigervnc`, `sshd`, `craft64-wm-decor`, `craft64-virgl-server`).
+
+## 4. GPU Hardware Acceleration (Route 1 & Route 2)
+
+`craft64` supports two complementary hardware GPU acceleration paths on RV64 Linux hosts with EGL 1.5 / OpenGL ES 3.2 GPUs (such as PowerVR B-Series BXM-4-64):
+
+### Route 1: Direct Host EGL 1.5 + GLES 3.2 Thunk (`CRAFT64_GRAPHICS_THUNKS=1`)
+- **How it works**: `craft64` dynamically `dlopen`s host `libX11.so.6`, `libEGL.so.1`, and `libGLESv2.so.2`, intercepting **59 EGL 1.5** and **312 GL/GLES 3.0–3.2** symbols from guest `libEGL.so*` / `libGLESv2.so*` (including Chromium/CEF/Electron bundled ANGLE libraries). Guest X11 `Display*` handles are bridged to host `XOpenDisplay(getenv("DISPLAY"))` with 32-bit XID passthrough; on virtual X11 servers (such as TigerVNC) where driver window surfaces return `EGL_BAD_MATCH`, `craft64` transparently upgrades to a hardware Pbuffer surface and blits via `XPutImage` on `eglSwapBuffers`. High-VA (`> 1 TiB`) data pointers bounce safely, and `glMapBufferRange` maps host GPU buffers zero-copy into guest VA.
+- **When to use**: Direct EGL / OpenGL ES 3.x apps, Qt (`QT_XCB_GL_INTEGRATION=xcb_egl`), and Chromium/ANGLE (`--use-gl=angle --use-angle=gles`).
+- **Environment**: `CRAFT64_GRAPHICS_THUNKS=1 LIBGL_ALWAYS_SOFTWARE=0` (auto-disabled whenever `LIBGL_ALWAYS_SOFTWARE=1` or `GALLIUM_DRIVER=virpipe|llvmpipe` is set so Route 2 and software Mesa stay untouched).
+
+### Route 2: Mesa `virpipe` / `virgl_test_server` Unix-Socket Passthrough (`GALLIUM_DRIVER=virpipe`)
+- **How it works**: Deploy [tools/desktop/craft64-virgl-server](../tools/desktop/craft64-virgl-server) to `$HOME/.local/bin/craft64-virgl-server` and run `craft64-virgl-server start`. It launches the native RV64 `virgl_test_server --no-fork --multi-clients --use-egl-surfaceless --rendernode /dev/dri/renderD128 --socket-path /tmp/.virgl_test --use-gles` daemon backed by the host PowerVR EGL/GLES 3.2 driver. Guest Mesa `25.2.8` (`noble-updates`, vtest protocol v3 matching host `virglrenderer 1.2.0`) in both ARM64 `desktop-rootfs` and x86-64 `fex-mesa` streams OpenGL 3.3 / GLES 3.2 commands over `/tmp/.virgl_test` directly to the host GPU.
+- **When to use**: Full desktop OpenGL 3.3 + GLES 3.2 across **both** ARM64 desktop apps (Steam/EasyEDA Pro/WPS) and **double-translated x86-64 games under FEX-Emu** (such as Stardew Valley inside `SteamLinuxRuntime_soldier`, where host `/tmp` is bind-mounted into `srt-bwrap`).
+- **Environment**:
+  ```sh
+  craft64-virgl-server start
+  export LIBGL_ALWAYS_SOFTWARE=1
+  export GALLIUM_DRIVER=virpipe
+  export MESA_GL_VERSION_OVERRIDE=3.3
+  export MESA_GLSL_VERSION_OVERRIDE=330
+  export MESA_GLES_VERSION_OVERRIDE=3.2
+  ```
+- **Upgrade note for Ubuntu 24.04 guest rootfs**: Ubuntu 24.04 GA Mesa `24.0.5` speaks vtest protocol v2, which host `virglrenderer 1.2.0` rejects (`protocol version too low (-22)`). Upgrade both `$HOME/Applications/desktop-rootfs` (`arm64`) and `$HOME/Applications/steam/fex-mesa` (`amd64`) to Ubuntu 24.04 `noble-updates` Mesa `25.2.8` (`libgl1-mesa-dri`, `libglx-mesa0`, `libegl-mesa0`, `libgbm1`, `libglapi-mesa`, `libgallium`, `libllvm20`, `libdrm2`, `mesa-vulkan-drivers`) and regenerate `fex-mesa`'s `ld.so.cache` via `FEX /sbin/ldconfig.real`.
+
+## 5. Runtime Conventions & Operational Pitfalls (Read Before Acting)
+
+1. **X11 / VNC Desktop Environment**:
+   - Export `DISPLAY="${DISPLAY:-:0}"`, `XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"` (matching your active X11/VNC session), `XDG_SESSION_TYPE=x11`, and `unset WAYLAND_DISPLAY`.
+   - Select the graphics backend via `CRAFT64_GPU_MODE` (`virgl` for Route 2 hardware GPU over `craft64-virgl-server`, `thunk` for Route 1 direct Host EGL/GLES3 thunk, or `sw` for software `llvmpipe` fallback).
+   - For Qt5/Qt6 apps (WeChat, WPS): set `QT_QPA_PLATFORM=xcb`.
+2. **`craft64` Launch Flags**:
+   - Desktop apps require `--desktop --rootfs "$HOME/Applications/desktop-rootfs"`.
+   - Use `--artifact-cache off` by default unless benchmarking/testing disk cache behavior.
+   - Host library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`) are enabled automatically in desktop mode; `CRAFT64_HOST_THUNKS=1` explicitly enables extended host thunks.
+3. **Never Run Broad `pkill -9 -f craft64`**:
+   - Broad `pkill` patterns can kill your own SSH shell command line or unrelated services. Always use `craft64-appctl quit <app>` or narrow bracketed patterns (`pkill -9 -f "[s]teamrtarm64"`, `pkill -9 -f "[w]ps-office/office6"`).
+4. **Atomic Binary Deployment on RV64 Hosts**:
+   - Never overwrite a running `~/.local/bin/craft64` in place (`ETXTBSY` or corrupt active mapping). Stage to `~/.local/bin/craft64.new`, `chmod +x`, and atomically `mv -f ~/.local/bin/craft64.new ~/.local/bin/craft64`.
+5. **Detached Background Daemons**:
+   - WPS spawns `wpscloudsvr` and `promecefpluginhost` in new sessions (`setsid`); Steam spawns `steamwebhelper` children; WeChat spawns `crashpad_handler`. Always verify cleanup with `craft64-appctl status` before running CPU/memory benchmarks.
+6. **Clean Benchmark Environment**:
+   - Stop heavy desktop apps (`craft64-appctl quit all`) and verify low load (`uptime`) and free RAM (`free -h`) before running performance suites.

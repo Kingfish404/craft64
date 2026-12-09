@@ -1,0 +1,210 @@
+#!/bin/sh
+# Manage Linux binfmt_misc registration for craft64 (little-endian AArch64 ELF).
+set -eu
+
+NAME="craft64-aarch64"
+FLAGS="POCF"
+INTERPRETER=""
+SYSTEMD=0
+BINFMT_DIR="${CRAFT64_BINFMT_PROC:-/proc/sys/fs/binfmt_misc}"
+SYSTEMD_DIR="${CRAFT64_BINFMT_D:-/etc/binfmt.d}"
+
+# Little-endian ELF64, ET_EXEC (2) or ET_DYN (3), EM_AARCH64 (0x00b7).
+MAGIC='\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00'
+MASK='\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+
+usage() {
+    cat <<'EOF'
+Usage: craft64-binfmt <command> [options]
+
+Commands:
+  print        Print the kernel binfmt_misc registration string
+  systemd-conf Print a systemd-binfmt(8) drop-in configuration
+  status       Inspect current binfmt_misc registration state
+  register     Register craft64 in /proc/sys/fs/binfmt_misc (requires root)
+  unregister   Remove craft64 from /proc/sys/fs/binfmt_misc (requires root)
+  verify       Execute an AArch64 ELF directly to verify kernel dispatch
+
+Options:
+  --interpreter PATH   Absolute path to craft64-static (or craft64)
+  --flags FLAGS        Subset of POCF (default: POCF)
+  --name NAME          Registration entry name (default: craft64-aarch64)
+  --systemd            Also install or remove /etc/binfmt.d/<name>.conf
+  --help               Show this help
+EOF
+}
+
+die() {
+    printf 'craft64-binfmt: %s\n' "$*" >&2
+    exit 1
+}
+
+resolve_default_interpreter() {
+    self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    for cand in \
+        "$self_dir/craft64-static" \
+        "$self_dir/craft64" \
+        /usr/bin/craft64-static \
+        /usr/local/bin/craft64-static \
+        /usr/bin/craft64 \
+        /usr/local/bin/craft64; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    printf '/usr/bin/craft64-static\n'
+}
+
+validate_options() {
+    case "$NAME" in
+        ""|*/*|*:*|register|status)
+            die "invalid registration name: $NAME" ;;
+    esac
+    case "$FLAGS" in
+        *[!POCF]*)
+            die "invalid binfmt_misc flags '$FLAGS' (allowed: P, O, C, F)" ;;
+    esac
+    if [ -z "$INTERPRETER" ]; then
+        INTERPRETER=$(resolve_default_interpreter)
+    fi
+    case "$INTERPRETER" in
+        /*) ;;
+        *) die "interpreter must be an absolute path: $INTERPRETER" ;;
+    esac
+    case "$INTERPRETER" in
+        *:*) die "interpreter path must not contain ':' : $INTERPRETER" ;;
+    esac
+}
+
+registration_line() {
+    printf ':%s:M:0:%s:%s:%s:%s\n' "$NAME" "$MAGIC" "$MASK" "$INTERPRETER" "$FLAGS"
+}
+
+cmd_print() {
+    validate_options
+    registration_line
+}
+
+cmd_systemd_conf() {
+    validate_options
+    cat <<EOF
+# Register craft64 as the Linux binfmt_misc handler for little-endian AArch64 ELFs.
+# Flags: P (preserve argv[0]), O (open binary FD), C (credentials), F (fix-binary).
+$(registration_line)
+EOF
+}
+
+cmd_status() {
+    if [ ! -d "$BINFMT_DIR" ] || [ ! -e "$BINFMT_DIR/status" ]; then
+        printf 'binfmt_misc: not mounted at %s\n' "$BINFMT_DIR"
+        exit 3
+    fi
+    printf 'binfmt_misc: %s\n' "$(cat "$BINFMT_DIR/status")"
+    if [ -f "$BINFMT_DIR/$NAME" ]; then
+        printf 'entry %s: registered\n' "$NAME"
+        sed 's/^/  /' "$BINFMT_DIR/$NAME"
+    else
+        printf 'entry %s: not registered\n' "$NAME"
+    fi
+    # Warn if another active handler claims AArch64 ELFs (e_machine = b700).
+    for entry in "$BINFMT_DIR"/*; do
+        base=$(basename "$entry")
+        case "$base" in
+            register|status|"$NAME"|"*") continue ;;
+        esac
+        if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qi '7f454c46020101.*b700' "$entry"; then
+            printf 'warning: competing AArch64 handler active: %s\n' "$base" >&2
+        fi
+    done
+    [ -f "$BINFMT_DIR/$NAME" ] || exit 1
+}
+
+ensure_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        die "root privileges required (re-run with sudo)"
+    fi
+}
+
+cmd_register() {
+    validate_options
+    ensure_root
+    [ -x "$INTERPRETER" ] || die "interpreter is not executable: $INTERPRETER"
+    if [ ! -e "$BINFMT_DIR/register" ]; then
+        mkdir -p "$BINFMT_DIR"
+        mount -t binfmt_misc none "$BINFMT_DIR" || die "failed to mount binfmt_misc at $BINFMT_DIR"
+    fi
+    if [ -f "$BINFMT_DIR/$NAME" ]; then
+        printf -- '-1\n' > "$BINFMT_DIR/$NAME"
+    fi
+    registration_line > "$BINFMT_DIR/register"
+    if [ "$SYSTEMD" -eq 1 ]; then
+        mkdir -p "$SYSTEMD_DIR"
+        cmd_systemd_conf > "$SYSTEMD_DIR/$NAME.conf"
+        chmod 644 "$SYSTEMD_DIR/$NAME.conf"
+    fi
+    printf 'craft64-binfmt: registered %s -> %s (flags=%s)\n' "$NAME" "$INTERPRETER" "$FLAGS"
+}
+
+cmd_unregister() {
+    ensure_root
+    if [ -f "$BINFMT_DIR/$NAME" ]; then
+        printf -- '-1\n' > "$BINFMT_DIR/$NAME"
+        printf 'craft64-binfmt: unregistered %s\n' "$NAME"
+    else
+        printf 'craft64-binfmt: %s was not registered\n' "$NAME"
+    fi
+    if [ "$SYSTEMD" -eq 1 ] && [ -f "$SYSTEMD_DIR/$NAME.conf" ]; then
+        rm -f "$SYSTEMD_DIR/$NAME.conf"
+        printf 'craft64-binfmt: removed %s/%s.conf\n' "$SYSTEMD_DIR" "$NAME"
+    fi
+}
+
+cmd_verify() {
+    [ $# -ge 1 ] || die "verify requires an AArch64 ELF path"
+    target=$1
+    shift
+    [ -x "$target" ] || die "target is not executable: $target"
+    exec "$target" "$@"
+}
+
+if [ $# -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+CMD=$1
+shift
+case "$CMD" in
+    -h|--help) usage; exit 0 ;;
+    verify) cmd_verify "$@" ;;
+esac
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --interpreter)
+            [ $# -ge 2 ] || die "missing argument for --interpreter"
+            INTERPRETER=$2; shift 2 ;;
+        --flags)
+            [ $# -ge 2 ] || die "missing argument for --flags"
+            FLAGS=$2; shift 2 ;;
+        --name)
+            [ $# -ge 2 ] || die "missing argument for --name"
+            NAME=$2; shift 2 ;;
+        --systemd)
+            SYSTEMD=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            die "unknown option: $1" ;;
+    esac
+done
+
+case "$CMD" in
+    print) cmd_print ;;
+    systemd-conf) cmd_systemd_conf ;;
+    status) cmd_status ;;
+    register) cmd_register ;;
+    unregister) cmd_unregister ;;
+    *) die "unknown command: $CMD" ;;
+esac

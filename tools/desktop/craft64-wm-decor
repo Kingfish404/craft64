@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Event-driven X11 helper ensuring borderless software-CEF windows (such as
+Steam's CBrowserComposerSystem windows) retain native Openbox titlebars for
+reliable dragging, resizing, and window-frame right-click menus while keeping
+popup menus and fullscreen games undecorated."""
+
+import ctypes
+import time
+
+TARGET_CLASSES = {"steam", "steamwebhelper"}
+MIN_W = 300
+MIN_H = 200
+
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+x11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+x11.XFlush.argtypes = [ctypes.c_void_p]
+x11.XFree.argtypes = [ctypes.c_void_p]
+x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+x11.XSetErrorHandler.restype = ctypes.c_void_p
+x11.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+x11.XGetWindowProperty.restype = ctypes.c_int
+x11.XQueryTree.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint),
+]
+x11.XQueryTree.restype = ctypes.c_int
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
+x11.XGetWindowAttributes.restype = ctypes.c_int
+
+ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_err_cb = ERR_CB(lambda d, e: 0)
+x11.XSetErrorHandler(_err_cb)
+
+SubstructureNotifyMask = 1 << 19
+PropertyChangeMask = 1 << 22
+CreateNotify = 16
+DestroyNotify = 17
+MapNotify = 19
+ReparentNotify = 21
+ConfigureNotify = 22
+PropertyNotify = 28
+
+
+def get_prop(dpy, win, atom, max_longs=64):
+    act_type = ctypes.c_ulong()
+    act_fmt = ctypes.c_int()
+    nitems = ctypes.c_ulong()
+    bytes_after = ctypes.c_ulong()
+    data = ctypes.c_void_p()
+    rc = x11.XGetWindowProperty(
+        dpy, win, atom, 0, max_longs, 0, 0,
+        ctypes.byref(act_type), ctypes.byref(act_fmt),
+        ctypes.byref(nitems), ctypes.byref(bytes_after),
+        ctypes.byref(data),
+    )
+    if rc != 0 or not data.value or nitems.value == 0:
+        if data.value:
+            x11.XFree(data)
+        return None
+    try:
+        if act_fmt.value == 8:
+            return ctypes.string_at(data.value, nitems.value)
+        if act_fmt.value == 32:
+            arr = (ctypes.c_ulong * nitems.value).from_address(data.value)
+            return list(arr)
+        return None
+    finally:
+        x11.XFree(data)
+
+
+def main():
+    dpy = None
+    for _ in range(30):
+        dpy = x11.XOpenDisplay(None)
+        if dpy:
+            break
+        time.sleep(0.5)
+    if not dpy:
+        return 1
+
+    root = x11.XDefaultRootWindow(dpy)
+    A_MOTIF = x11.XInternAtom(dpy, b"_MOTIF_WM_HINTS", 0)
+    A_WM_CLASS = x11.XInternAtom(dpy, b"WM_CLASS", 0)
+    A_WM_TYPE = x11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE", 0)
+    A_TYPE_NORMAL = x11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE_NORMAL", 0)
+    A_TYPE_DIALOG = x11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE_DIALOG", 0)
+    A_WM_STATE = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+    A_FULLSCREEN = x11.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
+    A_CLIENT_LIST = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0)
+
+    watched = set()
+
+    def maybe_decorate(win):
+        if not win or win == root:
+            return
+        raw_cls = get_prop(dpy, win, A_WM_CLASS)
+        if not raw_cls or not isinstance(raw_cls, bytes):
+            return
+        parts = {p.decode("utf-8", "ignore").lower() for p in raw_cls.split(b"\x00") if p}
+        if not (parts & TARGET_CLASSES):
+            return
+        if win not in watched:
+            x11.XSelectInput(dpy, win, PropertyChangeMask)
+            watched.add(win)
+        attrs = XWindowAttributes()
+        if not x11.XGetWindowAttributes(dpy, win, ctypes.byref(attrs)):
+            return
+        if attrs.override_redirect or attrs.width < MIN_W or attrs.height < MIN_H:
+            return
+        wtype = get_prop(dpy, win, A_WM_TYPE)
+        if wtype and not any(t in (A_TYPE_NORMAL, A_TYPE_DIALOG) for t in wtype):
+            return
+        wstate = get_prop(dpy, win, A_WM_STATE)
+        if wstate and A_FULLSCREEN in wstate:
+            return
+        motif = get_prop(dpy, win, A_MOTIF)
+        if motif and len(motif) >= 3 and (motif[0] & 2) and motif[2] == 0:
+            x11.XDeleteProperty(dpy, win, A_MOTIF)
+            x11.XFlush(dpy)
+
+    def scan_tree(parent, depth=0):
+        if depth > 3:
+            return
+        r_ret = ctypes.c_ulong()
+        p_ret = ctypes.c_ulong()
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        nchild = ctypes.c_uint()
+        if not x11.XQueryTree(dpy, parent, ctypes.byref(r_ret), ctypes.byref(p_ret),
+                              ctypes.byref(children), ctypes.byref(nchild)):
+            return
+        try:
+            for i in range(nchild.value):
+                w = children[i]
+                maybe_decorate(w)
+                if depth < 2:
+                    scan_tree(w, depth + 1)
+        finally:
+            if children:
+                x11.XFree(children)
+
+    x11.XSelectInput(dpy, root, SubstructureNotifyMask | PropertyChangeMask)
+    scan_tree(root)
+
+    ev_buf = (ctypes.c_long * 24)()
+    while True:
+        x11.XNextEvent(dpy, ctypes.byref(ev_buf))
+        ev_type = ctypes.c_int.from_buffer(ev_buf).value
+        if ev_type == DestroyNotify:
+            watched.discard(ev_buf[5])
+        elif ev_type in (CreateNotify, MapNotify, ReparentNotify, ConfigureNotify):
+            win = ev_buf[5]
+            maybe_decorate(win)
+            if ev_type != ConfigureNotify:
+                scan_tree(win, 2)
+        elif ev_type == PropertyNotify:
+            win = ev_buf[4]
+            atom = ev_buf[5]
+            if win == root and atom == A_CLIENT_LIST:
+                clients = get_prop(dpy, root, A_CLIENT_LIST, 256) or []
+                for cw in clients:
+                    maybe_decorate(cw)
+            elif atom in (A_MOTIF, A_WM_CLASS, A_WM_TYPE):
+                maybe_decorate(win)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

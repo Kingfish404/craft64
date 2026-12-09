@@ -1,0 +1,309 @@
+#ifndef C64_VM_H
+#define C64_VM_H
+#include "craft64/engine.h"
+#include <pthread.h>
+
+typedef struct c64_page {
+    uint64_t number, generation;
+    unsigned permissions;
+    uint8_t *shared_host; /* Host MAP_SHARED backing page, when present. */
+    uint64_t device, inode, file_page;
+    struct c64_page *alias_next;
+    unsigned refs;
+    bool shared_writable;
+    bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */
+    bool private_file; /* Read-only demand-paged host MAP_PRIVATE file page. */
+    bool direct_only;  /* Payload lives solely in Direct-VA alias; struct has no trailing data[]. */
+    bool translated; /* At least one JIT block was frozen from this page since last code write. */
+    uint64_t shm_base; /* Guest attachment address for System V shared memory. */
+    uint64_t anon_id; /* Linux private mapping identity, used only at syscall boundaries. */
+    alignas(8) uint8_t data[];
+} c64_page;
+enum { C64_PAGE_FULL_SIZE = sizeof(c64_page) + C64_PAGE_SIZE };
+
+typedef struct {
+    alignas(8) c64_page *page;
+    alignas(8) uint64_t epoch;
+} c64_tlb_entry;
+
+typedef struct {
+    uint64_t *address; /* The owning context exposes this field in snapshots. */
+    alignas(8) uint64_t epoch;
+    unsigned size;
+    uint64_t value;
+    uint64_t value2;
+} c64_reservation;
+static_assert(offsetof(c64_reservation, size) == 16);
+
+typedef struct {
+    void *mapping;
+    size_t length;
+    uintptr_t bias;
+    uint8_t *alias;
+    uint64_t *generations;
+    uint8_t *permissions;
+    unsigned flags;
+    int fd;
+} c64_direct_va;
+
+typedef enum {
+    C64_LIBC_NONE = 0,
+    /* Fast-path libc memory & string thunks (return in x0 via thunk_ret). */
+    C64_LIBC_MEMCPY,
+    C64_LIBC_MEMMOVE,
+    C64_LIBC_MEMSET,
+    C64_LIBC_MEMCMP,
+    C64_LIBC_BCMP,
+    C64_LIBC_STRLEN,
+    C64_LIBC_STRNLEN,
+    C64_LIBC_STRCMP,
+    C64_LIBC_STRNCMP,
+    C64_LIBC_STRCHR,
+    C64_LIBC_STRCHRNUL,
+    C64_LIBC_STRRCHR,
+    C64_LIBC_MEMCHR,
+    C64_LIBC_MEMRCHR,
+    C64_LIBC_RAWMEMCHR,
+    C64_LIBC_STRCPY,
+    C64_LIBC_STPCPY,
+    C64_LIBC_STRNCPY,
+    C64_LIBC_STRCAT,
+    C64_LIBC_STRNCAT,
+    C64_LIBC_STRSTR,
+    C64_LIBC_MEMMEM,
+    C64_LIBC_STRSPN,
+    C64_LIBC_STRCSPN,
+    C64_LIBC_STRPBRK,
+    /* Fast-path vDSO / wall-clock thunks (return in x0 via thunk_ret). */
+    C64_LIBC_CLOCK_GETTIME,
+    C64_LIBC_GETTIMEOFDAY,
+    C64_LIBC_CLOCK_GETRES,
+    /* Fast-path libm thunks (read/write ctx->v[0..1], leave x0 intact). */
+    C64_LIBM_FIRST,
+    C64_LIBM_SIN = C64_LIBM_FIRST,
+    C64_LIBM_COS,
+    C64_LIBM_TAN,
+    C64_LIBM_ASIN,
+    C64_LIBM_ACOS,
+    C64_LIBM_ATAN,
+    C64_LIBM_SINH,
+    C64_LIBM_COSH,
+    C64_LIBM_TANH,
+    C64_LIBM_ASINH,
+    C64_LIBM_ACOSH,
+    C64_LIBM_ATANH,
+    C64_LIBM_EXP,
+    C64_LIBM_EXP2,
+    C64_LIBM_EXPM1,
+    C64_LIBM_LOG,
+    C64_LIBM_LOG2,
+    C64_LIBM_LOG10,
+    C64_LIBM_LOG1P,
+    C64_LIBM_CBRT,
+    C64_LIBM_ERF,
+    C64_LIBM_ERFC,
+    C64_LIBM_FLOOR,
+    C64_LIBM_CEIL,
+    C64_LIBM_TRUNC,
+    C64_LIBM_ROUND,
+    C64_LIBM_RINT,
+    C64_LIBM_NEARBYINT,
+    C64_LIBM_ATAN2,
+    C64_LIBM_POW,
+    C64_LIBM_HYPOT,
+    C64_LIBM_FMOD,
+    C64_LIBM_REMAINDER,
+    C64_LIBM_COPYSIGN,
+    C64_LIBM_LDEXP,
+    C64_LIBM_SINF,
+    C64_LIBM_COSF,
+    C64_LIBM_TANF,
+    C64_LIBM_ASINF,
+    C64_LIBM_ACOSF,
+    C64_LIBM_ATANF,
+    C64_LIBM_SINHF,
+    C64_LIBM_COSHF,
+    C64_LIBM_TANHF,
+    C64_LIBM_EXPF,
+    C64_LIBM_EXP2F,
+    C64_LIBM_EXPM1F,
+    C64_LIBM_LOGF,
+    C64_LIBM_LOG2F,
+    C64_LIBM_LOG10F,
+    C64_LIBM_LOG1PF,
+    C64_LIBM_CBRTF,
+    C64_LIBM_FLOORF,
+    C64_LIBM_CEILF,
+    C64_LIBM_TRUNCF,
+    C64_LIBM_ROUNDF,
+    C64_LIBM_ATAN2F,
+    C64_LIBM_POWF,
+    C64_LIBM_HYPOTF,
+    C64_LIBM_FMODF,
+    C64_LIBM_LDEXPF,
+    C64_LIBM_LAST = C64_LIBM_LDEXPF,
+    /* General host-library thunks (full AAPCS64 context sync + reverse callbacks). */
+    C64_THUNK_HOST_BASE = 256
+} c64_libc_kind;
+
+typedef struct {
+    uint64_t pc;
+    uint16_t kind;
+    bool is_ifunc;
+} c64_libc_slot;
+
+typedef struct {
+    uint64_t epoch;
+    uint64_t first;
+    uint64_t last;
+} c64_code_inval;
+
+enum { C64_CODE_INVAL_SLOTS = 256 };
+
+struct c64_vm {
+    c64_page **pages; /* Sorted by guest page number. */
+    alignas(8) size_t count;
+    alignas(8) uint64_t limit, mapping_epoch, mutation;
+    c64_reservation *monitor;
+    c64_tlb_entry tlb[64];
+    c64_direct_va direct;
+    uint64_t code_epoch;
+    size_t capacity;
+    struct c64_remote *remote;
+    pthread_rwlock_t lock;
+    bool threaded;
+    bool wall_clock;
+    c64_libc_slot *libc_thunks;
+    unsigned libc_thunk_count;
+    unsigned libc_thunk_cap;
+    unsigned pending_ifuncs;
+    uint64_t thunk_bloom[8];
+    uint64_t ifunc_bloom[4];
+    bool has_aliased;
+    uint64_t shared_bloom[32];
+    uint64_t shared_wide_bloom[16];
+    uint64_t id;
+    c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
+};
+
+void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);
+
+#define C64_APERTURE_BITS 35u
+#define C64_APERTURE (UINT64_C(1) << C64_APERTURE_BITS)
+void c64_direct_open(c64_vm *vm, c64_va_mode mode);
+void c64_direct_close(c64_vm *vm, bool preserve);
+void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions);
+void c64_direct_map(c64_vm *vm, c64_guest_range range, unsigned permissions);
+void c64_direct_map_nozero(c64_vm *vm, c64_guest_range range, unsigned permissions);
+void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+                           uint64_t offset);
+void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+                            uint64_t offset);
+void c64_direct_zero(c64_vm *vm, c64_guest_range range);
+bool c64_direct_fork_child(c64_vm *vm);
+void c64_direct_unmap(c64_vm *vm, c64_guest_range range);
+/* A file page mapped at more than one guest address. Writes through any member
+   must publish a new version to all of them. */
+static inline bool c64_page_aliased(const c64_page *p) {
+    return p->alias_next && p->alias_next != p;
+}
+static inline bool c64_in_aperture(uint64_t page_number) {
+    return page_number < C64_APERTURE / C64_PAGE_SIZE;
+}
+static inline uint8_t *c64_page_data(const c64_vm *vm, c64_page *p) {
+    if (p->shared_host)
+        return p->shared_host;
+    return (vm->direct.alias && c64_in_aperture(p->number))
+               ? vm->direct.alias + p->number * C64_PAGE_SIZE
+               : p->data;
+}
+
+/* A direct store updates the dense generation map without chasing a page
+   descriptor. Mapping changes copy the current generations back to pages. */
+static inline uint64_t c64_page_version(const c64_vm *vm, const c64_page *p) {
+    return (vm->direct.generations && c64_in_aperture(p->number))
+               ? vm->direct.generations[p->number]
+               : p->generation;
+}
+
+typedef struct {
+    uint64_t address, offset, filesz, memsz;
+    unsigned permissions;
+} c64_file_segment;
+
+/* Create unpublished pages from sorted, non-overlapping byte ranges. The file
+   spans and page count come from a checked image plan. */
+c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file_segment *segments,
+                             size_t count, size_t page_count, c64_vm **out);
+
+/* Transfer all staged pages in one commit. A failed install preserves both VMs. */
+c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace);
+c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range);
+c64_status c64_vm_madvise_fast(c64_vm *vm, c64_guest_range range, bool advisory_only);
+size_t c64_page_position(const c64_vm *vm, uint64_t number);
+void c64_reservation_clear(c64_reservation *monitor);
+void c64_vm_mutated(c64_vm *vm);
+c64_page *c64_translate_page(c64_vm *vm, uint64_t number);
+c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access access,
+                        unsigned alignment, c64_fault *fault);
+/* As c64_vm_probe, for a caller that holds the VM lock or the execution gate. */
+c64_status c64_vm_probe_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access,
+                               unsigned alignment, c64_fault *fault);
+c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+                             uint64_t offset, bool replace);
+c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+                                   uint64_t offset, bool replace);
+c64_status c64_vm_map_host_buffer(c64_vm *vm, void *host_ptr, size_t size, unsigned permissions,
+                                  uint64_t *guest_va_out, size_t *mapped_size_out);
+uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access access);
+/* The caller holds the VM lock while using this pointer or retaining its page. */
+uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access);
+void c64_page_free(c64_page *p);
+void c64_page_unlink(c64_page *p);
+void c64_vm_mark_translated(c64_vm *vm, uint64_t address);
+void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
+void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
+                              uint64_t map_size);
+void c64_vm_register_thunk_pc(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc);
+void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size);
+uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc);
+void c64_vm_resolve_libc_ifunc(c64_vm *vm, uint64_t resolver_pc, uint64_t impl_pc);
+static inline bool c64_vm_maybe_pending_ifunc(const c64_vm *vm, uint64_t pc) {
+    if (!__atomic_load_n(&vm->pending_ifuncs, __ATOMIC_ACQUIRE))
+        return false;
+    uint64_t h1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
+    uint64_t h2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
+    unsigned b1 = (unsigned)(h1 & 255u), b2 = (unsigned)(h2 & 255u);
+    return ((__atomic_load_n(&vm->ifunc_bloom[b1 >> 6], __ATOMIC_RELAXED) >> (b1 & 63u)) & 1u) &&
+           ((__atomic_load_n(&vm->ifunc_bloom[b2 >> 6], __ATOMIC_RELAXED) >> (b2 & 63u)) & 1u);
+}
+
+/* Locking for a VM shared by guest threads.
+   - Structural changes (the page array, permissions, the Direct-VA aperture)
+     take the write lock. The desktop runtime additionally makes every
+     structural change while holding its process execution gate exclusively.
+   - Accesses that only read the structure, including data writes, take the
+     read lock. A thread executing guest code holds the execution gate shared,
+     which already excludes structural changes, and sets c64_vm_gate_held so
+     its accesses skip the lock and its shared cache line entirely. */
+extern thread_local bool c64_vm_gate_held;
+static inline bool c64_vm_locking(const c64_vm *vm) {
+    return __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) && !c64_vm_gate_held;
+}
+static inline void c64_vm_rdlock(c64_vm *vm) {
+    if (c64_vm_locking(vm))
+        pthread_rwlock_rdlock(&vm->lock);
+}
+static inline void c64_vm_rdunlock(c64_vm *vm) {
+    if (c64_vm_locking(vm))
+        pthread_rwlock_unlock(&vm->lock);
+}
+static inline void c64_vm_wrlock(c64_vm *vm) {
+    if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
+        pthread_rwlock_wrlock(&vm->lock);
+}
+static inline void c64_vm_unlock(c64_vm *vm) {
+    if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
+        pthread_rwlock_unlock(&vm->lock);
+}
+#endif

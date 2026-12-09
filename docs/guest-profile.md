@@ -1,0 +1,15 @@
+# AArch64 guest profile
+
+The process loader selects little-endian AArch64 EL0, 4 KiB pages, a 48-bit guest address space and the base, FP and Advanced SIMD feature bits. The library default enables the base feature alone. Library profiles accept 39–52 VA bits, require the base bit and reject unknown feature bits. The profile identity includes the profile schema, architecture, byte order, feature mask, page size and VA width. [Profile implementation](../src/base/profile.c)
+
+| Guest state | Contract |
+| --- | --- |
+| Integer registers and PC | X0–X30, SP and a four-byte-aligned PC. W writes zero the high half. Register 31 means SP or ZR according to the operand position. |
+| Condition state | NZCV occupies bits 31–28. The interpreter and generated exits reconstruct the same architectural flags. |
+| FP and Advanced SIMD | 32 Q registers of 16 bytes, scalar views, FPCR and FPSR. Helpers handle exceptional values, rounding, narrowing and lane clearing according to the admitted form. |
+| System state | TPIDR_EL0, selected FP control/status transfers, barriers, hints, selected cache operations and a private exclusive monitor. |
+| Process model | One Linux guest task. The runtime can use several host compilation workers. File access and memory operations go through the Linux personality and VM. |
+
+The scalar catalogue covers arithmetic, logical and bitfield operations, conditionals, branches, calls, register branches, integer memory addressing and SVC. A second catalogue describes system transfers, private atomics, scalar FP and SIMD. Its masks identify families. Operand checks then constrain lane width, element count, immediate ranges and addressing forms. Some allocated encodings represent constrained register overlap. See the per-word inventory for the exact instructions and expected observation digests. [Scalar catalogue](../src/aarch64/opcodes.def) · [Helper forms](../src/aarch64/helper_forms.def) · [Instruction evidence](testing/instructions.tsv)
+
+The loader accepts static and dynamically linked ELF64 AArch64 executables and PIEs. Applications requiring guest threads, networking, process creation, a full signal ABI, privileged execution, SVE or SME are outside this profile. Dynamic application compatibility also depends on the guest loader, libc and syscall paths taken by that application. The staged AArch64 runtime includes glibc, libm, libgcc_s, libstdc++, libpthread and libdl alongside the loader. C++ exception unwinding and runtime loading of a second DSO execute inside that guest environment. Guest inputs are read-only. Writable files have process-local names directly under `/tmp`. The 58-call personality supports a single synthetic identity, descriptor aliases, bounded pipes, private VM remapping, clocks, signal state and deterministic futex outcomes. General thread creation, signal delivery, fork, exec and sockets have explicit diagnostic probes. [Measured application matrix and limits](ecosystem.md) · [ELF and Linux ABI](specs/linux-abi.md) · [Verified configurations](testing/parity.md)

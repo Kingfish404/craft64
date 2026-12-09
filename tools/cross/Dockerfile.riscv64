@@ -1,0 +1,6 @@
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    make gcc-14 libc6-dev binutils python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV CC=gcc-14
+WORKDIR /work
+CMD ["/bin/bash"]

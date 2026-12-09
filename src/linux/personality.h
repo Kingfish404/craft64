@@ -1,0 +1,190 @@
+#ifndef C64_PERSONALITY_H
+#define C64_PERSONALITY_H
+#include "craft64/engine.h"
+#include "craft64/thunk.h"
+#include "linux/extensions.h"
+#include <dirent.h>
+#include <pthread.h>
+
+#define C64_IO_LIMIT (16u * 1024u * 1024u)
+#define C64_CAPTURE_LIMIT (64u * 1024u * 1024u)
+#define C64_VM_LIMIT_PAGES 1048576u
+#define C64_PATH_LIMIT 4096u
+#define C64_AT_FDCWD ((uint64_t)(int64_t)-100)
+#define C64_REPLAY_SEED UINT64_C(0x633634d1a57e5eed)
+
+enum {
+    C64_ENOENT = 2,
+    C64_ESRCH = 3,
+    C64_EINTR = 4,
+    C64_EIO = 5,
+    C64_EBADF = 9,
+    C64_EAGAIN = 11,
+    C64_ENOMEM = 12,
+    C64_EACCES = 13,
+    C64_EFAULT = 14,
+    C64_EEXIST = 17,
+    C64_ENOTDIR = 20,
+    C64_EISDIR = 21,
+    C64_EINVAL = 22,
+    C64_EMFILE = 24,
+    C64_ENOTTY = 25,
+    C64_EFBIG = 27,
+    C64_ENOSPC = 28,
+    C64_ESPIPE = 29,
+    C64_EROFS = 30,
+    C64_EPIPE = 32,
+    C64_ERANGE = 34,
+    C64_ENAMETOOLONG = 36,
+    C64_ENOSYS = 38,
+    C64_ELOOP = 40,
+    C64_EOVERFLOW = 75,
+    C64_ETIMEDOUT = 110
+};
+
+typedef struct {
+    uint8_t *data;
+    size_t size, capacity;
+} c64_buffer;
+enum { C64_FD_LIMIT = 1024, C64_SCRATCH_LIMIT = 64, C64_PIPE_SIZE = 4096 };
+typedef struct {
+    uint8_t data[C64_PIPE_SIZE];
+    size_t size, head;
+    unsigned ends;
+} c64_pipe;
+typedef enum { C64_REGULAR, C64_INPUT, C64_OUTPUT, C64_ERROR, C64_PIPE_R, C64_PIPE_W, C64_HOST_FD } c64_fd_kind;
+typedef struct {
+    int host;
+    uint64_t offset;
+    c64_fd_kind kind;
+    unsigned refs, flags;
+    c64_pipe *pipe;
+    DIR *directory; /* DIR stream with a retained entry when the guest buffer fills. */
+    struct dirent *pending;
+    unsigned scratch_cursor;
+    bool scratch_dir, proc_fd_dir;
+    const c64_mount *mount;
+} c64_file;
+typedef struct {
+    c64_file *file;
+    bool cloexec;
+} c64_fd_slot;
+typedef struct {
+    c64_fd_slot slots[C64_FD_LIMIT];
+    unsigned users;
+} c64_fd_table;
+typedef struct {
+    char name[256];
+    int host;
+} c64_scratch;
+
+typedef struct {
+    int fd;
+    unsigned refs;
+} c64_sparse_file;
+
+typedef struct {
+    uint64_t start, end;
+    uint8_t perm;
+    c64_sparse_file *file;
+    uint64_t file_offset;
+} c64_sparse_extent;
+
+struct c64_process {
+    c64_sparse_extent *sparse;
+    size_t sparse_count, sparse_capacity;
+    bool desktop, locks_ready, fork_child;
+    c64_run_config run;
+    const char *rootfs_path;
+    char *launcher_path;
+    int launcher_fd;
+    c64_file *initial_stdio[3];
+    bool destroying_fds;
+    pthread_mutex_t fd_lock, thread_lock;
+    /* Asymmetric execution gate: guest threads publish their own in_gate flag
+       and read the read-mostly gate_writers counter (zero shared cacheline
+       writes on the fast path). Structural VM changes and fork take it
+       exclusively via gate_writer_lock + gate_writers. */
+    pthread_mutex_t gate_writer_lock;
+    pthread_cond_t gate_cond;
+    uint8_t gate_pad0[64];
+    uint32_t gate_writers;
+    uint8_t gate_pad1[60];
+    pthread_cond_t thread_cond;
+    unsigned live_threads;
+    uint64_t sigreturn_pc;
+    uint32_t personality;
+    struct c64_thread *threads;
+    c64_report_view thread_failure;
+    c64_engine *engine;
+    c64_vm *vm;
+    int root;        /* Borrowed root directory descriptor or -1. */
+    int exe_fd;      /* Borrowed read-only executable descriptor or -1. */
+    const char *exe_path;
+    union {
+        c64_fd_table fd_table;
+        c64_fd_slot fds[C64_FD_LIMIT];
+    };
+    c64_file stdio[3];
+    c64_scratch *scratch;
+    char name[16];
+    uint8_t actions[64][32], altstack[24];
+    uint64_t sigmask, robust_head;
+    c64_buffer streams[2];
+    uint64_t heap_floor, brk, mmap_cursor, random;
+    int64_t started_sec;
+    uint32_t started_nsec;
+    bool started, trace, exited;
+    uint8_t exit_status;
+    c64_process_services services;
+    const c64_thunk_table *thunks;
+    const c64_linux_extensions *extensions;
+};
+
+struct c64_run_report {
+    c64_jit_stats stats;
+    c64_report_view view;
+    c64_buffer streams[2];
+};
+
+void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
+                      const c64_run_config *config);
+void c64_process_destroy(c64_process *p);
+void c64_process_run(c64_process *p, c64_budget budget, c64_run_report *report);
+int64_t c64_syscall(c64_process *p, uint16_t svc, uint64_t number, const uint64_t args[6]);
+
+/* Host descriptors stay private. Resolution errors use the host errno until
+   the syscall or loader boundary translates them. */
+int c64_root_open(const char *path);
+enum {
+    C64_O_NONBLOCK = 0x800,
+    C64_O_DIRECTORY = 0x4000,
+    C64_O_NOFOLLOW = 0x8000,
+    C64_O_LARGEFILE = 0x20000,
+    C64_O_CLOEXEC = 0x80000,
+    C64_STAT_LINK = 0x10000000 /* Internal metadata lookup. */
+};
+int c64_root_file(int root, const char *path, unsigned flags);
+int c64_guest_errno(int host_errno);
+int c64_guest_path(c64_vm *vm, uint64_t address, char out[C64_PATH_LIMIT]);
+c64_fd_slot *c64_fd_slots(c64_process *p);
+c64_file *c64_fd_get(c64_process *p, uint64_t guest);
+void c64_file_release(c64_process *p, c64_file *f);
+void c64_fds_destroy(c64_process *p);
+int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec);
+int c64_path_open(c64_process *p, uint64_t dirfd, const char *path, unsigned flags, c64_file *opened, bool *writable);
+const c64_mount *c64_mount_lookup(c64_process *p, uint64_t dirfd, const char **path, int *directory);
+int c64_mount_open(const c64_mount *mount, c64_process *p, int directory, const char *path, unsigned flags);
+int64_t c64_openat(c64_process *p, const uint64_t a[6], bool access_only);
+int64_t c64_fd_close(c64_process *p, uint64_t guest);
+int64_t c64_fd_read(c64_process *p, const uint64_t a[6], bool positioned);
+int64_t c64_fd_write(c64_process *p, const uint64_t a[6], bool vector);
+int64_t c64_stat(c64_process *p, uint64_t fd, uint64_t address);
+int64_t c64_fstatat(c64_process *p, const uint64_t a[6]);
+int64_t c64_brk(c64_process *p, uint64_t requested);
+int64_t c64_mmap(c64_process *p, const uint64_t a[6]);
+int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect);
+int64_t c64_clock_gettime(c64_process *p, const uint64_t a[6]);
+int64_t c64_getrandom(c64_process *p, const uint64_t a[6]);
+bool c64_random_bytes(c64_process *p, uint8_t *data, size_t size);
+#endif

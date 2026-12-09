@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching v<C64_VERSION> (defaults to v<C64_VERSION>)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build, verify and package without publishing a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            dry_run=false
+          else
+            tag="${{ inputs.tag }}"
+            [ -n "$tag" ] || tag="v${version}"
+            dry_run="${{ inputs.dry_run }}"
+          fi
+          if [ "$tag" != "v${version}" ]; then
+            echo "Release tag '$tag' does not match C64_VERSION '${version}' in include/craft64/types.h" >&2
+            exit 1
+          fi
+          epoch=$(git log -1 --format=%ct)
+          prerelease=false
+          if [ "${{ inputs.prerelease }}" = "true" ] || echo "$tag" | grep -q -- '-'; then
+            prerelease=true
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "source_date_epoch=$epoch"
+            echo "prerelease=$prerelease"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+  verify-host:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev
+      - run: make -j4 all && make -j4 release LTO=1 LDFLAGS=-fuse-ld=lld
+      - run: make -j4 check && make -j4 sanitize
+      - run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          make -j4 tsan
+      - run: ./tools/check/names.sh
+
+  build-release:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-18
+      AARCH64_CC: clang-18 --target=aarch64-linux-gnu
+      RV64_CC: riscv64-linux-gnu-gcc-14
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg
+      - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 cross-test
+      - run: |
+          make -j4 desktop-test && make -j4 rv64-desktop-test
+          make -j4 concurrency-test
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256"
+      - run: make -j4 app-test && make -j4 game-test
+      - run: make -j4 coremark-test && make -j4 embench-test && make -j4 neon-test
+      - run: make -j4 release-bundle && make -j4 package-test && make -j4 doc-check && ./tools/check/names.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: craft64-release-${{ needs.prepare.outputs.tag }}
+          if-no-files-found: error
+          path: |
+            build/package/craft64-*.tar.gz
+            build/package/craft64-*.tar.gz.sha256
+            build/package/craft64*.deb
+            build/package/craft64*.deb.sha256
+            build/package/SHA256SUMS
+
+  publish:
+    needs: [prepare, verify-host, build-release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: craft64-release-${{ needs.prepare.outputs.tag }}
+          path: release-assets
+      - name: Verify release checksums
+        working-directory: release-assets
+        run: |
+          sha256sum --strict -c SHA256SUMS
+          ls -lh
+      - name: Attest build provenance
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.deb
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## craft64 ${VERSION}
+
+          Production RV64 Linux release packages for executing little-endian AArch64 Linux user programs with transparent \`binfmt_misc\` support.
+
+          ### Artifacts
+          - \`craft64_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RV64GC baseline systems (includes \`craft64\`, \`craft64-static\`, \`craft64-compiler-worker\`, \`craft64-binfmt\`, bundled AArch64 runtime rootfs, \`systemd-binfmt\` / \`binfmt-support\` integration, static SDK and headers)
+          - \`craft64-rva23_${VERSION}_riscv64.deb\` — Debian/Ubuntu package tuned for RVA23 + RVV 1.0 silicon (e.g. SpacemiT K3)
+          - \`craft64-${VERSION}-rv64gc.tar.gz\` — Self-contained offline RV64GC kit with verification smoke suite and \`make install\` / \`make install-binfmt\`
+          - \`craft64-${VERSION}-rva23-k3.tar.gz\` — Self-contained offline RVA23+RVV 1.0 kit
+          - \`craft64-${VERSION}-src.tar.gz\` — Reproducible source archive
+          - \`SHA256SUMS\` — Consolidated SHA-256 checksums
+
+          ### Quick install (Debian / Ubuntu on RV64 Linux)
+          \`\`\`sh
+          sha256sum --strict -c SHA256SUMS --ignore-missing
+          sudo apt install ./craft64_${VERSION}_riscv64.deb
+          craft64-binfmt status
+          \`\`\`
+          EOF
+          extra_flags=""
+          if [ "$PRERELEASE" = "true" ]; then
+            extra_flags="--prerelease"
+          fi
+          gh release create "$TAG" release-assets/* \
+            --title "craft64 ${VERSION}" \
+            --notes-file release-notes.md \
+            --generate-notes \
+            $extra_flags

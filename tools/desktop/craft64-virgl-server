@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# craft64-virgl-server: manage the native RV64 virgl_test_server daemon
+# backing Mesa virpipe (OpenGL 3.x / GLES) and optional Venus (Vulkan)
+# acceleration over a Unix domain socket for both ARM64 guests and x86-64 FEX games.
+set -euo pipefail
+
+SOCK="${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
+NODE="${CRAFT64_VIRGL_RENDERNODE:-/dev/dri/renderD128}"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+PID_FILE="$STATE_DIR/craft64-virgl-server.pid"
+LOG_FILE="$STATE_DIR/craft64-virgl-server.log"
+MODE="${CRAFT64_VIRGL_MODE:-gles}" # gles | venus | both
+
+is_alive() {
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    fi
+    local existing
+    existing=$(pgrep -f "[v]irgl_test_server.*--socket-path $SOCK" 2>/dev/null | head -n1 || true)
+    if [[ -n "$existing" ]]; then
+        printf '%s\n' "$existing"
+        return 0
+    fi
+    return 1
+}
+
+cmd="${1:-start}"
+case "$cmd" in
+start)
+    if pid=$(is_alive) && [[ -S "$SOCK" ]]; then
+        echo "virgl_test_server already running (pid=$pid, socket=$SOCK)"
+        exit 0
+    fi
+    if ! command -v virgl_test_server >/dev/null 2>&1; then
+        echo "craft64-virgl-server: virgl_test_server not found in PATH" >&2
+        exit 1
+    fi
+    if [[ ! -r "$NODE" || ! -w "$NODE" ]]; then
+        echo "craft64-virgl-server: render node $NODE not accessible" >&2
+        exit 1
+    fi
+    rm -f "$SOCK" "$PID_FILE"
+    args=(--no-fork --multi-clients --use-egl-surfaceless --rendernode "$NODE" --socket-path "$SOCK")
+    case "$MODE" in
+    gles)  args+=(--use-gles) ;;
+    venus) args+=(--venus --no-virgl) ;;
+    both)  args+=(--use-gles --venus) ;;
+    *)     args+=(--use-gles) ;;
+    esac
+    setsid -f virgl_test_server "${args[@]}" >"$LOG_FILE" 2>&1 </dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [[ -S "$SOCK" ]]; then
+            pid=$(pgrep -f "[v]irgl_test_server.*--socket-path $SOCK" | head -n1 || true)
+            [[ -n "$pid" ]] && printf '%s\n' "$pid" >"$PID_FILE"
+            echo "virgl_test_server started (pid=${pid:-?}, socket=$SOCK, mode=$MODE)"
+            exit 0
+        fi
+        sleep 0.1
+    done
+    echo "craft64-virgl-server: failed to create socket $SOCK (see $LOG_FILE)" >&2
+    exit 1
+    ;;
+stop)
+    if pid=$(is_alive); then
+        kill "$pid" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$SOCK" "$PID_FILE"
+    echo "virgl_test_server stopped"
+    ;;
+status)
+    if pid=$(is_alive) && [[ -S "$SOCK" ]]; then
+        echo "virgl_test_server running (pid=$pid, socket=$SOCK)"
+    else
+        echo "virgl_test_server stopped"
+        exit 1
+    fi
+    ;;
+restart)
+    "$0" stop
+    "$0" start
+    ;;
+*)
+    echo "Usage: $0 {start|stop|status|restart}" >&2
+    exit 2
+    ;;
+esac

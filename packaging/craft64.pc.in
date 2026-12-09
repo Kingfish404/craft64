@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: craft64
+Description: AArch64 Linux userspace compatibility runtime for RV64 Linux
+Version: @VERSION@
+Libs: -L${libdir} -lcraft64 -lm -pthread
+Cflags: -I${includedir}

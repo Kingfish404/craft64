@@ -1,0 +1,179 @@
+#define _POSIX_C_SOURCE 200809L
+#include "executor/executor.h"
+#include <time.h>
+#include "cli/options.h"
+#include "base/format.h"
+#include "loader/warm.h"
+#include "artifact/artifact.h"
+#include "host/linux/host.h"
+#include <inttypes.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/auxv.h>
+#endif
+
+extern char **environ;
+
+static size_t stream_output(void *opaque, unsigned fd, c64_byte_span bytes) {
+    (void)opaque;
+    ssize_t n;
+    do
+        n = write((int)fd, bytes.data, bytes.size);
+    while (n < 0 && errno == EINTR);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static int outcome(c64_report_view v) {
+    if ((v.stdout_bytes.size &&
+         fwrite(v.stdout_bytes.data, 1, v.stdout_bytes.size, stdout) != v.stdout_bytes.size) ||
+        (v.stderr_bytes.size &&
+         fwrite(v.stderr_bytes.data, 1, v.stderr_bytes.size, stderr) != v.stderr_bytes.size) ||
+        fflush(stdout) != 0 || fflush(stderr) != 0)
+        return 125;
+    if (v.kind == C64_EXIT_PROCESS)
+        return v.process_status;
+    static const struct { const char *reason; int status; } exits[] = {
+        [C64_EXIT_LIMIT] = {"instruction_limit", 124}, [C64_EXIT_UNSUPPORTED] = {"unsupported_instruction", 132},
+        [C64_EXIT_EXCEPTION] = {"illegal_instruction", 132}, [C64_EXIT_FAULT] = {"guest_fault", 139},
+        [C64_EXIT_INTERNAL] = {"internal_error", 125}, [C64_EXIT_BREAKPOINT] = {"breakpoint", 133}
+    };
+    unsigned kind = (unsigned)v.kind;
+    if (kind >= sizeof(exits) / sizeof(exits[0]) || !exits[kind].reason) kind = C64_EXIT_INTERNAL;
+    char encoding[32] = "", fault[64] = "";
+    if (v.has_instruction && !c64_format(encoding, sizeof(encoding), " encoding=0x%08" PRIx32, v.encoding))
+        return 125;
+    if (v.kind == C64_EXIT_FAULT && !c64_format(fault, sizeof(fault), " address=0x%" PRIx64 " access=%u",
+                                                v.fault.address.value, (unsigned)v.fault.access))
+        return 125;
+    c64_diagnostic("error=%s pc=0x%" PRIx64 " instructions=%" PRIu64 "%s%s",
+                   exits[kind].reason, v.pc.value, v.instructions, encoding, fault);
+    return exits[kind].status;
+}
+
+/* Expand the same ordered counters into printf labels and their arguments. */
+#define JIT_COUNTERS(F, ALIAS) \
+    F(compiled_blocks) F(pretranslated_blocks) F(cache_hits) F(cache_misses) F(negative_hits) \
+    F(unsupported_blocks) F(invalidations) F(executed_blocks) F(native_instructions) F(fallbacks) \
+    F(fallback_instructions) F(tlb_hits) F(tlb_misses) F(code_bytes) F(fault_points) F(loads) F(stores) \
+    F(branches) F(jumps) F(native_faults) F(syscall_exits) ALIAS(memory_helper_calls, s->tlb_misses + s->direct_slow) \
+    F(instruction_helper_calls) ALIAS(guest_code_insns, s->guest_code_instructions) \
+    ALIAS(body_host_insns, s->body_host_instructions) ALIAS(measured_host_insns, s->measured_host_instructions) \
+    F(frame_spills) F(frame_reloads) F(trampoline_calls) F(direct_loads) F(direct_stores) F(direct_faults) \
+    F(direct_slow) F(chain_hits) F(chain_misses) F(ras_hits) F(ras_mismatches) F(ras_overflows) F(ras_underflows)
+#define LOADER_COUNTERS(F) \
+    F(compile_requests) F(pack_hits) F(pack_writes) F(aot_requests) F(aot_index_hits) F(aot_installs) \
+    F(aot_prepare_ns) F(vector_instructions) F(vector_configs) F(resident_blocks) F(resident_code_bytes) \
+    F(aot_index_entries) F(artifact_cache_bytes)
+#define LABEL(name) " " #name "=%" PRIu64
+#define ALIAS_LABEL(name, value) " " #name "=%" PRIu64
+#define ARG(name) , s->name
+#define ALIAS_ARG(name, value) , (value)
+
+static void print_stats(const c64_jit_stats *s) {
+    c64_diagnostic("jit_stats" JIT_COUNTERS(LABEL, ALIAS_LABEL) " codegen_abi_id=%u"
+                   JIT_COUNTERS(ARG, ALIAS_ARG), (unsigned)C64_NATIVE_ABI);
+}
+
+static void print_loader_run(uint64_t run, uint64_t ns, const c64_jit_stats *s) {
+    c64_diagnostic("loader_run=%" PRIu64 " run_ns=%" PRIu64 LOADER_COUNTERS(LABEL),
+                   run, ns LOADER_COUNTERS(ARG));
+}
+
+static uint64_t elapsed_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
+static c64_binfmt_context detect_binfmt(void) {
+    c64_binfmt_context ctx = {0};
+#ifdef __linux__
+    unsigned long flags = getauxval(AT_FLAGS);
+    unsigned long execfd = getauxval(AT_EXECFD);
+    ctx.preserve_argv0 = (flags & 1UL) != 0;
+    if (execfd > 0 && execfd <= (unsigned long)INT_MAX) {
+        ctx.has_execfd = true;
+        ctx.execfd = (int)execfd;
+        (void)fcntl(ctx.execfd, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+    return ctx;
+}
+
+int main(int argc, char **argv) {
+    c64_cli_options options;
+    c64_binfmt_context binfmt = detect_binfmt();
+    int code = c64_cli_parse_binfmt(argc, argv, environ, c64_host_capabilities().available_cpus,
+                                    &binfmt, &options);
+    if (code != 0) {
+        if (binfmt.has_execfd)
+            close(binfmt.execfd);
+        c64_diagnostic("error=%s option=%s detail=\"%s\"",
+                       code == 2 ? "usage" : "launch", options.error_option, options.error);
+        if (code == 2)
+            fputs("Try 'craft64 --help' for usage.\n", stderr);
+        return code;
+    }
+    if (options.action == C64_CLI_HELP) {
+        c64_cli_usage(stdout);
+        return 0;
+    }
+    if (options.action == C64_CLI_VERSION) {
+        puts("craft64 " C64_VERSION);
+        return 0;
+    }
+    if (!options.image.rootfs && !options.rootfs_disabled)
+        (void)c64_cli_default_rootfs(&options, argv[0]);
+    if (options.run.loader_repeat == 1 && !options.run.desktop)
+        options.run.services.output = stream_output;
+    if (options.image_fd >= 0)
+        (void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
+    c64_loader *loader = nullptr;
+    uint64_t started = elapsed_ns();
+    c64_status st =
+        options.executor_fd >= 0 && !c64_exec_boot(options.executor_fd, options.executor_generation)
+            ? C64_ERR_UNSUPPORTED
+            : c64_loader_prepare(&options.image, &options.run, &loader);
+    if (binfmt.has_execfd)
+        close(binfmt.execfd);
+    if (options.image_fd >= 0)
+        close(options.image_fd);
+    if (st == C64_ERR_ENGINE_UNAVAILABLE) {
+        c64_diagnostic("error=engine_unavailable engine=jit requires=rv64gc-linux");
+        code = 125;
+    } else if (st != C64_OK) {
+        code =
+            st == C64_ERR_NOMEM || st == C64_ERR_INTERNAL || st == C64_ERR_UNSUPPORTED ? 125 : 126;
+        c64_diagnostic("error=%s detail=%s", code == 126 ? "load" : "launch", c64_status_string(st));
+    } else {
+        if (options.run.loader_timing)
+            c64_diagnostic("loader_prepare_ns=%" PRIu64, elapsed_ns() - started);
+        for (uint64_t remaining = options.run.loader_repeat; remaining; --remaining) {
+            c64_run_report *report;
+            started = elapsed_ns();
+            st = remaining == 1 ? c64_loader_finish(&loader, &report) : c64_loader_run(loader, &report);
+            if (st != C64_OK) {
+                c64_diagnostic("error=run detail=%s", c64_status_string(st));
+                code = 125;
+                break;
+            }
+            c64_report_view v = c64_run_report_view(report);
+            if (remaining == 1 || v.kind != C64_EXIT_PROCESS)
+                code = outcome(v);
+            c64_jit_stats stats = c64_run_report_jit_stats(report);
+            if (options.run.jit_stats)
+                print_stats(&stats);
+            if (options.run.jit_stats || options.run.loader_timing)
+                print_loader_run(options.run.loader_repeat - remaining + 1, elapsed_ns() - started, &stats);
+            c64_run_report_destroy(report);
+            if (v.kind != C64_EXIT_PROCESS)
+                break;
+        }
+    }
+    c64_loader_destroy(loader);
+    c64_cli_options_destroy(&options);
+    return code;
+}

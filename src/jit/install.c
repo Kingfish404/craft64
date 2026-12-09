@@ -1,0 +1,60 @@
+#include "jit/frontend.h"
+#include <string.h>
+
+static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact *a, c64_jit_block *block,
+                          bool locally_compiled, bool check_source) {
+    c64_digest expected;
+    unsigned mode_mask =
+        r->unguarded ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD)) : C64_MODE_MASK;
+    if (r->key.mapping_epoch != e->vm->mapping_epoch ||
+        r->key.generation != c64_vm_page_generation(e->vm, r->key.pc.value) ||
+        r->key.exact != e->jit->exact || (r->key.flags & mode_mask) != (e->jit->flags & mode_mask) ||
+        memcmp(r->key.profile.bytes, e->jit->profile.bytes, 32) ||
+        memcmp(r->key.image.bytes, e->jit->image.bytes, 32) ||
+        (check_source && (c64_block_identity(&r->key, &expected) != C64_OK ||
+                          memcmp(a->identity.bytes, expected.bytes, 32))))
+        return C64_ERR_FORMAT;
+    c64_guest_pc pc = r->key.pc;
+    for (uint32_t i = 0; check_source && i < r->key.count; ++i) {
+        uint32_t word;
+        if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK ||
+            word != r->key.source[i])
+            return C64_ERR_FORMAT;
+        pc = c64_trace_next(pc, word);
+    }
+    c64_status st = c64_publish_links(a, e->jit, locally_compiled, &block->rx);
+    if (st == C64_OK) {
+        st = c64_block_fault_map(a, &block->rx, &block->faults);
+        if (st == C64_OK) {
+            block->key = c64_block_meta_from_key(&r->key);
+            block->kills_flags = a->kills_entry_flags;
+        } else
+            c64_unpublish(&block->rx);
+    }
+    return st;
+}
+
+c64_status c64_install_result(c64_engine *e, const c64_frozen *r, const c64_artifact *a,
+                              c64_jit_block *block, bool local) {
+    return install(e, r, a, block, local, !local);
+}
+c64_status c64_install_cached(c64_engine *e, const c64_frozen *r, const c64_artifact *a,
+                              c64_jit_block *block) {
+    return install(e, r, a, block, true, true);
+}
+
+c64_status c64_jit_install(c64_engine *e, const c64_frozen *r, const c64_artifact *a,
+                           c64_jit_block *block) {
+    return c64_install_result(e, r, a, block, false);
+}
+
+/* The compiler hands this executor its output directly. Imported records go
+   through the independent replay in c64_jit_install. Both paths validate the
+   source generation and resolve relocations before publication. */
+c64_status c64_jit_compile_local(c64_engine *e, const c64_frozen *r, c64_artifact *a,
+                                 c64_jit_block *block) {
+    c64_guest_pc successors[2];
+    uint32_t successor_count = 0;
+    c64_status st = c64_jit_lower(r, a, successors, &successor_count, false);
+    return st == C64_OK ? c64_install_result(e, r, a, block, true) : st;
+}
