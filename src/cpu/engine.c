@@ -100,6 +100,19 @@ c64_report_view c64_engine_run(c64_engine *e, c64_budget budget) {
         c64_report_view exit =
             e->jit && !e->exited ? c64_jit_dispatch(e, remaining, !budget.present) : c64_interp_step(e);
         retired += exit.instructions;
+        if (exit.kind == C64_EXIT_BRANCH) {
+            e->has_zero_branch = exit.pc.value == 0 && exit.has_instruction;
+            if (e->has_zero_branch) {
+                e->zero_branch_pc = exit.origin_pc;
+                e->zero_branch_encoding = exit.encoding;
+            }
+        } else if (exit.kind == C64_EXIT_FAULT && exit.pc.value == 0 &&
+                   !exit.has_instruction && e->has_zero_branch) {
+            exit = c64_instruction_exit(exit, e->zero_branch_pc, e->zero_branch_encoding);
+            e->has_zero_branch = false;
+        } else if (exit.kind != C64_EXIT_LIMIT) {
+            e->has_zero_branch = false;
+        }
         if (exit.kind != C64_EXIT_BLOCK && exit.kind != C64_EXIT_BRANCH) {
             exit.instructions = retired;
             return exit;

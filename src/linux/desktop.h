@@ -1,6 +1,7 @@
 #ifndef C64_DESKTOP_H
 #define C64_DESKTOP_H
 #include "linux/calls.h"
+#include "base/format.h"
 #include "vm/vm.h"
 #include <errno.h>
 
@@ -27,6 +28,10 @@ typedef struct c64_thread {
     bool executing;   /* Runs guest code while in_gate == 1 (target for SIGURG). */
     uint8_t gate_pad1[56];
 } c64_thread;
+
+bool c64_desktop_crash_trace(void);
+void c64_desktop_crash_log(const char *format, ...) C64_PRINTF(1, 2);
+void c64_desktop_missing_library(c64_process *p, const char *path, int error);
 extern thread_local c64_thread *c64_current_thread;
 
 /* A syscall retains each open file description until the host operation returns.

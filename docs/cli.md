@@ -45,6 +45,9 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. The default tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. An unusable directory leaves execution available. |
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
+| `CRAFT64_TRACE_CRASH` | A nonzero value prints desktop guest fault, fatal signal, unsupported instruction, breakpoint and rseq diagnostics to stderr. |
+| `CRAFT64_CRASH_LOG` | Append desktop crash diagnostics to this host path, even when stderr is redirected. The file is created with owner-only permissions; if it cannot be opened, diagnostics fall back to stderr. |
+| `CRAFT64_TRACE_MISSING_LIBS` | A nonzero value reports `ENOENT` opens for `.so` names absent from the executable directory, its `lib` directory, `LD_LIBRARY_PATH` and common ARM64 rootfs library directories. Known-path lookup misses are filtered; optional library probes can still be reported. |
 | `CRAFT64_DESKTOP` | Presence enables `--desktop` host-overlay, threading, IPC and multiprocessing mode. |
 | `CRAFT64_HOST_THUNKS` | Enable (`1`, default in `--desktop`) or disable (`0`) native host-library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`). |
 | `CRAFT64_GRAPHICS_THUNKS` | Enable (`1`) or disable (`0`) host EGL 1.5 / OpenGL ES 3.2 / Vulkan thunks with X11 display bridging and zero-copy `glMapBufferRange` host-buffer mapping. When unset, auto-disabled if `LIBGL_ALWAYS_SOFTWARE=1` or `GALLIUM_DRIVER` selects `virpipe`, `llvmpipe`, or `softpipe`. |

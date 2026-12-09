@@ -41,6 +41,9 @@ c64_status c64_engine_clone(const c64_engine *src, c64_engine **out) {
     e->context = src->context;
     e->profile = src->profile;
     e->virtual_counter = src->virtual_counter;
+    e->zero_branch_pc = src->zero_branch_pc;
+    e->zero_branch_encoding = src->zero_branch_encoding;
+    e->has_zero_branch = src->has_zero_branch;
     e->wall_clock_counter = src->wall_clock_counter;
     e->reservation = src->reservation;
     e->reservation.address = &e->context.exclusive_address;

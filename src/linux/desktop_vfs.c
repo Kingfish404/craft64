@@ -623,10 +623,12 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
         return c64_host_result(fchmodat(dir, path, (mode_t)a[2], 0));
     case 54:
         return c64_host_result(fchownat(dir, path, (uid_t)a[2], (gid_t)a[3], (int)a[4]));
-    case 56:
-        return c64_desktop_install(
-            p, openat(dir, path, c64_open_flags((unsigned)a[2]) | O_CLOEXEC, (mode_t)a[3]),
-            (a[2] & C64_O_CLOEXEC) != 0, 0);
+    case 56: {
+        int fd = openat(dir, path, c64_open_flags((unsigned)a[2]) | O_CLOEXEC, (mode_t)a[3]);
+        if (fd < 0)
+            c64_desktop_missing_library(p, path, errno);
+        return c64_desktop_install(p, fd, (a[2] & C64_O_CLOEXEC) != 0, 0);
+    }
     case 78: {
         if (!a[3])
             return -EINVAL;
@@ -1381,6 +1383,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
             .resolve = how.resolve,
         };
         int open_fd = (int)syscall(SYS_openat2, dir, path, &host_how, sizeof(host_how));
+        if (open_fd < 0)
+            c64_desktop_missing_library(p, path, errno);
         return c64_desktop_install(p, open_fd, (how.flags & C64_O_CLOEXEC) != 0, 0);
 #else
         return -ENOSYS;

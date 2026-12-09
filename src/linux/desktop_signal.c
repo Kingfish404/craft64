@@ -11,15 +11,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-static bool trace_crash(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *v = getenv("CRAFT64_TRACE_CRASH");
-        enabled = v && v[0] && v[0] != '0';
-    }
-    return enabled != 0;
-}
-
 /* AArch64 rt_sigframe: siginfo, ucontext and its aligned sigcontext records. */
 enum {
     uc = 128,
@@ -136,24 +127,25 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
     if (!handler) {
         if (index + 1 == SIGCHLD || index + 1 == SIGURG || index + 1 == SIGWINCH || index + 1 == SIGCONT)
             return true;
-        if (trace_crash())
-            dprintf(STDERR_FILENO,
+        if (c64_desktop_crash_trace())
+            c64_desktop_crash_log(
                     "craft64-crash: pid=%d tid=%d fatal_sig=%u sync=%d si_code=%d addr=0x%" PRIx64
-                    " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
+                    " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64 " exe=%s\n",
                     (int)getpid(), t->tid, index + 1, (int)sync, si_code, fault_addr,
-                    t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp);
+                    t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp,
+                    p->exe_path ? p->exe_path : "?");
         c64_desktop_exit_group(p, (uint8_t)(129 + index));
         return true;
     }
-    if (sync && trace_crash())
-        dprintf(STDERR_FILENO,
+    if (sync && c64_desktop_crash_trace())
+        c64_desktop_crash_log(
                 "craft64-crash: pid=%d tid=%d handle_sig=%u handler=0x%" PRIx64 " si_code=%d addr=0x%" PRIx64
                 " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64
-                " x0=0x%" PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64 "\n",
+                " x0=0x%" PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64 " exe=%s\n",
                 (int)getpid(), t->tid, index + 1, handler, si_code, fault_addr,
                 t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp,
                 t->engine->context.x[0], t->engine->context.x[1],
-                t->engine->context.x[2], t->engine->context.x[3]);
+                t->engine->context.x[2], t->engine->context.x[3], p->exe_path ? p->exe_path : "?");
     c64_guest_context *ctx = &t->engine->context;
     uint8_t frame[frame_bytes] = {0};
     c64_store_le32(frame, index + 1);
@@ -289,10 +281,10 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         return timed_wait(c64_current_thread, a);
     bool directed = nr == 131 || nr == 240;
     if (nr != 130 && !directed && !(nr == 129 && (pid_t)a[0] == getpid())) {
-        if (nr == 129 && trace_crash()) {
+        if (nr == 129 && c64_desktop_crash_trace()) {
             unsigned s = (unsigned)a[1];
             if (s == SIGKILL || s == SIGABRT || s == SIGSEGV || s == SIGILL || s == SIGTRAP)
-                dprintf(STDERR_FILENO, "craft64-crash: pid=%d kill target=%d sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
+                c64_desktop_crash_log("craft64-crash: pid=%d kill target=%d sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
                         (int)getpid(), (int)a[0], s,
                         c64_current_thread ? c64_current_thread->engine->context.pc.value : 0,
                         c64_current_thread ? c64_current_thread->engine->context.x[30] : 0);
@@ -339,8 +331,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         }
         if (!blocked && (sig == SIGABRT || sig == SIGKILL)) {
             pthread_mutex_unlock(&p->thread_lock);
-            if (trace_crash())
-                dprintf(STDERR_FILENO,
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log(
                         "craft64-crash: pid=%d tid=%d self_kill sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
                         (int)getpid(), t->tid, sig, t->engine->context.pc.value,
                         t->engine->context.x[30]);
@@ -349,8 +341,9 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         }
     }
     pthread_mutex_unlock(&p->thread_lock);
-    if (trace_crash() && (sig == SIGKILL || sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP))
-        dprintf(STDERR_FILENO, "craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
+    if ((sig == SIGKILL || sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP) &&
+        c64_desktop_crash_trace())
+        c64_desktop_crash_log("craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
                 (int)getpid(), nr, (int)a[0], sig);
     if (nr == 240)
         return c64_host_result(syscall(SYS_rt_tgsigqueueinfo, a[0], tid, sig, &info));

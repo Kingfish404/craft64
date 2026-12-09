@@ -445,6 +445,26 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
             unsigned local = (unsigned)(result >> 8) & 255;
             if (!local || local > retired)
                 return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+            if (kind == C64_EXIT_BRANCH && e->context.pc.value == 0) {
+                c64_guest_pc origin = {f.source_pc};
+                uint32_t word = 0;
+                bool valid = true;
+                for (unsigned step = 0; step < local; ++step) {
+                    if (c64_vm_fetch(e->vm, origin.value, &word, nullptr) != C64_OK) {
+                        valid = false;
+                        break;
+                    }
+                    if (step + 1 < local)
+                        origin = c64_trace_next(origin, word);
+                }
+                e->has_zero_branch = valid;
+                if (valid) {
+                    e->zero_branch_pc = origin;
+                    e->zero_branch_encoding = word;
+                }
+            } else if (kind == C64_EXIT_BRANCH) {
+                e->has_zero_branch = false;
+            }
             continue;
         }
         if (kind == C64_EXIT_SYSCALL && !exact && e->fast_syscall && !c64_interrupt_pending()) {

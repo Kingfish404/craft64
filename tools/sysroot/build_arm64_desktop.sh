@@ -47,6 +47,7 @@ libwayland-client0 libwayland-cursor0 libwayland-egl1 libpulse0 libpulse-mainloo
 libpipewire-0.3-0t64 libpipewire-0.3-modules pipewire-bin libspa-0.2-modules
 libxkbcommon-x11-0 libxkbcommon0
 libxcursor1 libxi6 libxrender1 libxtst6 libxss1 libx11-data xkb-data libgtk2.0-0t64
+libgomp1 libcairo-gobject2 libcolord2 libepoxy0 libgtk-3-0t64
 libva2 libva-drm2 libva-x11-2 libvdpau1 libibus-1.0-5 libice6 libsm6 libnm0 libopenal1 libsdl2-2.0-0 libssh2-1t64
 fontconfig fontconfig-config fonts-dejavu-core fonts-dejavu-mono libasound2-data
 libdrm-common libthai-data libavahi-common-data at-spi2-common libsensors-config

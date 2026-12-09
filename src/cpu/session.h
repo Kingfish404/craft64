@@ -19,6 +19,9 @@ struct c64_engine {
     c64_reservation reservation;
     unsigned zva_bytes;
     uint64_t virtual_counter;
+    c64_guest_pc zero_branch_pc;
+    uint32_t zero_branch_encoding;
+    bool has_zero_branch;
     bool exited;
     bool shared_vm;
     bool wall_clock_counter;

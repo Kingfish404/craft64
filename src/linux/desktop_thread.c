@@ -36,15 +36,6 @@
 #include <malloc.h>
 #endif
 
-static bool trace_crash(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *v = getenv("CRAFT64_TRACE_CRASH");
-        enabled = v && v[0] && v[0] != '0';
-    }
-    return enabled != 0;
-}
-
 thread_local c64_thread *c64_current_thread;
 static pthread_mutex_t signal_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned users;
@@ -1193,9 +1184,10 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
         __atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
         c64_gate_leave_shared(t);
         if (!valid) {
-            if (trace_crash())
-                dprintf(STDERR_FILENO, "craft64-crash: pid=%d tid=%d rseq_invalid pc=0x%" PRIx64 "\n",
-                        (int)getpid(), t->tid, t->engine->context.pc.value);
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log("craft64-crash: pid=%d tid=%d rseq_invalid pc=0x%" PRIx64 " exe=%s\n",
+                        (int)getpid(), t->tid, t->engine->context.pc.value,
+                        p->exe_path ? p->exe_path : "?");
             c64_desktop_exit_group(p, 139);
             v.kind = C64_EXIT_PROCESS;
             break;
@@ -1208,24 +1200,24 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
             continue;
         }
         if (v.kind == C64_EXIT_BREAKPOINT) {
-            if (trace_crash())
-                dprintf(STDERR_FILENO,
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log(
                         "craft64-crash: pid=%d tid=%d breakpoint pc=0x%" PRIx64 " lr=0x%" PRIx64
-                        " enc=0x%08" PRIx32 " x0=0x%" PRIx64 " x1=0x%" PRIx64 "\n",
+                        " enc=0x%08" PRIx32 " x0=0x%" PRIx64 " x1=0x%" PRIx64 " exe=%s\n",
                         (int)getpid(), t->tid, t->engine->context.pc.value,
                         t->engine->context.x[30], v.encoding, t->engine->context.x[0],
-                        t->engine->context.x[1]);
+                        t->engine->context.x[1], p->exe_path ? p->exe_path : "?");
             c64_desktop_breakpoint(t);
             v.kind = C64_EXIT_PROCESS;
             continue;
         }
         if (v.kind == C64_EXIT_UNSUPPORTED || v.kind == C64_EXIT_EXCEPTION) {
-            if (trace_crash())
-                dprintf(STDERR_FILENO,
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log(
                         "craft64-crash: pid=%d tid=%d sigill kind=%d pc=0x%" PRIx64
-                        " enc=0x%08" PRIx32 " lr=0x%" PRIx64 "\n",
+                        " enc=0x%08" PRIx32 " lr=0x%" PRIx64 " exe=%s\n",
                         (int)getpid(), t->tid, (int)v.kind, t->engine->context.pc.value,
-                        v.encoding, t->engine->context.x[30]);
+                        v.encoding, t->engine->context.x[30], p->exe_path ? p->exe_path : "?");
             if (c64_desktop_fault_signal(t, SIGILL, ILL_ILLOPC, t->engine->context.pc.value)) {
                 v.kind = C64_EXIT_PROCESS;
                 continue;
@@ -1243,6 +1235,17 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
                     v.fault.kind = C64_FAULT_PROTECTION;
             }
             unsigned sig = v.fault.kind == C64_FAULT_ALIGNMENT ? SIGBUS : SIGSEGV;
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log(
+                        "craft64-crash: pid=%d tid=%d guest_fault kind=%d pc=0x%" PRIx64
+                        " has_instruction=%d origin_pc=0x%" PRIx64 " enc=0x%08" PRIx32
+                        " addr=0x%" PRIx64 " access=%u"
+                        " lr=0x%" PRIx64 " sp=0x%" PRIx64 " instructions=%" PRIu64 " exe=%s\n",
+                        (int)getpid(), t->tid, (int)v.fault.kind, t->engine->context.pc.value,
+                        (int)v.has_instruction, v.origin_pc.value, v.encoding,
+                        v.fault.address.value, (unsigned)v.fault.access,
+                        t->engine->context.x[30], t->engine->context.sp, total,
+                        p->exe_path ? p->exe_path : "?");
             int code = v.fault.kind == C64_FAULT_ALIGNMENT    ? BUS_ADRALN
                        : v.fault.kind == C64_FAULT_PROTECTION ? SEGV_ACCERR
                                                               : SEGV_MAPERR;
@@ -1252,13 +1255,15 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
             }
         }
         if (v.kind != C64_EXIT_SYSCALL) {
-            if (trace_crash())
-                dprintf(STDERR_FILENO,
+            if (c64_desktop_crash_trace())
+                c64_desktop_crash_log(
                         "craft64-crash: pid=%d tid=%d unhandled_exit kind=%d pc=0x%" PRIx64
-                        " enc=0x%08" PRIx32 " fault_kind=%d addr=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
+                        " enc=0x%08" PRIx32 " fault_kind=%d addr=0x%" PRIx64 " access=%u"
+                        " lr=0x%" PRIx64 " instructions=%" PRIu64 " exe=%s\n",
                         (int)getpid(), t->tid, (int)v.kind, t->engine->context.pc.value,
                         v.encoding, (int)v.fault.kind, v.fault.address.value,
-                        t->engine->context.x[30]);
+                        (unsigned)v.fault.access, t->engine->context.x[30], total,
+                        p->exe_path ? p->exe_path : "?");
             break;
         }
         uint64_t *regs = t->engine->context.x;
@@ -1710,8 +1715,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
         if (!t)
             return -ESRCH;
         if (nr == 94) {
-            if ((uint8_t)a[0] && getenv("CRAFT64_TRACE_CRASH") && *getenv("CRAFT64_TRACE_CRASH") != '0')
-                dprintf(STDERR_FILENO,
+            if ((uint8_t)a[0] && c64_desktop_crash_trace())
+                c64_desktop_crash_log(
                         "craft64-crash: pid=%d tid=%d exit_group=%u pc=0x%" PRIx64
                         " lr=0x%" PRIx64 " x19=0x%" PRIx64 " exe=%s\n",
                         (int)getpid(), t->tid, (unsigned)(uint8_t)a[0],

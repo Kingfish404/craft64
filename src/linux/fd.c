@@ -112,6 +112,7 @@ int64_t c64_openat(c64_process *p, const uint64_t a[6], bool access_only) {
     }
     int host = c64_path_open(p, a[0], path, flags, f, &writable);
     if (host < 0) {
+        c64_desktop_missing_library(p, path, errno);
         int error = c64_guest_errno(errno);
         if (f)
             (void)c64_fd_close(p, (unsigned)slot);

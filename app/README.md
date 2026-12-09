@@ -31,7 +31,7 @@ Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specificati
 | --- | --- | --- |
 | Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, and symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`. |
 | Self-contained ARM64 app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh`. Never install ARM64 binaries into host `/usr`. |
-| Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (214 packages recorded in `packages.tsv`), passed via `--rootfs`. |
+| Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries recorded in `packages.tsv`, passed via `--rootfs`. |
 | Application icons (source) | `$HOME/Applications/icons/` | Canonical PNG (`128x128` / `256x256`) and SVG icons named `craft64-<app>.{png,svg}`. |
 | XDG themed icons | `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/{128x128,256x256,scalable}/apps/` | Copy `craft64-<app>.{png,svg}` here and run `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor`. |
 | XDG application menu entries | `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-<app>.desktop` | Mode `0755`. Refresh index with `update-desktop-database ~/.local/share/applications`. |

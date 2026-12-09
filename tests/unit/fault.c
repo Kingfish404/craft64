@@ -33,6 +33,24 @@ static bool enable(c64_engine *e, bool exact, c64_pretranslate_mode mode) {
     cfg.pretranslate = mode;
     return c64_engine_configure(e, &cfg) == C64_OK;
 }
+static void zero_branch_provenance(void) {
+    c64_test_begin("zero-target indirect branch provenance survives a scheduling boundary");
+    const uint32_t words[] = {0xd61f0000}; /* BR X0 */
+    for (unsigned jit = 0; jit < 2; ++jit) {
+        c64_engine *e = program(words, C64_COUNT(words));
+        C64_REQUIRE(e);
+        if (jit)
+            C64_REQUIRE(enable(e, false, C64_PRETRANSLATE_OFF));
+        c64_report_view slice = c64_engine_run(e, (c64_budget){true, 1});
+        C64_CHECK(slice.kind == C64_EXIT_LIMIT && slice.instructions == 1 &&
+                  e->context.pc.value == 0);
+        c64_report_view fault = c64_engine_run(e, (c64_budget){true, 1});
+        C64_CHECK(fault.kind == C64_EXIT_FAULT && fault.instructions == 0 && fault.pc.value == 0 &&
+                  fault.has_instruction && fault.origin_pc.value == 0x1000 &&
+                  fault.encoding == words[0] && fault.fault.address.value == 0);
+        c64_engine_destroy(e);
+    }
+}
 static void budgets(void) {
     c64_test_begin("native prefixes 0 through N+1, SVC and serialized guest state at each boundary");
     const uint32_t words[] = {0x91000400, 0xb100041f, 0xd503201f, 0x54000040,
@@ -398,6 +416,7 @@ static void concurrent_faults(void) {
 void c64_test_fault(void) {
     if (!c64_native_available())
         return;
+    zero_branch_provenance();
     budgets();
     pair_faults();
     invalidation();
