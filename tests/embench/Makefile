@@ -14,7 +14,7 @@ QEMU_AARCH64 ?= qemu-aarch64
 unexport QEMU_CPU
 SCONS ?= scons
 EMBENCH_GSF ?= 1
-EMBENCH_CFLAGS ?= -O2 -fno-tree-vectorize -fno-tree-slp-vectorize -fno-tree-loop-distribute-patterns \
+EMBENCH_CFLAGS ?= -std=gnu17 -O2 -fno-tree-vectorize -fno-tree-slp-vectorize -fno-tree-loop-distribute-patterns \
                   -fno-builtin -fdata-sections -ffunction-sections
 EMBENCH_LDFLAGS ?= -Wl,--gc-sections
 BOARD := $(abspath linux-host)
