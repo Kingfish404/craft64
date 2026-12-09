@@ -95,7 +95,7 @@ grep -q 'error=illegal_instruction pc=0x4078 instructions=0 encoding=0x00000000'
 run 139 "$@" "$cli" "$scratch/fault"
 grep -q 'error=guest_fault pc=0x4078 instructions=0 encoding=0xf9400000 address=0x0' "$scratch/err"
 run 139 "$@" "$cli" "$scratch/fetch"
-printf 'craft64: error=guest_fault pc=0x0 instructions=1 address=0x0 access=0\n' | cmp - "$scratch/err"
+printf 'craft64: error=guest_fault pc=0x0 instructions=1 encoding=0xd61f0000 address=0x0 access=0\n' | cmp - "$scratch/err"
 run 42 env CRAFT64_SYSCALL_TRACE=1 "$@" "$cli" "$scratch/exit"
 grep -q 'syscall=93 svc=0 x0=0x2a .* result=0' "$scratch/err"
 test ! -s "$scratch/out"
