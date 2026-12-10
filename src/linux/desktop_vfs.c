@@ -8,7 +8,9 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/fs.h>
 #include <linux/openat2.h>
+#include <linux/random.h>
 #include <net/if.h>
 #include <sched.h>
 #include <signal.h>
@@ -26,6 +28,7 @@
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/times.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
@@ -57,6 +60,18 @@ unsigned c64_guest_flags(int flags) {
     if ((unsigned)flags & kernel_largefile)
         guest |= C64_O_LARGEFILE;
     return guest;
+}
+
+static bool rootfs_fallback_allowed(const char *path) {
+    static const char *const host_only[] = {"/proc", "/sys", "/dev",     "/tmp",     "/run",
+                                            "/home", "/root", "/var/run", "/var/tmp", "/mnt",
+                                            "/media"};
+    for (size_t i = 0; i < sizeof(host_only) / sizeof(*host_only); ++i) {
+        size_t n = strlen(host_only[i]);
+        if (!strncmp(path, host_only[i], n) && (!path[n] || path[n] == '/'))
+            return false;
+    }
+    return true;
 }
 
 static bool overlay(const char *path) {
@@ -574,9 +589,23 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
         snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
         return 0;
     }
-    if (!p->rootfs_path || !overlay(path) ||
-        (!strncmp(path, "/etc/ld.so", 10) && access("/run/host/container-manager", F_OK) == 0))
+    if (!p->rootfs_path)
         return proc_fd_path(c, dir, path);
+    bool in_overlay = overlay(path) &&
+        !(!strncmp(path, "/etc/ld.so", 10) && access("/run/host/container-manager", F_OK) == 0);
+    if (!in_overlay) {
+        int rc = proc_fd_path(c, dir, path);
+        if (rc != 0 || path[0] != '/' || !rootfs_fallback_allowed(path))
+            return rc;
+        struct stat hst;
+        if (lstat(path, &hst) == 0)
+            return 0;
+        char candidate[C64_PATH_LIMIT];
+        int n = snprintf(candidate, sizeof(candidate), "%s%s", p->rootfs_path, path);
+        if (n > 0 && n < (int)sizeof(candidate) && lstat(candidate, &hst) == 0)
+            memcpy(path, candidate, (size_t)n + 1);
+        return 0;
+    }
     struct open_how how = {.flags = O_PATH | O_CLOEXEC | (follow ? 0u : O_NOFOLLOW),
                            .resolve = RESOLVE_IN_ROOT};
     int fd = (int)syscall(SYS_openat2, p->root, path, &how, sizeof(how));
@@ -997,6 +1026,14 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
                 return -EINVAL;
             return 16;
         }
+        case 56: /* PR_GET_TAGGED_ADDR_CTRL */
+            return 0;
+        case 55: /* PR_SET_TAGGED_ADDR_CTRL */
+            return a[1] == 0 ? 0 : -EINVAL;
+        case 40: { /* PR_GET_TID_ADDRESS */
+            uint64_t addr = c64_current_thread ? c64_current_thread->clear_child_tid : 0;
+            return c64_copyout(p, a[1], &addr, sizeof(addr));
+        }
         case PR_GET_SECCOMP:
         case 0x53564d41: /* PR_SET_VMA: guest VMA naming annotation */
             return 0;
@@ -1018,6 +1055,14 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
         case PR_GET_NO_NEW_PRIVS:
         case PR_SET_THP_DISABLE:
         case PR_GET_THP_DISABLE:
+        case 33: /* PR_MCE_KILL */
+        case 34: /* PR_MCE_KILL_GET */
+        case 52: /* PR_GET_SPECULATION_CTRL */
+        case 53: /* PR_SET_SPECULATION_CTRL */
+        case 57: /* PR_SET_IO_FLUSHER */
+        case 58: /* PR_GET_IO_FLUSHER */
+        case 65: /* PR_SET_MDWE */
+        case 66: /* PR_GET_MDWE */
             return c64_host_result(prctl((int)a[0], a[1], a[2], a[3], a[4]));
         default:
             *handled = false;
@@ -1414,6 +1459,153 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
         return -ENOSYS;
 #endif
     }
+    case 102: { /* getitimer */
+        struct itimerval cur = {0};
+        if (syscall(SYS_getitimer, (int)a[0], &cur) < 0)
+            return -errno;
+        return c64_copyout(p, a[1], &cur, sizeof(cur));
+    }
+    case 103: { /* setitimer */
+        struct itimerval next = {0}, old = {0};
+        if (a[1] && !c64_desktop_read(p, a[1], &next, sizeof(next)))
+            return -EFAULT;
+        if (syscall(SYS_setitimer, (int)a[0], a[1] ? &next : nullptr, a[2] ? &old : nullptr) < 0)
+            return -errno;
+        return a[2] ? c64_copyout(p, a[2], &old, sizeof(old)) : 0;
+    }
+    case 107: { /* timer_create */
+        struct sigevent sev = {0};
+        if (a[1]) {
+            if (!c64_desktop_read(p, a[1], &sev, sizeof(sev)))
+                return -EFAULT;
+            if (sev.sigev_notify == SIGEV_THREAD)
+                return -ENOSYS;
+        }
+        int tid = 0;
+        long rc = syscall(SYS_timer_create, (clockid_t)a[0], a[1] ? &sev : nullptr, &tid);
+        if (rc < 0)
+            return -errno;
+        return c64_copyout(p, a[2], &tid, sizeof(tid));
+    }
+    case 108: { /* timer_gettime */
+        struct itimerspec cur = {0};
+        if (syscall(SYS_timer_gettime, (int)a[0], &cur) < 0)
+            return -errno;
+        return c64_copyout(p, a[1], &cur, sizeof(cur));
+    }
+    case 109: /* timer_getoverrun */
+        return c64_host_result(syscall(SYS_timer_getoverrun, (int)a[0]));
+    case 110: { /* timer_settime */
+        struct itimerspec next = {0}, old = {0};
+        if (!c64_desktop_read(p, a[2], &next, sizeof(next)))
+            return -EFAULT;
+        if (syscall(SYS_timer_settime, (int)a[0], (int)a[1], &next, a[3] ? &old : nullptr) < 0)
+            return -errno;
+        return a[3] ? c64_copyout(p, a[3], &old, sizeof(old)) : 0;
+    }
+    case 111: /* timer_delete */
+        return c64_host_result(syscall(SYS_timer_delete, (int)a[0]));
+    case 235: /* mbind */
+    case 237: /* set_mempolicy */
+    case 450: /* set_mempolicy_home_node */
+        return 0;
+    case 236: { /* get_mempolicy */
+        int mode = 0;
+        if (a[0] && c64_copyout(p, a[0], &mode, sizeof(mode)))
+            return -EFAULT;
+        if (a[1] && a[2]) {
+            uint64_t mask = 1;
+            size_t bytes = (size_t)((a[2] + 63u) / 64u) * 8u;
+            if (bytes > 128)
+                bytes = 128;
+            uint8_t zero[128] = {0};
+            memcpy(zero, &mask, sizeof(mask));
+            if (c64_copyout(p, a[1], zero, bytes))
+                return -EFAULT;
+        }
+        return 0;
+    }
+    case 277: { /* seccomp */
+        unsigned op = (unsigned)a[0];
+        if (op == 2) { /* SECCOMP_GET_ACTION_AVAIL */
+            uint32_t act = 0;
+            if (!c64_desktop_read(p, a[2], &act, sizeof(act)))
+                return -EFAULT;
+            return c64_host_result(syscall(SYS_seccomp, op, (unsigned)a[1], &act));
+        }
+        if (op == 3) { /* SECCOMP_GET_NOTIF_SIZES */
+            uint16_t sizes[3] = {0};
+            if (syscall(SYS_seccomp, op, (unsigned)a[1], sizes) < 0)
+                return -errno;
+            return c64_copyout(p, a[2], sizes, sizeof(sizes));
+        }
+        /* Guest BPF filters inspect AArch64 syscall numbers / AUDIT_ARCH_AARCH64;
+           installing them on an RV64 host kernel would SIGSYS the runtime. */
+        return -ENOSYS;
+    }
+    case 444: { /* landlock_create_ruleset */
+#ifdef SYS_landlock_create_ruleset
+        uint8_t attr[64] = {0};
+        size_t sz = (size_t)a[1];
+        if (a[0] && (sz == 0 || sz > sizeof(attr)))
+            return -EINVAL;
+        if (a[0] && !c64_desktop_read(p, a[0], attr, sz))
+            return -EFAULT;
+        long rc = syscall(SYS_landlock_create_ruleset, a[0] ? attr : nullptr, sz, (uint32_t)a[2]);
+        if (rc < 0)
+            return -errno;
+        if (!a[0] && (a[2] & 1u)) /* LANDLOCK_CREATE_RULESET_VERSION */
+            return (int64_t)rc;
+        return c64_desktop_install(p, (int)rc, true, 0);
+#else
+        return -ENOSYS;
+#endif
+    }
+    case 445: { /* landlock_add_rule */
+#ifdef SYS_landlock_add_rule
+        int rfd = c64_desktop_fd(c, a[0]);
+        if (rfd < 0)
+            return -EBADF;
+        uint32_t rule_type = (uint32_t)a[1];
+        if (rule_type == 1) { /* LANDLOCK_RULE_PATH_BENEATH */
+            struct {
+                uint64_t allowed_access;
+                int32_t parent_fd;
+            } __attribute__((packed)) attr = {0};
+            if (!c64_desktop_read(p, a[2], &attr, sizeof(attr)))
+                return -EFAULT;
+            int host_pfd = c64_desktop_fd(c, (uint64_t)(unsigned)attr.parent_fd);
+            if (host_pfd < 0)
+                return -EBADF;
+            attr.parent_fd = host_pfd;
+            return c64_host_result(
+                syscall(SYS_landlock_add_rule, rfd, rule_type, &attr, (uint32_t)a[3]));
+        }
+        if (rule_type == 2) { /* LANDLOCK_RULE_NET_PORT */
+            struct {
+                uint64_t allowed_access;
+                uint64_t port;
+            } attr = {0};
+            if (!c64_desktop_read(p, a[2], &attr, sizeof(attr)))
+                return -EFAULT;
+            return c64_host_result(
+                syscall(SYS_landlock_add_rule, rfd, rule_type, &attr, (uint32_t)a[3]));
+        }
+        return -EINVAL;
+#else
+        return -ENOSYS;
+#endif
+    }
+    case 446: /* landlock_restrict_self */ {
+#ifdef SYS_landlock_restrict_self
+        int rfd = c64_desktop_fd(c, a[0]);
+        if (rfd < 0)
+            return -EBADF;
+        return c64_host_result(syscall(SYS_landlock_restrict_self, rfd, (uint32_t)a[1]));
+#else
+        return -ENOSYS;
+#endif
+    }
     case 437: { /* openat2 */
 #ifdef SYS_openat2
         if (a[3] < sizeof(struct open_how) || a[3] > C64_PAGE_SIZE)
@@ -1554,7 +1746,7 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
     case 233: {
         if (nr == 233 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1)) {
             uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
-            bool advisory = a[2] <= 3 || (a[2] >= 14 && a[2] <= 17);
+            bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 10 && a[2] <= 25);
             if ((advisory || a[2] == 4) &&
                 c64_vm_madvise_fast(p->vm, (c64_guest_range){{a[0]}, {msize}}, advisory) == C64_OK)
                 return 0;
@@ -1586,7 +1778,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
     case 25:
         return control(c, fd, a);
     case 29: {
-        unsigned long op = a[1];
+        /* Linux sys_ioctl takes unsigned int cmd; musl sign-extends bit-31 _IOR/_IOWR opcodes. */
+        unsigned long op = (uint32_t)a[1];
         if (op == SIOCGIFCONF) {
             struct ifconf ifc;
             static_assert(sizeof(ifc) == 16);
@@ -1653,16 +1846,90 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
             pthread_mutex_unlock(&p->fd_lock);
             return ret;
         }
+#ifdef TIOCGPTPEER
+        if (op == TIOCGPTPEER) {
+            int flags = c64_open_flags((unsigned)a[2]);
+            int peer = ioctl(fd, TIOCGPTPEER, flags | O_CLOEXEC);
+            if (peer < 0)
+                return -errno;
+            int guest_fd = c64_desktop_install(p, peer, (a[2] & C64_O_CLOEXEC) != 0, 0);
+            if (guest_fd < 0) {
+                close(peer);
+                return guest_fd;
+            }
+            return guest_fd;
+        }
+#endif
+#ifdef FICLONE
+        if (op == FICLONE) {
+            int src = c64_desktop_fd(c, a[2]);
+            if (src < 0)
+                return -EBADF;
+            return c64_host_result(ioctl(fd, FICLONE, src));
+        }
+#endif
+#ifdef FICLONERANGE
+        if (op == FICLONERANGE) {
+            struct file_clone_range r = {0};
+            if (!c64_desktop_read(p, a[2], &r, sizeof(r)))
+                return -EFAULT;
+            int src = c64_desktop_fd(c, (uint64_t)r.src_fd);
+            if (src < 0)
+                return -EBADF;
+            r.src_fd = src;
+            return c64_host_result(ioctl(fd, FICLONERANGE, &r));
+        }
+#endif
+        if (op == TIOCSCTTY || op == TIOCNOTTY || op == TCFLSH || op == TCSBRK ||
+            op == TCSBRKP || op == TCXONC || op == TIOCEXCL || op == TIOCNXCL)
+            return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
+        /* Generic ioctl transfer table for flat ABI-identical structs (AArch64 == RV64). */
+        static const unsigned long C64_TCGETS2 = 0x802c542aUL;
+        static const unsigned long C64_TCSETS2 = 0x402c542bUL;
+        static const unsigned long C64_TCSETSW2 = 0x402c542cUL;
+        static const unsigned long C64_TCSETSF2 = 0x402c542dUL;
+        static const unsigned long C64_DMA_BUF_SYNC = 0x40086200UL;
+        static const unsigned long C64_SIOCGSTAMP = 0x8906UL;
         bool write_in = op == FIONBIO || op == TCSETS || op == TCSETSW || op == TCSETSF ||
-                        op == TIOCSPGRP || op == TIOCSWINSZ || op == TIOCSPTLCK;
-        size_t n = (op == TIOCGWINSZ || op == TIOCSWINSZ) ? 8u
+                        op == C64_TCSETS2 || op == C64_TCSETSW2 || op == C64_TCSETSF2 ||
+                        op == TIOCSPGRP || op == TIOCSWINSZ || op == TIOCSPTLCK ||
+                        op == TIOCPKT || op == TIOCSETD || op == TIOCMSET || op == TIOCMBIC ||
+                        op == TIOCMBIS || op == TIOCSSOFTCAR || op == TIOCSTI ||
+                        op == C64_DMA_BUF_SYNC
+#ifdef FS_IOC_SETFLAGS
+                        || op == FS_IOC_SETFLAGS
+#endif
+            ;
+        size_t n = (op == C64_TCGETS2 || op == C64_TCSETS2 || op == C64_TCSETSW2 ||
+                    op == C64_TCSETSF2) ? 44u
                  : (op == TCGETS || op == TCSETS || op == TCSETSW || op == TCSETSF) ? 36u
+                 : (op == C64_SIOCGSTAMP) ? 16u
+                 : (op == TIOCGWINSZ || op == TIOCSWINSZ || op == C64_DMA_BUF_SYNC ||
+                    op == BLKGETSIZE64 || op == BLKGETSIZE) ? 8u
+                 : (op == TIOCSTI) ? 1u
                  : 4u;
         if (op != FIONREAD && op != FIONBIO && op != TIOCGWINSZ && op != TIOCSWINSZ &&
             op != TCGETS && op != TCSETS && op != TCSETSW && op != TCSETSF &&
-            op != TIOCGPGRP && op != TIOCSPGRP && op != TIOCGPTN && op != TIOCSPTLCK)
+            op != C64_TCGETS2 && op != C64_TCSETS2 && op != C64_TCSETSW2 && op != C64_TCSETSF2 &&
+            op != TIOCGPGRP && op != TIOCSPGRP && op != TIOCGPTN && op != TIOCSPTLCK &&
+            op != TIOCGSID && op != TIOCOUTQ && op != TIOCPKT && op != TIOCGETD &&
+            op != TIOCSETD && op != TIOCMGET && op != TIOCMSET && op != TIOCMBIC &&
+            op != TIOCMBIS && op != TIOCGSOFTCAR && op != TIOCSSOFTCAR && op != TIOCSTI &&
+            op != BLKGETSIZE64 && op != BLKGETSIZE && op != BLKSSZGET && op != BLKBSZGET &&
+            op != BLKPBSZGET && op != BLKIOMIN && op != BLKIOOPT && op != FIGETBSZ &&
+            op != RNDGETENTCNT && op != C64_SIOCGSTAMP && op != C64_DMA_BUF_SYNC
+#ifdef TIOCGPKT
+            && op != TIOCGPKT
+#endif
+#ifdef FS_IOC_GETFLAGS
+            && op != FS_IOC_GETFLAGS
+#endif
+#ifdef FS_IOC_SETFLAGS
+            && op != FS_IOC_SETFLAGS
+#endif
+            )
             return -ENOTTY;
-        alignas(8) char buf[36];
+        alignas(8) char buf[48];
         if (write_in && !c64_desktop_read(p, a[2], buf, n))
             return -EFAULT;
         if (ioctl(fd, op, buf) < 0)

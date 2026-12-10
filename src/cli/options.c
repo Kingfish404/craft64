@@ -25,9 +25,9 @@ static const enum_choice pretranslate_choices[] = {
     ITEM(pretranslate, C64_PRETRANSLATE_AOT, "aot")
 };
 
-typedef enum { FLAG, ACTION, CHOICE, STRING, NONEMPTY, ROOTFS_ENV, CACHE, DEFAULT_CACHE, BUDGET, U64, U32, BOUNDED_INT } value_kind;
+typedef enum { FLAG, NEG_FLAG, BOOL_ENV, ACTION, CHOICE, STRING, NONEMPTY, ROOTFS_ENV, CACHE, DEFAULT_CACHE, BUDGET, U64, U32, BOUNDED_INT } value_kind;
 typedef struct { uint64_t min, max; } bounds;
-enum { CLI_SET_ENGINE = 1u << 0, CLI_SET_PRETRANSLATE = 1u << 1, CLI_SET_ROOTFS = 1u << 2 };
+enum { CLI_SET_ENGINE = 1u << 0, CLI_SET_PRETRANSLATE = 1u << 1, CLI_SET_ROOTFS = 1u << 2, CLI_SET_DESKTOP = 1u << 3 };
 typedef struct {
     value_kind kind;
     size_t offset;
@@ -48,7 +48,8 @@ typedef struct { const char *name, *parameter, *description; binding value; } op
 static const option option_table[] = {
     {"--engine", "auto|interp|jit", "Execution engine (default auto)", {FIELD(CHOICE, run.engine), .choices = engine_choices, .count = COUNT(engine_choices), .width = sizeof(((c64_run_config *)nullptr)->engine), .flag_bit = CLI_SET_ENGINE}},
     {"--rootfs", "PATH", "Guest filesystem root", {FIELD(NONEMPTY, image.rootfs), .flag_bit = CLI_SET_ROOTFS}},
-    {"--desktop", nullptr, "Enable host overlay, threads, IPC and multiprocessing", {FIELD(FLAG, run.desktop)}},
+    {"--desktop", nullptr, "Full Linux compatibility mode (default)", {FIELD(FLAG, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
+    {"--sandbox", nullptr, "Single-task deterministic sandbox mode", {FIELD(NEG_FLAG, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
     {"--argv0", "NAME", "Override guest argv[0]", {FIELD(NONEMPTY, argv0)}},
     {"--max-instructions", "N", "Instruction budget (zero stops at entry)", NUMBER(run.budget, 0, UINT64_MAX)},
     {"--jit-pretranslate", "off|entry|aot", "Native pretranslation mode (default entry)", {FIELD(CHOICE, run.pretranslate), .choices = pretranslate_choices, .count = COUNT(pretranslate_choices), .width = sizeof(((c64_run_config *)nullptr)->pretranslate), .flag_bit = CLI_SET_PRETRANSLATE}},
@@ -81,7 +82,7 @@ static const env_option env_table[] = {
     {"CRAFT64_JIT_PERF_MAP", "Enable perf address maps", .value = {FIELD(FLAG, run.perf_map)}},
     {"CRAFT64_JIT_PERF_DUMP", "Include code dumps with perf maps", .value = {FIELD(FLAG, run.perf_dump)}},
     {"CRAFT64_SYSCALL_TRACE", "Trace guest system calls", .value = {FIELD(FLAG, run.syscall_trace)}},
-    {"CRAFT64_DESKTOP", "Enable desktop overlay, threads, IPC and multiprocessing", .value = {FIELD(FLAG, run.desktop)}},
+    {"CRAFT64_DESKTOP", "Full Linux compatibility mode (1|0, default 1)", .value = {FIELD(BOOL_ENV, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
     {"CRAFT64_COMPILER_FD", "Internal worker channel", NUMBER(compiler_fd, 0, INT_MAX), "invalid compiler descriptor"},
     {"CRAFT64_TEST_WORKER", "Test worker executable override", .value = {FIELD(STRING, test_worker)}}
 };
@@ -108,6 +109,12 @@ static bool apply_value(c64_cli_options *out, const binding *b, const char *text
     if (b->range && !c64_decimal(text, b->range->min, b->range->max, &n)) return false;
     switch (b->kind) {
     case FLAG: *(bool *)field = true; break;
+    case NEG_FLAG: *(bool *)field = false; break;
+    case BOOL_ENV: {
+        bool off = strcmp(text, "0") == 0 || strcmp(text, "off") == 0 || strcmp(text, "false") == 0;
+        *(bool *)field = !off;
+        break;
+    }
     case ACTION: *(c64_cli_action *)field = b->action; break;
     case U64: *(uint64_t *)field = n; break;
     case U32: *(uint32_t *)field = (uint32_t)n; break;
@@ -225,6 +232,9 @@ int c64_cli_parse_binfmt(int argc, char *const argv[], char *const envp[], uint3
     *out = (c64_cli_options){
         .run = c64_run_config_default(), .executor_fd = -1, .compiler_fd = -1, .image_fd = -1
     };
+#ifdef __linux__
+    out->run.desktop = true;
+#endif
     if (argc < 1 || argv == nullptr) return fail(out, 2, "argv", "missing launcher name");
     bool kernel_binfmt = binfmt != nullptr && (binfmt->preserve_argv0 || binfmt->has_execfd);
     uint32_t cli_set = 0;
@@ -258,6 +268,9 @@ int c64_cli_parse_binfmt(int argc, char *const argv[], char *const envp[], uint3
         return fail(out, 125, "--executor", "recursive process executor");
     const env_option *invalid = apply_environment(out, envp, cli_set);
     if (invalid) return fail(out, 2, invalid->name, invalid->error);
+    bool explicit_desktop = (cli_set & CLI_SET_DESKTOP) != 0 || environment(envp, "CRAFT64_DESKTOP") != nullptr;
+    if (!explicit_desktop && out->run.executor == C64_EXECUTOR_PROCESS)
+        out->run.desktop = false;
     if (out->run.compiler_workers == 0)
         out->run.compiler_workers = c64_worker_count(out->run.pretranslate, available);
     if (c64_run_config_validate(&out->run) != C64_OK)

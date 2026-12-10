@@ -2,8 +2,11 @@
 #include "test.h"
 #include "executor/executor.h"
 #include "base/digest.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <stdio.h>
 #include "compiler/storage.h"
@@ -197,6 +200,120 @@ static void concurrent(void) {
     }
     c64_pool_close(pool);
 }
+typedef struct {
+    const c64_frozen *base_r;
+    const c64_artifact *base_a;
+    unsigned tid;
+    bool ok;
+} shm_worker_arg;
+
+static void *shm_stress_worker(void *opaque) {
+    shm_worker_arg *w = opaque;
+    w->ok = true;
+    for (unsigned i = 0; i < 64u; ++i) {
+        c64_frozen req = *w->base_r;
+        c64_artifact art = *w->base_a;
+        uint64_t pc = 0x40000000u + (uint64_t)((i + w->tid * 16u) & 63u) * 4u;
+        req.key.pc.value = pc;
+        art.key.pc.value = pc;
+        if (!c64_shm_put(&req.key, &art)) {
+            w->ok = false;
+            return nullptr;
+        }
+        c64_frozen lookup = req;
+        c64_artifact got = {0};
+        if (!c64_shm_get(&lookup, &got) || got.word_count != art.word_count ||
+            memcmp(got.words, art.words, (size_t)art.word_count * sizeof(got.words[0])) != 0) {
+            w->ok = false;
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a) {
+    char shm_dir[] = "/tmp/craft64-shm-test-XXXXXX";
+    if (!mkdtemp(shm_dir))
+        return;
+    (void)chmod(shm_dir, 0700);
+    c64_test_begin("shared shm cache round-trip, cross-process sharing, and concurrent access");
+    C64_REQUIRE(c64_shm_open_dir(shm_dir, UINT64_C(8) << 20));
+    C64_CHECK(c64_shm_active());
+
+    c64_frozen r1 = *base_r;
+    c64_artifact a1 = *base_a;
+    r1.key.pc.value = 0x40001000u;
+    a1.key.pc.value = 0x40001000u;
+    C64_CHECK(!c64_shm_exists(&r1.key));
+    C64_REQUIRE(c64_shm_put(&r1.key, &a1));
+    C64_CHECK(c64_shm_exists(&r1.key));
+    c64_frozen q1 = r1;
+    c64_artifact g1 = {0};
+    C64_REQUIRE(c64_shm_get(&q1, &g1));
+    C64_CHECK(g1.word_count == a1.word_count &&
+              g1.reloc_count == a1.reloc_count &&
+              g1.deopt_count == a1.deopt_count &&
+              g1.link_count == a1.link_count &&
+              memcmp(g1.words, a1.words, (size_t)a1.word_count * sizeof(g1.words[0])) == 0 &&
+              memcmp(g1.relocs, a1.relocs, (size_t)a1.reloc_count * sizeof(g1.relocs[0])) == 0 &&
+              memcmp(g1.deopts, a1.deopts, (size_t)a1.deopt_count * sizeof(g1.deopts[0])) == 0 &&
+              memcmp(g1.links, a1.links, (size_t)a1.link_count * sizeof(g1.links[0])) == 0);
+
+    /* Cross-process sharing: child reads parent entry and publishes a new entry. */
+    c64_frozen r2 = *base_r;
+    c64_artifact a2 = *base_a;
+    r2.key.pc.value = 0x40002000u;
+    a2.key.pc.value = 0x40002000u;
+    pid_t pid = fork();
+    C64_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        c64_shm_close();
+        int rc = 1;
+        if (c64_shm_open_dir(shm_dir, UINT64_C(8) << 20)) {
+            c64_frozen cq = r1;
+            c64_artifact cg = {0};
+            if (c64_shm_get(&cq, &cg) && cg.word_count == a1.word_count &&
+                c64_shm_put(&r2.key, &a2))
+                rc = 0;
+            c64_shm_close();
+        }
+        _exit(rc);
+    }
+    int status = 0;
+    C64_REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    c64_frozen q2 = r2;
+    c64_artifact g2 = {0};
+    C64_REQUIRE(c64_shm_get(&q2, &g2));
+    C64_CHECK(g2.word_count == a2.word_count &&
+              memcmp(g2.words, a2.words, (size_t)a2.word_count * sizeof(g2.words[0])) == 0);
+
+    /* Multi-threaded lock-free stress (validated under TSan). */
+    pthread_t th[4];
+    shm_worker_arg args[4];
+    for (unsigned i = 0; i < 4u; ++i) {
+        args[i] = (shm_worker_arg){base_r, base_a, i, false};
+        C64_REQUIRE(pthread_create(&th[i], nullptr, shm_stress_worker, &args[i]) == 0);
+    }
+    for (unsigned i = 0; i < 4u; ++i) {
+        pthread_join(th[i], nullptr);
+        C64_CHECK(args[i].ok);
+    }
+    c64_shm_close();
+    C64_CHECK(!c64_shm_active());
+    /* Clean up temporary test directory. */
+    DIR *d = opendir(shm_dir);
+    if (d) {
+        int dfd = dirfd(d);
+        struct dirent *ent;
+        while ((ent = readdir(d))) {
+            if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+                (void)unlinkat(dfd, ent->d_name, 0);
+        }
+        closedir(d);
+    }
+    (void)rmdir(shm_dir);
+}
+
 void c64_test_compiler(void) {
     scheduler();
     concurrent();
@@ -316,4 +433,5 @@ void c64_test_cache_directory(const char *directory) {
     c64_storage_open(&disk, &cfg);
     C64_CHECK(disk.dir >= 0 && disk.used <= 4096 && c64_pack_get(&disk, &r, &copy));
     c64_storage_close(&disk);
+    test_shm_cache(&r, &a);
 }

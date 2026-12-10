@@ -9,9 +9,9 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
 # 1. Registration line and systemd drop-in must match the packaged config byte-for-byte.
-line=$("$tool" print --interpreter /usr/bin/craft64-static --flags POCF)
+line=$("$tool" print --interpreter /usr/bin/craft64 --flags POCF)
 grep -qxF "$line" "$pkgdir/craft64-aarch64.conf"
-"$tool" systemd-conf --interpreter /usr/bin/craft64-static --flags POCF | grep -qxF "$line"
+"$tool" systemd-conf --interpreter /usr/bin/craft64 --flags POCF | grep -qxF "$line"
 grep -q '^preserve yes$' "$pkgdir/craft64-aarch64.binfmt"
 grep -q '^credentials yes$' "$pkgdir/craft64-aarch64.binfmt"
 grep -q '^fix_binary yes$' "$pkgdir/craft64-aarch64.binfmt"

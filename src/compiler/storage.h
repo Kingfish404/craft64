@@ -30,12 +30,26 @@ bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_art
                      const c64_digest *known_id);
 /* A process-wide memory of compiled translations shared by guest threads,
    each of which owns a JIT. Keys and lookups mirror the pack store. */
+bool c64_prefix_matches(const c64_block_key *request, const c64_block_key *built);
+uint64_t c64_memo_hash(const c64_block_key *k);
 bool c64_memo_exists(const c64_block_key *key);
 bool c64_memo_get(c64_frozen *r, c64_artifact *a);
 void c64_memo_put(const c64_block_key *request, c64_artifact *a);
 void c64_memo_prefork(void);
 void c64_memo_postfork_parent(void);
 void c64_memo_fork_child(void);
+/* Cross-process lock-free shared translation cache backed by a single MAP_SHARED
+   tmpfs file for immutable ELF and shared-library code. */
+bool c64_shm_enable(bool default_on);
+bool c64_shm_open_dir(const char *dir, uint64_t max_bytes);
+void c64_shm_close(void);
+bool c64_shm_active(void);
+bool c64_shm_exists(const c64_block_key *key);
+bool c64_shm_get(c64_frozen *r, c64_artifact *a);
+bool c64_shm_put(const c64_block_key *request, const c64_artifact *a);
+void c64_shm_prefork(void);
+void c64_shm_postfork_parent(void);
+void c64_shm_fork_child(void);
 /* Bind an already decoded and validated artifact to this request. */
 bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a);
 

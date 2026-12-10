@@ -12,6 +12,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
+
+static_assert(sizeof(wchar_t) == 4);
 
 static bool matches(const c64_thunk *entry, const char *soname, const char *symbol, const char *version) {
     return !strcmp(entry->soname, soname) && !strcmp(entry->symbol, symbol) &&
@@ -111,6 +114,23 @@ static const sym_kind_map libc_syms[] = {
     {"strspn", C64_LIBC_STRSPN},
     {"strcspn", C64_LIBC_STRCSPN},
     {"strpbrk", C64_LIBC_STRPBRK},
+    {"__memcpy_chk", C64_LIBC_MEMCPY_CHK},
+    {"__memmove_chk", C64_LIBC_MEMMOVE_CHK},
+    {"__memset_chk", C64_LIBC_MEMSET_CHK},
+    {"__strcpy_chk", C64_LIBC_STRCPY_CHK},
+    {"__stpcpy_chk", C64_LIBC_STPCPY_CHK},
+    {"__strncpy_chk", C64_LIBC_STRNCPY_CHK},
+    {"__strcat_chk", C64_LIBC_STRCAT_CHK},
+    {"__strncat_chk", C64_LIBC_STRNCAT_CHK},
+    {"bzero", C64_LIBC_BZERO},
+    {"explicit_bzero", C64_LIBC_BZERO},
+    {"wmemcpy", C64_LIBC_WMEMCPY},
+    {"wmemmove", C64_LIBC_WMEMMOVE},
+    {"wmemset", C64_LIBC_WMEMSET},
+    {"wmemcmp", C64_LIBC_WMEMCMP},
+    {"wcslen", C64_LIBC_WCSLEN},
+    {"strcasecmp", C64_LIBC_STRCASECMP},
+    {"strncasecmp", C64_LIBC_STRNCASECMP},
     {"clock_gettime", C64_LIBC_CLOCK_GETTIME},
     {"__clock_gettime", C64_LIBC_CLOCK_GETTIME},
     {"gettimeofday", C64_LIBC_GETTIMEOFDAY},
@@ -118,37 +138,45 @@ static const sym_kind_map libc_syms[] = {
 };
 
 static const sym_kind_map libm_syms[] = {
-    {"sin", C64_LIBM_SIN},           {"cos", C64_LIBM_COS},
-    {"tan", C64_LIBM_TAN},           {"asin", C64_LIBM_ASIN},
-    {"acos", C64_LIBM_ACOS},         {"atan", C64_LIBM_ATAN},
-    {"sinh", C64_LIBM_SINH},         {"cosh", C64_LIBM_COSH},
-    {"tanh", C64_LIBM_TANH},         {"asinh", C64_LIBM_ASINH},
-    {"acosh", C64_LIBM_ACOSH},       {"atanh", C64_LIBM_ATANH},
-    {"exp", C64_LIBM_EXP},           {"exp2", C64_LIBM_EXP2},
-    {"expm1", C64_LIBM_EXPM1},       {"log", C64_LIBM_LOG},
-    {"log2", C64_LIBM_LOG2},         {"log10", C64_LIBM_LOG10},
-    {"log1p", C64_LIBM_LOG1P},       {"cbrt", C64_LIBM_CBRT},
-    {"erf", C64_LIBM_ERF},           {"erfc", C64_LIBM_ERFC},
-    {"floor", C64_LIBM_FLOOR},       {"ceil", C64_LIBM_CEIL},
-    {"trunc", C64_LIBM_TRUNC},       {"round", C64_LIBM_ROUND},
-    {"rint", C64_LIBM_RINT},         {"nearbyint", C64_LIBM_NEARBYINT},
-    {"atan2", C64_LIBM_ATAN2},       {"pow", C64_LIBM_POW},
-    {"hypot", C64_LIBM_HYPOT},       {"fmod", C64_LIBM_FMOD},
-    {"remainder", C64_LIBM_REMAINDER}, {"copysign", C64_LIBM_COPYSIGN},
-    {"ldexp", C64_LIBM_LDEXP},       {"sinf", C64_LIBM_SINF},
-    {"cosf", C64_LIBM_COSF},         {"tanf", C64_LIBM_TANF},
-    {"asinf", C64_LIBM_ASINF},       {"acosf", C64_LIBM_ACOSF},
-    {"atanf", C64_LIBM_ATANF},       {"sinhf", C64_LIBM_SINHF},
-    {"coshf", C64_LIBM_COSHF},       {"tanhf", C64_LIBM_TANHF},
-    {"expf", C64_LIBM_EXPF},         {"exp2f", C64_LIBM_EXP2F},
-    {"expm1f", C64_LIBM_EXPM1F},     {"logf", C64_LIBM_LOGF},
-    {"log2f", C64_LIBM_LOG2F},       {"log10f", C64_LIBM_LOG10F},
-    {"log1pf", C64_LIBM_LOG1PF},     {"cbrtf", C64_LIBM_CBRTF},
-    {"floorf", C64_LIBM_FLOORF},     {"ceilf", C64_LIBM_CEILF},
-    {"truncf", C64_LIBM_TRUNCF},     {"roundf", C64_LIBM_ROUNDF},
-    {"atan2f", C64_LIBM_ATAN2F},     {"powf", C64_LIBM_POWF},
-    {"hypotf", C64_LIBM_HYPOTF},     {"fmodf", C64_LIBM_FMODF},
-    {"ldexpf", C64_LIBM_LDEXPF},
+    {"sin", C64_LIBM_SIN},             {"cos", C64_LIBM_COS},
+    {"tan", C64_LIBM_TAN},             {"asin", C64_LIBM_ASIN},
+    {"acos", C64_LIBM_ACOS},           {"atan", C64_LIBM_ATAN},
+    {"sinh", C64_LIBM_SINH},           {"cosh", C64_LIBM_COSH},
+    {"tanh", C64_LIBM_TANH},           {"asinh", C64_LIBM_ASINH},
+    {"acosh", C64_LIBM_ACOSH},         {"atanh", C64_LIBM_ATANH},
+    {"exp", C64_LIBM_EXP},             {"exp2", C64_LIBM_EXP2},
+    {"expm1", C64_LIBM_EXPM1},         {"log", C64_LIBM_LOG},
+    {"log2", C64_LIBM_LOG2},           {"log10", C64_LIBM_LOG10},
+    {"log1p", C64_LIBM_LOG1P},         {"cbrt", C64_LIBM_CBRT},
+    {"erf", C64_LIBM_ERF},             {"erfc", C64_LIBM_ERFC},
+    {"tgamma", C64_LIBM_TGAMMA},       {"floor", C64_LIBM_FLOOR},
+    {"ceil", C64_LIBM_CEIL},           {"trunc", C64_LIBM_TRUNC},
+    {"round", C64_LIBM_ROUND},         {"rint", C64_LIBM_RINT},
+    {"nearbyint", C64_LIBM_NEARBYINT}, {"atan2", C64_LIBM_ATAN2},
+    {"pow", C64_LIBM_POW},             {"hypot", C64_LIBM_HYPOT},
+    {"fmod", C64_LIBM_FMOD},           {"remainder", C64_LIBM_REMAINDER},
+    {"copysign", C64_LIBM_COPYSIGN},   {"fma", C64_LIBM_FMA},
+    {"ldexp", C64_LIBM_LDEXP},         {"scalbn", C64_LIBM_SCALBN},
+    {"sinf", C64_LIBM_SINF},           {"cosf", C64_LIBM_COSF},
+    {"tanf", C64_LIBM_TANF},           {"asinf", C64_LIBM_ASINF},
+    {"acosf", C64_LIBM_ACOSF},         {"atanf", C64_LIBM_ATANF},
+    {"sinhf", C64_LIBM_SINHF},         {"coshf", C64_LIBM_COSHF},
+    {"tanhf", C64_LIBM_TANHF},         {"asinhf", C64_LIBM_ASINHF},
+    {"acoshf", C64_LIBM_ACOSHF},       {"atanhf", C64_LIBM_ATANHF},
+    {"expf", C64_LIBM_EXPF},           {"exp2f", C64_LIBM_EXP2F},
+    {"expm1f", C64_LIBM_EXPM1F},       {"logf", C64_LIBM_LOGF},
+    {"log2f", C64_LIBM_LOG2F},         {"log10f", C64_LIBM_LOG10F},
+    {"log1pf", C64_LIBM_LOG1PF},       {"cbrtf", C64_LIBM_CBRTF},
+    {"erff", C64_LIBM_ERFF},           {"erfcf", C64_LIBM_ERFCF},
+    {"tgammaf", C64_LIBM_TGAMMAF},     {"floorf", C64_LIBM_FLOORF},
+    {"ceilf", C64_LIBM_CEILF},         {"truncf", C64_LIBM_TRUNCF},
+    {"roundf", C64_LIBM_ROUNDF},       {"rintf", C64_LIBM_RINTF},
+    {"nearbyintf", C64_LIBM_NEARBYINTF}, {"atan2f", C64_LIBM_ATAN2F},
+    {"powf", C64_LIBM_POWF},           {"hypotf", C64_LIBM_HYPOTF},
+    {"fmodf", C64_LIBM_FMODF},         {"remainderf", C64_LIBM_REMAINDERF},
+    {"copysignf", C64_LIBM_COPYSIGNF}, {"fmaf", C64_LIBM_FMAF},
+    {"ldexpf", C64_LIBM_LDEXPF},       {"scalbnf", C64_LIBM_SCALBNF},
+    {"sincos", C64_LIBC_SINCOS},       {"sincosf", C64_LIBC_SINCOSF},
 };
 
 typedef struct {
@@ -289,7 +317,7 @@ typedef struct {
         uint64_t st_value;
         uint16_t kind;
         bool is_ifunc;
-    } syms[128];
+    } syms[256];
 } libc_elf_cache_entry;
 
 static libc_elf_cache_entry libc_elf_cache[4];
@@ -446,7 +474,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
                 if (pc >= map_addr && pc < map_addr + map_size) {
                     register_slot(vm, pc, kind, type == 10u);
                     if (cache_ok) {
-                        if (cached.count < 128u) {
+                        if (cached.count < 256u) {
                             cached.syms[cached.count].st_value = st_value;
                             cached.syms[cached.count].kind = kind;
                             cached.syms[cached.count].is_ifunc = type == 10u;
@@ -659,13 +687,18 @@ static inline void write_sreg(c64_guest_context *c, unsigned reg, float v) {
 }
 
 static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind kind) {
-    if (kind <= C64_LIBM_LDEXP) {
-        double a = read_dreg(c, 0), b = 0.0, r = 0.0;
+    if (kind <= C64_LIBM_SCALBN) {
+        double a = read_dreg(c, 0), b = 0.0, d = 0.0, r = 0.0;
         if (!isfinite(a))
             return 0;
-        if (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_COPYSIGN) {
+        if (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) {
             b = read_dreg(c, 1);
             if (!isfinite(b))
+                return 0;
+        }
+        if (kind == C64_LIBM_FMA) {
+            d = read_dreg(c, 2);
+            if (!isfinite(d))
                 return 0;
         }
         switch (kind) {
@@ -691,6 +724,7 @@ static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind k
         case C64_LIBM_CBRT: r = cbrt(a); break;
         case C64_LIBM_ERF: r = erf(a); break;
         case C64_LIBM_ERFC: r = erfc(a); break;
+        case C64_LIBM_TGAMMA: r = tgamma(a); break;
         case C64_LIBM_FLOOR: r = floor(a); break;
         case C64_LIBM_CEIL: r = ceil(a); break;
         case C64_LIBM_TRUNC: r = trunc(a); break;
@@ -703,7 +737,9 @@ static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind k
         case C64_LIBM_FMOD: r = fmod(a, b); break;
         case C64_LIBM_REMAINDER: r = remainder(a, b); break;
         case C64_LIBM_COPYSIGN: r = copysign(a, b); break;
+        case C64_LIBM_FMA: r = fma(a, b, d); break;
         case C64_LIBM_LDEXP: r = ldexp(a, (int)(int32_t)x0); break;
+        case C64_LIBM_SCALBN: r = scalbn(a, (int)(int32_t)x0); break;
         default: return 0;
         }
         if (!isfinite(r))
@@ -711,12 +747,17 @@ static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind k
         write_dreg(c, 0, r);
         return 1;
     }
-    float a = read_sreg(c, 0), b = 0.0f, r = 0.0f;
+    float a = read_sreg(c, 0), b = 0.0f, d = 0.0f, r = 0.0f;
     if (!isfinite(a))
         return 0;
-    if (kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMODF) {
+    if (kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF) {
         b = read_sreg(c, 1);
         if (!isfinite(b))
+            return 0;
+    }
+    if (kind == C64_LIBM_FMAF) {
+        d = read_sreg(c, 2);
+        if (!isfinite(d))
             return 0;
     }
     switch (kind) {
@@ -729,6 +770,9 @@ static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind k
     case C64_LIBM_SINHF: r = sinhf(a); break;
     case C64_LIBM_COSHF: r = coshf(a); break;
     case C64_LIBM_TANHF: r = tanhf(a); break;
+    case C64_LIBM_ASINHF: r = asinhf(a); break;
+    case C64_LIBM_ACOSHF: r = acoshf(a); break;
+    case C64_LIBM_ATANHF: r = atanhf(a); break;
     case C64_LIBM_EXPF: r = expf(a); break;
     case C64_LIBM_EXP2F: r = exp2f(a); break;
     case C64_LIBM_EXPM1F: r = expm1f(a); break;
@@ -737,15 +781,24 @@ static uint64_t dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind k
     case C64_LIBM_LOG10F: r = log10f(a); break;
     case C64_LIBM_LOG1PF: r = log1pf(a); break;
     case C64_LIBM_CBRTF: r = cbrtf(a); break;
+    case C64_LIBM_ERFF: r = erff(a); break;
+    case C64_LIBM_ERFCF: r = erfcf(a); break;
+    case C64_LIBM_TGAMMAF: r = tgammaf(a); break;
     case C64_LIBM_FLOORF: r = floorf(a); break;
     case C64_LIBM_CEILF: r = ceilf(a); break;
     case C64_LIBM_TRUNCF: r = truncf(a); break;
     case C64_LIBM_ROUNDF: r = roundf(a); break;
+    case C64_LIBM_RINTF: r = rintf(a); break;
+    case C64_LIBM_NEARBYINTF: r = nearbyintf(a); break;
     case C64_LIBM_ATAN2F: r = atan2f(a, b); break;
     case C64_LIBM_POWF: r = powf(a, b); break;
     case C64_LIBM_HYPOTF: r = hypotf(a, b); break;
     case C64_LIBM_FMODF: r = fmodf(a, b); break;
+    case C64_LIBM_REMAINDERF: r = remainderf(a, b); break;
+    case C64_LIBM_COPYSIGNF: r = copysignf(a, b); break;
+    case C64_LIBM_FMAF: r = fmaf(a, b, d); break;
     case C64_LIBM_LDEXPF: r = ldexpf(a, (int)(int32_t)x0); break;
+    case C64_LIBM_SCALBNF: r = scalbnf(a, (int)(int32_t)x0); break;
     default: return 0;
     }
     if (!isfinite(r))
@@ -778,6 +831,7 @@ const c64_libm_fn *c64_native_libm_table(void) {
         [C64_LIBM_CBRT - C64_LIBM_FIRST] = (c64_libm_fn)cbrt,
         [C64_LIBM_ERF - C64_LIBM_FIRST] = (c64_libm_fn)erf,
         [C64_LIBM_ERFC - C64_LIBM_FIRST] = (c64_libm_fn)erfc,
+        [C64_LIBM_TGAMMA - C64_LIBM_FIRST] = (c64_libm_fn)tgamma,
         [C64_LIBM_FLOOR - C64_LIBM_FIRST] = (c64_libm_fn)floor,
         [C64_LIBM_CEIL - C64_LIBM_FIRST] = (c64_libm_fn)ceil,
         [C64_LIBM_TRUNC - C64_LIBM_FIRST] = (c64_libm_fn)trunc,
@@ -790,7 +844,9 @@ const c64_libm_fn *c64_native_libm_table(void) {
         [C64_LIBM_FMOD - C64_LIBM_FIRST] = (c64_libm_fn)fmod,
         [C64_LIBM_REMAINDER - C64_LIBM_FIRST] = (c64_libm_fn)remainder,
         [C64_LIBM_COPYSIGN - C64_LIBM_FIRST] = (c64_libm_fn)copysign,
+        [C64_LIBM_FMA - C64_LIBM_FIRST] = (c64_libm_fn)fma,
         [C64_LIBM_LDEXP - C64_LIBM_FIRST] = (c64_libm_fn)ldexp,
+        [C64_LIBM_SCALBN - C64_LIBM_FIRST] = (c64_libm_fn)scalbn,
         [C64_LIBM_SINF - C64_LIBM_FIRST] = (c64_libm_fn)sinf,
         [C64_LIBM_COSF - C64_LIBM_FIRST] = (c64_libm_fn)cosf,
         [C64_LIBM_TANF - C64_LIBM_FIRST] = (c64_libm_fn)tanf,
@@ -800,6 +856,9 @@ const c64_libm_fn *c64_native_libm_table(void) {
         [C64_LIBM_SINHF - C64_LIBM_FIRST] = (c64_libm_fn)sinhf,
         [C64_LIBM_COSHF - C64_LIBM_FIRST] = (c64_libm_fn)coshf,
         [C64_LIBM_TANHF - C64_LIBM_FIRST] = (c64_libm_fn)tanhf,
+        [C64_LIBM_ASINHF - C64_LIBM_FIRST] = (c64_libm_fn)asinhf,
+        [C64_LIBM_ACOSHF - C64_LIBM_FIRST] = (c64_libm_fn)acoshf,
+        [C64_LIBM_ATANHF - C64_LIBM_FIRST] = (c64_libm_fn)atanhf,
         [C64_LIBM_EXPF - C64_LIBM_FIRST] = (c64_libm_fn)expf,
         [C64_LIBM_EXP2F - C64_LIBM_FIRST] = (c64_libm_fn)exp2f,
         [C64_LIBM_EXPM1F - C64_LIBM_FIRST] = (c64_libm_fn)expm1f,
@@ -808,15 +867,24 @@ const c64_libm_fn *c64_native_libm_table(void) {
         [C64_LIBM_LOG10F - C64_LIBM_FIRST] = (c64_libm_fn)log10f,
         [C64_LIBM_LOG1PF - C64_LIBM_FIRST] = (c64_libm_fn)log1pf,
         [C64_LIBM_CBRTF - C64_LIBM_FIRST] = (c64_libm_fn)cbrtf,
+        [C64_LIBM_ERFF - C64_LIBM_FIRST] = (c64_libm_fn)erff,
+        [C64_LIBM_ERFCF - C64_LIBM_FIRST] = (c64_libm_fn)erfcf,
+        [C64_LIBM_TGAMMAF - C64_LIBM_FIRST] = (c64_libm_fn)tgammaf,
         [C64_LIBM_FLOORF - C64_LIBM_FIRST] = (c64_libm_fn)floorf,
         [C64_LIBM_CEILF - C64_LIBM_FIRST] = (c64_libm_fn)ceilf,
         [C64_LIBM_TRUNCF - C64_LIBM_FIRST] = (c64_libm_fn)truncf,
         [C64_LIBM_ROUNDF - C64_LIBM_FIRST] = (c64_libm_fn)roundf,
+        [C64_LIBM_RINTF - C64_LIBM_FIRST] = (c64_libm_fn)rintf,
+        [C64_LIBM_NEARBYINTF - C64_LIBM_FIRST] = (c64_libm_fn)nearbyintf,
         [C64_LIBM_ATAN2F - C64_LIBM_FIRST] = (c64_libm_fn)atan2f,
         [C64_LIBM_POWF - C64_LIBM_FIRST] = (c64_libm_fn)powf,
         [C64_LIBM_HYPOTF - C64_LIBM_FIRST] = (c64_libm_fn)hypotf,
         [C64_LIBM_FMODF - C64_LIBM_FIRST] = (c64_libm_fn)fmodf,
+        [C64_LIBM_REMAINDERF - C64_LIBM_FIRST] = (c64_libm_fn)remainderf,
+        [C64_LIBM_COPYSIGNF - C64_LIBM_FIRST] = (c64_libm_fn)copysignf,
+        [C64_LIBM_FMAF - C64_LIBM_FIRST] = (c64_libm_fn)fmaf,
         [C64_LIBM_LDEXPF - C64_LIBM_FIRST] = (c64_libm_fn)ldexpf,
+        [C64_LIBM_SCALBNF - C64_LIBM_FIRST] = (c64_libm_fn)scalbnf,
     };
     static_assert(sizeof(table) / sizeof(*table) == C64_LIBM_LAST - C64_LIBM_FIRST + 1);
     return table;
@@ -834,6 +902,12 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         return 0;
     uintptr_t bias = f->bias;
     switch ((c64_libc_kind)kind) {
+    case C64_LIBC_MEMCPY_CHK:
+    case C64_LIBC_MEMMOVE_CHK:
+        if (x2 > f->ctx->x[3])
+            return 0;
+        kind = (c64_libc_kind)kind == C64_LIBC_MEMCPY_CHK ? C64_LIBC_MEMCPY : C64_LIBC_MEMMOVE;
+        [[fallthrough]];
     case C64_LIBC_MEMCPY:
     case C64_LIBC_MEMMOVE: {
         thunk_range dst, src;
@@ -892,6 +966,10 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         f->thunk_ret = x0;
         return 1;
     }
+    case C64_LIBC_MEMSET_CHK:
+        if (x2 > f->ctx->x[3])
+            return 0;
+        [[fallthrough]];
     case C64_LIBC_MEMSET: {
         thunk_range dst;
         if (!validate_range(vm, perm, bias, x0, x2, true, &dst))
@@ -1177,10 +1255,14 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
             cur += chunk;
         }
     }
+    case C64_LIBC_STRCPY_CHK:
+    case C64_LIBC_STPCPY_CHK:
     case C64_LIBC_STRCPY:
     case C64_LIBC_STPCPY: {
         uint64_t len = 0;
         if (!guest_cstr_len(vm, perm, bias, x1, &len))
+            return 0;
+        if ((kind == C64_LIBC_STRCPY_CHK || kind == C64_LIBC_STPCPY_CHK) && len + 1 > x2)
             return 0;
         thunk_range dst, src;
         if (!validate_range(vm, perm, bias, x0, len + 1, true, &dst) || !dst.host ||
@@ -1189,9 +1271,13 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         memmove(dst.host, src.host, (size_t)(len + 1));
         if (f->reservation)
             c64_reservation_clear((c64_reservation *)f->reservation);
-        f->thunk_ret = kind == C64_LIBC_STPCPY ? x0 + len : x0;
+        f->thunk_ret = (kind == C64_LIBC_STPCPY || kind == C64_LIBC_STPCPY_CHK) ? x0 + len : x0;
         return 1;
     }
+    case C64_LIBC_STRNCPY_CHK:
+        if (x2 > f->ctx->x[3])
+            return 0;
+        [[fallthrough]];
     case C64_LIBC_STRNCPY: {
         thunk_range dst;
         if (!validate_range(vm, perm, bias, x0, x2, true, &dst))
@@ -1233,10 +1319,13 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         f->thunk_ret = x0;
         return 1;
     }
+    case C64_LIBC_STRCAT_CHK:
     case C64_LIBC_STRCAT: {
         uint64_t dlen = 0, slen = 0;
         if (!guest_cstr_len(vm, perm, bias, x0, &dlen) ||
             !guest_cstr_len(vm, perm, bias, x1, &slen))
+            return 0;
+        if (kind == C64_LIBC_STRCAT_CHK && (dlen > UINT64_MAX - slen - 1 || dlen + slen + 1 > x2))
             return 0;
         thunk_range dst, src;
         if (!validate_range(vm, perm, bias, x0 + dlen, slen + 1, true, &dst) || !dst.host ||
@@ -1248,6 +1337,7 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         f->thunk_ret = x0;
         return 1;
     }
+    case C64_LIBC_STRNCAT_CHK:
     case C64_LIBC_STRNCAT: {
         uint64_t dlen = 0;
         if (!guest_cstr_len(vm, perm, bias, x0, &dlen))
@@ -1271,6 +1361,9 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
             cur += chunk;
             rem -= chunk;
         }
+        if (kind == C64_LIBC_STRNCAT_CHK &&
+            (dlen > UINT64_MAX - slen - 1 || dlen + slen + 1 > f->ctx->x[3]))
+            return 0;
         thunk_range dst, src;
         if (!validate_range(vm, perm, bias, x0 + dlen, slen + 1, true, &dst) || !dst.host ||
             !validate_range(vm, perm, bias, x1, slen, false, &src) || (slen && !src.host))
@@ -1404,6 +1497,173 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         if ((x0 || x1) && f->reservation)
             c64_reservation_clear((c64_reservation *)f->reservation);
         f->thunk_ret = 0;
+        return 1;
+    }
+    case C64_LIBC_BZERO: {
+        thunk_range dst;
+        if (!validate_range(vm, perm, bias, x0, x1, true, &dst))
+            return 0;
+        if (x1) {
+            if (!dst.host)
+                return 0;
+            memset(dst.host, 0, (size_t)x1);
+            if (f->reservation)
+                c64_reservation_clear((c64_reservation *)f->reservation);
+        }
+        f->thunk_ret = x0;
+        return 1;
+    }
+    case C64_LIBC_WMEMCPY:
+    case C64_LIBC_WMEMMOVE: {
+        if (x2 > UINT64_MAX / 4u)
+            return 0;
+        uint64_t bytes = x2 * 4u;
+        thunk_range dst, src;
+        if (!validate_range(vm, perm, bias, x0, bytes, true, &dst) ||
+            !validate_range(vm, perm, bias, x1, bytes, false, &src))
+            return 0;
+        if (bytes) {
+            if (!dst.host || !src.host)
+                return 0;
+            if ((c64_libc_kind)kind == C64_LIBC_WMEMCPY &&
+                (dst.host + bytes <= src.host || src.host + bytes <= dst.host))
+                memcpy(dst.host, src.host, (size_t)bytes);
+            else
+                memmove(dst.host, src.host, (size_t)bytes);
+            if (f->reservation)
+                c64_reservation_clear((c64_reservation *)f->reservation);
+        }
+        f->thunk_ret = x0;
+        return 1;
+    }
+    case C64_LIBC_WMEMSET: {
+        if (x2 > UINT64_MAX / 4u)
+            return 0;
+        uint64_t bytes = x2 * 4u;
+        thunk_range dst;
+        if (!validate_range(vm, perm, bias, x0, bytes, true, &dst))
+            return 0;
+        if (bytes) {
+            if (!dst.host || ((uintptr_t)dst.host & 3u) != 0)
+                return 0;
+            wmemset((wchar_t *)(void *)dst.host, (wchar_t)(uint32_t)x1, (size_t)x2);
+            if (f->reservation)
+                c64_reservation_clear((c64_reservation *)f->reservation);
+        }
+        f->thunk_ret = x0;
+        return 1;
+    }
+    case C64_LIBC_WMEMCMP: {
+        if (x2 > UINT64_MAX / 4u)
+            return 0;
+        uint64_t bytes = x2 * 4u;
+        thunk_range a, b;
+        if (!validate_range(vm, perm, bias, x0, bytes, false, &a) ||
+            !validate_range(vm, perm, bias, x1, bytes, false, &b))
+            return 0;
+        int r = 0;
+        if (bytes) {
+            if (!a.host || !b.host || ((uintptr_t)a.host & 3u) != 0 ||
+                ((uintptr_t)b.host & 3u) != 0)
+                return 0;
+            r = wmemcmp((const wchar_t *)(const void *)a.host,
+                        (const wchar_t *)(const void *)b.host, (size_t)x2);
+        }
+        f->thunk_ret = (uint64_t)(int64_t)r;
+        return 1;
+    }
+    case C64_LIBC_WCSLEN: {
+        if (x0 & 3u)
+            return 0;
+        uint64_t cur = x0, total = 0;
+        for (;;) {
+            const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+            if (!p)
+                return 0;
+            size_t chunk_bytes = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
+            size_t nw = chunk_bytes / 4u;
+            const uint32_t *wp = (const uint32_t *)(const void *)p;
+            for (size_t i = 0; i < nw; ++i) {
+                if (!wp[i]) {
+                    f->thunk_ret = total + i;
+                    return 1;
+                }
+            }
+            total += nw;
+            if ((uint64_t)chunk_bytes > UINT64_MAX - cur)
+                return 0;
+            cur += chunk_bytes;
+        }
+    }
+    case C64_LIBC_STRCASECMP:
+    case C64_LIBC_STRNCASECMP: {
+        uint64_t p1 = x0, p2 = x1, rem = kind == C64_LIBC_STRNCASECMP ? x2 : UINT64_MAX;
+        while (rem) {
+            const uint8_t *a = readable_page_ptr(vm, perm, bias, p1);
+            const uint8_t *b = a ? readable_page_ptr(vm, perm, bias, p2) : nullptr;
+            if (!b)
+                return 0;
+            size_t c1 = C64_PAGE_SIZE - (size_t)(p1 & (C64_PAGE_SIZE - 1));
+            size_t c2 = C64_PAGE_SIZE - (size_t)(p2 & (C64_PAGE_SIZE - 1));
+            size_t chunk = c1 < c2 ? c1 : c2;
+            if ((uint64_t)chunk > rem)
+                chunk = (size_t)rem;
+            for (size_t i = 0; i < chunk; ++i) {
+                unsigned char ca = a[i], cb = b[i];
+                if ((ca | cb) >= 0x80u)
+                    return 0; /* Defer non-ASCII bytes to guest locale. */
+                if (ca >= 'A' && ca <= 'Z')
+                    ca = (unsigned char)(ca + ('a' - 'A'));
+                if (cb >= 'A' && cb <= 'Z')
+                    cb = (unsigned char)(cb + ('a' - 'A'));
+                if (ca != cb || !ca) {
+                    f->thunk_ret = (uint64_t)(int64_t)((int)ca - (int)cb);
+                    return 1;
+                }
+            }
+            if ((uint64_t)chunk > UINT64_MAX - p1 || (uint64_t)chunk > UINT64_MAX - p2)
+                return 0;
+            p1 += chunk;
+            p2 += chunk;
+            rem -= chunk;
+        }
+        f->thunk_ret = 0;
+        return 1;
+    }
+    case C64_LIBC_SINCOS: {
+        double a = read_dreg(f->ctx, 0);
+        if (!isfinite(a) || !x0 || !x1)
+            return 0;
+        thunk_range rs, rc;
+        if (!validate_range(vm, perm, bias, x0, sizeof(double), true, &rs) || !rs.host ||
+            !validate_range(vm, perm, bias, x1, sizeof(double), true, &rc) || !rc.host)
+            return 0;
+        double sv = sin(a), cv = cos(a);
+        if (!isfinite(sv) || !isfinite(cv))
+            return 0;
+        memcpy(rs.host, &sv, sizeof(sv));
+        memcpy(rc.host, &cv, sizeof(cv));
+        if (f->reservation)
+            c64_reservation_clear((c64_reservation *)f->reservation);
+        f->thunk_ret = x0;
+        return 1;
+    }
+    case C64_LIBC_SINCOSF: {
+        float a = read_sreg(f->ctx, 0);
+        if (!isfinite(a) || !x0 || !x1)
+            return 0;
+        thunk_range rs, rc;
+        if (!validate_range(vm, perm, bias, x0, sizeof(float), true, &rs) || !rs.host ||
+            !validate_range(vm, perm, bias, x1, sizeof(float), true, &rc) || !rc.host)
+            return 0;
+        float sv = sinf(a), cv = cosf(a);
+        if (!isfinite(sv) || !isfinite(cv))
+            return 0;
+        memcpy(rs.host, &sv, sizeof(sv));
+        memcpy(rc.host, &cv, sizeof(cv));
+        if (f->reservation)
+            c64_reservation_clear((c64_reservation *)f->reservation);
+        f->thunk_ret = x0;
         return 1;
     }
     default:

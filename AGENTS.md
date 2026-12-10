@@ -17,7 +17,7 @@ Instructions for AI coding and operations agents working in **CRaft64** (an AArc
 - `tests/` — Unit tests, AArch64 oracle corpus, CLI/binfmt/desktop/concurrency/app/game/benchmark harnesses.
 - `tools/` — Build, cross-packaging, RV64 installer/benchmark runners, and desktop helpers (`tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
 - `docs/` — Architecture, ABI/IPC/memory specs, build guides, and RV64 benchmark reports.
-- `app/` — Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`).
+- `app/` — Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`, `obsidian.md`, `qq.md`).
 
 ## Build & Test Commands
 

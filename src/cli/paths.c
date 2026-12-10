@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -102,6 +103,24 @@ bool c64_cli_default_rootfs(c64_cli_options *options, const char *launcher) {
         for (size_t i = 0; i < sizeof(relative) / sizeof(relative[0]); ++i) {
             char candidate[4096];
             if (c64_format(candidate, sizeof(candidate), "%s/%s", exe[0] ? exe : "/", relative[i]) &&
+                try_rootfs(options, candidate))
+                return true;
+        }
+    }
+    const char *xdg_data = getenv("XDG_DATA_HOME");
+    if (xdg_data != nullptr && xdg_data[0] == '/') {
+        char candidate[4096];
+        if (c64_format(candidate, sizeof(candidate), "%s/craft64/rootfs", xdg_data) &&
+            try_rootfs(options, candidate))
+            return true;
+    }
+    const char *home = getenv("HOME");
+    if (home != nullptr && home[0] == '/') {
+        static const char *const user_paths[] = {".local/share/craft64/rootfs",
+                                                 "Applications/desktop-rootfs"};
+        for (size_t i = 0; i < sizeof(user_paths) / sizeof(user_paths[0]); ++i) {
+            char candidate[4096];
+            if (c64_format(candidate, sizeof(candidate), "%s/%s", home, user_paths[i]) &&
                 try_rootfs(options, candidate))
                 return true;
         }

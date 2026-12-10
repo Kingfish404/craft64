@@ -312,12 +312,64 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         pthread_mutex_unlock(&p->thread_lock);
         return ret;
     }
+    if (nr == 133 && c64_current_thread) { /* rt_sigsuspend */
+        uint64_t mask;
+        if (a[1] != sizeof(mask))
+            return -EINVAL;
+        if (!c64_desktop_read(p, a[0], &mask, sizeof(mask)))
+            return -EFAULT;
+        c64_thread *t = c64_current_thread;
+        mask &= ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
+        uint64_t saved = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
+        uint64_t unblocked = ~mask & ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
+        uint64_t wake = UINT64_C(1) << (SIGURG - 1), old_host;
+        if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &wake, &old_host, sizeof(old_host)) < 0)
+            return -errno;
+        pthread_mutex_lock(&p->thread_lock);
+        __atomic_store_n(&t->sigmask, mask, __ATOMIC_RELEASE);
+        t->wait_mask = unblocked;
+        siginfo_t info = {0};
+        unsigned sig = dequeue(t, unblocked, &info);
+        pthread_mutex_unlock(&p->thread_lock);
+        if (!sig) {
+            uint64_t host_mask = unblocked | wake;
+            long rc = syscall(SYS_rt_sigtimedwait, &host_mask, &info, nullptr, sizeof(mask));
+            if (rc > 0 && rc != SIGURG)
+                sig = (unsigned)rc;
+            else {
+                pthread_mutex_lock(&p->thread_lock);
+                sig = dequeue(t, unblocked, &info);
+                pthread_mutex_unlock(&p->thread_lock);
+            }
+        }
+        pthread_mutex_lock(&p->thread_lock);
+        t->wait_mask = 0;
+        if (sig)
+            (void)enqueue(t, sig, &info);
+        __atomic_store_n(&t->sigmask, saved, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&p->thread_lock);
+        (void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old_host, nullptr, sizeof(old_host));
+        t->host_sigmask_valid = false;
+        if (sig)
+            c64_desktop_deliver(t);
+        return -EINTR;
+    }
+    if (nr == 136 && c64_current_thread) { /* rt_sigpending */
+        uint64_t pending = 0;
+        if (a[1] != sizeof(pending))
+            return -EINVAL;
+        if (syscall(SYS_rt_sigpending, &pending, sizeof(pending)) < 0)
+            return -errno;
+        pending |= __atomic_load_n(&c64_current_thread->pending, __ATOMIC_ACQUIRE);
+        pending &= ~(UINT64_C(1) << (SIGURG - 1));
+        return c64_copyout(p, a[0], &pending, sizeof(pending));
+    }
     if (nr == 139 && c64_current_thread)
         return restore(c64_current_thread);
     if (nr == 137 && c64_current_thread)
         return timed_wait(c64_current_thread, a);
     bool directed = nr == 131 || nr == 240;
-    if (nr != 130 && !directed && !(nr == 129 && (pid_t)a[0] == getpid())) {
+    if (nr != 130 && nr != 138 && !directed && !(nr == 129 && (pid_t)a[0] == getpid())) {
         if (nr == 129 && trace_crash()) {
             unsigned s = (unsigned)a[1];
             if (s == SIGKILL || s == SIGABRT || s == SIGSEGV || s == SIGILL || s == SIGTRAP)
@@ -333,12 +385,12 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
     unsigned sig = (unsigned)a[directed ? 2 : 1];
     if (sig > 64)
         return -EINVAL;
-    bool local = !directed || (int)a[0] == getpid();
+    bool local = nr == 130 || (int)a[0] == getpid();
     siginfo_t info = {0};
-    if (nr == 240) {
-        if (!c64_desktop_read(p, a[3], &info, sizeof(info)))
+    if (nr == 240 || nr == 138) {
+        if (!c64_desktop_read(p, a[nr == 240 ? 3 : 2], &info, sizeof(info)))
             return -EFAULT;
-        if ((!local || !c64_current_thread || c64_current_thread->tid != tid) &&
+        if ((!local || (nr == 240 && (!c64_current_thread || c64_current_thread->tid != tid))) &&
             (info.si_code >= 0 || info.si_code == SI_TKILL))
             return -EPERM;
     } else {
@@ -349,13 +401,15 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
     info.si_signo = (int)sig;
     pthread_mutex_lock(&p->thread_lock);
     c64_thread *t = p->threads;
-    while (t && t->tid != tid)
-        t = t->next;
+    if (nr != 138) {
+        while (t && t->tid != tid)
+            t = t->next;
+    }
     if (local && t && sig) {
         uint64_t bit = UINT64_C(1) << (sig - 1);
         uint64_t handler = c64_load_le64(p->actions[sig - 1]);
         bool blocked = (__atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE) & bit) != 0;
-        if (handler > 1 || (t->wait_mask & bit) || (nr == 240 && handler == 0)) {
+        if (handler > 1 || (t->wait_mask & bit) || ((nr == 240 || nr == 138) && handler == 0)) {
             int err = enqueue(t, sig, &info);
             if (!err && (!blocked || (t->wait_mask & bit)) && t != c64_current_thread)
                 (void)pthread_kill(t->host, SIGURG);
@@ -381,6 +435,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
     if (trace_crash() && (sig == SIGKILL || sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP))
         c64_crash_log("craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
                       (int)getpid(), nr, (int)a[0], sig);
+    if (nr == 138)
+        return c64_host_result(syscall(SYS_rt_sigqueueinfo, a[0], sig, &info));
     if (nr == 240)
         return c64_host_result(syscall(SYS_rt_tgsigqueueinfo, a[0], tid, sig, &info));
     if (nr == 129)

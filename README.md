@@ -111,8 +111,9 @@ CRaft64 is a compatibility runtime, not a security sandbox—untrusted guests mu
 
 ## Acknowledgements
 
-- **Hardware & Cloud Resources**: We gratefully thank **SpacemiT (进迭时空)** and the **RISC-V Ecological Application Innovation Center (RISC-V生态应用创新中心)** for providing RISC-V cloud computing instances (**two SpacemiT K1 instances**) via [gdriscv.com](https://gdriscv.com/#/).
-- **Open-Source Ecosystem & Related Projects**: We appreciate the open-source communities behind **QEMU** (cross-architecture execution oracle), **Box64**, **felix86**, **FEX-Emu** (enabling nested x86-64 desktop/game workloads), and **Mesa (`virpipe`) / `virglrenderer`** (host GPU command-stream virtualization).
+- **Compute & Server Infrastructure**: Thanks to the [**THU Hardware Architecture & Security Lab (THU-HAS Lab)**](https://www.thu-haslab.org/) for providing server and computing infrastructure support for development and testing.
+- **Hardware & Cloud Resources**: Thanks to **SpacemiT (进迭时空)** and the **RISC-V Ecological Application Innovation Center (RISC-V生态应用创新中心)** for providing RISC-V cloud computing instances (**two SpacemiT K1 instances**) via [gdriscv.com](https://gdriscv.com/#/).
+- **Open-Source Ecosystem & Related Projects**: Thanks to the open-source communities behind **QEMU** (cross-architecture execution oracle), **Box64**, **felix86**, **FEX-Emu** (enabling nested x86-64 desktop/game workloads), and **Mesa (`virpipe`) / `virglrenderer`** (host GPU command-stream virtualization).
 
 ## References
 

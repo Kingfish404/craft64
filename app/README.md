@@ -10,6 +10,14 @@ This directory standardizes how ARM64 Linux desktop applications are obtained, i
 | EasyEDA Pro / 嘉立创EDA专业版 (ARM64) | [easyeda-pro.md](easyeda-pro.md) | `$HOME/Applications/easyeda-pro` | `craft64-easyeda-pro` | None |
 | Feishu / 飞书 (ARM64) | [feishu.md](feishu.md) | `$HOME/Applications/feishu` | `craft64-feishu` | None |
 | DingTalk / 钉钉 (ARM64) | [dingtalk.md](dingtalk.md) | `$HOME/Applications/dingtalk` | `craft64-dingtalk` | None |
+| Obsidian (ARM64) | [obsidian.md](obsidian.md) | `$HOME/Applications/obsidian` | `craft64-obsidian` | None |
+| Linux QQ (ARM64) | [qq.md](qq.md) | `$HOME/Applications/qq` | `craft64-qq` | None |
+
+### CLI Applications (`app/cli/`)
+
+| Application | Runbook | Install Path | Launcher Command | Pre-Setup Warning |
+| --- | --- | --- | --- | --- |
+| Herdr (ARM64 static CLI) | [cli/herdr.md](cli/herdr.md) | `$HOME/Applications/bin/herdr-linux-aarch64` | `craft64-herdr` | None |
 
 ## 0. Agent Runbook Standards (Mandatory for AI Agents)
 
@@ -31,8 +39,9 @@ Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specificati
 
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
-| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, and symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`. |
-| Self-contained ARM64 app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh`. Never install ARM64 binaries into host `/usr`. |
+| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, desktop symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`, and single-file CLI wrappers (`<cmd>` / `craft64-<cmd>`). |
+| Single-file ARM64 CLI binaries | `$HOME/Applications/bin/` | Standalone single-binary ARM64 CLI tools (e.g., `herdr-linux-aarch64`), kept separate from multi-file GUI bundles under `$HOME/Applications/<app>/`. |
+| Self-contained ARM64 GUI app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh` for desktop GUI applications. Never install ARM64 binaries into host `/usr`. |
 | Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (214 packages recorded in `packages.tsv`), passed via `--rootfs`. |
 | Application icons (source) | `$HOME/Applications/icons/` | Canonical PNG (`128x128` / `256x256`) and SVG icons named `craft64-<app>.{png,svg}`. |
 | XDG themed icons | `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/{128x128,256x256,scalable}/apps/` | Copy `craft64-<app>.{png,svg}` here and run `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor`. |
@@ -135,9 +144,9 @@ openbox --reconfigure
 
 Deploy [tools/desktop/craft64-appctl](../tools/desktop/craft64-appctl) to `$HOME/.local/bin/craft64-appctl` (`chmod +x`) for safe, full-tree lifecycle management across all Craft64 applications (including children re-executed in-process via `--cmdline-fd` when launchers export `CRAFT64_APP=<app>`):
 
-- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, `easyeda-pro`, `feishu`, and `dingtalk`.
-- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
-- `craft64-appctl restart <steam|weixin|wps|easyeda-pro|feishu|dingtalk>`: Cleanly quits then relaunches the app detached.
+- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, `easyeda-pro`, `feishu`, `dingtalk`, `obsidian`, and `qq`.
+- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
+- `craft64-appctl restart <steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq>`: Cleanly quits then relaunches the app detached.
 - `craft64-appctl kill-active`: Invoked by Openbox's window-frame right-click menu; inspects `_NET_ACTIVE_WINDOW` via `xprop`, maps `_NET_WM_PID` / process ancestry / `WM_CLASS` to the owning Craft64 application, and terminates the entire process tree while protecting core desktop services (`openbox`, `tint2`, `labwc`, `wayvnc`, `Xwayland`, `pcmanfm-qt`, `lxqt-*`, `Xtigervnc`, `sshd`, `craft64-wm-decor`, `craft64-virgl-server`).
 
 ### 3.4 Wayland + Xwayland / `wayvnc` Desktop Sessions (e.g., LXQt Wayland / `labwc`)

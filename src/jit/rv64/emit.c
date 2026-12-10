@@ -180,6 +180,20 @@ static bool libc_thunk_writes_mem(uint16_t kind) {
     case C64_LIBC_STRNCPY:
     case C64_LIBC_STRCAT:
     case C64_LIBC_STRNCAT:
+    case C64_LIBC_MEMCPY_CHK:
+    case C64_LIBC_MEMMOVE_CHK:
+    case C64_LIBC_MEMSET_CHK:
+    case C64_LIBC_STRCPY_CHK:
+    case C64_LIBC_STPCPY_CHK:
+    case C64_LIBC_STRNCPY_CHK:
+    case C64_LIBC_STRCAT_CHK:
+    case C64_LIBC_STRNCAT_CHK:
+    case C64_LIBC_BZERO:
+    case C64_LIBC_WMEMCPY:
+    case C64_LIBC_WMEMMOVE:
+    case C64_LIBC_WMEMSET:
+    case C64_LIBC_SINCOS:
+    case C64_LIBC_SINCOSF:
     case C64_LIBC_CLOCK_GETTIME:
     case C64_LIBC_GETTIMEOFDAY:
     case C64_LIBC_CLOCK_GETRES:
@@ -190,13 +204,15 @@ static bool libc_thunk_writes_mem(uint16_t kind) {
 }
 
 static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
-    bool is_d = kind <= C64_LIBM_LDEXP;
+    bool is_d = kind <= C64_LIBM_SCALBN;
     unsigned fmt = is_d ? 1u : 0u;
     unsigned fwidth = is_d ? 3u : 2u;
-    bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_COPYSIGN) ||
-                  (kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMODF);
-    bool int_arg = kind == C64_LIBM_LDEXP || kind == C64_LIBM_LDEXPF;
-    uint32_t miss[3];
+    bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
+                  (kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF);
+    bool three_fp = kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF;
+    bool int_arg = kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
+                   kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF;
+    uint32_t miss[4];
     unsigned nmiss = 0;
     /* Load fa0 (f10) directly from ctx->v[0]; fall back to guest libm on NaN/Inf. */
     rv_put(e, rv_i(RV_FLOAD, 10u, fwidth, R_T6, (int)offsetof(c64_guest_context, v)));
@@ -206,6 +222,12 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
     if (two_fp) {
         rv_put(e, rv_i(RV_FLOAD, 11u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 16)));
         rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 11u, 0)); /* fclass */
+        rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+        miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+    }
+    if (three_fp) {
+        rv_put(e, rv_i(RV_FLOAD, 12u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 32)));
+        rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 12u, 0)); /* fclass */
         rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
         miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
     }
@@ -252,10 +274,20 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
     uint32_t skip = UINT32_MAX;
     if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
         kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP || kind == C64_LIBC_STRNCPY ||
-        kind == C64_LIBC_STRNCAT) {
+        kind == C64_LIBC_STRNCAT || kind == C64_LIBC_MEMCPY_CHK || kind == C64_LIBC_MEMMOVE_CHK ||
+        kind == C64_LIBC_MEMSET_CHK || kind == C64_LIBC_STRNCPY_CHK ||
+        kind == C64_LIBC_STRNCAT_CHK) {
         rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 32)); /* sltiu t0, x2, 32 */
         skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    } else if (kind == C64_LIBC_STRNCMP || kind == C64_LIBC_MEMCHR || kind == C64_LIBC_MEMRCHR) {
+    } else if (kind == C64_LIBC_BZERO) {
+        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 32)); /* sltiu t0, x1, 32 */
+        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+    } else if (kind == C64_LIBC_WMEMCPY || kind == C64_LIBC_WMEMMOVE || kind == C64_LIBC_WMEMSET ||
+               kind == C64_LIBC_WMEMCMP) {
+        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 8)); /* sltiu t0, x2, 8 (32B) */
+        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+    } else if (kind == C64_LIBC_STRNCMP || kind == C64_LIBC_STRNCASECMP ||
+               kind == C64_LIBC_MEMCHR || kind == C64_LIBC_MEMRCHR) {
         rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 16)); /* sltiu t0, x2, 16 */
         skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
     } else if (kind == C64_LIBC_STRNLEN) {
@@ -274,7 +306,9 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
                 rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
         rv_addi(e, R_T0, R_T4, -1);
         rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, mutation)));
-    } else if (kind == C64_LIBC_MEMMEM) {
+    } else if (kind == C64_LIBC_MEMMEM || kind == C64_LIBC_MEMCPY_CHK ||
+               kind == C64_LIBC_MEMMOVE_CHK || kind == C64_LIBC_MEMSET_CHK ||
+               kind == C64_LIBC_STRNCPY_CHK || kind == C64_LIBC_STRNCAT_CHK) {
         rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[3], 3 * 8));
     }
     rv_move(e, R_A0, R_FRAME);

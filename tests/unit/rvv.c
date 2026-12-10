@@ -231,6 +231,9 @@ static void skia_fp_and_2s(void) {
         0x2e27fccc, /* fdiv v12.2s, v6.2s, v7.2s */
         0x0e21d908, /* scvtf v8.2s, v8.2s */
         0x0ea1b8c9, /* fcvtzs v9.2s, v6.2s */
+        0x0e21c8cd, /* fcvtas v13.2s, v6.2s */
+        0x6e21ca0f, /* fcvtau v15.4s, v16.4s */
+        0x4e61ca51, /* fcvtas v17.2d, v18.2d */
         0x0f8798ca, /* fmul v10.2s, v6.2s, v7.s[2] */
         0x2e27e4cb, /* fcmgt v11.2s, v6.2s, v7.2s */
         0x14000000, /* b . */
@@ -245,6 +248,8 @@ static void skia_fp_and_2s(void) {
     ref->context.v[6] = (c64_vector128){UINT64_C(0x404000003fc00000), UINT64_C(0x7fc000017f800001)};
     ref->context.v[7] = (c64_vector128){UINT64_C(0xc000000040200000), UINT64_C(0x7fc0000240800000)};
     ref->context.v[8] = (c64_vector128){UINT64_C(0xfffffffb0000002a), UINT64_C(0xdeadbeefcafebabe)};
+    ref->context.v[16] = (c64_vector128){UINT64_C(0x402000003fc00000), UINT64_C(0x406000003f000000)};
+    ref->context.v[18] = (c64_vector128){UINT64_C(0xc004000000000000), UINT64_C(0x3ff8000000000000)};
     C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
     c64_run_config cfg = c64_run_config_default();
     cfg.pretranslate = C64_PRETRANSLATE_OFF;

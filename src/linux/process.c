@@ -47,7 +47,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
     pthread_cond_init(&p->thread_cond, nullptr);
     p->locks_ready = true;
     for (unsigned i = 0; i < 3; ++i) {
-        if (p->desktop && (!i || !p->services.output)) {
+        if (p->desktop && (!i || (!p->services.output && config->loader_repeat <= 1))) {
             int fd = fcntl((int)i, F_GETFD) == 0 ? fcntl((int)i, F_DUPFD_CLOEXEC, 3) : -1;
             if (fd >= 0) {
                 if (c64_desktop_install(p, fd, false, i) >= 0)

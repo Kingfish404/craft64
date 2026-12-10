@@ -17,7 +17,7 @@ bool c64_pack_id(const c64_block_key *k, c64_digest *out) {
 }
 /* A capacity retry halves a trace and clears facts about its original exits.
    The pack name authenticates the entire request, including the unused suffix. */
-static bool prefix_matches(const c64_block_key *request, const c64_block_key *built) {
+bool c64_prefix_matches(const c64_block_key *request, const c64_block_key *built) {
     if (!built->count || built->count > request->count || request->count > C64_BLOCK_INSNS)
         return false;
     unsigned count = request->count, flags = request->flags;
@@ -31,7 +31,7 @@ static bool prefix_matches(const c64_block_key *request, const c64_block_key *bu
            !memcmp(request->source, built->source, count * sizeof(request->source[0]));
 }
 static bool rebind_artifact_impl(c64_frozen *r, c64_artifact *a, bool reseal) {
-    if (!prefix_matches(&r->key, &a->key))
+    if (!c64_prefix_matches(&r->key, &a->key))
         return false;
     if (a->key.generation != r->key.generation || a->key.mapping_epoch != r->key.mapping_epoch ||
         memcmp(a->key.image.bytes, r->key.image.bytes, 32)) {
@@ -82,7 +82,7 @@ bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_art
     uint8_t bytes[80 + C64_ART_WIRE_MAX] = "C64PACK1";
     c64_digest id;
     size_t n;
-    if (s->dir < 0 || !prefix_matches(request, &a->key))
+    if (s->dir < 0 || !c64_prefix_matches(request, &a->key))
         return false;
     if (known_id)
         id = *known_id;
@@ -116,8 +116,9 @@ static size_t memo_budget_bytes(void) {
     uint64_t target = avail / 64u;
     if (target < (UINT64_C(16) << 20))
         target = UINT64_C(16) << 20;
-    if (target > (UINT64_C(128) << 20))
-        target = UINT64_C(128) << 20;
+    uint64_t cap = c64_shm_active() ? (UINT64_C(32) << 20) : (UINT64_C(128) << 20);
+    if (target > cap)
+        target = cap;
     return (size_t)target;
 }
 typedef struct memo_slab {
@@ -141,6 +142,7 @@ typedef struct memo_entry {
 static memo_entry *memo[MEMO_BUCKETS];
 static memo_slab *memo_slabs;
 static size_t memo_bytes;
+static size_t memo_entries;
 static pthread_mutex_t memo_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *memo_alloc_locked(size_t total) {
@@ -175,9 +177,11 @@ static void *memo_alloc_locked(size_t total) {
 
 void c64_memo_prefork(void) {
     pthread_mutex_lock(&memo_lock);
+    c64_shm_prefork();
 }
 
 void c64_memo_postfork_parent(void) {
+    c64_shm_postfork_parent();
     pthread_mutex_unlock(&memo_lock);
 }
 
@@ -186,6 +190,7 @@ void c64_memo_fork_child(void) {
        memo slabs via Linux CoW (sealing the head slab to avoid CoW faults on
        parent pages) so fork/exec children skip recompiling ld.so and libc.
        Drop large (>8 MiB) memos so heavy desktop zygotes stay isolated. */
+    c64_shm_fork_child();
     pthread_mutex_unlock(&memo_lock);
     memo_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     if (memo_bytes <= (size_t)8 << 20) {
@@ -196,6 +201,7 @@ void c64_memo_fork_child(void) {
     memo_slab *s = memo_slabs;
     memo_slabs = nullptr;
     memo_bytes = 0;
+    __atomic_store_n(&memo_entries, 0, __ATOMIC_RELAXED);
     while (s) {
         memo_slab *next = s->next;
         size_t cap = s->capacity + sizeof(memo_slab);
@@ -210,7 +216,7 @@ void c64_memo_fork_child(void) {
     memset(memo, 0, sizeof(memo));
 }
 
-static uint64_t memo_hash(const c64_block_key *k) {
+uint64_t c64_memo_hash(const c64_block_key *k) {
     uint64_t h = UINT64_C(14695981039346656037);
     const uint64_t meta[4] = {
         k->pc.value,
@@ -242,9 +248,10 @@ static size_t align8(size_t n) {
 }
 
 bool c64_memo_exists(const c64_block_key *key) {
-    if (!key->count || key->count > C64_BLOCK_INSNS)
+    if (!__atomic_load_n(&memo_entries, __ATOMIC_ACQUIRE) ||
+        !key->count || key->count > C64_BLOCK_INSNS)
         return false;
-    uint64_t h = memo_hash(key);
+    uint64_t h = c64_memo_hash(key);
     const memo_entry *m = __atomic_load_n(&memo[h % MEMO_BUCKETS], __ATOMIC_ACQUIRE);
     while (m && !memo_match(m, h, key))
         m = m->next;
@@ -253,9 +260,10 @@ bool c64_memo_exists(const c64_block_key *key) {
 
 bool c64_memo_get(c64_frozen *r, c64_artifact *a) {
     const c64_block_key *k = &r->key;
-    if (!k->count || k->count > C64_BLOCK_INSNS)
+    if (!__atomic_load_n(&memo_entries, __ATOMIC_ACQUIRE) ||
+        !k->count || k->count > C64_BLOCK_INSNS)
         return false;
-    uint64_t h = memo_hash(k);
+    uint64_t h = c64_memo_hash(k);
     const memo_entry *m = __atomic_load_n(&memo[h % MEMO_BUCKETS], __ATOMIC_ACQUIRE);
     while (m && !memo_match(m, h, k))
         m = m->next;
@@ -290,9 +298,9 @@ bool c64_memo_get(c64_frozen *r, c64_artifact *a) {
 }
 
 void c64_memo_put(const c64_block_key *request, c64_artifact *a) {
-    if (!prefix_matches(request, &a->key))
+    if (!c64_prefix_matches(request, &a->key))
         return;
-    uint64_t h = memo_hash(request);
+    uint64_t h = c64_memo_hash(request);
     unsigned b = (unsigned)(h % MEMO_BUCKETS);
     const memo_entry *dup = __atomic_load_n(&memo[b], __ATOMIC_ACQUIRE);
     while (dup && !memo_match(dup, h, request))
@@ -344,6 +352,7 @@ void c64_memo_put(const c64_block_key *request, c64_artifact *a) {
             memcpy(p, a->links, a->link_count * sizeof(a->links[0]));
         m->next = memo[b];
         __atomic_store_n(&memo[b], m, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&memo_entries, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&memo_lock);
 }

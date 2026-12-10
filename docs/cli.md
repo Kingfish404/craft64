@@ -6,7 +6,8 @@ The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Put each option va
 | --- | --- |
 | `--engine` | `auto` (default), `interp` or `jit`. Auto selects the native engine on RV64 Linux and the interpreter on other supported development hosts. |
 | `--rootfs` | Directory for guest files and the ELF interpreter. The main executable is opened at the host program path. |
-| `--desktop` | Run with the local Linux executor, writable host paths, a rootfs library overlay, host sockets and IPC, threads, fork and exec. |
+| `--desktop` | Full Linux compatibility mode (default): local executor, writable host paths, rootfs overlay, host sockets, IPC, threads, fork and exec. |
+| `--sandbox` | Single-task deterministic sandbox mode (58-syscall isolated personality without host filesystem writes or threading). |
 | `--argv0` | Override guest `argv[0]` while opening the host ELF at `PROGRAM`. Useful for multicall binaries and wrappers. |
 | `--max-instructions` | Maximum retired instructions per run. Zero stops before the first instruction. Omission permits an unlimited run. |
 | `--jit-pretranslate` | `off` discovers code on demand, `entry` (default) seeds entry successors, `aot` builds or maps the bounded ELF bundle. |
@@ -39,14 +40,14 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 
 | Variable | Behavior |
 | --- | --- |
-| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes sibling `../share/craft64/rootfs`, `../rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` for `lib/ld-linux-aarch64.so.1`. |
+| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes sibling `../share/craft64/rootfs`, `../rootfs`, `$XDG_DATA_HOME/craft64/rootfs`, `$HOME/.local/share/craft64/rootfs`, `$HOME/Applications/desktop-rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` for `lib/ld-linux-aarch64.so.1`. |
 | `CRAFT64_ENGINE` | Default execution engine (`auto`, `interp` or `jit`). Overridden by `--engine`. |
 | `CRAFT64_JIT_PRETRANSLATE` | Default pretranslation mode (`off`, `entry` or `aot`). Overridden by `--jit-pretranslate`. |
-| `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. The default tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. An unusable directory leaves execution available. |
+| `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
-| `CRAFT64_DESKTOP` | Presence enables `--desktop` host-overlay, threading, IPC and multiprocessing mode. |
-| `CRAFT64_HOST_THUNKS` | Enable (`1`, default in `--desktop`) or disable (`0`) native host-library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`). |
+| `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
+| `CRAFT64_HOST_THUNKS` | Enable (`1`, default) or disable (`0`) native host-library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `liblz4`, `libbrotli`, `liblzma`, `libbz2`, `libwebp`, `libxxhash`, `libcrypto`, `libpixman`). |
 | `CRAFT64_GRAPHICS_THUNKS` | Enable (`1`) or disable (`0`) host EGL 1.5 / OpenGL ES 3.2 / Vulkan thunks with X11 display bridging and zero-copy `glMapBufferRange` host-buffer mapping. When unset, auto-disabled if `LIBGL_ALWAYS_SOFTWARE=1` or `GALLIUM_DRIVER` selects `virpipe`, `llvmpipe`, or `softpipe`. |
 | `CRAFT64_COMPILER_FD` | Private inherited worker channel. The worker requires one valid decimal descriptor. |
 | `CRAFT64_TEST_WORKER` | Recognized private test configuration. The launcher removes it and the compiler channel variable from guest envp. Use the worker-path option to select a production executable. |

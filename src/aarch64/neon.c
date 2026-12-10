@@ -974,6 +974,52 @@ c64_exit_kind c64_neon(c64_engine *e, const c64_helper *h, c64_fault *fault) {
             else
                 value = c64_fp_lane_convert(c, h, a, false, true);
             break;
+        case C64_H_SUQADD: {
+            unsigned bits = size * 8u;
+            if (lane_unsign) {
+                int64_t sn = (int64_t)c64_sign_extend(a, bits);
+                uint64_t umax = c64_low_mask(bits);
+                if (sn >= 0) {
+                    uint64_t add = (uint64_t)sn;
+                    if (add > umax - acc) {
+                        c->fpsr |= 1u << 27;
+                        value = umax;
+                    } else
+                        value = acc + add;
+                } else {
+                    uint64_t sub = -(uint64_t)sn;
+                    if (sub > acc) {
+                        c->fpsr |= 1u << 27;
+                        value = 0;
+                    } else
+                        value = acc - sub;
+                }
+            } else {
+                int64_t sd = (int64_t)c64_sign_extend(acc, bits);
+                uint64_t smax = lane_sign - 1;
+                uint64_t room = smax - (uint64_t)sd;
+                if (a > room) {
+                    c->fpsr |= 1u << 27;
+                    value = smax;
+                } else
+                    value = (uint64_t)sd + a;
+            }
+            break;
+        }
+        case C64_H_SQABS_NEG: {
+            if (a == lane_sign) {
+                c->fpsr |= 1u << 27;
+                value = lane_sign - 1;
+            } else if (lane_unsign || (a & lane_sign)) {
+                value = -a;
+            } else {
+                value = a;
+            }
+            break;
+        }
+        case C64_H_VFCVTA:
+            value = c64_fp_lane_convert(c, h, a, true, lane_unsign);
+            break;
         case C64_H_VFCVTZS:
         case C64_H_VFCVTZU:
             value = c64_fp_lane_convert(c, h, a, true, h->id == C64_H_VFCVTZU);

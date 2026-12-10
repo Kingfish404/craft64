@@ -376,9 +376,11 @@ static uint64_t to_int(c64_guest_context *c, const c64_helper *h, uint64_t bits,
 
 uint64_t c64_fp_lane_convert(c64_guest_context *c, const c64_helper *h, uint64_t a,
                              bool to_integer, bool unsign) {
-    unsigned mode = (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU)
-                        ? (((h->word >> 11) & 2u) | ((h->word >> 23) & 1u))
-                        : 3u;
+    unsigned mode = h->id == C64_H_VFCVTA
+                        ? 4u
+                        : (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU)
+                              ? (((h->word >> 11) & 2u) | ((h->word >> 23) & 1u))
+                              : 3u;
     return to_integer ? to_int(c, h, a, h->size * 8u, mode, unsign)
                       : from_int(c, h, a, h->size * 8u, unsign);
 }

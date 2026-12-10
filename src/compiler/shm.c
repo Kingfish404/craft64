@@ -1,0 +1,819 @@
+#define _GNU_SOURCE
+#include "compiler/storage.h"
+#include "base/digest.h"
+#include "base/endian.h"
+#include "base/format.h"
+#include "host/linux/host.h"
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    SHM_BUCKETS = 1u << 19,             /* 524,288 buckets = 2 MiB */
+    SHM_BUCKET_OFFSET = 4096u,          /* page-aligned bucket table */
+    SHM_CHUNK_BYTES = 2u << 20,         /* 2 MiB fallocate growth chunks */
+    SHM_MIN_CAP = 16u << 20,            /* 16 MiB minimum capacity */
+    SHM_MAX_CAP = 1024u << 20,          /* 1024 MiB maximum capacity */
+    SHM_MAX_CHAIN = 64u,                /* bounded probe length */
+    SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
+    SHM_VERSION = 2u,
+    SHM_STALE_SEC = 600,                /* sweep old-fingerprint files >10 min old */
+};
+
+#define SHM_MAGIC UINT64_C(0x324d485334364300) /* "\0C64SHM2" */
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t bucket_count;
+    uint64_t fingerprint[2];
+    uint64_t data_offset;
+    uint64_t capacity;
+    alignas(64) uint64_t committed;
+    alignas(64) uint64_t alloc_pos;
+    alignas(64) uint64_t entries;
+    alignas(64) uint64_t hits;
+} c64_shm_header;
+
+/* Compact packed artifact tables inside shared memory:
+   reloc: 4 B (vs 12 B), deopt: 12 B (vs 40 B), link: 16 B (vs 24 B). */
+typedef uint32_t c64_shm_reloc;
+
+typedef struct {
+    uint16_t offset_w, recovery_w, slow_w;
+    uint8_t instruction, element, access, size;
+    uint8_t reason_frontier, resume;
+} c64_shm_deopt;
+static_assert(sizeof(c64_shm_deopt) == 12);
+
+typedef struct {
+    uint64_t target;
+    uint16_t address_w, check_w, jump_w, pad;
+} c64_shm_link;
+static_assert(sizeof(c64_shm_link) == 16);
+
+typedef struct {
+    uint32_t next_off8;
+    uint32_t req_count;
+    uint64_t hash;
+    uint64_t pc;
+    c64_digest profile;
+    uint32_t req_flags, abi;
+    uint32_t built_count, built_flags;
+    uint32_t word_count, reloc_count, deopt_count, link_count;
+    uint32_t deferred_edges, cold_offset;
+    uint8_t exact, kills_entry_flags;
+    uint8_t reserved[6];
+    uint8_t host[32];
+    alignas(8) uint8_t payload[];
+} c64_shm_entry;
+
+typedef struct {
+    uint8_t *base;
+    c64_shm_header *hdr;
+    uint32_t *buckets;
+    uint64_t data_offset;
+    uint64_t capacity;
+    int fd;
+} shm_region;
+
+static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
+static shm_region shm = {.fd = -1};
+static int shm_state; /* 0 = uninit, 1 = active, -1 = disabled/failed */
+static bool shm_stats_enabled;
+static bool shm_stats_registered;
+static uint64_t shm_proc_hits;
+static uint64_t shm_proc_misses;
+static uint64_t shm_proc_puts;
+static thread_local uint32_t shm_tls_hits;
+
+static size_t align8(size_t n) {
+    return (n + 7u) & ~(size_t)7u;
+}
+
+static uint64_t shm_data_start(void) {
+    uint64_t end = (uint64_t)SHM_BUCKET_OFFSET + (uint64_t)SHM_BUCKETS * sizeof(uint32_t);
+    return (end + 4095u) & ~UINT64_C(4095);
+}
+
+static bool shm_fingerprint(uint64_t out[2]) {
+    c64_host_caps caps = c64_host_capabilities();
+    struct stat exe_st = {0};
+    (void)stat("/proc/self/exe", &exe_st);
+    uint8_t buf[16 * 8];
+    uint64_t vals[16] = {
+        SHM_MAGIC,
+        SHM_VERSION,
+        C64_NATIVE_ABI,
+        C64_ART_SCHEMA,
+        C64_BLOCK_INSNS,
+        C64_CODE_WORDS,
+        ((uint64_t)C64_RELOCS << 32) | ((uint64_t)C64_DEOPTS << 16) | C64_LINKS,
+        ((uint64_t)sizeof(c64_shm_header) << 32) | sizeof(c64_shm_entry),
+        ((uint64_t)sizeof(c64_shm_reloc) << 32) | ((uint64_t)sizeof(c64_shm_deopt) << 16) |
+            sizeof(c64_shm_link),
+        ((uint64_t)caps.scalar_isa << 32) | ((uint64_t)caps.vlenb << 1) |
+            (uint64_t)(caps.fast_lui_mem ? 1u : 0u),
+        (uint64_t)exe_st.st_dev,
+        (uint64_t)exe_st.st_ino,
+        (uint64_t)exe_st.st_size,
+        (uint64_t)exe_st.st_mtim.tv_sec,
+        (uint64_t)exe_st.st_mtim.tv_nsec,
+        SHM_BUCKETS,
+    };
+    for (unsigned i = 0; i < 16u; ++i)
+        c64_store_le64(buf + i * 8u, vals[i]);
+    c64_digest d;
+    if (c64_identity("craft64.shm.memo", C64_NATIVE_ABI, (c64_byte_span){buf, sizeof(buf)}, &d) !=
+        C64_OK)
+        return false;
+    out[0] = c64_load_le64(d.bytes);
+    out[1] = c64_load_le64(d.bytes + 8);
+    return true;
+}
+
+static void shm_stats_dump(void) {
+    if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !shm.hdr)
+        return;
+    uint64_t hits = __atomic_load_n(&shm_proc_hits, __ATOMIC_RELAXED);
+    uint64_t misses = __atomic_load_n(&shm_proc_misses, __ATOMIC_RELAXED);
+    uint64_t puts = __atomic_load_n(&shm_proc_puts, __ATOMIC_RELAXED);
+    if (!hits && !misses && !puts)
+        return;
+    uint64_t entries = __atomic_load_n(&shm.hdr->entries, __ATOMIC_RELAXED);
+    uint64_t total_hits = __atomic_load_n(&shm.hdr->hits, __ATOMIC_RELAXED);
+    uint64_t used = __atomic_load_n(&shm.hdr->alloc_pos, __ATOMIC_RELAXED);
+    fprintf(stderr,
+            "craft64: shm_cache pid=%d hits=%" PRIu64 " misses=%" PRIu64 " puts=%" PRIu64
+            " shared_entries=%" PRIu64 " shared_hits=%" PRIu64 " used=%" PRIu64 "/%" PRIu64
+            " KiB\n",
+            (int)getpid(), hits, misses, puts, entries, total_hits, used >> 10, shm.capacity >> 10);
+}
+
+static bool shm_lock_dir(int fd) {
+    while (flock(fd, LOCK_EX))
+        if (errno != EINTR)
+            return false;
+    return true;
+}
+
+static bool shm_owned_file(const struct stat *st) {
+    return S_ISREG(st->st_mode) && st->st_uid == geteuid() && !(st->st_mode & 0077) &&
+           st->st_nlink <= 1;
+}
+
+static bool shm_valid_header(const c64_shm_header *h, uint64_t file_size, const uint64_t fp[2]) {
+    uint64_t dstart = shm_data_start();
+    if (file_size < dstart + SHM_CHUNK_BYTES)
+        return false;
+    return h->magic == SHM_MAGIC && h->version == SHM_VERSION && h->bucket_count == SHM_BUCKETS &&
+           h->fingerprint[0] == fp[0] && h->fingerprint[1] == fp[1] && h->data_offset == dstart &&
+           h->capacity == file_size;
+}
+
+static int shm_elevate_fd(int fd) {
+    int high = fcntl(fd, F_DUPFD_CLOEXEC, SHM_FD_FLOOR);
+    if (high >= 0) {
+        close(fd);
+        return high;
+    }
+    return fd;
+}
+
+static void shm_sweep_stale(int dir_fd, const char *keep_name) {
+    int dup_fd = openat(dir_fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (dup_fd < 0)
+        return;
+    DIR *d = fdopendir(dup_fd);
+    if (!d) {
+        close(dup_fd);
+        return;
+    }
+    time_t now = time(nullptr);
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        const char *name = ent->d_name;
+        size_t len = strlen(name);
+        if (len != 25u || strncmp(name, "memo-", 5u) != 0 || strcmp(name + 21u, ".shm") != 0 ||
+            strcmp(name, keep_name) == 0)
+            continue;
+        struct stat st;
+        if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) &&
+            st.st_uid == geteuid() && now > st.st_mtim.tv_sec + SHM_STALE_SEC)
+            (void)unlinkat(dir_fd, name, 0);
+    }
+    closedir(d);
+}
+
+static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
+    uint64_t cap = requested;
+    if (!cap) {
+        uint64_t avail = c64_host_memory_available();
+        if (avail >= (UINT64_C(12) << 30))
+            cap = SHM_MAX_CAP;
+        else if (avail >= (UINT64_C(8) << 30))
+            cap = UINT64_C(768) << 20;
+        else if (avail >= (UINT64_C(4) << 30))
+            cap = UINT64_C(256) << 20;
+        else if (avail >= (UINT64_C(2) << 30))
+            cap = UINT64_C(128) << 20;
+        else
+            cap = UINT64_C(32) << 20;
+    }
+    struct statvfs vfs;
+    if (fstatvfs(dir_fd, &vfs) == 0 && vfs.f_frsize > 0) {
+        uint64_t fs_avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        uint64_t fs_cap = fs_avail / 4u;
+        if (fs_cap < cap)
+            cap = fs_cap;
+    }
+    uint64_t min_cap = requested && requested < SHM_MIN_CAP ? requested : SHM_MIN_CAP;
+    uint64_t floor_cap = shm_data_start() + SHM_CHUNK_BYTES;
+    if (min_cap < floor_cap)
+        min_cap = floor_cap;
+    if (cap < min_cap)
+        return 0;
+    if (cap > SHM_MAX_CAP)
+        cap = SHM_MAX_CAP;
+    return cap & ~UINT64_C(4095);
+}
+
+static bool shm_try_attach(int dir_fd, const char *name, const uint64_t fp[2]) {
+    int fd = openat(dir_fd, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !shm_owned_file(&st) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > SHM_MAX_CAP) {
+        close(fd);
+        return false;
+    }
+    uint64_t size = (uint64_t)st.st_size;
+    void *map = mmap(nullptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    c64_shm_header *hdr = map;
+    if (!shm_valid_header(hdr, size, fp)) {
+        munmap(map, (size_t)size);
+        close(fd);
+        return false;
+    }
+    shm = (shm_region){
+        .base = map,
+        .hdr = hdr,
+        .buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET),
+        .data_offset = hdr->data_offset,
+        .capacity = size,
+        .fd = shm_elevate_fd(fd),
+    };
+    return true;
+}
+
+static bool shm_open_in_dir(const char *dir, uint64_t max_bytes) {
+    if (!dir || dir[0] != '/')
+        return false;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return false;
+    int dir_fd = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+    if (dir_fd < 0)
+        return false;
+    struct stat dst;
+    if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != geteuid() ||
+        (dst.st_mode & 0777) != 0700) {
+        close(dir_fd);
+        return false;
+    }
+    uint64_t fp[2];
+    if (!shm_fingerprint(fp)) {
+        close(dir_fd);
+        return false;
+    }
+    char name[32];
+    snprintf(name, sizeof(name), "memo-%016" PRIx64 ".shm", fp[0]);
+
+    /* Fast path: lock-free attach to an existing initialized shm cache. */
+    if (shm_try_attach(dir_fd, name, fp)) {
+        close(dir_fd);
+        return true;
+    }
+
+    /* Slow path: serialize creation and atomic publication under dir flock. */
+    if (!shm_lock_dir(dir_fd)) {
+        close(dir_fd);
+        return false;
+    }
+    if (shm_try_attach(dir_fd, name, fp)) {
+        flock(dir_fd, LOCK_UN);
+        close(dir_fd);
+        return true;
+    }
+    (void)unlinkat(dir_fd, name, 0);
+
+    uint64_t cap = shm_choose_capacity(dir_fd, max_bytes);
+    if (!cap) {
+        flock(dir_fd, LOCK_UN);
+        close(dir_fd);
+        return false;
+    }
+    static unsigned shm_temp_seq;
+    unsigned seq = __atomic_fetch_add(&shm_temp_seq, 1u, __ATOMIC_RELAXED);
+    char temp[64];
+    snprintf(temp, sizeof(temp), ".shm-%ju-%u", (uintmax_t)getpid(), seq);
+    int fd = openat(dir_fd, temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        flock(dir_fd, LOCK_UN);
+        close(dir_fd);
+        return false;
+    }
+    uint64_t dstart = shm_data_start();
+    uint64_t init_commit = dstart + SHM_CHUNK_BYTES;
+    if (init_commit > cap)
+        init_commit = cap;
+    bool ok = ftruncate(fd, (off_t)cap) == 0 && fallocate(fd, 0, 0, (off_t)init_commit) == 0;
+    void *map = ok ? mmap(nullptr, (size_t)cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                   : MAP_FAILED;
+    if (map == MAP_FAILED) {
+        close(fd);
+        (void)unlinkat(dir_fd, temp, 0);
+        flock(dir_fd, LOCK_UN);
+        close(dir_fd);
+        return false;
+    }
+    c64_shm_header *hdr = map;
+    hdr->magic = SHM_MAGIC;
+    hdr->version = SHM_VERSION;
+    hdr->bucket_count = SHM_BUCKETS;
+    hdr->fingerprint[0] = fp[0];
+    hdr->fingerprint[1] = fp[1];
+    hdr->data_offset = dstart;
+    hdr->capacity = cap;
+    hdr->committed = init_commit;
+    hdr->alloc_pos = dstart;
+    hdr->entries = 0;
+    hdr->hits = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (renameat(dir_fd, temp, dir_fd, name) != 0) {
+        munmap(map, (size_t)cap);
+        close(fd);
+        (void)unlinkat(dir_fd, temp, 0);
+        flock(dir_fd, LOCK_UN);
+        close(dir_fd);
+        return false;
+    }
+    shm_sweep_stale(dir_fd, name);
+    flock(dir_fd, LOCK_UN);
+    close(dir_fd);
+    shm = (shm_region){
+        .base = map,
+        .hdr = hdr,
+        .buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET),
+        .data_offset = dstart,
+        .capacity = cap,
+        .fd = shm_elevate_fd(fd),
+    };
+    return true;
+}
+
+static bool shm_entry_valid(const c64_shm_entry *e, uint64_t off, uint64_t cap) {
+    if (e->req_count == 0 || e->req_count > C64_BLOCK_INSNS || e->built_count == 0 ||
+        e->built_count > e->req_count || e->word_count == 0 || e->word_count > C64_CODE_WORDS ||
+        e->reloc_count > C64_RELOCS || e->deopt_count > C64_DEOPTS || e->link_count > C64_LINKS ||
+        e->exact > 1 || e->deferred_edges >= (1u << e->link_count) ||
+        e->cold_offset > e->word_count * 4u)
+        return false;
+    uint64_t s_src = align8((size_t)e->req_count * sizeof(uint32_t));
+    uint64_t s_words = align8((size_t)e->word_count * sizeof(uint32_t));
+    uint64_t s_relocs = align8((size_t)e->reloc_count * sizeof(c64_shm_reloc));
+    uint64_t s_deopts = align8((size_t)e->deopt_count * sizeof(c64_shm_deopt));
+    uint64_t s_links = align8((size_t)e->link_count * sizeof(c64_shm_link));
+    uint64_t total = (uint64_t)sizeof(c64_shm_entry) + s_src + s_words + s_relocs + s_deopts +
+                     s_links;
+    return total <= cap && off <= cap - total;
+}
+
+static bool shm_match(const c64_shm_entry *e, uint64_t hash, const c64_block_key *k) {
+    if (e->hash != hash || e->pc != k->pc.value || e->req_count != k->count ||
+        e->req_flags != k->flags || e->abi != k->abi || e->exact != (uint8_t)k->exact ||
+        memcmp(e->profile.bytes, k->profile.bytes, 32) != 0)
+        return false;
+    return memcmp(e->payload, k->source, k->count * sizeof(k->source[0])) == 0;
+}
+
+static const c64_shm_entry *shm_find_in_chain(const shm_region *r, uint32_t off8, uint64_t hash,
+                                              const c64_block_key *k) {
+    for (unsigned step = 0; off8 && step < SHM_MAX_CHAIN; ++step) {
+        uint64_t off = (uint64_t)off8 << 3;
+        if (off < r->data_offset || off > r->capacity - sizeof(c64_shm_entry))
+            return nullptr;
+        const c64_shm_entry *e = (const c64_shm_entry *)(const void *)(r->base + off);
+        if (!shm_entry_valid(e, off, r->capacity))
+            return nullptr;
+        if (shm_match(e, hash, k))
+            return e;
+        off8 = __atomic_load_n(&e->next_off8, __ATOMIC_ACQUIRE);
+    }
+    return nullptr;
+}
+
+static bool shm_ensure_committed(const shm_region *r, uint64_t need) {
+    if (need > r->capacity)
+        return false;
+    uint64_t comm = __atomic_load_n(&r->hdr->committed, __ATOMIC_ACQUIRE);
+    if (need <= comm)
+        return true;
+    uint64_t target = (need + SHM_CHUNK_BYTES - 1u) & ~(uint64_t)(SHM_CHUNK_BYTES - 1u);
+    if (target > r->capacity)
+        target = r->capacity;
+    if (fallocate(r->fd, 0, (off_t)comm, (off_t)(target - comm)) != 0)
+        return false;
+    while (comm < target &&
+           !__atomic_compare_exchange_n(&r->hdr->committed, &comm, target, true, __ATOMIC_RELEASE,
+                                        __ATOMIC_ACQUIRE)) {
+    }
+    return true;
+}
+
+static uint64_t shm_alloc(const shm_region *r, size_t total) {
+    total = align8(total);
+    uint64_t cur = __atomic_load_n(&r->hdr->alloc_pos, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur < r->data_offset || total > r->capacity || cur > r->capacity - total)
+            return 0;
+        if (cur + total > __atomic_load_n(&r->hdr->committed, __ATOMIC_ACQUIRE)) {
+            if (!shm_ensure_committed(r, cur + total))
+                return 0;
+        }
+        if (__atomic_compare_exchange_n(&r->hdr->alloc_pos, &cur, cur + total, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return cur;
+    }
+}
+
+static bool shm_pack_tables_ok(const c64_artifact *a) {
+    uint32_t max_bytes = a->word_count * 4u;
+    for (uint32_t i = 0; i < a->reloc_count; ++i) {
+        c64_reloc r = a->relocs[i];
+        if ((r.offset | r.target) & 3u || r.offset > max_bytes || r.target > max_bytes ||
+            r.kind > 3u)
+            return false;
+    }
+    for (uint32_t i = 0; i < a->deopt_count; ++i) {
+        c64_deopt d = a->deopts[i];
+        if ((d.offset | d.recovery | d.slow) & 3u || d.offset > max_bytes ||
+            d.recovery > max_bytes || d.slow > max_bytes || d.instruction > 255u ||
+            d.element > 255u || d.access > 255u || d.size > 255u || d.reason > 15u ||
+            d.frontier > 15u || d.resume > 255u)
+            return false;
+    }
+    for (uint32_t i = 0; i < a->link_count; ++i) {
+        c64_direct_link l = a->links[i];
+        if ((l.address | l.check | l.jump) & 3u || l.address > max_bytes || l.check > max_bytes ||
+            l.jump > max_bytes)
+            return false;
+    }
+    return true;
+}
+
+bool c64_shm_enable(bool default_on) {
+    const char *env = secure_getenv("CRAFT64_SHARED_CACHE");
+    if (env && (env[0] == '\0' || strcmp(env, "off") == 0 || strcmp(env, "0") == 0)) {
+        pthread_mutex_lock(&shm_lock);
+        if (shm_state == 0)
+            __atomic_store_n(&shm_state, -1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&shm_lock);
+        return false;
+    }
+    bool want = default_on || (env != nullptr && env[0] != '\0');
+    if (!want)
+        return false;
+    int state = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE);
+    if (state != 0)
+        return state == 1;
+    pthread_mutex_lock(&shm_lock);
+    if (shm_state != 0) {
+        bool active = shm_state == 1;
+        pthread_mutex_unlock(&shm_lock);
+        return active;
+    }
+    if (geteuid() != getuid() || getegid() != getgid()) {
+        __atomic_store_n(&shm_state, -1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&shm_lock);
+        return false;
+    }
+    const char *stats = secure_getenv("CRAFT64_SHARED_CACHE_STATS");
+    if (stats && stats[0] && strcmp(stats, "0") != 0) {
+        shm_stats_enabled = true;
+        if (!shm_stats_registered) {
+            shm_stats_registered = true;
+            atexit(shm_stats_dump);
+        }
+    }
+    bool ok = false;
+    if (env && env[0] == '/') {
+        ok = shm_open_in_dir(env, 0);
+    } else {
+        char path[4096];
+        if (c64_format(path, sizeof(path), "/dev/shm/craft64-%ju", (uintmax_t)geteuid()))
+            ok = shm_open_in_dir(path, 0);
+        if (!ok) {
+            const char *runtime = secure_getenv("XDG_RUNTIME_DIR");
+            if (runtime && runtime[0] == '/' &&
+                c64_format(path, sizeof(path), "%s/craft64-shm", runtime))
+                ok = shm_open_in_dir(path, 0);
+        }
+    }
+    __atomic_store_n(&shm_state, ok ? 1 : -1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&shm_lock);
+    return ok;
+}
+
+bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
+    pthread_mutex_lock(&shm_lock);
+    if (shm_state == 1) {
+        if (shm.base)
+            munmap(shm.base, (size_t)shm.capacity);
+        if (shm.fd >= 0)
+            close(shm.fd);
+        shm = (shm_region){.fd = -1};
+        __atomic_store_n(&shm_state, 0, __ATOMIC_RELEASE);
+    }
+    bool ok = shm_open_in_dir(dir, max_bytes);
+    __atomic_store_n(&shm_state, ok ? 1 : -1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&shm_lock);
+    return ok;
+}
+
+void c64_shm_close(void) {
+    pthread_mutex_lock(&shm_lock);
+    if (shm.base)
+        munmap(shm.base, (size_t)shm.capacity);
+    if (shm.fd >= 0)
+        close(shm.fd);
+    shm = (shm_region){.fd = -1};
+    __atomic_store_n(&shm_state, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&shm_lock);
+}
+
+bool c64_shm_active(void) {
+    return __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+}
+
+bool c64_shm_exists(const c64_block_key *key) {
+    if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !key || !key->count ||
+        key->count > C64_BLOCK_INSNS)
+        return false;
+    uint64_t h = c64_memo_hash(key);
+    uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
+    return shm_find_in_chain(&shm, head, h, key) != nullptr;
+}
+
+bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
+    if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !r || !a)
+        return false;
+    const c64_block_key *k = &r->key;
+    if (!k->count || k->count > C64_BLOCK_INSNS)
+        return false;
+    uint64_t h = c64_memo_hash(k);
+    uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
+    const c64_shm_entry *e = shm_find_in_chain(&shm, head, h, k);
+    if (!e) {
+        if (shm_stats_enabled)
+            __atomic_fetch_add(&shm_proc_misses, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    a->key = *k;
+    a->key.count = e->built_count;
+    a->key.flags = e->built_flags;
+    a->word_count = e->word_count;
+    a->reloc_count = e->reloc_count;
+    a->deopt_count = e->deopt_count;
+    a->link_count = e->link_count;
+    a->deferred_edges = e->deferred_edges;
+    a->cold_offset = e->cold_offset;
+    a->kills_entry_flags = e->kills_entry_flags != 0;
+    memcpy(a->host, e->host, sizeof(a->host));
+    const uint8_t *p = e->payload + align8((size_t)e->req_count * sizeof(uint32_t));
+    if (e->word_count)
+        memcpy(a->words, p, (size_t)e->word_count * sizeof(a->words[0]));
+    p += align8((size_t)e->word_count * sizeof(a->words[0]));
+    if (e->reloc_count) {
+        const c64_shm_reloc *pr = (const c64_shm_reloc *)(const void *)p;
+        for (uint32_t i = 0; i < e->reloc_count; ++i) {
+            uint32_t v = pr[i];
+            a->relocs[i] = (c64_reloc){
+                .offset = (v & 0x3fffu) << 2,
+                .target = ((v >> 14) & 0x3fffu) << 2,
+                .kind = (v >> 28) & 3u,
+            };
+        }
+    }
+    p += align8((size_t)e->reloc_count * sizeof(c64_shm_reloc));
+    if (e->deopt_count) {
+        const c64_shm_deopt *pd = (const c64_shm_deopt *)(const void *)p;
+        for (uint32_t i = 0; i < e->deopt_count; ++i) {
+            a->deopts[i] = (c64_deopt){
+                .offset = (uint32_t)pd[i].offset_w << 2,
+                .recovery = (uint32_t)pd[i].recovery_w << 2,
+                .instruction = pd[i].instruction,
+                .element = pd[i].element,
+                .access = pd[i].access,
+                .size = pd[i].size,
+                .reason = (uint32_t)(pd[i].reason_frontier & 0xfu),
+                .frontier = (uint32_t)(pd[i].reason_frontier >> 4),
+                .resume = pd[i].resume,
+                .slow = (uint32_t)pd[i].slow_w << 2,
+            };
+        }
+    }
+    p += align8((size_t)e->deopt_count * sizeof(c64_shm_deopt));
+    if (e->link_count) {
+        const c64_shm_link *pl = (const c64_shm_link *)(const void *)p;
+        for (uint32_t i = 0; i < e->link_count; ++i) {
+            a->links[i] = (c64_direct_link){
+                .target = {pl[i].target},
+                .address = (uint32_t)pl[i].address_w << 2,
+                .check = (uint32_t)pl[i].check_w << 2,
+                .jump = (uint32_t)pl[i].jump_w << 2,
+            };
+        }
+    }
+    r->key.count = e->built_count;
+    r->key.flags = e->built_flags;
+    if ((++shm_tls_hits & 255u) == 0u)
+        __atomic_fetch_add(&shm.hdr->hits, 256u, __ATOMIC_RELAXED);
+    if (shm_stats_enabled)
+        __atomic_fetch_add(&shm_proc_hits, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
+    if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !request || !a ||
+        !c64_prefix_matches(request, &a->key) || !a->word_count ||
+        a->word_count > C64_CODE_WORDS || a->reloc_count > C64_RELOCS ||
+        a->deopt_count > C64_DEOPTS || a->link_count > C64_LINKS ||
+        a->deferred_edges >= (1u << a->link_count) || a->cold_offset > a->word_count * 4u ||
+        !shm_pack_tables_ok(a))
+        return false;
+    uint64_t h = c64_memo_hash(request);
+    unsigned b = (unsigned)(h & (SHM_BUCKETS - 1u));
+    uint32_t head = __atomic_load_n(&shm.buckets[b], __ATOMIC_ACQUIRE);
+    if (shm_find_in_chain(&shm, head, h, request))
+        return true;
+
+    size_t s_src = align8((size_t)request->count * sizeof(uint32_t));
+    size_t s_words = align8((size_t)a->word_count * sizeof(a->words[0]));
+    size_t s_relocs = align8((size_t)a->reloc_count * sizeof(c64_shm_reloc));
+    size_t s_deopts = align8((size_t)a->deopt_count * sizeof(c64_shm_deopt));
+    size_t s_links = align8((size_t)a->link_count * sizeof(c64_shm_link));
+    size_t total = sizeof(c64_shm_entry) + s_src + s_words + s_relocs + s_deopts + s_links;
+    uint64_t off = shm_alloc(&shm, total);
+    if (!off)
+        return false;
+
+    c64_shm_entry *e = (c64_shm_entry *)(void *)(shm.base + off);
+    e->next_off8 = 0;
+    e->req_count = request->count;
+    e->hash = h;
+    e->pc = request->pc.value;
+    e->profile = request->profile;
+    e->req_flags = request->flags;
+    e->abi = request->abi;
+    e->built_count = a->key.count;
+    e->built_flags = a->key.flags;
+    e->word_count = a->word_count;
+    e->reloc_count = a->reloc_count;
+    e->deopt_count = a->deopt_count;
+    e->link_count = a->link_count;
+    e->deferred_edges = a->deferred_edges;
+    e->cold_offset = a->cold_offset;
+    e->exact = (uint8_t)request->exact;
+    e->kills_entry_flags = a->kills_entry_flags ? 1u : 0u;
+    memset(e->reserved, 0, sizeof(e->reserved));
+    memcpy(e->host, a->host, sizeof(e->host));
+    uint8_t *p = e->payload;
+    memcpy(p, request->source, (size_t)request->count * sizeof(uint32_t));
+    p += s_src;
+    if (a->word_count)
+        memcpy(p, a->words, (size_t)a->word_count * sizeof(a->words[0]));
+    p += s_words;
+    if (a->reloc_count) {
+        c64_shm_reloc *pr = (c64_shm_reloc *)(void *)p;
+        for (uint32_t i = 0; i < a->reloc_count; ++i)
+            pr[i] = (a->relocs[i].offset >> 2) | ((a->relocs[i].target >> 2) << 14) |
+                    ((a->relocs[i].kind & 3u) << 28);
+    }
+    p += s_relocs;
+    if (a->deopt_count) {
+        c64_shm_deopt *pd = (c64_shm_deopt *)(void *)p;
+        for (uint32_t i = 0; i < a->deopt_count; ++i) {
+            c64_deopt d = a->deopts[i];
+            pd[i] = (c64_shm_deopt){
+                .offset_w = (uint16_t)(d.offset >> 2),
+                .recovery_w = (uint16_t)(d.recovery >> 2),
+                .slow_w = (uint16_t)(d.slow >> 2),
+                .instruction = (uint8_t)d.instruction,
+                .element = (uint8_t)d.element,
+                .access = (uint8_t)d.access,
+                .size = (uint8_t)d.size,
+                .reason_frontier = (uint8_t)((d.reason & 0xfu) | ((d.frontier & 0xfu) << 4)),
+                .resume = (uint8_t)d.resume,
+            };
+        }
+    }
+    p += s_deopts;
+    if (a->link_count) {
+        c64_shm_link *pl = (c64_shm_link *)(void *)p;
+        for (uint32_t i = 0; i < a->link_count; ++i) {
+            c64_direct_link l = a->links[i];
+            pl[i] = (c64_shm_link){
+                .target = l.target.value,
+                .address_w = (uint16_t)(l.address >> 2),
+                .check_w = (uint16_t)(l.check >> 2),
+                .jump_w = (uint16_t)(l.jump >> 2),
+                .pad = 0,
+            };
+        }
+    }
+
+    uint32_t new_off8 = (uint32_t)(off >> 3);
+    head = __atomic_load_n(&shm.buckets[b], __ATOMIC_ACQUIRE);
+    for (unsigned tries = 0; tries < 16u; ++tries) {
+        if (shm_find_in_chain(&shm, head, h, request))
+            return true;
+        __atomic_store_n(&e->next_off8, head, __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&shm.buckets[b], &head, new_off8, false, __ATOMIC_RELEASE,
+                                        __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&shm.hdr->entries, 1, __ATOMIC_RELAXED);
+            if (shm_stats_enabled)
+                __atomic_fetch_add(&shm_proc_puts, 1, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
+void c64_shm_prefork(void) {
+    pthread_mutex_lock(&shm_lock);
+}
+
+void c64_shm_postfork_parent(void) {
+    pthread_mutex_unlock(&shm_lock);
+}
+
+void c64_shm_fork_child(void) {
+    /* MAP_SHARED region and fd are inherited directly without CoW faults. */
+    pthread_mutex_unlock(&shm_lock);
+    shm_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    __atomic_store_n(&shm_proc_hits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm_proc_misses, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm_proc_puts, 0, __ATOMIC_RELAXED);
+    shm_tls_hits = 0;
+}
+
+#else
+bool c64_shm_enable(bool default_on) {
+    (void)default_on;
+    return false;
+}
+bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
+    (void)dir;
+    (void)max_bytes;
+    return false;
+}
+void c64_shm_close(void) {}
+bool c64_shm_active(void) {
+    return false;
+}
+bool c64_shm_exists(const c64_block_key *key) {
+    (void)key;
+    return false;
+}
+bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
+    (void)r;
+    (void)a;
+    return false;
+}
+bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
+    (void)request;
+    (void)a;
+    return false;
+}
+void c64_shm_prefork(void) {}
+void c64_shm_postfork_parent(void) {}
+void c64_shm_fork_child(void) {}
+#endif

@@ -173,7 +173,8 @@ class Bench:
             with tempfile.TemporaryDirectory() as temp:
                 sample = {}
                 for phase, repeat in (("cold", 1), ("fresh_hit", 1), ("reuse", 3)):
-                    wall, out, err = self.run(guest, cache=temp, options=["--jit-pretranslate", "aot",
+                    wall, out, err = self.run(guest, cache=temp, options=["--sandbox",
+                                              "--jit-pretranslate", "aot",
                                               "--loader-repeat", str(repeat), "--loader-timing"])
                     prepare, *runs = loader_stats(err)
                     if out != b"Hello, World!\n" or len(runs) != repeat:

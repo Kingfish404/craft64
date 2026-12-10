@@ -7,7 +7,7 @@ if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
 fi
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
-APPS=(steam weixin wps easyeda-pro feishu dingtalk)
+APPS=(steam weixin wps easyeda-pro feishu dingtalk obsidian qq)
 
 notify() {
   local title="$1"
@@ -57,6 +57,14 @@ patterns = {
     "dingtalk": [
         os.path.join(home, "Applications/dingtalk/"),
         "com.alibabainc.dingtalk",
+    ],
+    "obsidian": [
+        os.path.join(home, "Applications/obsidian/"),
+        "obsidian/current/obsidian",
+    ],
+    "qq": [
+        os.path.join(home, "Applications/qq/"),
+        "opt/QQ/qq",
     ],
 }
 pats = patterns.get(app, [])
@@ -125,7 +133,7 @@ restart_app() {
   local app="$1"
   quit_app "$app"
   case "$app" in
-    steam|weixin|wps|easyeda-pro|feishu|dingtalk)
+    steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq)
       nohup "$HOME/.local/bin/craft64-${app}" >/dev/null 2>&1 </dev/null &
       ;;
     *) echo "Unknown app: $app" >&2; exit 2 ;;
@@ -154,6 +162,8 @@ kill_active() {
         *"Applications/easyeda-pro/"*|*"easyeda-pro/easyeda-pro"*) detected="easyeda-pro"; break ;;
         *"Applications/feishu/"*|*"bytedance/feishu"*) detected="feishu"; break ;;
         *"Applications/dingtalk/"*|*"com.alibabainc.dingtalk"*) detected="dingtalk"; break ;;
+        *"Applications/obsidian/"*) detected="obsidian"; break ;;
+        *"Applications/qq/"*|*"opt/QQ/qq"*) detected="qq"; break ;;
       esac
       cur="$(awk '/^PPid:/{print $2}' "/proc/$cur/status" 2>/dev/null || true)"
       [ -z "$cur" ] || [ "$cur" -le 1 ] && break
@@ -167,6 +177,8 @@ kill_active() {
       *easyeda*|*EasyEDA*) detected="easyeda-pro" ;;
       *feishu*|*Feishu*|*Lark*) detected="feishu" ;;
       *dingtalk*|*DingTalk*) detected="dingtalk" ;;
+      *obsidian*|*Obsidian*) detected="obsidian" ;;
+      *qq*|*QQ*) detected="qq" ;;
     esac
   fi
 
@@ -226,7 +238,7 @@ case "$cmd" in
     status_apps
     ;;
   *)
-    echo "Usage: craft64-appctl {status|quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|all>|restart <app>|kill-active}" >&2
+    echo "Usage: craft64-appctl {status|quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq|all>|restart <app>|kill-active}" >&2
     exit 2
     ;;
 esac

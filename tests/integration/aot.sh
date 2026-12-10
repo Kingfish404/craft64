@@ -41,7 +41,7 @@ run() (
     cache=$1 compiler=$2 workers=$3 executor=$4 repeat=$5
     shift 5
     if [ "$compiler" = process ]; then set -- "$@" "$cli" --compiler-worker "$worker"; else set -- "$@" "$cli"; fi
-    "$@" --engine jit --compiler "$compiler" --compiler-workers "$workers" --executor "$executor" \
+    "$@" --sandbox --engine jit --compiler "$compiler" --compiler-workers "$workers" --executor "$executor" \
         --artifact-cache "$cache" --jit-pretranslate aot --loader-repeat "$repeat" --loader-timing \
         -- "$work/program" >"$work/stdout" 2>"$work/timing" || { cat "$work/timing" >&2; exit 1; }
     test "$(cat "$work/stdout")" = A && test "$(wc -c <"$work/stdout")" -eq 1

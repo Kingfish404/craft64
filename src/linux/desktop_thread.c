@@ -18,10 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1168,7 +1170,7 @@ static bool desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
         return true;
     }
     case 29: /* ioctl (hot FIONREAD/FIONBIO/TIOCGWINSZ/TCGETS fast path) */ {
-        unsigned long op = a[1];
+        unsigned long op = (uint32_t)a[1];
         if (op != FIONREAD && op != FIONBIO && op != TIOCGWINSZ && op != TCGETS)
             return false;
         size_t n = op == TIOCGWINSZ ? 8u : (op == TCGETS ? 36u : 4u);
@@ -1442,13 +1444,318 @@ static bool desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
     case 233: /* madvise (stop-the-world-free Direct-VA fast path) */ {
         if ((a[0] % C64_PAGE_SIZE) || a[1] > UINT64_MAX - (C64_PAGE_SIZE - 1))
             return false;
-        bool advisory = a[2] <= 3 || (a[2] >= 14 && a[2] <= 17);
+        bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 10 && a[2] <= 25);
         if (!advisory && a[2] != 4)
             return false;
         uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
         if (c64_vm_madvise_fast(vm, (c64_guest_range){{a[0]}, {msize}}, advisory) != C64_OK)
             return false;
         a[0] = 0;
+        return true;
+    }
+    case 19: /* eventfd2 */ {
+        if (a[1] & ~(uint64_t)(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE))
+            return false;
+        int hfd = eventfd((unsigned)a[0], (int)a[1] | EFD_CLOEXEC);
+        a[0] = (uint64_t)(int64_t)c64_desktop_install(p, hfd, (a[1] & EFD_CLOEXEC) != 0, 0);
+        return true;
+    }
+    case 23: /* dup */
+    case 24: /* dup3 */ {
+        pthread_mutex_lock(&p->fd_lock);
+        int64_t rc = nr == 23 ? c64_dup(p, a) : c64_dup3(p, a);
+        pthread_mutex_unlock(&p->fd_lock);
+        a[0] = (uint64_t)rc;
+        return true;
+    }
+    case 44: /* fstatfs */ {
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        int64_t rc = c64_fd_filesystem(p, host, a[1]);
+        fast_unpin_fd(p, t, f);
+        if (!rc)
+            fast_clear_reservation(vm);
+        a[0] = (uint64_t)rc;
+        return true;
+    }
+    case 46: /* ftruncate */
+    case 47: /* fallocate */ {
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        bool threaded = f != nullptr;
+        if (threaded) {
+            __atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+            c64_gate_leave_shared(t);
+        }
+        int64_t rc;
+        if (nr == 46)
+            C64_RETRY_INTR(rc, p, ftruncate(host, (off_t)a[1]));
+        else
+            C64_RETRY_INTR(rc, p, fallocate(host, (int)a[1], (off_t)a[2], (off_t)a[3]));
+        if (threaded) {
+            fast_unpin_fd(p, t, f);
+            c64_gate_enter_shared(p, t);
+            __atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+        }
+        a[0] = (uint64_t)rc;
+        fast_yield_check(p, t, e);
+        return true;
+    }
+    case 61: /* getdents64 (zero-copy direct buffer fast path for non-/proc/self/fd) */ {
+        if (!a[2] || a[2] > C64_IO_LIMIT)
+            return false;
+        void *dst = fast_direct_ptr(vm, a[1], (size_t)a[2], true);
+        if (!dst)
+            return false;
+        c64_file *f = nullptr;
+        int host = -1;
+        if (!__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
+            c64_file *gf = c64_fd_get(p, a[0]);
+            if (!gf || gf->host < 0 || gf->proc_fd_dir)
+                return false;
+            host = gf->host;
+        } else {
+            pthread_mutex_lock(&p->fd_lock);
+            c64_file *gf = c64_fd_get(p, a[0]);
+            if (gf && gf->host >= 0 && !gf->proc_fd_dir) {
+                host = gf->host;
+                __atomic_add_fetch(&gf->refs, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&t->active_fast_file, gf, __ATOMIC_RELEASE);
+                f = gf;
+            }
+            pthread_mutex_unlock(&p->fd_lock);
+            if (host < 0)
+                return false;
+        }
+        int64_t rc = c64_host_result(syscall(SYS_getdents64, host, dst, (size_t)a[2]));
+        fast_unpin_fd(p, t, f);
+        if (rc > 0)
+            fast_clear_reservation(vm);
+        a[0] = (uint64_t)rc;
+        return true;
+    }
+    case 69:  /* preadv */
+    case 70:  /* pwritev */
+    case 286: /* preadv2 */
+    case 287: /* pwritev2 */ {
+        bool is_write = nr == 70 || nr == 287;
+        bool v2 = nr == 286 || nr == 287;
+        struct iovec iov[16];
+        size_t iovcnt = 0;
+        if (!fast_prepare_iov(vm, a[1], a[2], !is_write, iov, &iovcnt))
+            return false;
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        bool threaded = f != nullptr;
+        if (threaded) {
+            __atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+            c64_gate_leave_shared(t);
+        }
+        int64_t rc;
+        if (v2)
+            C64_RETRY_INTR(rc, p,
+                           syscall(is_write ? SYS_pwritev2 : SYS_preadv2, host, iov, iovcnt, a[3],
+                                   a[4], a[5]));
+        else
+            C64_RETRY_INTR(rc, p,
+                           syscall(is_write ? SYS_pwritev : SYS_preadv, host, iov, iovcnt, a[3],
+                                   a[4]));
+        if (threaded) {
+            fast_unpin_fd(p, t, f);
+            c64_gate_enter_shared(p, t);
+            __atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+        }
+        if (!is_write && rc > 0)
+            fast_clear_reservation(vm);
+        a[0] = (uint64_t)rc;
+        fast_yield_check(p, t, e);
+        return true;
+    }
+    case 71:  /* sendfile */
+    case 76:  /* splice */
+    case 77:  /* tee */
+    case 285: /* copy_file_range */ {
+        uint64_t gfd1 = a[0], gfd2 = nr == 71 || nr == 77 ? a[1] : a[2];
+        uint64_t ip = nr == 71 ? a[2] : (nr == 77 ? 0 : a[1]);
+        uint64_t op = nr == 71 || nr == 77 ? 0 : a[3];
+        off_t in_off = 0, out_off = 0;
+        void *iptr = ip ? fast_direct_ptr(vm, ip, sizeof(off_t), true) : nullptr;
+        void *optr = op ? fast_direct_ptr(vm, op, sizeof(off_t), true) : nullptr;
+        if ((ip && !iptr) || (op && !optr))
+            return false;
+        if (iptr)
+            memcpy(&in_off, iptr, sizeof(in_off));
+        if (optr)
+            memcpy(&out_off, optr, sizeof(out_off));
+        c64_file *f1 = nullptr, *f2 = nullptr;
+        int h1 = -1, h2 = -1;
+        if (!__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
+            c64_file *gf1 = c64_fd_get(p, gfd1), *gf2 = c64_fd_get(p, gfd2);
+            if (!gf1 || gf1->host < 0 || !gf2 || gf2->host < 0)
+                return false;
+            h1 = gf1->host;
+            h2 = gf2->host;
+        } else {
+            pthread_mutex_lock(&p->fd_lock);
+            c64_file *gf1 = c64_fd_get(p, gfd1), *gf2 = c64_fd_get(p, gfd2);
+            if (gf1 && gf1->host >= 0 && gf2 && gf2->host >= 0) {
+                h1 = gf1->host;
+                h2 = gf2->host;
+                __atomic_add_fetch(&gf1->refs, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&gf2->refs, 1, __ATOMIC_RELAXED);
+                f1 = gf1;
+                f2 = gf2;
+            }
+            pthread_mutex_unlock(&p->fd_lock);
+            if (h1 < 0)
+                return false;
+        }
+        bool threaded = f1 != nullptr;
+        if (threaded) {
+            __atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+            c64_gate_leave_shared(t);
+        }
+        int64_t rc;
+        if (nr == 71)
+            C64_RETRY_INTR(rc, p, sendfile(h1, h2, ip ? &in_off : nullptr, (size_t)a[3]));
+        else if (nr == 77)
+            C64_RETRY_INTR(rc, p, tee(h1, h2, (size_t)a[2], (unsigned)a[3]));
+        else
+            C64_RETRY_INTR(rc, p,
+                           syscall(nr == 76 ? SYS_splice : SYS_copy_file_range, h1,
+                                   ip ? &in_off : nullptr, h2, op ? &out_off : nullptr, a[4],
+                                   a[5]));
+        if (threaded) {
+            c64_file_release(p, f1);
+            c64_file_release(p, f2);
+            c64_gate_enter_shared(p, t);
+            __atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+        }
+        if (rc >= 0 && (ip || op)) {
+            if (ip) {
+                void *wi = fast_direct_ptr(vm, ip, sizeof(off_t), true);
+                if (wi)
+                    memcpy(wi, &in_off, sizeof(in_off));
+                else if (c64_copyout(p, ip, &in_off, sizeof(in_off)))
+                    rc = -EFAULT;
+            }
+            if (rc >= 0 && op) {
+                void *wo = fast_direct_ptr(vm, op, sizeof(off_t), true);
+                if (wo)
+                    memcpy(wo, &out_off, sizeof(out_off));
+                else if (c64_copyout(p, op, &out_off, sizeof(out_off)))
+                    rc = -EFAULT;
+            }
+            if (rc >= 0)
+                fast_clear_reservation(vm);
+        }
+        a[0] = (uint64_t)rc;
+        fast_yield_check(p, t, e);
+        return true;
+    }
+    case 79:  /* newfstatat (AT_EMPTY_PATH fd-only fast path) */
+    case 80:  /* fstat */
+    case 291: /* statx (AT_EMPTY_PATH fd-only fast path) */ {
+        uint64_t out = nr == 80 ? a[1] : (nr == 79 ? a[2] : a[4]);
+        if (nr != 80) {
+            uint64_t flags = nr == 79 ? a[3] : a[2];
+            if (!(flags & AT_EMPTY_PATH) || !a[1])
+                return false;
+            if (nr == 291 && (a[3] & ~UINT64_C(0x7ff)))
+                return false;
+            const char *p0 = fast_direct_ptr(vm, a[1], 1, false);
+            if (!p0 || *p0 != '\0')
+                return false;
+        }
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        int64_t rc = c64_fd_metadata(p, host, false, out, nr == 291);
+        fast_unpin_fd(p, t, f);
+        if (!rc)
+            fast_clear_reservation(vm);
+        a[0] = (uint64_t)rc;
+        return true;
+    }
+    case 167: /* prctl (hot lightweight queries/annotations) */ {
+        switch (a[0]) {
+        case PR_GET_NAME: {
+            void *dst = fast_direct_ptr(vm, a[1], 16, true);
+            if (!dst)
+                return false;
+            char name[16] = {0};
+            if (prctl(PR_GET_NAME, name, 0, 0, 0) < 0) {
+                a[0] = (uint64_t)(int64_t)-errno;
+                return true;
+            }
+            memcpy(dst, name, sizeof(name));
+            fast_clear_reservation(vm);
+            a[0] = 0;
+            return true;
+        }
+        case PR_GET_DUMPABLE:
+        case PR_GET_NO_NEW_PRIVS:
+        case PR_GET_TIMERSLACK:
+        case PR_SET_TIMERSLACK:
+            a[0] = (uint64_t)c64_host_result(prctl((int)a[0], a[1], a[2], a[3], a[4]));
+            return true;
+        case PR_GET_SECCOMP:
+        case 0x53564d41: /* PR_SET_VMA */
+            a[0] = 0;
+            return true;
+        case 51: /* PR_SVE_GET_VL */
+            a[0] = 16;
+            return true;
+        default:
+            return false;
+        }
+    }
+    case 204: /* getsockname */
+    case 205: /* getpeername */ {
+        void *lptr = fast_direct_ptr(vm, a[2], sizeof(socklen_t), true);
+        if (!lptr)
+            return false;
+        socklen_t len = 0;
+        memcpy(&len, lptr, sizeof(len));
+        struct sockaddr_storage sa = {0};
+        socklen_t cap = len > sizeof(sa) ? (socklen_t)sizeof(sa) : len;
+        void *aptr = cap ? fast_direct_ptr(vm, a[1], cap, true) : nullptr;
+        if (cap && !aptr)
+            return false;
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        socklen_t out_len = cap;
+        int64_t rc = nr == 204
+                         ? c64_host_result(getsockname(host, (struct sockaddr *)&sa, &out_len))
+                         : c64_host_result(getpeername(host, (struct sockaddr *)&sa, &out_len));
+        fast_unpin_fd(p, t, f);
+        if (!rc) {
+            socklen_t copy = out_len < cap ? out_len : cap;
+            if (copy)
+                memcpy(aptr, &sa, copy);
+            memcpy(lptr, &out_len, sizeof(out_len));
+            fast_clear_reservation(vm);
+        }
+        a[0] = (uint64_t)rc;
+        return true;
+    }
+    case 210: /* shutdown */ {
+        c64_file *f = nullptr;
+        int host = fast_pin_fd(p, t, a[0], &f);
+        if (host < 0)
+            return false;
+        int64_t rc = c64_host_result(shutdown(host, (int)a[1]));
+        fast_unpin_fd(p, t, f);
+        a[0] = (uint64_t)rc;
         return true;
     }
     default:
@@ -1717,6 +2024,9 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
         c64_desktop_exit_group(p, 125);
     clear_tid(&main);
     pthread_mutex_lock(&p->fd_lock);
+    if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) <= 1)
+        p->destroying_fds = true;
     c64_fd_table_release(p, main.files);
     main.files = nullptr;
     pthread_mutex_unlock(&p->fd_lock);
@@ -1778,6 +2088,13 @@ static int64_t clone_task(c64_process *p, const struct clone_args *cl) {
         (!c64_sparse_materialize_range(p, cl->parent_tid, 4, C64_ACCESS_WRITE) ||
          c64_vm_probe(p->vm, cl->parent_tid, 4, C64_ACCESS_WRITE, 4, nullptr) != C64_OK))
         return -EFAULT;
+#ifdef CLONE_PIDFD
+    if ((flags & CLONE_PIDFD) &&
+        c64_vm_probe(p->vm, cl->pidfd, 4, C64_ACCESS_WRITE, 4, nullptr) != C64_OK &&
+        (!c64_sparse_materialize_range(p, cl->pidfd, 4, C64_ACCESS_WRITE) ||
+         c64_vm_probe(p->vm, cl->pidfd, 4, C64_ACCESS_WRITE, 4, nullptr) != C64_OK))
+        return -EFAULT;
+#endif
     if (!(flags & CLONE_THREAD) && (!(flags & CLONE_VM) || (flags & CLONE_VFORK))) {
         c64_gate_exclusive(p);
         pthread_mutex_lock(&p->fd_lock);
@@ -1849,7 +2166,7 @@ static int64_t clone_task(c64_process *p, const struct clone_args *cl) {
             if (cur->engine && cur->engine->jit) {
                 if (!direct_kept || !c64_jit_fork_child_keep(cur->engine->jit, p->vm))
                     c64_jit_fork_child(cur->engine->jit);
-                else if (!(cur->engine->jit->flags & C64_OPEN_BUDGET))
+                else if (!(cur->engine->jit->flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)))
                     p->fork_keep_slice = true;
             }
             bool had_others = false;
@@ -1918,6 +2235,18 @@ static int64_t clone_task(c64_process *p, const struct clone_args *cl) {
                 return -fork_error;
             if (flags & CLONE_PARENT_SETTID)
                 (void)store_tid(p, cl->parent_tid, pid, false);
+#if defined(CLONE_PIDFD) && defined(SYS_pidfd_open)
+            if (flags & CLONE_PIDFD) {
+                int pfd = (int)syscall(SYS_pidfd_open, pid, 0u);
+                if (pfd >= 0) {
+                    int gpfd = c64_desktop_install(p, pfd, true, 0);
+                    if (gpfd >= 0)
+                        (void)store_tid(p, cl->pidfd, gpfd, false);
+                    else
+                        close(pfd);
+                }
+            }
+#endif
         }
         return pid;
     }
@@ -2261,6 +2590,66 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
                 return -EINVAL;
         }
         return clone_task(p, &cl);
+    }
+    case 449: { /* futex_waitv slow-path fallback (non-Direct-VA / sparse pages) */
+#ifdef SYS_futex_waitv
+        typedef struct {
+            uint64_t val;
+            uint64_t uaddr;
+            uint32_t flags;
+            uint32_t reserved;
+        } slow_futex_waitv;
+        static_assert(sizeof(slow_futex_waitv) == 24);
+        if (!a[1] || a[1] > 128 || a[2])
+            return -EINVAL;
+        size_t cnt = (size_t)a[1];
+        slow_futex_waitv wv[128];
+        if (!c64_desktop_read(p, a[0], wv, cnt * sizeof(slow_futex_waitv)))
+            return -EFAULT;
+        struct timespec ts;
+        if (a[3] && !c64_desktop_read(p, a[3], &ts, sizeof(ts)))
+            return -EFAULT;
+        c64_page *held[128] = {0};
+        bool gated = t && !c64_vm_gate_held;
+        if (gated)
+            c64_gate_enter_shared(p, t);
+        else
+            c64_vm_rdlock(p->vm);
+        int64_t err = 0;
+        size_t pinned = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            if (wv[i].uaddr & 3u) {
+                err = -EINVAL;
+                break;
+            }
+            c64_page *pg = c64_translate_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE);
+            if (!pg || !(pg->permissions & C64_PERM_READ)) {
+                err = -EFAULT;
+                break;
+            }
+            __atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+            held[pinned++] = pg;
+            wv[i].uaddr =
+                (uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
+        }
+        if (gated && t)
+            c64_gate_leave_shared(t);
+        else
+            c64_vm_rdunlock(p->vm);
+        if (err) {
+            for (size_t k = 0; k < pinned; ++k)
+                c64_page_free(held[k]);
+            return err;
+        }
+        int64_t rc = c64_host_result(
+            syscall(SYS_futex_waitv, wv, (unsigned)cnt, (unsigned)a[2], a[3] ? &ts : nullptr,
+                    (clockid_t)a[4]));
+        for (size_t i = 0; i < pinned; ++i)
+            c64_page_free(held[i]);
+        return rc;
+#else
+        return -ENOSYS;
+#endif
     }
     default:
         *handled = false;

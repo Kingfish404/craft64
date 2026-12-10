@@ -128,6 +128,18 @@ void c64_jit_reset_exec(c64_jit *j) {
     j->flags &= ~(unsigned)(C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD);
 }
 
+static void store_translation_cache(const c64_frozen *r, c64_artifact *art, bool use_shm,
+                                    bool shared) {
+    if (r->libc_thunk)
+        return;
+    if (use_shm) {
+        if (!c64_shm_put(&r->key, art) && shared)
+            c64_memo_put(&r->key, art);
+    } else if (shared) {
+        c64_memo_put(&r->key, art);
+    }
+}
+
 static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status st, bool seed,
                                  c64_jit_block *fresh, c64_ticket *ticket) {
     if (st == C64_ERR_UNSUPPORTED) {
@@ -150,8 +162,11 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
     c64_frozen candidate = *r;
     for (;;) {
         c64_backend *backend = e->jit->backend;
+        bool use_shm = candidate.static_code && e->jit->use_shm && c64_shm_active();
         bool shared = e->jit->use_memo || __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-        if (!candidate.libc_thunk && shared && c64_memo_get(&candidate, &art)) {
+        if (!candidate.libc_thunk &&
+            ((use_shm && c64_shm_get(&candidate, &art)) ||
+             (shared && c64_memo_get(&candidate, &art)))) {
             st = c64_install_result(e, &candidate, &art, fresh, true);
             if (st == C64_OK || st == C64_ERR_CAPACITY) {
                 if (ticket) {
@@ -180,8 +195,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
             if (imported) {
                 st = c64_install_cached(e, &candidate, &art, fresh);
                 if (st == C64_OK || st == C64_ERR_CAPACITY) {
-                    if (shared && !candidate.libc_thunk)
-                        c64_memo_put(&r->key, &art);
+                    store_translation_cache(r, &art, use_shm, shared);
                     break;
                 }
             }
@@ -199,8 +213,8 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
                     backend->disk.dir >= 0 &&
                     c64_pack_put_id(&backend->disk, &r->key, &art, same_req ? &pack_id : nullptr))
                     ++e->jit->stats.pack_writes;
-                if ((st == C64_OK || st == C64_ERR_CAPACITY) && shared && !candidate.libc_thunk)
-                    c64_memo_put(&r->key, &art);
+                if (st == C64_OK || st == C64_ERR_CAPACITY)
+                    store_translation_cache(r, &art, use_shm, shared);
                 break;
             }
             if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
@@ -222,8 +236,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
         if (imported) {
             st = c64_install_cached(e, &candidate, &art, fresh);
             if (st == C64_OK || st == C64_ERR_CAPACITY) {
-                if (shared && !candidate.libc_thunk)
-                    c64_memo_put(&r->key, &art);
+                store_translation_cache(r, &art, use_shm, shared);
                 break;
             }
         }
@@ -247,8 +260,8 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
         if (compiled) {
             if ((st == C64_OK || st == C64_ERR_CAPACITY) && c64_pack_put(&backend->disk, &r->key, &art))
                 ++e->jit->stats.pack_writes;
-            if ((st == C64_OK || st == C64_ERR_CAPACITY) && shared)
-                c64_memo_put(&r->key, &art);
+            if (st == C64_OK || st == C64_ERR_CAPACITY)
+                store_translation_cache(r, &art, use_shm, shared);
             break;
         }
         if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
@@ -604,9 +617,11 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
         if (!in_bundle)
             requests[i].key.flags |=
                 (unsigned)nodes[i].dead_edges * C64_DEAD_TAKEN | dead_sides[i];
+        bool use_shm = requests[i].static_code && e->jit->use_shm && c64_shm_active();
         bool shared = e->jit->use_memo || __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
         if (be->inline_demand || requests[i].libc_thunk || in_bundle ||
             c64_pack_exists(&be->disk, &requests[i].key) ||
+            (use_shm && c64_shm_exists(&requests[i].key)) ||
             (shared && c64_memo_exists(&requests[i].key)))
             continue;
         ++e->jit->stats.compile_requests;
@@ -837,6 +852,10 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
         j->hi_tlb_code_epoch = UINT64_MAX;
     }
     bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+    if (j->desktop && !j->exact && (j->open_budget || j->async_irq)) {
+        j->async_irq = true;
+        j->open_budget = false;
+    }
     bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
     if (!threaded)
         c64_direct_open(e->vm, j->va_mode);

@@ -206,12 +206,16 @@ uint64_t c64_vm_page_generation(c64_vm *vm, uint64_t address) {
     return generation;
 }
 
-void c64_vm_mark_translated(c64_vm *vm, uint64_t address) {
+bool c64_vm_mark_translated(c64_vm *vm, uint64_t address) {
     c64_vm_rdlock(vm);
     c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
-    if (p)
+    bool is_static = false;
+    if (p) {
         __atomic_store_n(&p->translated, true, __ATOMIC_SEQ_CST);
+        is_static = p->static_code && !(p->permissions & C64_PERM_WRITE);
+    }
     c64_vm_rdunlock(vm);
+    return is_static;
 }
 
 /* Segments are already in address order. Construct each page once, including
@@ -250,6 +254,10 @@ c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file
                 memcpy(p->data + (first - addr), file.data + s->offset + (first - s->address),
                        (size_t)(last - first));
         }
+    }
+    for (size_t i = 0; i < vm->count; ++i) {
+        c64_page *p = vm->pages[i];
+        p->static_code = (p->permissions & C64_PERM_EXEC) && !(p->permissions & C64_PERM_WRITE);
     }
     *out = vm;
     return C64_OK;

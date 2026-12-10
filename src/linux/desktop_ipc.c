@@ -28,9 +28,9 @@ typedef struct {
     char *data;
 } payload;
 
-/* SO_ATTACH_FILTER embeds a guest pointer in the otherwise fixed-size
-   socket option. Supply the kernel with a checked copy of the instructions. */
-static int64_t attach_filter(c64_process *p, int fd, uint64_t ptr, uint64_t len) {
+/* SO_ATTACH_FILTER / SO_ATTACH_REUSEPORT_CBPF embed a guest pointer in the
+   otherwise fixed-size socket option. Supply the kernel with a checked copy. */
+static int64_t attach_filter(c64_process *p, int fd, int optname, uint64_t ptr, uint64_t len) {
     struct {
         uint16_t count, pad[3];
         uint64_t instructions;
@@ -47,7 +47,7 @@ static int64_t attach_filter(c64_process *p, int fd, uint64_t ptr, uint64_t len)
         return -ENOMEM;
     int64_t ret = -EFAULT;
     if (c64_desktop_read(p, guest.instructions, prog.filter, bytes))
-        ret = c64_host_result(setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)));
+        ret = c64_host_result(setsockopt(fd, SOL_SOCKET, optname, &prog, sizeof(prog)));
     free(prog.filter);
     return ret;
 }
@@ -714,6 +714,7 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
     case 69:
     case 70:
     case 71:
+    case 75:
     case 76:
     case 77:
     case 86:
@@ -745,7 +746,7 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
         return 0;
     }
     if (fd < 0) {
-        if (p->services.output && (nr == 64 || nr == 66))
+        if ((p->services.output || p->run.loader_repeat > 1) && (nr == 64 || nr == 66))
             *handled = false;
         return -EBADF;
     }
@@ -945,6 +946,17 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
             return -EFAULT;
         return ret;
     }
+    case 75: { /* vmsplice(fd, iov, nr_segs, flags) */
+        payload io = {0};
+        int err = gather(p, &io, a[1], a[2], true, true, true);
+        if (err)
+            return err;
+        struct iovec iov = {.iov_base = io.data, .iov_len = io.size};
+        int64_t rc = c64_host_result(
+            io.size ? vmsplice(fd, &iov, 1, (unsigned)a[3] & ~(unsigned)SPLICE_F_GIFT) : 0);
+        free(io.data);
+        return rc;
+    }
     case 86:
     case 87: {
         struct itimerspec next, old;
@@ -959,8 +971,58 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
         return c64_host_result(listen(fd, (int)a[1]));
     case 208:
     case 209: {
-        if (nr == 208 && a[1] == SOL_SOCKET && a[2] == SO_ATTACH_FILTER)
-            return attach_filter(p, fd, a[3], a[4]);
+        if (nr == 208 && a[1] == SOL_SOCKET &&
+            (a[2] == SO_ATTACH_FILTER
+#ifdef SO_ATTACH_REUSEPORT_CBPF
+             || a[2] == SO_ATTACH_REUSEPORT_CBPF
+#endif
+             ))
+            return attach_filter(p, fd, (int)a[2], a[3], a[4]);
+#ifdef SO_ATTACH_BPF
+        if (nr == 208 && a[1] == SOL_SOCKET &&
+            (a[2] == SO_ATTACH_BPF
+#ifdef SO_ATTACH_REUSEPORT_EBPF
+             || a[2] == SO_ATTACH_REUSEPORT_EBPF
+#endif
+             )) {
+            int guest_prog_fd = -1;
+            if (a[4] != sizeof(guest_prog_fd))
+                return -EINVAL;
+            if (!c64_desktop_read(p, a[3], &guest_prog_fd, sizeof(guest_prog_fd)))
+                return -EFAULT;
+            int host_prog_fd = c64_desktop_fd(c, (uint64_t)(unsigned)guest_prog_fd);
+            if (host_prog_fd < 0)
+                return -EBADF;
+            return c64_host_result(
+                setsockopt(fd, SOL_SOCKET, (int)a[2], &host_prog_fd, sizeof(host_prog_fd)));
+        }
+#endif
+#ifdef SO_PEERPIDFD
+        if (nr == 209 && a[1] == SOL_SOCKET && a[2] == SO_PEERPIDFD) {
+            socklen_t len = 0;
+            if (!c64_desktop_read(p, a[4], &len, sizeof(len)))
+                return -EFAULT;
+            if (len < sizeof(int))
+                return -EINVAL;
+            int host_pfd = -1;
+            socklen_t hlen = sizeof(host_pfd);
+            if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &host_pfd, &hlen) < 0)
+                return -errno;
+            int guest_pfd = c64_desktop_install(p, host_pfd, true, 0);
+            if (guest_pfd < 0) {
+                close(host_pfd);
+                return guest_pfd;
+            }
+            if (c64_copyout(p, a[3], &guest_pfd, sizeof(guest_pfd)) ||
+                c64_copyout(p, a[4], &hlen, sizeof(hlen))) {
+                pthread_mutex_lock(&p->fd_lock);
+                (void)c64_fd_close(p, (uint64_t)(unsigned)guest_pfd);
+                pthread_mutex_unlock(&p->fd_lock);
+                return -EFAULT;
+            }
+            return 0;
+        }
+#endif
         socklen_t len = (socklen_t)a[4];
         if (nr == 209 && !c64_desktop_read(p, a[4], &len, sizeof(len)))
             return -EFAULT;

@@ -519,13 +519,16 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
     return (int64_t)dst;
 }
 
+static bool advisory_madvise(uint64_t advice) {
+    return advice <= 3 || advice == 8 || (advice >= 10 && advice <= 25);
+}
+
 static int64_t advise_pages(c64_process *p, uint64_t addr, uint64_t size, uint64_t advice) {
     size_t pos;
     if (!mapped(p->vm, addr, size, &pos))
         return -C64_ENOMEM;
-    /* Access-pattern, huge-page and core-dump hints do not change guest bytes. */
-    if (advice <= 3 || advice == 8 || advice == 14 || advice == 15 || advice == 16 || advice == 17 ||
-        advice == 20 || advice == 21)
+    /* Access-pattern, fork, huge-page, populate and core-dump hints do not corrupt guest bytes. */
+    if (advisory_madvise(advice))
         return 0;
     if (advice != 4)
         return -C64_EINVAL;
@@ -561,7 +564,7 @@ int64_t c64_madvise(c64_process *p, const uint64_t a[6]) {
         return advise_pages(p, addr, size, a[2]);
     if (addr >= p->vm->limit || size > p->vm->limit - addr)
         return -C64_ENOMEM;
-    if (a[2] > 4 && a[2] != 8 && (a[2] < 14 || a[2] > 17) && a[2] != 20 && a[2] != 21)
+    if (!advisory_madvise(a[2]) && a[2] != 4)
         return -C64_EINVAL;
     uint64_t end = addr + size;
     size_t i = c64_page_position(p->vm, addr / C64_PAGE_SIZE);

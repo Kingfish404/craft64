@@ -3,6 +3,7 @@
 #include "linux/desktop_memory.h"
 #ifdef __linux__
 #include <stdlib.h>
+#include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 
@@ -99,6 +100,64 @@ static int64_t detach(c64_process *p, uint64_t base) {
 int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], bool *handled) {
     int id = (int)a[0];
     switch (nr) {
+    case 186: /* msgget */
+        return c64_host_result(msgget((key_t)a[0], (int)a[1]));
+    case 187: { /* msgctl */
+        int cmd = (int)a[1];
+        struct msqid_ds ds = {0};
+        static_assert(sizeof(ds) == 120);
+        switch (cmd) {
+        case IPC_RMID:
+            return c64_host_result(msgctl(id, cmd, nullptr));
+        case IPC_SET:
+            if (!c64_desktop_read(c->p, a[2], &ds, sizeof(ds)))
+                return -EFAULT;
+            return c64_host_result(msgctl(id, cmd, &ds));
+        case IPC_STAT:
+        case MSG_STAT:
+        case MSG_STAT_ANY: {
+            int rc = msgctl(id, cmd, &ds);
+            return rc < 0 ? -errno : c64_copyout(c->p, a[2], &ds, sizeof(ds)) ? -EFAULT : rc;
+        }
+        case IPC_INFO:
+        case MSG_INFO: {
+            struct msginfo info = {0};
+            int rc = msgctl(id, cmd, (struct msqid_ds *)(void *)&info);
+            return rc < 0 ? -errno : c64_copyout(c->p, a[2], &info, sizeof(info)) ? -EFAULT : rc;
+        }
+        default:
+            return -EINVAL;
+        }
+    }
+    case 188: { /* msgrcv(msqid, msgp, msgsz, msgtyp, msgflg) */
+        size_t sz = (size_t)a[2];
+        if (sz > C64_IO_LIMIT)
+            return -EINVAL;
+        size_t total = sizeof(long) + sz;
+        void *buf = malloc(total);
+        if (!buf)
+            return -ENOMEM;
+        ssize_t rc = msgrcv(id, buf, sz, (long)a[3], (int)a[4]);
+        int64_t ret = c64_host_result(rc);
+        if (rc >= 0 && c64_copyout(c->p, a[1], buf, sizeof(long) + (size_t)rc))
+            ret = -EFAULT;
+        free(buf);
+        return ret;
+    }
+    case 189: { /* msgsnd(msqid, msgp, msgsz, msgflg) */
+        size_t sz = (size_t)a[2];
+        if (sz > C64_IO_LIMIT)
+            return -EINVAL;
+        size_t total = sizeof(long) + sz;
+        void *buf = malloc(total);
+        if (!buf)
+            return -ENOMEM;
+        int64_t ret = -EFAULT;
+        if (c64_desktop_read(c->p, a[1], buf, total))
+            ret = c64_host_result(msgsnd(id, buf, sz, (int)a[3]));
+        free(buf);
+        return ret;
+    }
     case 190:
         return c64_host_result(semget((key_t)a[0], (int)a[1], (int)a[2]));
     case 191: {

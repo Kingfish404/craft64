@@ -128,8 +128,11 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
     j->perf_map = run->perf_map;
     j->perf_dump = run->perf_dump && run->perf_map;
     j->perf_fd = -1;
-    j->open_budget = image && !run->budget.present;
-    j->use_memo = run->desktop;
+    bool want_open = image && !run->budget.present;
+    j->desktop = run->desktop;
+    j->async_irq = want_open && !j->exact && j->desktop;
+    j->open_budget = want_open && !j->async_irq;
+    j->use_memo = true;
     j->va_mode = run->va_mode;
     c64_host_caps caps = c64_host_capabilities();
     j->isa = caps.scalar_isa | (caps.vlenb ? C64_RVV : 0u) |
@@ -157,8 +160,12 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
     j->backend->disk.dir = -1;
     j->backend->process = run->compiler == C64_COMPILER_PROCESS;
     j->backend->aot = run->pretranslate == C64_PRETRANSLATE_AOT;
+    bool want_shm = run->cache_mode == C64_CACHE_DEFAULT && !j->exact &&
+                    run->pretranslate != C64_PRETRANSLATE_AOT;
+    j->use_shm = c64_shm_enable(want_shm);
     if (run->cache_mode == C64_CACHE_DIRECTORY ||
-        (image && (!run->desktop || run->pretranslate == C64_PRETRANSLATE_AOT)))
+        (image && run->pretranslate == C64_PRETRANSLATE_AOT &&
+         run->cache_mode != C64_CACHE_OFF))
         c64_storage_open(&j->backend->disk, run);
     unsigned workers = run->compiler_workers ? run->compiler_workers :
                        c64_worker_count(run->pretranslate, caps.available_cpus);
@@ -216,8 +223,10 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
     j->perf_dump = parent->perf_dump;
     j->perf_fd = -1;
     j->va_mode = parent->va_mode;
+    j->desktop = parent->desktop;
     j->no_guard = parent->no_guard;
     j->use_memo = parent->use_memo;
+    j->use_shm = parent->use_shm;
     j->isa = parent->isa;
     j->profile = parent->profile;
     j->image = parent->image;
@@ -308,7 +317,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 
     for (;;) {
         bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-        bool async_irq = open_budget && !exact && threaded;
+        bool async_irq = open_budget && !exact && (threaded || j->desktop);
         bool real_open = open_budget && !async_irq;
         j->open_budget = real_open;
         j->async_irq = async_irq;

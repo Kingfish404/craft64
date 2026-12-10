@@ -8,7 +8,8 @@
    Decode its value independently of the compiler's immediate selection. */
 static bool returns_token(const c64_artifact *a, uint32_t offset, uint64_t token) {
     rv_model m = {0};
-    bool skip_t3 = (a->key.flags & C64_CHAIN) && (a->key.flags & C64_OPEN_BUDGET) && !a->key.exact;
+    bool skip_t3 = (a->key.flags & C64_CHAIN) &&
+                   (a->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) && !a->key.exact;
     for (uint32_t i = offset / 4; i < a->word_count && i < offset / 4 + 4; ++i) {
         rv_decoded d;
         if (!rv_decode_isa(a->words[i], a->key.flags, &d))

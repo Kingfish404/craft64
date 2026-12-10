@@ -717,6 +717,277 @@ static uint64_t thunk_aes_cbc(c64_native_frame *f, void *host_sym) {
     return 1;
 }
 
+static uint64_t thunk_rand_bytes(c64_native_frame *f, void *host_sym) {
+    uint64_t buf_g = f->ctx->x[0];
+    int num = (int)f->ctx->x[1];
+    if (num < 0)
+        return 0;
+    void *buf = num ? c64_thunk_g2h(f, buf_g, (size_t)num, true) : nullptr;
+    if (num && !buf)
+        return 0;
+    int (*fn)(unsigned char *, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((unsigned char *)buf, num);
+    if (num && f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_lz4_4(c64_native_frame *f, void *host_sym) {
+    int src_sz = (int)f->ctx->x[2], dst_cap = (int)f->ctx->x[3];
+    if (src_sz < 0 || dst_cap < 0)
+        return 0;
+    const void *src = src_sz ? c64_thunk_g2h(f, f->ctx->x[0], (size_t)src_sz, false) : nullptr;
+    void *dst = dst_cap ? c64_thunk_g2h(f, f->ctx->x[1], (size_t)dst_cap, true) : nullptr;
+    if ((src_sz && !src) || (dst_cap && !dst))
+        return 0;
+    int (*fn)(const char *, char *, int, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((const char *)src, (char *)dst, src_sz, dst_cap);
+    if (dst_cap && f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_lz4_5(c64_native_frame *f, void *host_sym) {
+    int src_sz = (int)f->ctx->x[2], dst_cap = (int)f->ctx->x[3], arg4 = (int)f->ctx->x[4];
+    if (src_sz < 0 || dst_cap < 0)
+        return 0;
+    const void *src = src_sz ? c64_thunk_g2h(f, f->ctx->x[0], (size_t)src_sz, false) : nullptr;
+    void *dst = dst_cap ? c64_thunk_g2h(f, f->ctx->x[1], (size_t)dst_cap, true) : nullptr;
+    if ((src_sz && !src) || (dst_cap && !dst))
+        return 0;
+    int (*fn)(const char *, char *, int, int, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((const char *)src, (char *)dst, src_sz, dst_cap, arg4);
+    if (dst_cap && f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_lz4_decompress_partial(c64_native_frame *f, void *host_sym) {
+    int src_sz = (int)f->ctx->x[2], target_sz = (int)f->ctx->x[3], dst_cap = (int)f->ctx->x[4];
+    if (src_sz < 0 || target_sz < 0 || dst_cap < 0)
+        return 0;
+    const void *src = src_sz ? c64_thunk_g2h(f, f->ctx->x[0], (size_t)src_sz, false) : nullptr;
+    void *dst = dst_cap ? c64_thunk_g2h(f, f->ctx->x[1], (size_t)dst_cap, true) : nullptr;
+    if ((src_sz && !src) || (dst_cap && !dst))
+        return 0;
+    int (*fn)(const char *, char *, int, int, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((const char *)src, (char *)dst, src_sz, target_sz, dst_cap);
+    if (dst_cap && f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_brotli_dec(c64_native_frame *f, void *host_sym) {
+    size_t enc_sz = (size_t)f->ctx->x[0];
+    const void *enc = enc_sz ? c64_thunk_g2h(f, f->ctx->x[1], enc_sz, false) : nullptr;
+    size_t *dec_sz_p = c64_thunk_g2h(f, f->ctx->x[2], sizeof(size_t), true);
+    if ((enc_sz && !enc) || !dec_sz_p)
+        return 0;
+    size_t dec_sz = 0;
+    memcpy(&dec_sz, dec_sz_p, sizeof(dec_sz));
+    void *dec = dec_sz ? c64_thunk_g2h(f, f->ctx->x[3], dec_sz, true) : nullptr;
+    if (dec_sz && !dec)
+        return 0;
+    int (*fn)(size_t, const uint8_t *, size_t *, uint8_t *);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn(enc_sz, (const uint8_t *)enc, &dec_sz, (uint8_t *)dec);
+    memcpy(dec_sz_p, &dec_sz, sizeof(dec_sz));
+    if (f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_brotli_enc(c64_native_frame *f, void *host_sym) {
+    int quality = (int)f->ctx->x[0], lgwin = (int)f->ctx->x[1], mode = (int)f->ctx->x[2];
+    size_t in_sz = (size_t)f->ctx->x[3];
+    const void *in_buf = in_sz ? c64_thunk_g2h(f, f->ctx->x[4], in_sz, false) : nullptr;
+    size_t *out_sz_p = c64_thunk_g2h(f, f->ctx->x[5], sizeof(size_t), true);
+    if ((in_sz && !in_buf) || !out_sz_p)
+        return 0;
+    size_t out_sz = 0;
+    memcpy(&out_sz, out_sz_p, sizeof(out_sz));
+    void *out_buf = out_sz ? c64_thunk_g2h(f, f->ctx->x[6], out_sz, true) : nullptr;
+    if (out_sz && !out_buf)
+        return 0;
+    int (*fn)(int, int, int, size_t, const uint8_t *, size_t *, uint8_t *);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn(quality, lgwin, mode, in_sz, (const uint8_t *)in_buf, &out_sz, (uint8_t *)out_buf);
+    memcpy(out_sz_p, &out_sz, sizeof(out_sz));
+    if (f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_lzma_crc32(c64_native_frame *f, void *host_sym) {
+    size_t sz = (size_t)f->ctx->x[1];
+    const void *buf = sz ? c64_thunk_g2h(f, f->ctx->x[0], sz, false) : nullptr;
+    if (sz && !buf)
+        return 0;
+    uint32_t (*fn)(const uint8_t *, size_t, uint32_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    f->ctx->x[0] = (uint64_t)fn((const uint8_t *)buf, sz, (uint32_t)f->ctx->x[2]);
+    return 1;
+}
+
+static uint64_t thunk_lzma_crc64(c64_native_frame *f, void *host_sym) {
+    size_t sz = (size_t)f->ctx->x[1];
+    const void *buf = sz ? c64_thunk_g2h(f, f->ctx->x[0], sz, false) : nullptr;
+    if (sz && !buf)
+        return 0;
+    uint64_t (*fn)(const uint8_t *, size_t, uint64_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    f->ctx->x[0] = fn((const uint8_t *)buf, sz, f->ctx->x[2]);
+    return 1;
+}
+
+static uint64_t thunk_lzma_easy_buf_enc(c64_native_frame *f, void *host_sym) {
+    if (f->ctx->x[2]) /* custom allocator -> defer to guest */
+        return 0;
+    size_t in_sz = (size_t)f->ctx->x[4], out_sz = (size_t)f->ctx->x[7];
+    const void *in_buf = in_sz ? c64_thunk_g2h(f, f->ctx->x[3], in_sz, false) : nullptr;
+    void *out_buf = out_sz ? c64_thunk_g2h(f, f->ctx->x[5], out_sz, true) : nullptr;
+    size_t *out_pos_p = c64_thunk_g2h(f, f->ctx->x[6], sizeof(size_t), true);
+    if ((in_sz && !in_buf) || (out_sz && !out_buf) || !out_pos_p)
+        return 0;
+    size_t out_pos = 0;
+    memcpy(&out_pos, out_pos_p, sizeof(out_pos));
+    int (*fn)(uint32_t, int, const void *, const uint8_t *, size_t, uint8_t *, size_t *, size_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((uint32_t)f->ctx->x[0], (int)f->ctx->x[1], nullptr, (const uint8_t *)in_buf, in_sz,
+                (uint8_t *)out_buf, &out_pos, out_sz);
+    memcpy(out_pos_p, &out_pos, sizeof(out_pos));
+    if (f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_bz2_comp(c64_native_frame *f, void *host_sym) {
+    unsigned *dest_len_p = c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned), true);
+    unsigned src_len = (unsigned)f->ctx->x[3];
+    if (!dest_len_p)
+        return 0;
+    unsigned dest_len = 0;
+    memcpy(&dest_len, dest_len_p, sizeof(dest_len));
+    void *dest = dest_len ? c64_thunk_g2h(f, f->ctx->x[0], dest_len, true) : nullptr;
+    const void *src = src_len ? c64_thunk_g2h(f, f->ctx->x[2], src_len, false) : nullptr;
+    if ((dest_len && !dest) || (src_len && !src))
+        return 0;
+    int (*fn)(char *, unsigned *, char *, unsigned, int, int, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((char *)dest, &dest_len, (char *)(uintptr_t)src, src_len, (int)f->ctx->x[4],
+                (int)f->ctx->x[5], (int)f->ctx->x[6]);
+    memcpy(dest_len_p, &dest_len, sizeof(dest_len));
+    if (f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_bz2_decomp(c64_native_frame *f, void *host_sym) {
+    unsigned *dest_len_p = c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned), true);
+    unsigned src_len = (unsigned)f->ctx->x[3];
+    if (!dest_len_p)
+        return 0;
+    unsigned dest_len = 0;
+    memcpy(&dest_len, dest_len_p, sizeof(dest_len));
+    void *dest = dest_len ? c64_thunk_g2h(f, f->ctx->x[0], dest_len, true) : nullptr;
+    const void *src = src_len ? c64_thunk_g2h(f, f->ctx->x[2], src_len, false) : nullptr;
+    if ((dest_len && !dest) || (src_len && !src))
+        return 0;
+    int (*fn)(char *, unsigned *, char *, unsigned, int, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((char *)dest, &dest_len, (char *)(uintptr_t)src, src_len, (int)f->ctx->x[4],
+                (int)f->ctx->x[5]);
+    memcpy(dest_len_p, &dest_len, sizeof(dest_len));
+    if (f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_webp_info(c64_native_frame *f, void *host_sym) {
+    size_t sz = (size_t)f->ctx->x[1];
+    const void *data = sz ? c64_thunk_g2h(f, f->ctx->x[0], sz, false) : nullptr;
+    int *wp = f->ctx->x[2] ? c64_thunk_g2h(f, f->ctx->x[2], sizeof(int), true) : nullptr;
+    int *hp = f->ctx->x[3] ? c64_thunk_g2h(f, f->ctx->x[3], sizeof(int), true) : nullptr;
+    if ((sz && !data) || (f->ctx->x[2] && !wp) || (f->ctx->x[3] && !hp))
+        return 0;
+    int w = 0, h = 0;
+    int (*fn)(const uint8_t *, size_t, int *, int *);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    int rc = fn((const uint8_t *)data, sz, wp ? &w : nullptr, hp ? &h : nullptr);
+    if (rc) {
+        if (wp)
+            memcpy(wp, &w, sizeof(w));
+        if (hp)
+            memcpy(hp, &h, sizeof(h));
+        if ((wp || hp) && f->reservation)
+            c64_reservation_clear((c64_reservation *)f->reservation);
+    }
+    f->ctx->x[0] = (uint64_t)(int64_t)rc;
+    return 1;
+}
+
+static uint64_t thunk_webp_decode_into(c64_native_frame *f, void *host_sym) {
+    size_t data_sz = (size_t)f->ctx->x[1], out_sz = (size_t)f->ctx->x[3];
+    uint64_t out_g = f->ctx->x[2];
+    const void *data = data_sz ? c64_thunk_g2h(f, f->ctx->x[0], data_sz, false) : nullptr;
+    void *out = out_sz ? c64_thunk_g2h(f, out_g, out_sz, true) : nullptr;
+    if ((data_sz && !data) || (out_sz && !out))
+        return 0;
+    uint8_t *(*fn)(const uint8_t *, size_t, uint8_t *, size_t, int);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    uint8_t *ret = fn((const uint8_t *)data, data_sz, (uint8_t *)out, out_sz, (int)f->ctx->x[4]);
+    if (ret && f->reservation)
+        c64_reservation_clear((c64_reservation *)f->reservation);
+    f->ctx->x[0] = ret ? out_g : 0;
+    return 1;
+}
+
+static uint64_t thunk_xxh32(c64_native_frame *f, void *host_sym) {
+    size_t len = (size_t)f->ctx->x[1];
+    const void *in = len ? c64_thunk_g2h(f, f->ctx->x[0], len, false) : nullptr;
+    if (len && !in)
+        return 0;
+    uint32_t (*fn)(const void *, size_t, uint32_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    f->ctx->x[0] = (uint64_t)fn(in, len, (uint32_t)f->ctx->x[2]);
+    return 1;
+}
+
+static uint64_t thunk_xxh64(c64_native_frame *f, void *host_sym) {
+    size_t len = (size_t)f->ctx->x[1];
+    const void *in = len ? c64_thunk_g2h(f, f->ctx->x[0], len, false) : nullptr;
+    if (len && !in)
+        return 0;
+    uint64_t (*fn)(const void *, size_t, uint64_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    f->ctx->x[0] = fn(in, len, f->ctx->x[2]);
+    return 1;
+}
+
+static uint64_t thunk_xxh3_64(c64_native_frame *f, void *host_sym) {
+    size_t len = (size_t)f->ctx->x[1];
+    const void *in = len ? c64_thunk_g2h(f, f->ctx->x[0], len, false) : nullptr;
+    if (len && !in)
+        return 0;
+    uint64_t (*fn)(const void *, size_t);
+    memcpy(&fn, &host_sym, sizeof(fn));
+    f->ctx->x[0] = fn(in, len);
+    return 1;
+}
+
 /* --- Tier 3 Library Descriptor Tables --- */
 
 static const char *const libz_names[] = {"libz.so.1", "libz.so", nullptr};
@@ -744,6 +1015,10 @@ static const c64_host_sym_desc libzstd_syms[] = {
     {"ZSTD_compressBound", "l:l", nullptr, false},
     {"ZSTD_getFrameContentSize", "l:pl", nullptr, false},
     {"ZSTD_getDecompressedSize", "l:pl", nullptr, false},
+    {"ZSTD_findFrameCompressedSize", "l:pl", nullptr, false},
+    {"ZSTD_minCLevel", "i:", nullptr, false},
+    {"ZSTD_maxCLevel", "i:", nullptr, false},
+    {"ZSTD_defaultCLevel", "i:", nullptr, false},
     {"ZSTD_compress", "l:wlpli", nullptr, false},
     {"ZSTD_decompress", "l:wlpl", nullptr, false},
 };
@@ -757,6 +1032,8 @@ static const c64_host_sym_desc libcrypto_syms[] = {
     {"SHA512", nullptr, thunk_openssl_hash, false},
     {"MD5", nullptr, thunk_openssl_hash, false},
     {"CRYPTO_memcmp", "i:ppl", nullptr, false},
+    {"RAND_bytes", nullptr, thunk_rand_bytes, false},
+    {"RAND_priv_bytes", nullptr, thunk_rand_bytes, false},
     {"AES_set_encrypt_key", nullptr, thunk_aes_set_key, false},
     {"AES_set_decrypt_key", nullptr, thunk_aes_set_key, false},
     {"AES_encrypt", nullptr, thunk_aes_block, false},
@@ -791,6 +1068,68 @@ static const c64_host_sym_desc libturbojpeg_syms[] = {
     {"tjCompress2", "i:lpiiiiwwiii", nullptr, false},
 };
 
+static const char *const liblz4_names[] = {"liblz4.so.1", "liblz4.so", nullptr};
+static const c64_host_sym_desc liblz4_syms[] = {
+    {"LZ4_versionNumber", "i:", nullptr, false},
+    {"LZ4_versionString", "s:", nullptr, false},
+    {"LZ4_compressBound", "i:i", nullptr, false},
+    {"LZ4_compress_default", nullptr, thunk_lz4_4, false},
+    {"LZ4_compress_fast", nullptr, thunk_lz4_5, false},
+    {"LZ4_decompress_safe", nullptr, thunk_lz4_4, false},
+    {"LZ4_decompress_safe_partial", nullptr, thunk_lz4_decompress_partial, false},
+    {"LZ4_compress_HC", nullptr, thunk_lz4_5, false},
+};
+
+static const char *const libbrotlidec_names[] = {"libbrotlidec.so.1", "libbrotlidec.so", nullptr};
+static const c64_host_sym_desc libbrotlidec_syms[] = {
+    {"BrotliDecoderVersion", "u:", nullptr, false},
+    {"BrotliDecoderDecompress", nullptr, thunk_brotli_dec, false},
+};
+
+static const char *const libbrotlienc_names[] = {"libbrotlienc.so.1", "libbrotlienc.so", nullptr};
+static const c64_host_sym_desc libbrotlienc_syms[] = {
+    {"BrotliEncoderVersion", "u:", nullptr, false},
+    {"BrotliEncoderMaxCompressedSize", "l:l", nullptr, false},
+    {"BrotliEncoderCompress", nullptr, thunk_brotli_enc, false},
+};
+
+static const char *const liblzma_names[] = {"liblzma.so.5", "liblzma.so", nullptr};
+static const c64_host_sym_desc liblzma_syms[] = {
+    {"lzma_version_number", "u:", nullptr, false},
+    {"lzma_version_string", "s:", nullptr, false},
+    {"lzma_crc32", nullptr, thunk_lzma_crc32, false},
+    {"lzma_crc64", nullptr, thunk_lzma_crc64, false},
+    {"lzma_stream_buffer_bound", "l:l", nullptr, false},
+    {"lzma_easy_buffer_encode", nullptr, thunk_lzma_easy_buf_enc, false},
+};
+
+static const char *const libbz2_names[] = {"libbz2.so.1.0", "libbz2.so.1", "libbz2.so", nullptr};
+static const c64_host_sym_desc libbz2_syms[] = {
+    {"BZ2_bzlibVersion", "s:", nullptr, false},
+    {"BZ2_bzBuffToBuffCompress", nullptr, thunk_bz2_comp, false},
+    {"BZ2_bzBuffToBuffDecompress", nullptr, thunk_bz2_decomp, false},
+};
+
+static const char *const libwebp_names[] = {"libwebp.so.7", "libwebp.so.6", "libwebp.so", nullptr};
+static const c64_host_sym_desc libwebp_syms[] = {
+    {"WebPGetDecoderVersion", "i:", nullptr, false},
+    {"WebPGetInfo", nullptr, thunk_webp_info, false},
+    {"WebPDecodeRGBAInto", nullptr, thunk_webp_decode_into, false},
+    {"WebPDecodeARGBInto", nullptr, thunk_webp_decode_into, false},
+    {"WebPDecodeBGRAInto", nullptr, thunk_webp_decode_into, false},
+    {"WebPDecodeRGBInto", nullptr, thunk_webp_decode_into, false},
+    {"WebPDecodeBGRInto", nullptr, thunk_webp_decode_into, false},
+};
+
+static const char *const libxxhash_names[] = {"libxxhash.so.0", "libxxhash.so", nullptr};
+static const c64_host_sym_desc libxxhash_syms[] = {
+    {"XXH_versionNumber", "u:", nullptr, false},
+    {"XXH32", nullptr, thunk_xxh32, false},
+    {"XXH64", nullptr, thunk_xxh64, false},
+    {"XXH3_64bits", nullptr, thunk_xxh3_64, false},
+    {"XXH3_64bits_withSeed", nullptr, thunk_xxh64, false},
+};
+
 static const c64_host_lib_desc cpu_libs[] = {
     {"libz.so", libz_names, libz_syms, sizeof(libz_syms) / sizeof(*libz_syms)},
     {"libzstd.so", libzstd_names, libzstd_syms, sizeof(libzstd_syms) / sizeof(*libzstd_syms)},
@@ -799,6 +1138,16 @@ static const c64_host_lib_desc cpu_libs[] = {
     {"libpng16.so", libpng_names, libpng_syms, sizeof(libpng_syms) / sizeof(*libpng_syms)},
     {"libturbojpeg.so", libturbojpeg_names, libturbojpeg_syms,
      sizeof(libturbojpeg_syms) / sizeof(*libturbojpeg_syms)},
+    {"liblz4.so", liblz4_names, liblz4_syms, sizeof(liblz4_syms) / sizeof(*liblz4_syms)},
+    {"libbrotlidec.so", libbrotlidec_names, libbrotlidec_syms,
+     sizeof(libbrotlidec_syms) / sizeof(*libbrotlidec_syms)},
+    {"libbrotlienc.so", libbrotlienc_names, libbrotlienc_syms,
+     sizeof(libbrotlienc_syms) / sizeof(*libbrotlienc_syms)},
+    {"liblzma.so", liblzma_names, liblzma_syms, sizeof(liblzma_syms) / sizeof(*liblzma_syms)},
+    {"libbz2.so", libbz2_names, libbz2_syms, sizeof(libbz2_syms) / sizeof(*libbz2_syms)},
+    {"libwebp.so", libwebp_names, libwebp_syms, sizeof(libwebp_syms) / sizeof(*libwebp_syms)},
+    {"libxxhash.so", libxxhash_names, libxxhash_syms,
+     sizeof(libxxhash_syms) / sizeof(*libxxhash_syms)},
 };
 
 typedef struct {

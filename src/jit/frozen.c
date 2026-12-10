@@ -121,14 +121,14 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
                    (e->jit->flags & (C64_GUARD | C64_INDEX_GUARD));
     if (!e->jit->exact &&
         (flags & (C64_CHAIN | C64_DIRECT_VA)) == (C64_CHAIN | C64_DIRECT_VA) &&
-        ((flags & C64_OPEN_BUDGET) ||
+        ((flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) ||
          __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE))) {
         bool is_ifunc = false;
         uint16_t tk = c64_vm_lookup_libc_thunk(e->vm, pc.value, &is_ifunc);
         if (tk && !is_ifunc)
             r->libc_thunk = tk;
     }
-    c64_vm_mark_translated(e->vm, pc.value);
+    r->static_code = c64_vm_mark_translated(e->vm, pc.value);
     *k = (c64_block_key){.pc = pc,
                          .abi = C64_NATIVE_ABI,
                          .profile = e->jit->profile,

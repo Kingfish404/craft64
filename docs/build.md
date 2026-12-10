@@ -14,8 +14,8 @@ Run these GNU Make targets in the repository root.
 
 | Target | Inputs and result |
 | --- | --- |
-| `all` | Offline host build of `libcraft64.a`, `craft64` and `craft64-compiler-worker` in `build/host/`. |
-| `release` | Separate `-O3 -DNDEBUG` host build. `LTO=1` selects link-time optimization and the `release-lto` directory. Use a linker with the selected compiler's LTO plugin. |
+| `all` | Fast development host build (`-O2 -g`, `LTO=0`; auto-detects safe scalar ISA on native RV64) of `libcraft64.a`, `craft64` and `craft64-compiler-worker` in `build/host/`. |
+| `release` | Optimized `-O3 -DNDEBUG` host build with `LTO=1` by default (`build/release-lto/`; pass `LTO=0` to disable link-time optimization). |
 | `check` | Host units, CLI, worker failure/replacement, concurrent cache access, corpus structure, wire format and distribution-name audit. |
 | `sanitize`, `tsan` | Separate ASan+UBSan and TSan builds. Each executes the host suites and transport probes. |
 | `oracle` | Assemble and replay the AArch64 corpus. `CASE` selects one manifest name. |
@@ -28,9 +28,9 @@ Run these GNU Make targets in the repository root.
 | `neon-test`, `compiler-throughput` | Compare complete kernel output in seven configurations, or measure 1/2/8-worker compilation with a deterministic output digest. |
 | `rv64-install`, `rv64-pgo` | Cross-compile or natively build, verify, and deploy to a remote RV64 host (`RV64_HOST`, auto-detecting `rv64gc`/`rva22`/`rva23`), or run profile-guided builds. |
 | `bench` | Build the RVA23 release, compile workloads and write four standalone JSON files. |
-| `install`, `uninstall` | Stage or install binaries, static library, public headers, `craft64.pc` and `binfmt.d` drop-in using `DESTDIR` and `PREFIX`. |
+| `install`, `uninstall` | Build optimized release artifacts (`-O3 -DNDEBUG`, `LTO=1`, unless overridden) and stage or install binaries, static library, public headers, `craft64.pc` and `binfmt.d` drop-in using `DESTDIR` and `PREFIX`. |
 | `install-binfmt`, `uninstall-binfmt` | Register or remove the Linux `binfmt_misc` handler and optional `/etc/binfmt.d/craft64-aarch64.conf` (root). |
-| `package`, `deb`, `release-bundle` | Build offline `.tar.gz` kits (`rv64gc`, `rva22`, `rva23`), reproducible `riscv64` `.deb` packages, source archive and unified `SHA256SUMS`. |
+| `package`, `deb`, `release-bundle` | Build LTO-optimized (`-O3 -DNDEBUG`, `LTO=1`) offline `.tar.gz` kits (`rv64gc`, `rva22`, `rva23`), reproducible `riscv64` `.deb` packages, source archive and unified `SHA256SUMS`. |
 | `package-test` | Re-extract and smoke-test all three offline kits, verify staged `install`/`uninstall` and validate all three `.deb` packages. |
 | `doc-check` | Validate manual links and fragments, the instruction ledger, option spellings, and shell examples on their designated host, RV64 or extracted package. |
 | `clean` | Remove the selected build root. The external upstream source cache can be reused on the next build. |

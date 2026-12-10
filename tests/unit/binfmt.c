@@ -64,6 +64,46 @@ static void binfmt_cli_modes(void) {
     C64_CHECK(c64_cli_parse(2, simple, bad_engine, 2, &options) == 2);
     char *bad_pre[] = {"CRAFT64_JIT_PRETRANSLATE=invalid", nullptr};
     C64_CHECK(c64_cli_parse(2, simple, bad_pre, 2, &options) == 2);
+
+    /* CLI and binfmt default to full compatibility mode on Linux; --sandbox / CRAFT64_DESKTOP=0 opt out. */
+    C64_REQUIRE(c64_cli_parse(2, simple, nullptr, 2, &options) == 0);
+#ifdef __linux__
+    C64_CHECK(options.run.desktop);
+#else
+    C64_CHECK(!options.run.desktop);
+#endif
+    c64_cli_options_destroy(&options);
+
+    char *sandbox_args[] = {"craft64", "--sandbox", "guest"};
+    C64_REQUIRE(c64_cli_parse(3, sandbox_args, nullptr, 2, &options) == 0);
+    C64_CHECK(!options.run.desktop);
+    c64_cli_options_destroy(&options);
+
+    char *env_off[] = {"CRAFT64_DESKTOP=0", nullptr};
+    C64_REQUIRE(c64_cli_parse(2, simple, env_off, 2, &options) == 0);
+    C64_CHECK(!options.run.desktop);
+    c64_cli_options_destroy(&options);
+
+    char *env_false[] = {"CRAFT64_DESKTOP=false", nullptr};
+    C64_REQUIRE(c64_cli_parse(2, simple, env_false, 2, &options) == 0);
+    C64_CHECK(!options.run.desktop);
+    c64_cli_options_destroy(&options);
+
+    char *desktop_override[] = {"craft64", "--desktop", "guest"};
+    C64_REQUIRE(c64_cli_parse(3, desktop_override, env_off, 2, &options) == 0);
+    C64_CHECK(options.run.desktop);
+    c64_cli_options_destroy(&options);
+
+    /* Process executor automatically selects sandbox mode unless --desktop is explicitly set. */
+    char *proc_exec[] = {"craft64", "--executor", "process", "guest"};
+    C64_REQUIRE(c64_cli_parse(4, proc_exec, nullptr, 2, &options) == 0);
+    C64_CHECK(!options.run.desktop);
+    c64_cli_options_destroy(&options);
+
+    char *proc_exec_desktop[] = {"craft64", "--desktop", "--executor", "process", "guest"};
+    C64_REQUIRE(c64_cli_parse(5, proc_exec_desktop, nullptr, 2, &options) == 0);
+    C64_CHECK(options.run.desktop);
+    c64_cli_options_destroy(&options);
 }
 
 static void binfmt_program_fd_exec(void) {
@@ -105,7 +145,76 @@ static void binfmt_program_fd_exec(void) {
     c64_loader_destroy(loader);
 }
 
+static void rootfs_user_discovery(void) {
+    c64_test_begin("default rootfs discovery probes XDG_DATA_HOME and HOME/Applications/desktop-rootfs");
+    char dir[] = "/tmp/craft64-rootfs-XXXXXX";
+    C64_REQUIRE(mkdtemp(dir) != nullptr);
+    char p1[128], p2[160], p3[192], ld[256];
+    C64_REQUIRE(snprintf(p1, sizeof(p1), "%s/xdg", dir) > 0);
+    C64_REQUIRE(snprintf(p2, sizeof(p2), "%s/xdg/craft64", dir) > 0);
+    C64_REQUIRE(snprintf(p3, sizeof(p3), "%s/xdg/craft64/rootfs", dir) > 0);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/xdg/craft64/rootfs/lib", dir) > 0);
+    C64_REQUIRE(mkdir(p1, 0700) == 0 && mkdir(p2, 0700) == 0 && mkdir(p3, 0700) == 0 &&
+                mkdir(ld, 0700) == 0);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/xdg/craft64/rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
+    int fd = open(ld, O_CREAT | O_WRONLY, 0600);
+    C64_REQUIRE(fd >= 0);
+    close(fd);
+
+    const char *old_xdg = getenv("XDG_DATA_HOME");
+    char *saved_xdg = old_xdg ? strdup(old_xdg) : nullptr;
+    const char *old_home = getenv("HOME");
+    char *saved_home = old_home ? strdup(old_home) : nullptr;
+
+    C64_REQUIRE(setenv("XDG_DATA_HOME", p1, 1) == 0);
+    C64_REQUIRE(setenv("HOME", dir, 1) == 0);
+    c64_cli_options options = {0};
+    C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
+    C64_CHECK(options.image.rootfs != nullptr && strcmp(options.image.rootfs, p3) == 0);
+
+    C64_REQUIRE(unlink(ld) == 0);
+    C64_REQUIRE(snprintf(p2, sizeof(p2), "%s/Applications", dir) > 0);
+    C64_REQUIRE(snprintf(p3, sizeof(p3), "%s/Applications/desktop-rootfs", dir) > 0);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib", dir) > 0);
+    C64_REQUIRE(mkdir(p2, 0700) == 0 && mkdir(p3, 0700) == 0 && mkdir(ld, 0700) == 0);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
+    fd = open(ld, O_CREAT | O_WRONLY, 0600);
+    C64_REQUIRE(fd >= 0);
+    close(fd);
+
+    options = (c64_cli_options){0};
+    C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
+    C64_CHECK(options.image.rootfs != nullptr && strcmp(options.image.rootfs, p3) == 0);
+
+    if (saved_xdg) {
+        (void)setenv("XDG_DATA_HOME", saved_xdg, 1);
+        free(saved_xdg);
+    } else {
+        (void)unsetenv("XDG_DATA_HOME");
+    }
+    if (saved_home) {
+        (void)setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        (void)unsetenv("HOME");
+    }
+    (void)unlink(ld);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib", dir) > 0);
+    (void)rmdir(ld);
+    (void)rmdir(p3);
+    (void)rmdir(p2);
+    C64_REQUIRE(snprintf(p3, sizeof(p3), "%s/xdg/craft64/rootfs", dir) > 0);
+    C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/xdg/craft64/rootfs/lib", dir) > 0);
+    (void)rmdir(ld);
+    (void)rmdir(p3);
+    C64_REQUIRE(snprintf(p2, sizeof(p2), "%s/xdg/craft64", dir) > 0);
+    (void)rmdir(p2);
+    (void)rmdir(p1);
+    (void)rmdir(dir);
+}
+
 void c64_test_binfmt(void) {
     binfmt_cli_modes();
     binfmt_program_fd_exec();
+    rootfs_user_discovery();
 }

@@ -20,6 +20,7 @@ ifeq ($(origin RV64_CC),undefined)
 RV64_CC := $(call c23_compiler,$(CROSS_COMPILE)gcc $(CROSS_COMPILE)gcc-16 $(CROSS_COMPILE)gcc-15 $(CROSS_COMPILE)gcc-14)
 endif
 RV64_AR ?= $(CROSS_COMPILE)ar
+RV64_LTO_AR := $(shell command -v $(CROSS_COMPILE)gcc-ar >/dev/null 2>&1 && echo $(CROSS_COMPILE)gcc-ar || echo $(RV64_AR))
 RV64_CFLAGS ?= -march=rv64gc -mabi=lp64d
 QEMU_RISCV64 ?= qemu-riscv64
 QEMU_CPU ?= sifive-u54
@@ -35,11 +36,15 @@ STRICT := $(C23_STD) -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conver
           -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common
 CFLAGS ?= -O2 -g
 LTO ?= 0
+RELEASE_LTO := $(if $(filter command line environment,$(origin LTO)),$(LTO),1)
 # Omit 'v' from host C codegen so auto-vectorization cannot emit unaligned
 # vle{16,32,64}.v instructions that trap SIGBUS on strict-alignment RVV cores.
 # Generated JIT code probes Zba/Zbb/Zbs/Zicond and RVV 1.0 dynamically at runtime.
 RVA22_CFLAGS ?= -march=rv64gc_zba_zbb_zbs -mabi=lp64d
 RVA23_CFLAGS ?= -march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d
+ifeq ($(shell uname -m),riscv64)
+ARCH_FLAGS ?= $(shell tools/rv64/detect-isa.sh --cflags)
+endif
 ifneq ($(PGO),)
 ifneq ($(PGO),gen)
 ifneq ($(PGO),use)
@@ -48,9 +53,6 @@ endif
 endif
 PGO_DIR ?= $(abspath $(BUILD_ROOT)/pgo/$(notdir $(firstword $(CC)))/profiles)
 override LTO := 1
-ifeq ($(shell uname -m),riscv64)
-ARCH_FLAGS ?= $(shell tools/rv64/detect-isa.sh --cflags)
-endif
 pgo_clang := $(findstring clang,$(shell $(CC) --version))
 pgo_path := $(abspath $(PGO_DIR))
 ifeq ($(PGO),gen)
@@ -112,7 +114,7 @@ LDLIBS += -lm -ldl $(THREAD_FLAGS)
 
 $(BUILD_DIR)/src/aarch64/fp.o: COMMON += -fno-fast-math -frounding-math -ffp-contract=off
 
-.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install uninstall install-binfmt uninstall-binfmt
+.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install install-files uninstall install-binfmt uninstall-binfmt
 all: $(LIB) $(CLI) $(WORKER)
 	@echo "Built $(LIB), $(CLI) and $(WORKER)"
 
@@ -124,8 +126,13 @@ DATADIR ?= $(PREFIX)/share/craft64
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 BINFMTDIR ?= $(if $(filter /usr,$(PREFIX)),/usr/lib/binfmt.d,$(PREFIX)/lib/binfmt.d)
 CRAFT64_VERSION := $(shell sed -n 's/^.define C64_VERSION "\([^"]*\)"/\1/p' include/craft64/types.h)
+INSTALL_BUILD_DIR := $(if $(filter command line environment,$(origin BUILD_DIR)),$(BUILD_DIR),$(BUILD_ROOT)/release$(if $(filter 1,$(RELEASE_LTO)),-lto)$(if $(PGO),-$(PGO)))
+INSTALL_CFLAGS := $(if $(filter command line environment,$(origin CFLAGS)),$(CFLAGS),-O3 -DNDEBUG)
 
-install: all
+install:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(INSTALL_BUILD_DIR)" CFLAGS="$(INSTALL_CFLAGS)" LTO="$(RELEASE_LTO)" install-files
+
+install-files: all
 	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(BINFMTDIR)"
 	@install -m755 "$(CLI)" "$(WORKER)" tools/binfmt/craft64-binfmt "$(DESTDIR)$(BINDIR)/"
 	@if [ -x "$(BUILD_DIR)/craft64-static" ]; then install -m755 "$(BUILD_DIR)/craft64-static" "$(DESTDIR)$(BINDIR)/"; fi
@@ -135,7 +142,7 @@ install: all
 	     -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' -e 's|@VERSION@|$(CRAFT64_VERSION)|g' \
 	     packaging/craft64.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
 	@chmod 644 "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
-	@interp="$(BINDIR)/craft64"; if [ -x "$(BUILD_DIR)/craft64-static" ]; then interp="$(BINDIR)/craft64-static"; fi; \
+	@interp="$(BINDIR)/craft64"; \
 	    tools/binfmt/craft64-binfmt systemd-conf --interpreter "$$interp" --flags POCF > "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@echo "Installed craft64 $(CRAFT64_VERSION) to $(DESTDIR)$(PREFIX)"
@@ -148,7 +155,7 @@ uninstall:
 	@rm -rf "$(DESTDIR)$(INCLUDEDIR)/craft64"
 
 install-binfmt:
-	@interp="$(BINDIR)/craft64"; if [ -x "$(BINDIR)/craft64-static" ]; then interp="$(BINDIR)/craft64-static"; fi; \
+	@interp="$(BINDIR)/craft64"; if [ ! -x "$$interp" ] && [ -x "$(BINDIR)/craft64-static" ]; then interp="$(BINDIR)/craft64-static"; fi; \
 	    tools/binfmt/craft64-binfmt register --interpreter "$$interp" --flags POCF --systemd
 
 uninstall-binfmt:
@@ -207,7 +214,8 @@ tsan:
 	    CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" run-tests
 
 release:
-	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/release$(if $(LTO_FLAG),-lto)$(if $(PGO),-$(PGO)) CFLAGS="-O3 -DNDEBUG" all
+	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/release$(if $(filter 1,$(RELEASE_LTO)),-lto)$(if $(PGO),-$(PGO)) \
+	    CFLAGS="-O3 -DNDEBUG" LTO="$(RELEASE_LTO)" all
 
 rv64-install:
 	@tools/rv64/install.sh

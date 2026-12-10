@@ -1,7 +1,9 @@
 #include "jit/frontend.h"
 #include "jit/rv64/rv64.h"
+#include "loader/host_thunk.h"
 #include "test.h"
 #include "vm/vm.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
@@ -145,5 +147,73 @@ void c64_test_vm(void) {
         close(fd);
     }
 #endif
+    c64_test_begin("fortified libc, wide-char, sincos, libm and host library thunk coverage");
+    if (vm->direct.permissions) {
+        c64_guest_context tctx = {0};
+        c64_native_frame tf = {.ctx = &tctx, .vm = vm, .bias = vm->direct.bias};
+        uint64_t dst = wo.start.value, src = low.start.value;
+        /* __memcpy_chk: valid copy succeeds; overflow defers to guest __chk_fail. */
+        tctx.x[3] = 8;
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src, 8, C64_LIBC_MEMCPY_CHK) == 1 &&
+                  tf.thunk_ret == dst);
+        tctx.x[3] = 4;
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src, 8, C64_LIBC_MEMCPY_CHK) == 0);
+        /* __memset_chk and bzero */
+        tctx.x[3] = 16;
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, 0x7au, 16, C64_LIBC_MEMSET_CHK) == 1);
+        tctx.x[3] = 8;
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, 0x7au, 16, C64_LIBC_MEMSET_CHK) == 0);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, 16, 0, C64_LIBC_BZERO) == 1);
+        uint8_t zbuf[16] = {1};
+        C64_CHECK(c64_vm_read(vm, dst, zbuf, 16, nullptr) == C64_OK && zbuf[0] == 0 && zbuf[15] == 0);
+        /* __strcpy_chk and strcasecmp / strncasecmp (ASCII + non-ASCII fallback) */
+        const char s1[] = "HelloWorld", s2[] = "helloworld", s_utf8[] = "\xc3\xa9";
+        C64_REQUIRE(c64_vm_write(vm, src, s1, sizeof(s1), nullptr) == C64_OK);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src, sizeof(s1) - 1, C64_LIBC_STRCPY_CHK) == 0);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src, sizeof(s1), C64_LIBC_STRCPY_CHK) == 1);
+        C64_REQUIRE(c64_vm_write(vm, src + 64, s2, sizeof(s2), nullptr) == C64_OK);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src + 64, 0, C64_LIBC_STRCASECMP) == 1 &&
+                  tf.thunk_ret == 0);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src + 64, 5, C64_LIBC_STRNCASECMP) == 1 &&
+                  tf.thunk_ret == 0);
+        C64_REQUIRE(c64_vm_write(vm, src + 128, s_utf8, sizeof(s_utf8), nullptr) == C64_OK);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst, src + 128, 0, C64_LIBC_STRCASECMP) == 0);
+        /* Wide-char memory and string thunks */
+        uint32_t wdata[4] = {0x41, 0x42, 0x43, 0};
+        C64_REQUIRE(c64_vm_write(vm, src + 256, wdata, sizeof(wdata), nullptr) == C64_OK);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 256, src + 256, 4, C64_LIBC_WMEMCPY) == 1);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 256, 0, 0, C64_LIBC_WCSLEN) == 1 &&
+                  tf.thunk_ret == 3);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 256, src + 256, 4, C64_LIBC_WMEMCMP) == 1 &&
+                  tf.thunk_ret == 0);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 256, 0x55, 3, C64_LIBC_WMEMSET) == 1);
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 256, src + 256, 3, C64_LIBC_WMEMCMP) == 1 &&
+                  (int64_t)tf.thunk_ret > 0);
+        /* sincos / sincosf + extended libm (fma, scalbn, tgamma, remainderf) */
+        double angle = 0.5, sv = 0.0, cv = 0.0;
+        memcpy(&tctx.v[0], &angle, sizeof(angle));
+        C64_CHECK(c64_native_libc_thunk(&tf, dst + 512, dst + 520, 0, C64_LIBC_SINCOS) == 1);
+        C64_CHECK(c64_vm_read(vm, dst + 512, &sv, sizeof(sv), nullptr) == C64_OK);
+        C64_CHECK(c64_vm_read(vm, dst + 520, &cv, sizeof(cv), nullptr) == C64_OK);
+        C64_CHECK(fabs(sv - sin(angle)) < 1e-12 && fabs(cv - cos(angle)) < 1e-12);
+        double fa = 2.0, fb = 3.0, fc = 4.5, fout = 0.0;
+        memcpy(&tctx.v[0], &fa, sizeof(fa));
+        memcpy(&tctx.v[1], &fb, sizeof(fb));
+        memcpy(&tctx.v[2], &fc, sizeof(fc));
+        C64_CHECK(c64_native_libc_thunk(&tf, 0, 0, 0, C64_LIBM_FMA) == 1);
+        memcpy(&fout, &tctx.v[0], sizeof(fout));
+        C64_CHECK(fabs(fout - 10.5) < 1e-12);
+        C64_CHECK(c64_native_libc_thunk(&tf, 2, 0, 0, C64_LIBM_SCALBN) == 1);
+        memcpy(&fout, &tctx.v[0], sizeof(fout));
+        C64_CHECK(fabs(fout - 42.0) < 1e-12);
+        C64_CHECK(c64_native_libm_table() != nullptr);
+    }
+    C64_CHECK(c64_host_thunk_matches_soname("liblz4.so.1"));
+    C64_CHECK(c64_host_thunk_matches_soname("libbrotlidec.so.1"));
+    C64_CHECK(c64_host_thunk_matches_soname("libbrotlienc.so.1"));
+    C64_CHECK(c64_host_thunk_matches_soname("liblzma.so.5"));
+    C64_CHECK(c64_host_thunk_matches_soname("libbz2.so.1.0"));
+    C64_CHECK(c64_host_thunk_matches_soname("libwebp.so.7"));
+    C64_CHECK(c64_host_thunk_matches_soname("libxxhash.so.0"));
     c64_vm_destroy(vm);
 }

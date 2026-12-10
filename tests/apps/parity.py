@@ -58,6 +58,8 @@ def run(tier, root, name, exe, args):
         if tier != "interp":
             env["CRAFT64_TEST_ISA"] = "gc" if tier == "rv64gc" else "rva23"
             prefix += ["--jit-stats"]
+        if name == "Frontier":
+            prefix += ["--sandbox"]
         prefix += ["--engine", "interp" if tier == "interp" else "jit", "--artifact-cache", "off",
                    "--compiler-workers", "1", "--rootfs", root, "--"]
     res = subprocess.run([*prefix, bin_dir / exe, *args], cwd=root, env=env, capture_output=True,

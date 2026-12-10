@@ -89,6 +89,7 @@ EOF
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
     if command -v update-binfmts >/dev/null 2>&1; then
+        update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64 >/dev/null 2>&1 || true
         update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64-static >/dev/null 2>&1 || true
     fi
     if [ -w /proc/sys/fs/binfmt_misc/craft64-aarch64 ]; then

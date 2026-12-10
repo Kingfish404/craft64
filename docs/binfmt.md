@@ -9,26 +9,26 @@ When the Linux kernel invokes `craft64` (or `craft64-static`) via `binfmt_misc`,
 - **`P` (`preserve-argv0`, `AT_FLAGS & 1`)**: skips launcher option parsing for `argv[1..]`, opens the host ELF at `argv[1]` and forwards `argv[2..]` as guest `argv[0..]` so multicall binaries (`busybox`, login shells, `git`) observe their original `argv[0]`.
 - **`O` (`open-binary`, `AT_EXECFD`)**: duplicates and rewinds the kernel-supplied executable descriptor directly inside `c64_loader_prepare`, supporting execute-only (`0111`) binaries and chroots without `/proc`, then closes the inherited descriptor before guest execution.
 - **`C` (`credentials`)**: lets the kernel apply binary credentials and ownership rules safely alongside `O`.
-- **`F` (`fix-binary`)**: keeps the statically linked `craft64-static` interpreter pinned in the kernel so AArch64 binaries run inside `chroot`, Docker, Podman or `systemd-nspawn` without installing `craft64` inside the container.
+- **`F` (`fix-binary`)**: keeps the interpreter pinned in the kernel across mount namespaces. Host registrations default to dynamic `/usr/bin/craft64` so host-library and GPU thunks remain active; use `/usr/bin/craft64-static` when running inside foreign-architecture `chroot`, Docker, Podman or `systemd-nspawn` containers without RV64 libc.
 
-When neither `--rootfs` nor `CRAFT64_ROOTFS` is set, the launcher automatically searches `../share/craft64/rootfs`, `../rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` (for native AArch64 containers) for `lib/ld-linux-aarch64.so.1`. [CLI parser](../src/cli/options.c) · [Rootfs discovery](../src/cli/paths.c)
+When neither `--rootfs` nor `CRAFT64_ROOTFS` is set, the launcher automatically searches `../share/craft64/rootfs`, `../rootfs`, `$XDG_DATA_HOME/craft64/rootfs`, `$HOME/.local/share/craft64/rootfs`, `$HOME/Applications/desktop-rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` (for native AArch64 containers) for `lib/ld-linux-aarch64.so.1`. [CLI parser](../src/cli/options.c) · [Rootfs discovery](../src/cli/paths.c)
 
 ## Registration files and management CLI
 
 The repository ships ready-to-install drop-ins for both `systemd-binfmt(8)` and Debian `binfmt-support`, plus the POSIX shell utility `craft64-binfmt`. [systemd drop-in](../packaging/binfmt/craft64-aarch64.conf) · [Debian binfmt descriptor](../packaging/binfmt/craft64-aarch64.binfmt) · [Helper script](../tools/binfmt/craft64-binfmt)
 
 ```sh
-tools/binfmt/craft64-binfmt print --interpreter /usr/bin/craft64-static --flags POCF
+tools/binfmt/craft64-binfmt print --interpreter /usr/bin/craft64 --flags POCF
 ```
 
 ### Installing on an RV64 Linux system
 
-1. **Debian / Ubuntu (`.deb`)**: install `craft64_<version>_riscv64.deb` (RV64GC) or `craft64-rva23_<version>_riscv64.deb` (RVA23+RVV 1.0). The package installs `/usr/bin/craft64-static`, `/usr/share/craft64/rootfs`, `/usr/lib/binfmt.d/craft64-aarch64.conf` and `/usr/share/binfmts/craft64-aarch64`, and refreshes `binfmt_misc` in `postinst`.
+1. **Debian / Ubuntu (`.deb`)**: install `craft64_<version>_riscv64.deb` (RV64GC) or `craft64-rva23_<version>_riscv64.deb` (RVA23+RVV 1.0). The package installs `/usr/bin/craft64`, `/usr/bin/craft64-static`, `/usr/share/craft64/rootfs`, `/usr/lib/binfmt.d/craft64-aarch64.conf` and `/usr/share/binfmts/craft64-aarch64`, and refreshes `binfmt_misc` in `postinst`.
 2. **Offline `.tar.gz` kit**: unpack the release tarball, verify `SHA256SUMS`, then run staged or system installation (`sudo` with the kit's `install` and `install-binfmt` targets).
 3. **Manual registration or inspection**:
 
 ```text
-sudo craft64-binfmt register --interpreter /usr/bin/craft64-static --flags POCF --systemd
+sudo craft64-binfmt register --interpreter /usr/bin/craft64 --flags POCF --systemd
 craft64-binfmt status
 craft64-binfmt verify /path/to/aarch64-binary
 sudo craft64-binfmt unregister --systemd

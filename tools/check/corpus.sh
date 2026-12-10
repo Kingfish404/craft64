@@ -25,7 +25,7 @@ for index, line in enumerate(rows.decode().splitlines(), 1):
         ids.add(int(number))
 catalogue = Path("src/aarch64/opcodes.def").read_text()
 expected = {int(n) for n in re.findall(r"^C64_OPCODE\(\s*(\d+),", catalogue, re.M)}
-if ids != expected or expected != set(range(1, 74)) or layers != {"D0": 75, "D1": 1129, "D2": 46}:
+if ids != expected or expected != set(range(1, 74)) or layers != {"D0": 75, "D1": 1144, "D2": 46}:
     raise SystemExit("incomplete corpus coverage")
 print(f"Corpus: {dict(layers)}, {len(ids)} scalar IDs, sha256={hashlib.sha256(rows).hexdigest()}")
 PY

@@ -17,6 +17,7 @@ typedef struct c64_page {
     bool direct_only;  /* Payload lives solely in Direct-VA alias; struct has no trailing data[]. */
     bool zero_clean;   /* Anonymous page whose data[] is still all-zero (skip Direct-VA copy). */
     bool translated; /* At least one JIT block was frozen from this page since last code write. */
+    bool static_code; /* Immutable read-only ELF or private-file executable page (cross-process shareable). */
     uint64_t shm_base; /* Guest attachment address for System V shared memory. */
     uint64_t anon_id; /* Linux private mapping identity, used only at syscall boundaries. */
     alignas(8) uint8_t data[];
@@ -76,11 +77,29 @@ typedef enum {
     C64_LIBC_STRSPN,
     C64_LIBC_STRCSPN,
     C64_LIBC_STRPBRK,
+    C64_LIBC_MEMCPY_CHK,
+    C64_LIBC_MEMMOVE_CHK,
+    C64_LIBC_MEMSET_CHK,
+    C64_LIBC_STRCPY_CHK,
+    C64_LIBC_STPCPY_CHK,
+    C64_LIBC_STRNCPY_CHK,
+    C64_LIBC_STRCAT_CHK,
+    C64_LIBC_STRNCAT_CHK,
+    C64_LIBC_BZERO,
+    C64_LIBC_WMEMCPY,
+    C64_LIBC_WMEMMOVE,
+    C64_LIBC_WMEMSET,
+    C64_LIBC_WMEMCMP,
+    C64_LIBC_WCSLEN,
+    C64_LIBC_STRCASECMP,
+    C64_LIBC_STRNCASECMP,
+    C64_LIBC_SINCOS,
+    C64_LIBC_SINCOSF,
     /* Fast-path vDSO / wall-clock thunks (return in x0 via thunk_ret). */
     C64_LIBC_CLOCK_GETTIME,
     C64_LIBC_GETTIMEOFDAY,
     C64_LIBC_CLOCK_GETRES,
-    /* Fast-path libm thunks (read/write ctx->v[0..1], leave x0 intact). */
+    /* Fast-path libm thunks (read/write ctx->v[0..2], leave x0 intact). */
     C64_LIBM_FIRST,
     C64_LIBM_SIN = C64_LIBM_FIRST,
     C64_LIBM_COS,
@@ -104,6 +123,7 @@ typedef enum {
     C64_LIBM_CBRT,
     C64_LIBM_ERF,
     C64_LIBM_ERFC,
+    C64_LIBM_TGAMMA,
     C64_LIBM_FLOOR,
     C64_LIBM_CEIL,
     C64_LIBM_TRUNC,
@@ -116,7 +136,9 @@ typedef enum {
     C64_LIBM_FMOD,
     C64_LIBM_REMAINDER,
     C64_LIBM_COPYSIGN,
+    C64_LIBM_FMA,
     C64_LIBM_LDEXP,
+    C64_LIBM_SCALBN,
     C64_LIBM_SINF,
     C64_LIBM_COSF,
     C64_LIBM_TANF,
@@ -126,6 +148,9 @@ typedef enum {
     C64_LIBM_SINHF,
     C64_LIBM_COSHF,
     C64_LIBM_TANHF,
+    C64_LIBM_ASINHF,
+    C64_LIBM_ACOSHF,
+    C64_LIBM_ATANHF,
     C64_LIBM_EXPF,
     C64_LIBM_EXP2F,
     C64_LIBM_EXPM1F,
@@ -134,16 +159,25 @@ typedef enum {
     C64_LIBM_LOG10F,
     C64_LIBM_LOG1PF,
     C64_LIBM_CBRTF,
+    C64_LIBM_ERFF,
+    C64_LIBM_ERFCF,
+    C64_LIBM_TGAMMAF,
     C64_LIBM_FLOORF,
     C64_LIBM_CEILF,
     C64_LIBM_TRUNCF,
     C64_LIBM_ROUNDF,
+    C64_LIBM_RINTF,
+    C64_LIBM_NEARBYINTF,
     C64_LIBM_ATAN2F,
     C64_LIBM_POWF,
     C64_LIBM_HYPOTF,
     C64_LIBM_FMODF,
+    C64_LIBM_REMAINDERF,
+    C64_LIBM_COPYSIGNF,
+    C64_LIBM_FMAF,
     C64_LIBM_LDEXPF,
-    C64_LIBM_LAST = C64_LIBM_LDEXPF,
+    C64_LIBM_SCALBNF,
+    C64_LIBM_LAST = C64_LIBM_SCALBNF,
     /* General host-library thunks (full AAPCS64 context sync + reverse callbacks). */
     C64_THUNK_HOST_BASE = 256
 } c64_libc_kind;
@@ -282,7 +316,7 @@ uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access a
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access);
 void c64_page_free(c64_page *p);
 void c64_page_unlink(c64_page *p);
-void c64_vm_mark_translated(c64_vm *vm, uint64_t address);
+bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
                               uint64_t map_size);

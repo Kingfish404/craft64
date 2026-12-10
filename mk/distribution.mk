@@ -6,22 +6,23 @@ GC_RELEASE := $(abspath $(BUILD_ROOT)/release-rv64gc)
 RVA22_RELEASE := $(abspath $(BUILD_ROOT)/release-rva22)
 RVA23_RELEASE := $(abspath $(BUILD_ROOT)/release-rva23)
 RELEASE_FLAGS := -O3 -DNDEBUG
+RELEASE_AR := $(if $(filter 1,$(RELEASE_LTO)),$(RV64_LTO_AR),$(RV64_AR))
 
 .PHONY: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs bench package deb deb-test release-bundle package-test static-cli
 rv64-release-gc:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(GC_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RV64_CFLAGS)" all static-cli
+	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+	    ARCH_FLAGS="$(RV64_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 rv64-release-rva22:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA22_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RVA22_CFLAGS)" all static-cli
+	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+	    ARCH_FLAGS="$(RVA22_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 rv64-release-rva23:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA23_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RVA23_CFLAGS)" all static-cli
+	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+	    ARCH_FLAGS="$(RVA23_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 static-cli: $(BUILD_DIR)/craft64-static
 $(BUILD_DIR)/craft64-static: $(CLIOBJ) $(LIB)

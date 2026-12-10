@@ -177,7 +177,7 @@ bool rv_vector_form(const c64_helper *h) {
             return !(h->word & (1u << 23));
         if (h->id == C64_H_VUCVTF)
             return !(h->word & (1u << 23)) || (h->word & (1u << 13)) != 0;
-        if (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU)
+        if (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU || h->id == C64_H_VFCVTA)
             return true;
         if (h->id == C64_H_VFRINTM)
             return !(h->word & (1u << 29)) || !(h->word & ((1u << 23) | (1u << 12)));
@@ -3243,10 +3243,13 @@ void rv_vector_emit(rv_emitter *e, unsigned i) {
         op(e, 18, FVV, d, n, h.id == C64_H_VSCVTF ? 3u : 2u);
         e->fflags_pending = true;
         break;
+    case C64_H_VFCVTA:
     case C64_H_VFCVTZS:
     case C64_H_VFCVTZU: {
-        unsigned mode = ((h.word >> 11) & 2u) | ((h.word >> 23) & 1u);
-        bool uns = h.id == C64_H_VFCVTZU;
+        unsigned mode = h.id == C64_H_VFCVTA
+                            ? 4u
+                            : (((h.word >> 11) & 2u) | ((h.word >> 23) & 1u));
+        bool uns = h.id == C64_H_VFCVTA ? ((h.word & (1u << 29)) != 0) : (h.id == C64_H_VFCVTZU);
         unsigned vs1 = mode == 3u ? (uns ? 6u : 7u) : (uns ? 0u : 1u);
         bool direct_dst = !(e->q_dirty & bit(d)) && d != n;
         unsigned result = direct_dst ? d : scratch(e, &reserved);
@@ -3262,10 +3265,11 @@ void rv_vector_emit(rv_emitter *e, unsigned i) {
             rv_put(e, two_s_config());
             e->q_size = 0;
         }
-        if (mode == 1u || mode == 2u)
-            rv_put(e, rv_csr(0, 5, mode == 1u ? 3u : 2u, 2)); /* fsrmi rup / rdn */
+        unsigned frm = mode == 1u ? 3u : mode == 2u ? 2u : mode == 4u ? 4u : 0u;
+        if (frm)
+            rv_put(e, rv_csr(0, 5, frm, 2)); /* fsrmi rup / rdn / rmm */
         op(e, 18, FVV, result, n, vs1);
-        if (mode == 1u || mode == 2u)
+        if (frm)
             rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
         rv_put(e, rv_csr(R_A0, 2, 0, 1));
         rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));

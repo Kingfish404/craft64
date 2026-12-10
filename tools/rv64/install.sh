@@ -15,7 +15,7 @@ RV64_PREFIX=${RV64_PREFIX:-${K3_PREFIX:-'~/.local'}}
 RV64_CROSS=${RV64_CROSS:-${K3_CROSS:-1}}
 RV64_CROSS_CC=${RV64_CROSS_CC:-${K3_CROSS_CC:-}}
 if [[ -z $RV64_CROSS_CC ]]; then
-    for cand in riscv64-linux-gnu-gcc-14 riscv64-linux-gnu-gcc; do
+    for cand in riscv64-linux-gnu-gcc-16 riscv64-linux-gnu-gcc-15 riscv64-linux-gnu-gcc-14 riscv64-linux-gnu-gcc; do
         if command -v "$cand" >/dev/null 2>&1; then
             RV64_CROSS_CC=$cand
             break
@@ -23,8 +23,8 @@ if [[ -z $RV64_CROSS_CC ]]; then
     done
     RV64_CROSS_CC=${RV64_CROSS_CC:-riscv64-linux-gnu-gcc}
 fi
-RV64_CROSS_AR=${RV64_CROSS_AR:-${K3_CROSS_AR:-riscv64-linux-gnu-ar}}
-RV64_CC=${RV64_CC:-${K3_CC:-gcc-15}}
+RV64_CROSS_AR=${RV64_CROSS_AR:-${K3_CROSS_AR:-$(command -v riscv64-linux-gnu-gcc-ar >/dev/null 2>&1 && echo riscv64-linux-gnu-gcc-ar || echo riscv64-linux-gnu-ar)}}
+RV64_CC=${RV64_CC:-${K3_CC:-}}
 RV64_PROFILE=${RV64_PROFILE:-auto}
 RV64_CFLAGS=${RV64_CFLAGS:-${K3_CFLAGS:-}}
 RV64_LTO=${RV64_LTO:-${K3_LTO:-1}}
@@ -134,8 +134,14 @@ remote <<'REMOTE'
 cd -- "$RV64_REMOTE_DIR"
 prefix=$(realpath -m -- "${RV64_PREFIX/#\~\//$HOME/}")
 cc=$RV64_CC
-if [[ $cc == gcc-15 ]] && ! command -v "$cc" >/dev/null; then
-    cc=gcc
+if [[ -z $cc ]]; then
+    for cand in gcc-16 gcc-15 gcc-14 gcc cc; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            cc=$cand
+            break
+        fi
+    done
+    cc=${cc:-gcc}
 fi
 mkdir -p build
 # Isolate objects across changes of compiler, ISA flags and LTO settings.

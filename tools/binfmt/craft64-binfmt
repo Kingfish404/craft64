@@ -26,7 +26,7 @@ Commands:
   verify       Execute an AArch64 ELF directly to verify kernel dispatch
 
 Options:
-  --interpreter PATH   Absolute path to craft64-static (or craft64)
+  --interpreter PATH   Absolute path to craft64 (or craft64-static for chroots)
   --flags FLAGS        Subset of POCF (default: POCF)
   --name NAME          Registration entry name (default: craft64-aarch64)
   --systemd            Also install or remove /etc/binfmt.d/<name>.conf
@@ -42,18 +42,18 @@ die() {
 resolve_default_interpreter() {
     self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     for cand in \
-        "$self_dir/craft64-static" \
         "$self_dir/craft64" \
-        /usr/bin/craft64-static \
-        /usr/local/bin/craft64-static \
         /usr/bin/craft64 \
-        /usr/local/bin/craft64; do
+        /usr/local/bin/craft64 \
+        "$self_dir/craft64-static" \
+        /usr/bin/craft64-static \
+        /usr/local/bin/craft64-static; do
         if [ -x "$cand" ]; then
             printf '%s\n' "$cand"
             return 0
         fi
     done
-    printf '/usr/bin/craft64-static\n'
+    printf '/usr/bin/craft64\n'
 }
 
 validate_options() {

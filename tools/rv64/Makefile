@@ -24,7 +24,7 @@ install:
 	@install -m644 "$(PACKAGE_ROOT)/lib/libcraft64.a" "$(DESTDIR)$(LIBDIR)/"
 	@install -m644 "$(PACKAGE_ROOT)"/include/craft64/*.h "$(DESTDIR)$(INCLUDEDIR)/craft64/"
 	@rm -rf "$(DESTDIR)$(DATADIR)/rootfs" && cp -a "$(PACKAGE_ROOT)/rootfs" "$(DESTDIR)$(DATADIR)/rootfs"
-	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" systemd-conf --interpreter "$(BINDIR)/craft64-static" --flags POCF > "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
+	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" systemd-conf --interpreter "$(BINDIR)/craft64" --flags POCF > "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@echo "Installed craft64 to $(DESTDIR)$(PREFIX)"
 uninstall:
@@ -32,7 +32,7 @@ uninstall:
 	@rm -f "$(DESTDIR)$(LIBDIR)/libcraft64.a" "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@rm -rf "$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)/rootfs"
 install-binfmt:
-	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" register --interpreter "$(BINDIR)/craft64-static" --flags POCF --systemd
+	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" register --interpreter "$(BINDIR)/craft64" --flags POCF --systemd
 uninstall-binfmt:
 	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" unregister --systemd
 bench coremark embench neon startup:

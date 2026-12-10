@@ -457,7 +457,15 @@ static bool resolve(c64_helper *h, shape layout) {
             (h->id == C64_H_UHADD && (w & (1u << 13)) && (w & (1u << 12))))
             return false;
         [[fallthrough]];
-    case LANES: h->size = (uint8_t)(1u << size); return h->size < h->length;
+    case LANES:
+        h->size = (uint8_t)(1u << size);
+        if ((h->id == C64_H_SUQADD || h->id == C64_H_SQABS_NEG) && (w & (1u << 28))) {
+            if (h->length != 16)
+                return false;
+            h->length = h->size;
+            return true;
+        }
+        return h->size < h->length;
     case TABLE:
         h->second = (uint8_t)(1u + ((w >> 13) & 3u));
         for (unsigned k = 0; k < h->second; ++k)

@@ -19,6 +19,7 @@ typedef struct {
     c64_guest_profile profile;
     uint16_t libc_thunk;
     bool unguarded;
+    bool static_code;
 } c64_frozen;
 typedef struct {
     c64_guest_pc pc;
@@ -102,8 +103,8 @@ typedef struct c64_jit {
     uint32_t gc_epoch;
     c64_rx_slab *building;
     struct c64_backend *backend;
-    bool batching, open_budget, async_irq, no_guard, icache_dirty, has_suspended, borrowed_trampoline,
-        use_memo, neg_overflow, is_worker;
+    bool batching, open_budget, async_irq, desktop, no_guard, icache_dirty, has_suspended,
+        borrowed_trampoline, use_memo, use_shm, neg_overflow, is_worker;
     unsigned batch_cap, unguards, negative_count;
     uint32_t neg_slots[64];
     bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;

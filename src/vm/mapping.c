@@ -390,6 +390,7 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
         p->generation = vm->mutation + 1;
         if (i < file_pages) {
             p->private_file = true;
+            p->static_code = (perm & C64_PERM_EXEC) && !(perm & C64_PERM_WRITE);
             p->shared_host = (uint8_t *)host + i * C64_PAGE_SIZE;
         } else {
             p->direct_only = tail_direct;
@@ -543,6 +544,10 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
     for (size_t i = r.first; i < r.end; ++i) {
         c64_page *p = vm->pages[i];
         p->permissions = perm;
+        if (perm & C64_PERM_WRITE)
+            p->static_code = false;
+        else if ((perm & C64_PERM_EXEC) && p->private_file)
+            p->static_code = true;
         p->generation = vm->mutation;
         if (c64_in_aperture(p->number)) {
             if (vm->direct.generations)
