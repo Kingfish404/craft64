@@ -2,7 +2,7 @@
 
 **CRaft64** is an AArch64 Linux userspace compatibility runtime for little-endian RV64 Linux (written in C23). It runs AArch64 ELF64 executables (`ET_EXEC` / PIE `ET_DYN`) on little-endian RV64 Linux via an RV64/RVV 1.0 JIT (or a portable interpreter on development hosts), shipping as a CLI launcher, static `binfmt_misc` interpreter, out-of-process compiler worker, and embeddable library (`libcraft64.a`).
 
-Unlike `x86-64 -> RV64` translators such as Box64, CRaft64 translates **AArch64 to RV64 (`arm2rv`)**, matching weak memory models (no x86 TSO penalty), and without 32-bit x86 legacy.
+Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates **AArch64 to RV64 (`arm2rv`)**—matching ARMv8/RVWMO weak memory ordering (no x86 TSO penalty), lowering 128-bit NEON directly to RVV 1.0, and avoiding 32-bit x86 legacy while supporting nested `FEX-Emu` for x86-64 games.
 
 ![CRaft64 running ARM64 Steam on RV64 Linux](docs/assets/desktop-steam.png)
 
@@ -10,11 +10,11 @@ Unlike `x86-64 -> RV64` translators such as Box64, CRaft64 translates **AArch64 
 
 | Area | Highlights |
 | --- | --- |
-| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–9.0 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, SVE) — **73** scalar IDs, **347** helpers, **1,175** oracle observations |
+| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–9.0 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, SVE) — **73** scalar IDs, **350** helpers, **1,190** oracle observations |
 | Host targets | RV64GC/LP64D (e.g. C920, JH7110), RVA22 (e.g. K1, P550), and RVA23 (e.g. K3) with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128/256`); portable interpreter on x86-64 Linux |
-| JIT & memory | Superblock chaining, dynamic `512→16K` block cache, O(1) lazy `execve` slab rebind, 64K chain table, Probation-CLOCK arena GC, 32 GiB Direct-VA + 4,096-entry `hi_tlb`, W^X slabs, parallel AOT |
-| Desktop & GPU | `--desktop` threads/fork/exec/IPC/epoll/futex, native host thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`), Host EGL/GLES3/Vulkan thunks (**495** symbols), Mesa `virpipe` passthrough |
-| Verified apps | Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench, DOOM, Vice, ARM64 Steam (+ Stardew Valley via `FEX-Emu`), WPS Office, EasyEDA Pro, WeChat, Feishu, DingTalk |
+| JIT & memory | Superblock chaining, dynamic `512→16K` block cache, O(1) lazy `execve` slab rebind, 64K chain table, Probation-CLOCK arena GC, lock-free `/dev/shm` cross-process cache, 32 GiB Direct-VA + 4,096-entry `hi_tlb`, W^X slabs, parallel AOT |
+| Desktop & GPU | Full Linux compatibility by default (`--desktop`; `--sandbox` for isolated single-task mode): threads/fork/exec/IPC/epoll/futex, native host thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `liblz4`, `libbrotli`, `liblzma`, `libbz2`, `libwebp`, `libxxhash`, `libcrypto`, `libpixman`), Host EGL/GLES3/Vulkan thunks (**495** symbols), Mesa `virpipe` passthrough |
+| Verified apps | ARM64 Steam (+ Stardew Valley via `FEX-Emu`), Obsidian, EasyEDA Pro, DOOM, Vice, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, Herdr CLI, Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench |
 | Distribution | `binfmt_misc` (`POCF`), Debian `.deb` (`craft64`, `craft64-rva22`, `craft64-rva23`), offline `.tar.gz` kits |
 
 ## Performance
@@ -31,7 +31,7 @@ Measured with native PGO+LTO builds on **SpacemiT K3** (8× X100 @ 2.4 GHz, RVA2
 | Syscalls & thunks (`sysperf` 15) | **1,051.98 ms** | **5,896.19 ms** | **100.3% / 93.9%** | **20.4–34.9×** QEMU · **1.42–1.61×** felix86 · **0.99–1.00×** box64 |
 | Hardware GPU (`800×600×200` tris) | **111.0** (thunk) / **79.8** (`virpipe`) FPS | — | **94.9%** native `virpipe` | **405×** vs `llvmpipe` · live EasyEDA WebGL (`-37.6%` RSS) |
 
-Full 5-engine tables (`craft64`, QEMU, `box64`, `felix86`, native RV64/RVV) and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
+CRaft64 and QEMU run identical AArch64 ELFs, while `box64` and `felix86` run x86-64 ELFs compiled from the same upstream sources. Full 5-engine tables (`craft64`, QEMU, `box64`, `felix86`, native RV64/RVV) and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
 
 ## Quick Start
 
@@ -61,7 +61,7 @@ craft64 --engine jit --jit-pretranslate aot --artifact-cache "$cache" --loader-t
 craft64 --engine jit --jit-pretranslate aot --artifact-cache "$cache" --loader-repeat 3 --loader-timing -- build/cross/aarch64-linux/hello
 ```
 
-CLI syntax: `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Pass `--desktop` for GUI/multi-threaded apps and see [CLI and environment](docs/cli.md) for all flags and `CRAFT64_*` variables.
+CLI syntax: `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Full Linux desktop compatibility mode (`--desktop`) is enabled by default on Linux; pass `--sandbox` for isolated single-task deterministic mode, and see [CLI and environment](docs/cli.md) for all flags and `CRAFT64_*` variables.
 
 ## Architecture
 
@@ -87,7 +87,7 @@ See [Architecture](docs/architecture.md) for module ownership, W^X publication, 
 | [Build, test targets & packaging](docs/build.md) | Toolchains, all Make verification gates (`check`, `sanitize`, `tsan`, `rv64-test`, `doc-check`), PGO, `.deb` / `.tar.gz` |
 | [CLI and environment](docs/cli.md) | Launcher options, `CRAFT64_*` variables, exit codes |
 | [Desktop mode and GPU acceleration](docs/desktop-gpu.md) | `--desktop`, Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
-| [Desktop application runbooks](app/README.md) | Step-by-step setup for Steam, WPS Office, EasyEDA Pro, WeChat, Feishu, and DingTalk |
+| [Desktop application runbooks](app/README.md) | Step-by-step setup for Steam, Obsidian, EasyEDA Pro, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, and Herdr CLI |
 | [Architecture](docs/architecture.md) · [Documentation index](docs/README.md) | Internal pipeline, C library API, ABI/IPC/fault specs, capability ledgers |
 | [Linux `binfmt_misc`](docs/binfmt.md) · [Benchmarks](docs/testing/benchmarks.md) | Transparent `POCF` execution, 5-engine benchmark tables, hardware PMU profiles |
 | [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) | Coding & safety invariants, commit/PR workflow, CI gates, vulnerability disclosure |
