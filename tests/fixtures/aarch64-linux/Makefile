@@ -1,17 +1,20 @@
 AARCH64_CC ?= aarch64-linux-gnu-gcc
 # A GCC with final C23 support can also compile the guest C sources.
-AARCH64_C23_CC ?= $(shell if $(AARCH64_CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1; then \
+AARCH64_C23_CC ?= $(shell if $(AARCH64_CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1 || \
+    $(AARCH64_CC) -std=c2x -E -x c /dev/null >/dev/null 2>&1; then \
     echo "$(AARCH64_CC)"; else echo "clang --target=aarch64-linux-gnu"; fi)
+AARCH64_C23_STD := $(shell if $(AARCH64_C23_CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1; then \
+    echo -std=c23; else echo -std=c2x; fi)
 OUT_DIR ?= ../../../build/cross/aarch64-linux
 AARCH64_SYSROOT ?= /usr/aarch64-linux-gnu
 AARCH64_ROOTFS ?= ../../../build/cross/aarch64-rootfs
 AARCH64_CFLAGS ?= -O2 -march=armv8-a
-STRICT := -std=c23 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
+STRICT := $(AARCH64_C23_STD) -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
           -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common
 FREESTANDING := -nostdlib -fno-stack-protector -ffreestanding -Wl,--build-id=none
 STATIC := $(FREESTANDING) -static -no-pie
 PROGRAMS := hello hello-c exit-42 memory tls_atomic hello-pie hello-stdio hello-stdio-exec \
-            hello-stdio-static hello-stdio-static-pie auxv abi
+            hello-stdio-static hello-stdio-static-pie auxv abi armv9
 
 .PHONY: all rootfs binaries
 all: binaries rootfs
@@ -42,7 +45,10 @@ $(OUT_DIR)/hello-pie: hello.S Makefile | $(OUT_DIR)
 $(OUT_DIR)/%.o: %.c Makefile | $(OUT_DIR)
 	$(AARCH64_C23_CC) $(AARCH64_CFLAGS) $(STRICT) -fPIE -c $< -o $@
 
-$(OUT_DIR)/hello-stdio $(OUT_DIR)/auxv $(OUT_DIR)/abi: $(OUT_DIR)/%: $(OUT_DIR)/%.o
+$(OUT_DIR)/armv9.o: armv9.c Makefile | $(OUT_DIR)
+	$(AARCH64_C23_CC) -O2 -march=armv9-a+sve2+bf16+i8mm+sha3+crypto+mops $(AARCH64_C23_STD) -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common -fPIE -c $< -o $@
+
+$(OUT_DIR)/hello-stdio $(OUT_DIR)/auxv $(OUT_DIR)/abi $(OUT_DIR)/armv9: $(OUT_DIR)/%: $(OUT_DIR)/%.o
 	$(AARCH64_CC) -pie $< -o $@
 
 $(OUT_DIR)/hello-stdio-exec: $(OUT_DIR)/hello-stdio.o

@@ -136,7 +136,7 @@ exec "${CRAFT64_BIN:-craft64}" \
 ## 4. Desktop Registration
 
 - Icon: `$HOME/Applications/icons/craft64-steam.png` (`128x128` RGBA) installed to `~/.local/share/icons/hicolor/128x128/apps/craft64-steam.png`.
-- Desktop Entry: `~/.local/share/applications/craft64-steam.desktop` (mirrored to `~/Desktop/Steam.desktop`), with `StartupWMClass=steamwebhelper`, `MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;`, and right-click actions:
+- Desktop Entry: `~/.local/share/applications/craft64-steam.desktop` (mirrored to `~/Desktop/Steam.desktop`, mode `0755`, marked trusted via `gio set -t string ~/Desktop/Steam.desktop metadata::trust true` and `metadata::trusted true` + `touch` so `pcmanfm-qt` shows no `!` badge), with `StartupWMClass=steamwebhelper`, `MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;`, and right-click actions:
   - `Debug`: Launch with `-cef-enable-debugging` (exposes CDP on `127.0.0.1:9222`).
   - `Restart`: `craft64-appctl restart steam`.
   - `Quit`: `craft64-appctl quit steam` (full cleanup of `steam`, `steamwebhelper`, and `/dev/shm` IPC).

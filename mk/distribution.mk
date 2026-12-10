@@ -3,14 +3,25 @@ BENCH_DIR := $(abspath $(BUILD_ROOT)/bench)
 RESULTS_DIR ?= $(BENCH_DIR)/results
 EMBENCH_GSF ?= 1
 GC_RELEASE := $(abspath $(BUILD_ROOT)/release-rv64gc)
-K3_RELEASE := $(abspath $(BUILD_ROOT)/release-rva23)
+RVA22_RELEASE := $(abspath $(BUILD_ROOT)/release-rva22)
+RVA23_RELEASE := $(abspath $(BUILD_ROOT)/release-rva23)
 RELEASE_FLAGS := -O3 -DNDEBUG
 
-.PHONY: rv64-release-gc rv64-release-k3 bench-inputs bench package deb deb-test release-bundle package-test static-cli
-rv64-release-gc rv64-release-k3:
-	@$(MAKE) --no-print-directory BUILD_DIR="$(if $(filter rv64-release-gc,$@),$(GC_RELEASE),$(K3_RELEASE))" \
+.PHONY: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs bench package deb deb-test release-bundle package-test static-cli
+rv64-release-gc:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(GC_RELEASE)" \
 	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(if $(filter rv64-release-gc,$@),$(RV64_CFLAGS),$(K3_CFLAGS))" all static-cli
+	    ARCH_FLAGS="$(RV64_CFLAGS)" all static-cli
+
+rv64-release-rva22:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA22_RELEASE)" \
+	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+	    ARCH_FLAGS="$(RVA22_CFLAGS)" all static-cli
+
+rv64-release-rva23:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA23_RELEASE)" \
+	    CC="$(RV64_CC)" AR="$(RV64_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+	    ARCH_FLAGS="$(RVA23_CFLAGS)" all static-cli
 
 static-cli: $(BUILD_DIR)/craft64-static
 $(BUILD_DIR)/craft64-static: $(CLIOBJ) $(LIB)
@@ -26,22 +37,23 @@ bench-inputs: fixtures
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar" > "$(abspath $(BUILD_ROOT)/neon)/expected"
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar-long" > "$(abspath $(BUILD_ROOT)/neon)/expected-long"
 
-bench: rv64-release-k3 bench-inputs
-	@env CRAFT64_BIN="$(K3_RELEASE)/craft64" QEMU_RISCV64="$(QEMU_RISCV64)" \
+bench: rv64-release-rva23 bench-inputs
+	@env CRAFT64_BIN="$(RVA23_RELEASE)/craft64" QEMU_RISCV64="$(QEMU_RISCV64)" \
 	    BENCH_CPU_MODEL="$(QEMU_VECTOR_CPU),vlen=256" QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" \
 	    RESULTS_DIR="$(RESULTS_DIR)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" \
 	    BENCH_RV64_CC="$(RV64_CC)" BENCH_AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
 	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" EMBENCH_GSF="$(EMBENCH_GSF)" \
-	    BENCH_FLAGS="$(RELEASE_FLAGS) $(K3_CFLAGS)" tools/bench/record.sh
+	    BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" tools/bench/record.sh
 
-package: rv64-release-gc rv64-release-k3 bench-inputs
+package: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
 	    RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
-	    K3_CFLAGS="$(K3_CFLAGS)" RELEASE_FLAGS="$(RELEASE_FLAGS)" EMBENCH_GSF="$(EMBENCH_GSF)" \
+	    RVA22_CFLAGS="$(RVA22_CFLAGS)" RVA23_CFLAGS="$(RVA23_CFLAGS)" \
+	    RELEASE_FLAGS="$(RELEASE_FLAGS)" EMBENCH_GSF="$(EMBENCH_GSF)" \
 	    tools/cross/package.sh
 
-deb: rv64-release-gc rv64-release-k3 fixtures
+deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23 fixtures
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" tools/cross/deb.sh
 
@@ -54,10 +66,14 @@ release-bundle: package deb
 	        gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
 	    ./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
 	    (cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \
-	     sha256sum craft64-"$$version"-rv64gc.tar.gz craft64-"$$version"-rva23-k3.tar.gz \
-	               "$$src" craft64_"$$version"_riscv64.deb craft64-rva23_"$$version"_riscv64.deb > SHA256SUMS); \
+	     sha256sum craft64-"$$version"-rv64gc.tar.gz craft64-"$$version"-rva22.tar.gz \
+	               craft64-"$$version"-rva23.tar.gz "$$src" \
+	               craft64_"$$version"_riscv64.deb craft64-rva22_"$$version"_riscv64.deb \
+	               craft64-rva23_"$$version"_riscv64.deb > SHA256SUMS); \
 	    echo "Release bundle ready in $(PACKAGE_DIR) (version $$version)"
 
 package-test: package deb
-	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" K3_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
+	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" \
+	    RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
+	    RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
 	    tests/integration/package.sh "$(PACKAGE_DIR)"

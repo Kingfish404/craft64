@@ -195,7 +195,8 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
         arena_cursor = 0;
     uint64_t gaddr = C64_THUNK_ARENA_BASE + arena_cursor;
     if (vm->direct.permissions && gaddr < C64_APERTURE &&
-        (vm->direct.permissions[gaddr >> 12] & C64_PERM_WRITE)) {
+        (vm->direct.permissions[gaddr >> 12] & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
+            (C64_PERM_READ | C64_PERM_WRITE)) {
         memcpy((void *)(vm->direct.bias + gaddr), host_str, len);
         arena_cursor = (arena_cursor + len + 7u) & ~UINT64_C(7);
         if (str_cache_count < STR_CACHE_MAX)

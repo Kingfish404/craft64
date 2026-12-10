@@ -58,7 +58,8 @@ int64_t c64_fd_metadata(c64_process *p, int host, bool pipe, uint64_t address, b
         if (stat("/proc/self/task", &task) == 0 && c64_load_le64(data) == (uint64_t)task.st_dev &&
             c64_load_le64(data + 8) == task.st_ino) {
             pthread_mutex_lock(&p->thread_lock);
-            uint32_t threads = p->live_threads ? (uint32_t)p->live_threads : 1u;
+            unsigned lt = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED);
+            uint32_t threads = lt ? (uint32_t)lt : 1u;
             pthread_mutex_unlock(&p->thread_lock);
             c64_store_le32(data + 20, 2u + threads);
         }

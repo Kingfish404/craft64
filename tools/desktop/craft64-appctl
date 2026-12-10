@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:0}"
+if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
+  export XAUTHORITY="$HOME/.Xauthority"
+fi
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+APPS=(steam weixin wps easyeda-pro feishu dingtalk)
+
+notify() {
+  local title="$1"
+  local body="$2"
+  local icon="${3:-dialog-information}"
+  if command -v gdbus >/dev/null 2>&1; then
+    local bus="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+    DBUS_SESSION_BUS_ADDRESS="$bus" gdbus call --session \
+      --dest org.freedesktop.Notifications \
+      --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.Notify \
+      "Craft64" 0 "$icon" "$title" "$body" "[]" "{}" 3000 >/dev/null 2>&1 || true
+  fi
+}
+
+match_pids() {
+  local app="$1"
+  local self="$$"
+  python3 - "$app" "$self" "$HOME" <<'PY'
+import os, sys
+
+app, self_pid, home = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+patterns = {
+    "steam": [
+        os.path.join(home, ".local/share/Steam/steamrtarm64"),
+        os.path.join(home, "Applications/steam/"),
+        "steamrtarm64/steam",
+        "steamrtarm64/steamwebhelper",
+    ],
+    "weixin": [
+        os.path.join(home, "Applications/weixin/app/"),
+        os.path.join(home, "Applications/weixin/run-weixin"),
+    ],
+    "wps": [
+        os.path.join(home, "Applications/wps/app/opt/kingsoft/wps-office/office6"),
+        os.path.join(home, "Applications/wps/run-wps"),
+    ],
+    "easyeda-pro": [
+        os.path.join(home, "Applications/easyeda-pro/"),
+        "easyeda-pro/easyeda-pro",
+        "EasyEDA-Pro/cache.arm64",
+    ],
+    "feishu": [
+        os.path.join(home, "Applications/feishu/"),
+        "opt/bytedance/feishu/feishu",
+    ],
+    "dingtalk": [
+        os.path.join(home, "Applications/dingtalk/"),
+        "com.alibabainc.dingtalk",
+    ],
+}
+pats = patterns.get(app, [])
+env_tag = f"CRAFT64_APP={app}".encode("utf-8")
+pids = []
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    if pid == self_pid or pid == 1:
+        continue
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        continue
+    if not raw:
+        continue
+    cmd = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+    if "craft64-appctl" in cmd:
+        continue
+    matched = any(p in cmd for p in pats)
+    if not matched and "craft64" in cmd:
+        try:
+            env = open(f"/proc/{pid}/environ", "rb").read()
+            if env_tag in env.split(b"\x00"):
+                matched = True
+        except OSError:
+            pass
+    if matched:
+        pids.append(pid)
+print(" ".join(str(p) for p in sorted(set(pids))))
+PY
+}
+
+cleanup_steam_ipc() {
+  rm -f /dev/shm/u"$(id -u)"-Shm_* \
+        /dev/shm/u"$(id -u)"-ValveIPCSharedObj-Steam \
+        "$HOME/.steam/steam.pid" \
+        "$HOME/.steam/steam.pipe" 2>/dev/null || true
+}
+
+quit_app() {
+  local app="$1"
+  local pids
+  pids="$(match_pids "$app")"
+  if [ -z "$pids" ]; then
+    [ "$app" = "steam" ] && cleanup_steam_ipc
+    return 0
+  fi
+  # Graceful SIGTERM first so configs/sessions flush cleanly.
+  kill -TERM $pids 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    sleep 0.1
+    pids="$(match_pids "$app")"
+    [ -z "$pids" ] && break
+  done
+  if [ -n "$pids" ]; then
+    kill -KILL $pids 2>/dev/null || true
+    sleep 0.2
+  fi
+  [ "$app" = "steam" ] && cleanup_steam_ipc
+  notify "Craft64" "Quit ${app} completely" "craft64-${app}"
+}
+
+restart_app() {
+  local app="$1"
+  quit_app "$app"
+  case "$app" in
+    steam|weixin|wps|easyeda-pro|feishu|dingtalk)
+      nohup "$HOME/.local/bin/craft64-${app}" >/dev/null 2>&1 </dev/null &
+      ;;
+    *) echo "Unknown app: $app" >&2; exit 2 ;;
+  esac
+}
+
+kill_active() {
+  local wid pid cmd wm_class
+  wid="$(xprop -root _NET_ACTIVE_WINDOW 2>/dev/null | awk '/_NET_ACTIVE_WINDOW/{print $NF}')"
+  if [ -z "$wid" ] || [ "$wid" = "0x0" ]; then
+    exit 0
+  fi
+  pid="$(xprop -id "$wid" _NET_WM_PID 2>/dev/null | awk -F' = ' '/_NET_WM_PID/{print $2}' | tr -d ' ')"
+  wm_class="$(xprop -id "$wid" WM_CLASS 2>/dev/null || true)"
+
+  local detected=""
+  if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+    local cur="$pid"
+    for _ in 1 2 3 4 5; do
+      [ -r "/proc/$cur/cmdline" ] || break
+      cmd="$(tr '\0' ' ' < "/proc/$cur/cmdline" 2>/dev/null || true)"
+      case "$cmd" in
+        *steamrtarm64*|*"Applications/steam/"*) detected="steam"; break ;;
+        *"Applications/weixin/"*) detected="weixin"; break ;;
+        *"Applications/wps/"*|*"wps-office/office6"*) detected="wps"; break ;;
+        *"Applications/easyeda-pro/"*|*"easyeda-pro/easyeda-pro"*) detected="easyeda-pro"; break ;;
+        *"Applications/feishu/"*|*"bytedance/feishu"*) detected="feishu"; break ;;
+        *"Applications/dingtalk/"*|*"com.alibabainc.dingtalk"*) detected="dingtalk"; break ;;
+      esac
+      cur="$(awk '/^PPid:/{print $2}' "/proc/$cur/status" 2>/dev/null || true)"
+      [ -z "$cur" ] || [ "$cur" -le 1 ] && break
+    done
+  fi
+  if [ -z "$detected" ]; then
+    case "$wm_class" in
+      *steam*|*Steam*) detected="steam" ;;
+      *wechat*|*WeChat*|*weixin*) detected="weixin" ;;
+      *wps*|*WPS*|*et*|*wpp*) detected="wps" ;;
+      *easyeda*|*EasyEDA*) detected="easyeda-pro" ;;
+      *feishu*|*Feishu*|*Lark*) detected="feishu" ;;
+      *dingtalk*|*DingTalk*) detected="dingtalk" ;;
+    esac
+  fi
+
+  if [ -n "$detected" ]; then
+    quit_app "$detected"
+    return 0
+  fi
+
+  if [ -n "$pid" ] && [ -r "/proc/$pid/comm" ]; then
+    local comm
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+    case "$comm" in
+      openbox|tint2|labwc|wayvnc|Xwayland|craft64-wm-decor|craft64-virgl-server|pcmanfm-qt|lxqt-*|Xtigervnc|sshd|systemd|bash|zsh)
+        exit 0
+        ;;
+    esac
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 0.5
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    notify "Craft64" "Stopped window process ${comm} (PID ${pid})" "process-stop"
+  fi
+}
+
+status_apps() {
+  for app in "${APPS[@]}"; do
+    local pids
+    pids="$(match_pids "$app")"
+    if [ -z "$pids" ]; then
+      printf "%-12s stopped\n" "$app"
+    else
+      local count rss_kb
+      count="$(wc -w <<< "$pids")"
+      rss_kb="$(ps -o rss= -p "${pids// /,}" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+      printf "%-12s running  procs=%-3d  rss=%.1f MiB\n" "$app" "$count" "$(awk "BEGIN{print $rss_kb/1024}")"
+    fi
+  done
+}
+
+cmd="${1:-status}"
+shift || true
+case "$cmd" in
+  quit)
+    target="${1:-all}"
+    if [ "$target" = "all" ]; then
+      for a in "${APPS[@]}"; do quit_app "$a"; done
+    else
+      quit_app "$target"
+    fi
+    ;;
+  restart)
+    restart_app "${1:?app required}"
+    ;;
+  kill-active)
+    kill_active
+    ;;
+  status)
+    status_apps
+    ;;
+  *)
+    echo "Usage: craft64-appctl {status|quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|all>|restart <app>|kill-active}" >&2
+    exit 2
+    ;;
+esac

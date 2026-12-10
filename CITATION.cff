@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "CRaft64: An AArch64 Linux Userspace Compatibility Runtime for RV64 Linux"
+message: "If you use CRaft64 in your research or engineering work, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Jin
+    given-names: Yu
+    email: lambda.jinyu@gmail.com
+    affiliation: "Department of Electronic Engineering, Tsinghua University"
+repository-code: "https://github.com/Kingfish404/craft64"
+url: "https://github.com/Kingfish404/craft64"
+abstract: "CRaft64 is a zero-dependency C23 AArch64-to-RV64 Linux userspace compatibility runtime with an RV64/RVV 1.0 JIT, superblock chaining, hardware RAS optimization, Direct-VA fault recovery, parallel AOT caching, host library/GPU thunks, and transparent binfmt_misc support."
+keywords:
+  - dynamic-binary-translation
+  - aarch64
+  - riscv
+  - rv64
+  - rvv
+  - jit
+  - linux
+  - compatibility-runtime
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-09"

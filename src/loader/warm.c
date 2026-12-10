@@ -161,7 +161,8 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
             identity[2 * i + 1] = (c64_byte_span){lengths[i], 8};
             identity[2 * i + 2] = elf->file;
         }
-        if (main->file.size < 32768 || !c64_host_sha256(identity, 2 * count + 1, &loader->identity)) {
+        size_t total_file = main->file.size + (interp ? interp->file.size : 0);
+        if (total_file < 32768 || !c64_host_sha256(identity, 2 * count + 1, &loader->identity)) {
             c64_sha256 hash;
             c64_sha256_init(&hash);
             for (size_t i = 0; i < 2 * count + 1 && st == C64_OK; ++i)

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build and run the Craft64 physical K3 cross-translator benchmark suite.
+"""Build and run the CRaft64 physical RV64 cross-translator benchmark suite.
 
-Compares Craft64 against QEMU 10.2.1, Box64 v0.4.5, Felix86 26.12, and Native
-RV64/RVV across CoreMark, NEON/RVV, MT, IPC, Sysperf, and (optionally) Embench.
+Compares CRaft64 against QEMU, Box64, Felix86, and Native RV64/RVV across
+CoreMark, NEON/RVV, MT, IPC, Sysperf, and (optionally) Embench on any RV64
+Linux host (e.g., SpacemiT K1/K3, SiFive P550, XuanTie C920).
 """
 
 from __future__ import annotations
@@ -40,6 +41,35 @@ TRIALS = int(sys.argv[3])
 QUICK = sys.argv[4] == "1"
 ENGINES = set(sys.argv[5].split(",")) if len(sys.argv) > 5 and sys.argv[5] else {"craft64", "qemu", "box64", "felix86", "native"}
 
+NCPUS = os.cpu_count() or 1
+SINGLE_CPU = os.environ.get("CRAFT64_BENCH_SINGLE_CPU") or str(min(6, NCPUS - 1))
+MULTI_CPUS = os.environ.get("CRAFT64_BENCH_MULTI_CPUS") or (f"0-{min(7, NCPUS - 1)}" if NCPUS > 1 else "0")
+
+def count_cpu_spec(spec):
+    total = 0
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            total += max(0, int(hi) - int(lo) + 1)
+        else:
+            total += 1
+    return max(1, total)
+
+MULTI_COUNT = count_cpu_spec(MULTI_CPUS)
+MT_THREADS = [t for t in (1, 2, 4, 8) if t <= MULTI_COUNT] or [1]
+
+def read_cpuinfo_isa():
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.lower().startswith("isa"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
 HOME = Path.home()
 BENCH_DIR = Path(os.environ.get("CRAFT64_BENCH_DIR", str(HOME / "bench")))
 CRAFT64 = str(HOME / ".local/bin/craft64")
@@ -75,7 +105,8 @@ def env_for(engine, extra_x86_libs=False, qemu_desktop=False):
             e["LD_LIBRARY_PATH"] = X86_EXTRA_LIBS
     return e
 
-def cmd_for(engine, binary, args, cpu="6", desktop=False, repeat=1, static_guest=False):
+def cmd_for(engine, binary, args, cpu=None, desktop=False, repeat=1, static_guest=False):
+    cpu = SINGLE_CPU if cpu is None else cpu
     prefix = ["taskset", "-c", cpu]
     if engine == "craft64":
         c = [*prefix, CRAFT64, "--artifact-cache", "off"]
@@ -129,13 +160,22 @@ results = {
         "time": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "trials": TRIALS,
         "quick": QUICK,
+        "cpu_count": NCPUS,
+        "single_cpu": SINGLE_CPU,
+        "multi_cpus": MULTI_CPUS,
+        "mt_threads": MT_THREADS,
+        "isa": read_cpuinfo_isa(),
     }
 }
-print(f"[meta] craft64={results['meta']['craft64_sha256'][:16]} trials={TRIALS} quick={QUICK}", flush=True)
+print(
+    f"[meta] craft64={results['meta']['craft64_sha256'][:16]} trials={TRIALS} quick={QUICK} "
+    f"cpus={NCPUS} single={SINGLE_CPU} multi={MULTI_CPUS} isa={results['meta']['isa'] or 'unknown'}",
+    flush=True,
+)
 
-# 1. CoreMark (CPU 6, >= 10 s unless --quick)
+# 1. CoreMark (single CPU, >= 10 s unless --quick)
 if "coremark" in SUITES:
-    print("\n=== CoreMark (CPU 6) ===", flush=True)
+    print(f"\n=== CoreMark (CPU {SINGLE_CPU}) ===", flush=True)
     cm = {}
     cm_specs = {
         "craft64": (str(BENCH_DIR / "coremark/coremark-aarch64"), 110000 if not QUICK else 20000),
@@ -151,9 +191,9 @@ if "coremark" in SUITES:
         valid_all = True
         for _ in range(TRIALS):
             rc, dt, out, err = run_timed(
-                cmd_for(eng, bpath, ["0x0", "0x0", "0x66", str(iters), "7", "1", "2000"], cpu="6"),
+                cmd_for(eng, bpath, ["0x0", "0x0", "0x66", str(iters), "7", "1", "2000"], cpu=SINGLE_CPU),
                 env_for(eng),
-                timeout=120,
+                timeout=300,
             )
             txt = out.decode(errors="replace")
             m = re.search(r"Iterations/Sec\s*:\s*([0-9.]+)", txt)
@@ -170,9 +210,9 @@ if "coremark" in SUITES:
     results["coremark"] = cm
     save_partial()
 
-# 2. NEON / RVV (CPU 6)
+# 2. NEON / RVV (single CPU)
 if "neon" in SUITES:
-    print("\n=== NEON / RVV (CPU 6) ===", flush=True)
+    print(f"\n=== NEON / RVV (CPU {SINGLE_CPU}) ===", flush=True)
     neon = {}
     for variant, gbin, nbin in [
         ("guest-long", STAGE / "neon/guest-long", STAGE / "neon/native-long"),
@@ -189,14 +229,14 @@ if "neon" in SUITES:
             shas = []
             for _ in range(TRIALS):
                 rc, dt, out, err = run_timed(
-                    cmd_for(eng, bpath, [], cpu="6", static_guest=(eng != "native")),
+                    cmd_for(eng, bpath, [], cpu=SINGLE_CPU, static_guest=(eng != "native")),
                     env_for(eng),
                     timeout=120,
                 )
                 if rc == 0:
                     times.append(dt)
                     shas.append(hashlib.sha256(out).hexdigest()[:12])
-            if eng == "native" and shas:
+            if ref_sha is None and shas:
                 ref_sha = shas[0]
             med = round(statistics.median(times), 2) if times else None
             v_res[eng] = {"median_ms": med, "sha": shas[0] if shas else None, "match": (shas[0] == ref_sha if shas and ref_sha else False)}
@@ -205,9 +245,9 @@ if "neon" in SUITES:
     results["neon"] = neon
     save_partial()
 
-# 3. Embench-IoT GSF=100 (optional, CPU 6)
+# 3. Embench-IoT GSF=100 (optional, single CPU)
 if "embench" in SUITES:
-    print("\n=== Embench-IoT GSF=100 (CPU 6) ===", flush=True)
+    print(f"\n=== Embench-IoT GSF=100 (CPU {SINGLE_CPU}) ===", flush=True)
     wlist = [
         "aha-mont64", "crc32", "depthconv", "edn", "huffbench", "matmult-int",
         "md5sum", "nettle-aes", "nettle-sha256", "nsichneu", "picojpeg", "qrduino",
@@ -224,6 +264,8 @@ if "embench" in SUITES:
         ("native", "rv64", False),
     ]:
         e_base = "craft64" if eng.startswith("craft64") else eng
+        if e_base not in ENGINES:
+            continue
         per_w = {}
         for w in wlist:
             bpath = eb_root / arch_dir / f"{w}-100"
@@ -233,7 +275,7 @@ if "embench" in SUITES:
                 continue
             vals = []
             for _ in range(TRIALS):
-                cmd = cmd_for(e_base, bpath, [], cpu="6", repeat=(2 if reused else 1))
+                cmd = cmd_for(e_base, bpath, [], cpu=SINGLE_CPU, repeat=(2 if reused else 1))
                 rc, dt, out, err = run_timed(cmd, env_for(e_base), timeout=120)
                 if rc == 0:
                     if reused:
@@ -249,10 +291,10 @@ if "embench" in SUITES:
         print(f"  {eng:15s}: geomean={gm} ms ({len(per_w)}/19)", flush=True)
     results["embench"] = eb
 
-# 4. Multithreading (tests/mt, CPUs 0-7)
+# 4. Multithreading (tests/mt, multi-core cluster)
 if "mt" in SUITES:
-    print("\n=== Multithreading (tests/mt, CPUs 0-7) ===", flush=True)
-    work_iters = "200000000" if QUICK else "2000000000"
+    print(f"\n=== Multithreading (tests/mt, CPUs {MULTI_CPUS}) ===", flush=True)
+    work_iters = os.environ.get("CRAFT64_MT_ITERS", "200000000" if QUICK else "2000000000")
     atom_iters = "100000" if QUICK else "200000"
     pp_iters = "2000" if QUICK else "5000"
     mt_bins = {
@@ -267,13 +309,13 @@ if "mt" in SUITES:
         if eng not in ENGINES:
             continue
         eres = {}
-        for th in [1, 2, 4, 8]:
+        for th in MT_THREADS:
             comp_vals, atom_vals, pp_vals, chks = [], [], [], []
             for trial in range(TRIALS):
                 rc, dt, out, err = run_timed(
-                    cmd_for(e, bpath, [str(th), work_iters, atom_iters, pp_iters], cpu="0-7", desktop=dsk),
+                    cmd_for(e, bpath, [str(th), work_iters, atom_iters, pp_iters], cpu=MULTI_CPUS, desktop=dsk),
                     env_for(e, qemu_desktop=dsk),
-                    timeout=45,
+                    timeout=240,
                 )
                 txt = out.decode(errors="replace")
                 if rc == 0:
@@ -295,17 +337,22 @@ if "mt" in SUITES:
             }
             print(f"    {eng:8s} {th}T: comp={eres[f'{th}T']['compute_mops']} atom={eres[f'{th}T']['atomic_mops']} pp={eres[f'{th}T']['pingpong_kops']}", flush=True)
         mt[eng] = eres
+        th_labels = "/".join(f"{t}T" for t in MT_THREADS)
+        comp_str = "/".join(str(eres[f"{t}T"]["compute_mops"]) for t in MT_THREADS)
+        max_th = f"{MT_THREADS[-1]}T"
+        pp_th = "2T" if "2T" in eres else "1T"
         print(
-            f"  {eng:8s}: comp(1/2/4/8T)={eres['1T']['compute_mops']}/{eres['2T']['compute_mops']}/{eres['4T']['compute_mops']}/{eres['8T']['compute_mops']} Mop/s  "
-            f"atom(1/8T)={eres['1T']['atomic_mops']}/{eres['8T']['atomic_mops']}  pp(2T)={eres['2T']['pingpong_kops']} kop/s",
+            f"  {eng:8s}: comp({th_labels})={comp_str} Mop/s  "
+            f"atom(1T/{max_th})={eres['1T']['atomic_mops']}/{eres[max_th]['atomic_mops']}  "
+            f"pp({pp_th})={eres[pp_th]['pingpong_kops']} kop/s",
             flush=True,
         )
     results["mt"] = mt
     save_partial()
 
-# 5. IPC (tests/ipc, CPUs 0-7)
+# 5. IPC (tests/ipc, multi-core cluster)
 if "ipc" in SUITES:
-    print("\n=== IPC (tests/ipc, CPUs 0-7) ===", flush=True)
+    print(f"\n=== IPC (tests/ipc, CPUs {MULTI_CPUS}) ===", flush=True)
     ipc_bins = {
         "craft64": ("craft64", STAGE / "ipc/ipc-aarch64", True),
         "qemu": ("qemu", STAGE / "ipc/ipc-aarch64", True),
@@ -320,7 +367,7 @@ if "ipc" in SUITES:
         pipe_v, sock_v, exec_v, pchk, echk = [], [], [], [], []
         for _ in range(TRIALS):
             rc, dt, out, err = run_timed(
-                cmd_for(e, bpath, [], cpu="0-7", desktop=dsk),
+                cmd_for(e, bpath, [], cpu=MULTI_CPUS, desktop=dsk),
                 env_for(e, qemu_desktop=dsk),
                 timeout=180,
             )
@@ -349,9 +396,9 @@ if "ipc" in SUITES:
     results["ipc"] = ipc
     save_partial()
 
-# 6. Sysperf (tests/sysperf, CPUs 0-7)
+# 6. Sysperf (tests/sysperf, multi-core cluster)
 if "sysperf" in SUITES:
-    print("\n=== Sysperf (tests/sysperf, CPUs 0-7) ===", flush=True)
+    print(f"\n=== Sysperf (tests/sysperf, CPUs {MULTI_CPUS}) ===", flush=True)
     sp_args = ["--quick"] if QUICK else []
     sp_bins = {
         "native": ("native", STAGE / "sysperf/sysperf-rv64", False),
@@ -369,7 +416,7 @@ if "sysperf" in SUITES:
         skips = {}
         for _ in range(TRIALS):
             rc, dt, out, err = run_timed(
-                cmd_for(e, bpath, sp_args, cpu="0-7", desktop=dsk),
+                cmd_for(e, bpath, sp_args, cpu=MULTI_CPUS, desktop=dsk),
                 env_for(e, extra_x86_libs=(e in ("box64", "felix86")), qemu_desktop=dsk),
                 timeout=300,
             )
@@ -438,7 +485,10 @@ def fmt_pct(val: float | None, native: float | None, higher_is_better: bool = Fa
 
 def print_summary(data: dict) -> None:
     meta = data.get("meta", {})
-    print(f"\n=== K3 Benchmark Summary (craft64={meta.get('craft64_sha256', '')[:16]}, {meta.get('time', '')}) ===")
+    scpu = meta.get("single_cpu", "?")
+    mcpus = meta.get("multi_cpus", "?")
+    mt_threads = [f"{t}T" for t in meta.get("mt_threads", [1, 2, 4, 8])]
+    print(f"\n=== RV64 Benchmark Summary (craft64={meta.get('craft64_sha256', '')[:16]}, {meta.get('time', '')}, isa={meta.get('isa', 'unknown')}) ===")
 
     if "coremark" in data:
         cm = data["coremark"]
@@ -447,8 +497,8 @@ def print_summary(data: dict) -> None:
         b = (cm.get("box64") or {}).get("median")
         f = (cm.get("felix86") or {}).get("median")
         n = (cm.get("native") or {}).get("median")
-        print("\n#### CoreMark (CPU 6, iter/s, higher is better)")
-        print("| Metric | craft64 | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
+        print(f"\n#### CoreMark (CPU {scpu}, iter/s, higher is better)")
+        print("| Metric | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         print(
             f"| CoreMark | {c64} | {q} | {b} | {f} | {n} | "
@@ -456,8 +506,8 @@ def print_summary(data: dict) -> None:
         )
 
     if "neon" in data:
-        print("\n#### NEON / RVV (CPU 6, ms, lower is better)")
-        print("| Kernel | craft64 | QEMU 10.2.1 | Native RVV | vs QEMU | % Native |")
+        print(f"\n#### NEON / RVV (CPU {scpu}, ms, lower is better)")
+        print("| Kernel | craft64 | QEMU | Native RVV | vs QEMU | % Native |")
         print("| --- | ---: | ---: | ---: | ---: | ---: |")
         for k, v in data["neon"].items():
             c64 = (v.get("craft64") or {}).get("median_ms")
@@ -467,13 +517,14 @@ def print_summary(data: dict) -> None:
 
     if "mt" in data:
         mt = data["mt"]
-        print("\n#### Multithreading (tests/mt, CPUs 0-7, higher is better)")
-        print("| Workload | Unit | craft64 | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
+        pp_threads = ["2T"] if "2T" in mt_threads else ["1T"]
+        print(f"\n#### Multithreading (tests/mt, CPUs {mcpus}, higher is better)")
+        print("| Workload | Unit | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
         print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for metric, label, unit, threads in [
-            ("compute_mops", "steady compute", "Mop/s", ["1T", "2T", "4T", "8T"]),
-            ("atomic_mops", "atomic fetch_add+CAS", "Mop/s", ["1T", "2T", "4T", "8T"]),
-            ("pingpong_kops", "mutex+condvar ping-pong", "kop/s", ["2T"]),
+            ("compute_mops", "steady compute", "Mop/s", mt_threads),
+            ("atomic_mops", "atomic fetch_add+CAS", "Mop/s", mt_threads),
+            ("pingpong_kops", "mutex+condvar ping-pong", "kop/s", pp_threads),
         ]:
             for th in threads:
                 vals = {e: ((mt.get(e) or {}).get(th) or {}).get(metric) for e in ("craft64", "qemu", "box64", "felix86", "native")}
@@ -485,8 +536,8 @@ def print_summary(data: dict) -> None:
 
     if "ipc" in data:
         ipc = data["ipc"]
-        print("\n#### IPC (tests/ipc, CPUs 0-7, higher is better)")
-        print("| Workload | Unit | craft64 | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
+        print(f"\n#### IPC (tests/ipc, CPUs {mcpus}, higher is better)")
+        print("| Workload | Unit | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
         print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for key, label, unit in [
             ("pipe_mbs", "pipe2 + fork (8 MiB)", "MiB/s"),
@@ -504,8 +555,8 @@ def print_summary(data: dict) -> None:
         sp = data["sysperf"]
         native_cases = (sp.get("native") or {}).get("cases", {})
         order = list(native_cases.keys())
-        print("\n#### Sysperf (tests/sysperf, CPUs 0-7, ms, lower is better)")
-        print("| Workload | craft64 | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
+        print(f"\n#### Sysperf (tests/sysperf, CPUs {mcpus}, ms, lower is better)")
+        print("| Workload | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
         print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for name in order:
             vals = {}
@@ -530,17 +581,21 @@ def print_summary(data: dict) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Craft64 physical RV64 cross-translator benchmarks.")
-    ap.add_argument("--host", default=os.environ.get("K3_HOST", ""), help="SSH host for physical RV64 board (or set K3_HOST)")
+    ap = argparse.ArgumentParser(description="Run CRaft64 physical RV64 cross-translator benchmarks.")
+    ap.add_argument("--host", default=os.environ.get("RV64_HOST") or os.environ.get("K3_HOST", ""),
+                    help="SSH host for physical RV64 board (or set RV64_HOST)")
     ap.add_argument("--suites", default="coremark,neon,mt,ipc,sysperf", help="Comma-separated suites (coremark,neon,embench,mt,ipc,sysperf)")
     ap.add_argument("--engines", default="craft64,qemu,box64,felix86,native", help="Comma-separated engines (craft64,qemu,box64,felix86,native)")
     ap.add_argument("--trials", type=int, default=3, help="Trials per benchmark (default: 3)")
     ap.add_argument("--quick", action="store_true", help="Short smoke mode")
     ap.add_argument("--no-build", action="store_true", help="Skip local benchmark compilation")
-    ap.add_argument("--out", default=str(REPO_ROOT / "build/bench/k3-suite-results.json"), help="Local JSON output path")
+    ap.add_argument("--mt-iters", default="", help="Override tests/mt compute iterations")
+    ap.add_argument("--single-cpu", default="", help="Pin single-core runs to this CPU ID (default: auto)")
+    ap.add_argument("--multi-cpus", default="", help="Pin multi-core runs to this CPU list/range (default: auto)")
+    ap.add_argument("--out", default=str(REPO_ROOT / "build/bench/rv64-suite-results.json"), help="Local JSON output path")
     args = ap.parse_args()
     if not args.host:
-        ap.error("--host is required (or set K3_HOST=<user@rv64-host>)")
+        ap.error("--host is required (or set RV64_HOST=<user@rv64-host>)")
 
     suites = {s.strip() for s in args.suites.split(",") if s.strip()}
     if not args.no_build:
@@ -581,9 +636,17 @@ def main() -> int:
             run_local(["scp", "-q", *[str(REPO_ROOT / f"build/neon/{b}") for b in ("guest-long", "guest-steady", "native-long", "native-steady")], f"{args.host}:{remote_stage}/neon/"])
 
     try:
+        env_parts = []
+        if args.mt_iters:
+            env_parts.append(f"CRAFT64_MT_ITERS={shlex.quote(args.mt_iters)}")
+        if args.single_cpu:
+            env_parts.append(f"CRAFT64_BENCH_SINGLE_CPU={shlex.quote(args.single_cpu)}")
+        if args.multi_cpus:
+            env_parts.append(f"CRAFT64_BENCH_MULTI_CPUS={shlex.quote(args.multi_cpus)}")
+        remote_env = (" ".join(env_parts) + " ") if env_parts else ""
         run_local([
             "ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=6", args.host,
-            f"python3 -u {remote_stage}/run_remote.py {remote_stage} {shlex.quote(','.join(sorted(suites)))} {args.trials} {1 if args.quick else 0} {shlex.quote(args.engines)}",
+            f"{remote_env}python3 -u {remote_stage}/run_remote.py {remote_stage} {shlex.quote(','.join(sorted(suites)))} {args.trials} {1 if args.quick else 0} {shlex.quote(args.engines)}",
         ])
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)

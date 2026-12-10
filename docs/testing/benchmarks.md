@@ -1,6 +1,6 @@
 # Release benchmarks
 
-The root `bench` target builds the optimized K3 release and records four JSON datasets under `build/bench/results/`. The default source-tree run uses a single allowed CPU, one compiler worker and QEMU RV64 with VLEN 256. The packaged benchmark scripts and the cross-translator suite runner execute directly on RV64 Linux. Record the runner, ISA, binary identity and measurement interval when quoting a result. [Measurement code](../../tools/bench/measure.py) · [Suite launcher](../../tools/bench/record.sh) · [5-engine suite runner](../../tools/bench/k3-suite.sh) · [Reference testbed logs](k3.md)
+The root `bench` target builds the optimized RVA23 release and records four JSON datasets under `build/bench/results/`. The default source-tree run uses a single allowed CPU, one compiler worker and QEMU RV64 with VLEN 256. The packaged benchmark scripts and the cross-translator suite runner execute directly on RV64 Linux. Record the runner, ISA, binary identity and measurement interval when quoting a result. [Measurement code](../../tools/bench/measure.py) · [Suite launcher](../../tools/bench/record.sh) · [5-engine suite runner](../../tools/bench/rv64-suite.sh) · [Reference testbed logs](rv64-kit.md)
 
 | Suite / File | Samples and validation |
 | --- | --- |
@@ -34,29 +34,53 @@ On the reference SpacemiT K3 testbed (RVA23 LTO build, all digests matched `3b6d
 
 ## Native RV64 performance
 
-Measured on a SpacemiT K3 Pico ITX (8× X100 cores at 2.4 GHz on CPUs 0–7, performance governor, RVA23 / RVV 1.0 `VLEN=256`, 31 GiB RAM, Linux `6.18.3-generic`). Single-core timings pin the launcher and all children to X100 CPU 6 with one compiler worker (`--compiler-workers 1`) and report the median of three validated trials. Multi-core, IPC, and syscall suites run across all 8 X100 cores (CPUs 0–7).
+Measured across two RV64 Linux boards with the identical 5-engine harness (`./tools/bench/rv64-suite.sh`):
 
-Cross-translator comparison targets on the same RV64 testbed:
+- **SpacemiT K3 (`X100`)**: 8× X100 cores at 2.4 GHz (CPUs 0–7), RVA23 + RVV 1.0 `VLEN=256`, native GCC 15 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.18.3`.
+- **SpacemiT K1 (`X60`)**: 8× X60 cores at 1.6 GHz (CPUs 0–7), RVA22 + Zicond + RVV 1.0 `VLEN=256`, native GCC 13 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.6`.
 
-- **`craft64`**: current RVA23 LTO release (`--artifact-cache off` for `Fresh`, `--loader-repeat 2 --loader-timing` second run for `Reused`), executing AArch64 ELFs.
-- **QEMU `10.2.1`**: board `qemu-aarch64` `10.2.1`, executing the identical AArch64 ELFs.
-- **box64**: `Box64 riscv64 v0.4.5 76a690c` with RV64 Dynarec (`BOX64_NOBANNER=1`), executing x86-64 ELFs compiled from the identical upstream sources and `-O2` flags against Ubuntu 24.04 glibc 2.39.
+Single-core timings pin the launcher and all children to CPU 6 (`--single-cpu 6`) with one compiler worker (`--compiler-workers 1`) and report the median of three validated trials. Multi-core, IPC, and syscall suites run across CPUs 0–7.
+
+Cross-translator comparison targets on each RV64 testbed:
+
+- **`craft64`**: native PGO+LTO build (`--artifact-cache off` for `Fresh`, `--loader-repeat 2 --loader-timing` second run for `Reused`), executing AArch64 ELFs.
+- **QEMU**: board `qemu-aarch64` (`10.2.1` / `11.1.1`), executing the identical AArch64 ELFs.
+- **box64**: `Box64 riscv64 v0.4.5` with RV64 Dynarec (`BOX64_NOBANNER=1`), executing x86-64 ELFs compiled from the identical upstream sources and `-O2` flags against Ubuntu 24.04 glibc 2.39.
 - **felix86**: `felix86 26.12` (release), executing the identical x86-64 ELFs against the same Ubuntu 24.04 x86-64 rootfs.
 - **Native RV64 / RVV**: native RV64/RVV ELFs compiled from the identical sources.
 
-Re-run the cross-translator suite after any optimization pass with `./tools/bench/k3-suite.sh --host <user@rv64-host> --suites coremark,neon,mt,ipc,sysperf` (add `,embench` for the 19-workload Embench sweep). [Hardware details and qualification](k3.md) · [Application inputs and hashes](../ecosystem.md)
+Re-run the cross-translator suite on any RV64 board after an optimization pass with `./tools/bench/rv64-suite.sh --host <user@rv64-host> --suites coremark,neon,mt,ipc,sysperf` (add `,embench` for the 19-workload Embench sweep; pass `--single-cpu` / `--multi-cpus` to override automatic CPU pinning). [Hardware details and qualification](rv64-kit.md) · [Application inputs and hashes](../ecosystem.md)
 
-### Single-core overview
+### Multi-board summary (SpacemiT K3 & K1, PGO+LTO)
 
-CoreMark reports iterations/s from the official internal clock (`>= 10 s`, verified CRCs `e9f5/e714/1fd7/8e3a`: 110,000 iterations for `craft64`, 35,000 for QEMU, 120,000 for `box64` and `felix86`, and 180,000 for native RV64). Every other row is wall or internal execution time in milliseconds (lower is better). Embench is the geometric mean of all 19 individual program medians. Board QEMU `10.2.1` fails SQLite on RV64 with a SQL logic error (`FAIL`). NEON kernels execute AArch64 NEON assembly directly, so `box64`/`felix86` (x86-64) are marked `—`.
+| Suite / Workload | Board | Unit | `craft64` | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 / RVV | vs QEMU | vs box64 | vs felix86 | % Native |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CoreMark (2K, CPU 6) | K3 (`X100`) | iter/s ↑ | **10,304.45** | 2,472.62 | 10,140.27 | 7,556.68 | 13,731.02 | **4.17×** | **1.02×** | **1.36×** | **75.0%** |
+| CoreMark (2K, CPU 6) | K1 (`X60`) | iter/s ↑ | **3,577.70** | 846.06 | 3,091.51 | 2,367.89 | 5,596.67 | **4.23×** | **1.16×** | **1.51×** | **63.9%** |
+| Embench `GSF=100` (19, Reused) | K3 (`X100`) | ms ↓ | **95.85** | 457.55 | 102.22 | 160.67 | 62.76 | **4.77×** | **1.07×** | **1.68×** | **65.5%** |
+| Embench `GSF=100` (19, Reused) | K1 (`X60`) | ms ↓ | **302.84** | 1,286.26 | 309.41 | 458.85 | 167.93 | **4.25×** | **1.02×** | **1.52×** | **55.5%** |
+| NEON `guest-long` / `steady` | K3 (`X100`) | ms ↓ | **13.07 / 150.18** | 86.06 / 1,526.81 | — | — | 6.20 / 83.01 | **6.58× / 10.17×** | — | — | **47.4% / 55.3%** |
+| NEON `guest-long` / `steady` | K1 (`X60`) | ms ↓ | **32.35 / 295.07** | 224.56 / 3,926.45 | — | — | 15.81 / 191.13 | **6.94× / 13.31×** | — | — | **48.9% / 64.8%** |
+| `mt` steady compute 8T | K3 (`X100`) | Mop/s ↑ | **3,555.55** | 1,665.07 | 3,076.00 | 2,689.68 | 3,924.69 | **2.14×** | **1.16×** | **1.32×** | **90.6%** |
+| `mt` steady compute 8T | K1 (`X60`) | Mop/s ↑ | **491.27** | 282.08 | 444.70 | 422.68 | 504.14 | **1.74×** | **1.10×** | **1.16×** | **97.4%** |
+| `ipc` `pipe2` + `fork` (8 MiB) | K3 (`X100`) | MiB/s ↑ | **341.92** | 145.43 | 338.28 | 313.99 | 432.15 | **2.35×** | **1.01×** | **1.09×** | **79.1%** |
+| `ipc` `pipe2` + `fork` (8 MiB) | K1 (`X60`) | MiB/s ↑ | **133.57** | 40.29 | 82.55 | 84.30 | 181.82 | **3.32×** | **1.62×** | **1.58×** | **73.5%** |
+| `ipc` `fork` + `dup3` + `execve` (10×) | K3 (`X100`) | op/s ↑ | **51.87** | 12.97 | 49.37 | 16.09 | 885.61 | **4.00×** | **1.05×** | **3.22×** | 5.9% |
+| `ipc` `fork` + `dup3` + `execve` (10×) | K1 (`X60`) | op/s ↑ | **18.51** | 6.25 | 18.63 | 7.01 | 345.41 | **2.96×** | 0.99× | **2.64×** | 5.4% |
+| `sysperf` Total (15 cases) | K3 (`X100`) | ms ↓ | **1,051.98** | 36,736.62 | 1,043.93 | 1,689.59 | 1,055.17 | **34.92×** | 0.99× | **1.61×** | **100.3%** |
+| `sysperf` Total (15 cases) | K1 (`X60`) | ms ↓ | **5,896.19** | 120,067.13 | 5,904.31 | 8,372.22 | 5,535.91 | **20.36×** | **1.00×** | **1.42×** | **93.9%** |
 
-| Workload (single core) | `craft64` Fresh | `craft64` Reused | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 / RVV |
+### Single-core overview (SpacemiT K3)
+
+CoreMark reports iterations/s from the official internal clock (`>= 10 s`, verified CRCs `e9f5/e714/1fd7/8e3a`). Every other row is wall or internal execution time in milliseconds (lower is better). Embench is the geometric mean of all 19 individual program medians. Board QEMU fails SQLite on RV64 with a SQL logic error (`FAIL`). NEON kernels execute AArch64 NEON assembly directly, so `box64`/`felix86` (x86-64) are marked `—`.
+
+| Workload (single core, K3) | `craft64` Fresh | `craft64` Reused | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 / RVV |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CoreMark (iter/s) | **8,523.83** | **8,523.83** | 2,486.86 | 10,139.42 | 7,560.01 | 13,740.46 |
+| CoreMark (iter/s) | **10,304.45** | **10,304.45** | 2,472.62 | 10,140.27 | 7,556.68 | 13,731.02 |
+| Embench (19, `GSF=100`, ms) | 153.17 | **95.85** | 457.55 | 102.22 | 160.67 | 62.76 |
+| NEON `guest-long` (64×1024, ms) | **13.07** | — | 86.06 | — | — | 6.20 |
+| NEON `guest-steady` (1.31M ops, ms) | **150.18** | — | 1,526.81 | — | — | 83.01 |
 | Embench (19, `GSF=1`, ms) | 85.65 | **33.42** | 61.29 | 21.39 | 58.43 | 2.76 |
-| Embench (19, `GSF=100`, ms) | 212.16 | **157.20** | 457.92 | 102.37 | 159.86 | 62.86 |
-| NEON `guest-long` (64×1024, ms) | **31.99** | 34.69 | 85.93 | — | — | 6.32 |
-| NEON `guest-steady` (1.31M ops, ms) | **169.00** | 171.93 | 1,526.10 | — | — | 82.56 |
 | Lua 5.4.8 (ms) | 221.50 | **72.87** | 208.35 | 39.50 | 147.56 | 4.27 |
 | LZ4 compress (ms) | 112.24 | **36.62** | 80.53 | 26.78 | 75.12 | 2.29 |
 | LZ4 decompress (ms) | 110.82 | **35.92** | 79.86 | 27.47 | 73.48 | 2.22 |
@@ -69,15 +93,15 @@ CoreMark reports iterations/s from the official internal clock (`>= 10 s`, verif
 | Plugin `dlopen` (ms) | 104.03 | **35.02** | 74.29 | 20.94 | 71.67 | 2.11 |
 | Dynamic `hello-stdio` (ms) | 88.19 | **32.67** | 59.41 | 18.49 | 60.67 | 1.98 |
 
-Relative throughput ratios compare `craft64` (`Fresh / Reused`, or `Fresh` for CoreMark and NEON) against each reference (`> 1.00×` means `craft64` is faster):
+Relative throughput ratios on K3 compare `craft64` (`Fresh / Reused`, or `Fresh` for CoreMark and NEON) against each reference (`> 1.00×` means `craft64` is faster):
 
-| Workload | vs QEMU 10.2.1 | vs box64 v0.4.5 | vs felix86 26.12 | % of Native |
+| Workload (K3) | vs QEMU | vs box64 v0.4.5 | vs felix86 26.12 | % of Native |
 | --- | ---: | ---: | ---: | ---: |
-| CoreMark | **3.428×** | 0.841× | **1.127×** | **62.0%** |
+| CoreMark | **4.167×** | **1.016×** | **1.364×** | **75.0%** |
+| Embench (19, `GSF=100`) | **2.987×** / **4.774×** | 0.667× / **1.066×** | **1.049×** / **1.676×** | 41.0% / **65.5%** |
+| NEON `guest-long` | **6.585×** | — | — | **47.4%** |
+| NEON `guest-steady` | **10.167×** | — | — | **55.3%** |
 | Embench (19, `GSF=1`) | 0.716× / **1.834×** | 0.250× / 0.640× | 0.682× / **1.748×** | 3.2% / 8.3% |
-| Embench (19, `GSF=100`) | **2.158×** / **2.913×** | 0.483× / 0.651× | 0.753× / **1.017×** | 29.6% / **40.0%** |
-| NEON `guest-long` | **2.686×** | — | — | **19.8%** |
-| NEON `guest-steady` | **9.030×** | — | — | **48.9%** |
 | Lua 5.4.8 | 0.941× / **2.859×** | 0.178× / 0.542× | 0.666× / **2.025×** | 1.9% / 5.9% |
 | LZ4 compress | 0.717× / **2.199×** | 0.239× / 0.731× | 0.669× / **2.051×** | 2.0% / 6.3% |
 | LZ4 decompress | 0.721× / **2.223×** | 0.248× / 0.765× | 0.663× / **2.046×** | 2.0% / 6.2% |
@@ -102,32 +126,33 @@ Sustained workloads amortize dynamic-linker startup and on-demand JIT compilatio
 
 `*` On `lz4_bench`, `craft64` (`501.20 ms`) exceeds the scalar RV64 `-O2` control (`583.93 ms`) because the AArch64 guest delegates bulk `memcpy`/`memmove` via native `libc` thunks into RVV-accelerated host glibc while the translated inner loop matches RV64 scalar throughput.
 
-### Embench-IoT `GSF=100` per-workload breakdown
+### Embench-IoT `GSF=100` per-workload breakdown (SpacemiT K3 & K1)
 
-All 19 programs passed self-checks across all five engines (`ms`, lower is better). Even cold (`Fresh`, zero disk cache), `craft64` beats board QEMU `10.2.1` on 19/19 programs (**2.158×** geomean), and in reused execution reaches **2.913× QEMU** (`157.20 ms`, edging ahead of `felix86` `159.86 ms` by **1.017×**, **40.0%** of native RV64):
+All 19 programs passed self-checks across all five engines (`ms`, lower is better). Even cold (`Fresh`, zero disk cache), `craft64` beats both QEMU and `felix86` on both boards (`153.17` vs `160.67 ms` on K3; `448.42` vs `458.85 ms` on K1), and in reused execution surpasses `box64`, `felix86`, and QEMU on both K3 (**95.85 ms**, **4.77×** QEMU, **1.07×** `box64`, **1.68×** `felix86`, **65.5%** native) and K1 (**302.84 ms**, **4.25×** QEMU, **1.02×** `box64`, **1.52×** `felix86`, **55.5%** native):
 
-| Workload (`GSF=100`, ms) | `craft64` Fresh | `craft64` Reused | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | Reused vs QEMU | % of Native |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| aha-mont64 | 166.39 | **117.16** | 277.32 | 70.67 | 137.34 | 46.09 | 2.367× | 39.3% |
-| crc32 | 255.77 | **206.21** | 768.84 | 179.60 | 294.77 | 80.34 | 3.728× | 39.0% |
-| depthconv | 206.58 | 158.33 | 300.11 | 84.03 | 145.12 | 54.67 | 1.895× | 34.5% |
-| edn | 180.30 | **128.36** | 332.71 | 94.30 | 141.85 | 50.25 | 2.592× | 39.1% |
-| huffbench | 187.37 | 135.50 | 409.04 | 88.19 | 133.44 | 84.21 | 3.019× | 62.1% |
-| matmult-int | 143.42 | **93.27** | 455.81 | 52.19 | 103.24 | 34.04 | 4.887× | 36.5% |
-| md5sum | 145.55 | **93.85** | 389.08 | 89.20 | 130.95 | 52.81 | 4.146× | 56.3% |
-| nettle-aes | 216.06 | 161.59 | 242.41 | 84.79 | 118.66 | 58.19 | 1.500× | 36.0% |
-| nettle-sha256 | 191.64 | **139.19** | 255.01 | 83.10 | 139.84 | 66.53 | 1.832× | 47.8% |
-| nsichneu | 527.39 | 461.49 | 2,661.73 | 142.33 | 259.64 | 84.84 | 5.768× | 18.4% |
-| picojpeg | 225.87 | **166.41** | 383.20 | 140.29 | 175.95 | 57.79 | 2.303× | 34.7% |
-| qrduino | 268.01 | 204.12 | 374.70 | 173.88 | 199.81 | 94.13 | 1.836× | 46.1% |
-| sglib-combined | 274.14 | 218.75 | 573.27 | 152.95 | 208.32 | 94.20 | 2.621× | 43.1% |
-| slre | 220.10 | **167.09** | 747.47 | 114.49 | 173.91 | 51.46 | 4.473× | 30.8% |
-| statemate | 207.30 | 155.32 | 425.08 | 104.44 | 153.99 | 58.20 | 2.737× | 37.5% |
-| tarfind | 163.44 | **113.58** | 515.88 | 61.15 | 117.25 | 57.50 | 4.542× | 50.6% |
-| ud | 201.21 | 149.69 | 364.38 | 89.33 | 146.41 | 51.62 | 2.434× | 34.5% |
-| wikisort | 172.31 | **119.93** | 762.84 | 90.53 | 159.34 | 34.18 | 6.361× | 28.5% |
-| xgboost | 277.08 | 227.43 | 372.72 | 161.27 | 186.54 | 123.34 | 1.639× | 54.2% |
-| **Geomean** | **212.16** | **157.20** | **457.92** | **102.37** | **159.86** | **62.86** | **2.913×** | **40.0%** |
+| Workload (`GSF=100`, K3, ms) | `craft64` Fresh | `craft64` Reused | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 | Reused vs QEMU | Reused vs box64 | % of Native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| aha-mont64 | 137.00 | **84.81** | 280.77 | 70.85 | 137.26 | 46.91 | 3.311× | 0.84× | 55.3% |
+| crc32 | 130.25 | **78.42** | 765.90 | 179.62 | 299.37 | 81.16 | 9.767× | **2.29×** | **103.5%** |
+| depthconv | 144.66 | **93.57** | 308.79 | 85.04 | 147.04 | 57.89 | 3.300× | 0.91× | 61.9% |
+| edn | 137.36 | **82.61** | 325.52 | 94.45 | 142.81 | 50.57 | 3.940× | **1.14×** | 61.2% |
+| huffbench | 140.44 | **85.35** | 410.20 | 88.79 | 133.62 | 83.72 | 4.806× | **1.04×** | 98.1% |
+| matmult-int | 118.13 | **65.54** | 438.46 | 52.41 | 115.45 | 45.05 | 6.690× | 0.80× | 68.7% |
+| md5sum | 119.57 | **65.99** | 383.52 | 90.32 | 130.60 | 50.67 | 5.812× | **1.37×** | 76.8% |
+| nettle-aes | 138.67 | **83.15** | 244.61 | 84.70 | 119.12 | 63.19 | 2.942× | **1.02×** | 76.0% |
+| nettle-sha256 | 130.74 | **75.68** | 252.72 | 83.35 | 140.01 | 66.91 | 3.339× | **1.10×** | 88.4% |
+| nsichneu | 230.66 | **159.61** | 2,667.20 | 142.20 | 275.11 | 77.88 | 16.711× | 0.89× | 48.8% |
+| picojpeg | 169.55 | **108.61** | 377.24 | 136.00 | 175.37 | 57.61 | 3.473× | **1.25×** | 53.0% |
+| qrduino | 211.64 | **144.68** | 373.25 | 173.92 | 202.90 | 93.80 | 2.580× | **1.20×** | 64.8% |
+| sglib-combined | 227.58 | **168.89** | 569.12 | 153.17 | 209.21 | 96.34 | 3.370× | 0.91× | 57.0% |
+| slre | 183.65 | **128.07** | 753.63 | 115.11 | 172.34 | 56.96 | 5.885× | 0.90× | 44.5% |
+| statemate | 149.90 | **95.31** | 421.11 | 105.16 | 153.87 | 64.21 | 4.418× | **1.10×** | 67.4% |
+| tarfind | 103.08 | **51.02** | 522.47 | 61.15 | 118.96 | 43.71 | 10.240× | **1.20×** | 85.7% |
+| ud | 155.84 | **102.46** | 370.04 | 89.50 | 147.73 | 51.32 | 3.612× | 0.87× | 50.1% |
+| wikisort | 127.50 | **72.71** | 787.48 | 90.65 | 159.63 | 37.29 | 10.830× | **1.25×** | 51.3% |
+| xgboost | 243.61 | **190.48** | 371.26 | 161.72 | 185.09 | 128.27 | 1.949× | 0.85× | 67.3% |
+| **Geomean (K3)** | **153.17** | **95.85** | **457.55** | **102.22** | **160.67** | **62.76** | **4.774×** | **1.07×** | **65.5%** |
+| **Geomean (K1)** | **448.42** | **302.84** | **1,286.26** | **309.41** | **458.85** | **167.93** | **4.247×** | **1.02×** | **55.5%** |
 
 ### Single-player games
 
@@ -145,51 +170,70 @@ All 19 programs passed self-checks across all five engines (`ms`, lower is bette
 
 `*` Board QEMU `10.2.1` rendered divergent E1M6 pixels on RV64; `craft64`, `box64`, and `felix86` matched native RV64 across all 38.4M RGBA pixels.
 
-### Multithreading and IPC scaling (8 cores)
+### Multithreading and IPC scaling (8 cores, SpacemiT K3 & K1)
 
-All five engines execute binaries compiled with identical GCC `-std=c11 -O2` scalar flags (`--desktop --artifact-cache off` for `craft64`; `QEMU_LD_PREFIX` set for QEMU `10.2.1` IPC self-exec; 3-trial medians). All runs produced bit-identical checksums (`792e403d0aa8d949` compute, `293be39822e8e425` pipe, `68372d0af654e275` epoll):
+All five engines execute binaries compiled with identical GCC `-std=c11 -O2` scalar flags (`--desktop` for `craft64`; `QEMU_LD_PREFIX` set for QEMU IPC self-exec; 3-trial medians). All runs produced bit-identical checksums (`792e403d0aa8d949` compute, `293be39822e8e425` pipe, `68372d0af654e275` epoll).
 
-| Workload (`tests/mt`, `tests/ipc`, CPUs 0–7) | Unit | `craft64` | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 / felix86 | % of Native |
+SpacemiT K3 (8× X100, CPUs 0–7):
+
+| Workload (`tests/mt`, `tests/ipc`, K3) | Unit | `craft64` | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 / felix86 | % of Native |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mt` steady compute 1T (2B iters) | Mop/s | **393.76** | 217.28 | 404.94 | 345.25 | 503.77 | **1.812×** | 0.972× / **1.141×** | **78.2%** |
-| `mt` steady compute 2T (2B iters) | Mop/s | **782.89** | 434.73 | 809.98 | 688.70 | 1,007.33 | **1.801×** | 0.967× / **1.137×** | **77.7%** |
-| `mt` steady compute 4T (2B iters) | Mop/s | **1,526.93** | 855.25 | 1,619.84 | 1,373.90 | 2,005.14 | **1.785×** | 0.943× / **1.111×** | **76.2%** |
-| `mt` steady compute 8T (2B iters) | Mop/s | **2,912.20** | 1,685.95 | 3,158.47 | 2,730.70 | 3,812.45 | **1.727×** | 0.922× / **1.066×** | **76.4%** |
-| `mt` atomic (`fetch_add` + CAS) 1T | Mop/s | **29.88** | 9.62 | 26.37 | 24.55 | 83.94 | **3.106×** | **1.133×** / **1.217×** | **35.6%** |
-| `mt` atomic (`fetch_add` + CAS) 2T | Mop/s | **11.54** | 5.68 | 9.22 | 17.06 | 24.87 | **2.032×** | **1.252×** / 0.676× | **46.4%** |
-| `mt` atomic (`fetch_add` + CAS) 4T | Mop/s | **5.29** | 5.39 | 5.99 | 11.54 | 13.22 | 0.981× | 0.883× / 0.458× | **40.0%** |
-| `mt` atomic (`fetch_add` + CAS) 8T | Mop/s | **8.69** | 5.29 | 5.45 | 6.96 | 12.89 | **1.643×** | **1.594×** / **1.249×** | **67.4%** |
-| `mt` mutex + condvar ping-pong (2T, 5k) | kop/s | **92.12** | 6.97 | 443.30 | 107.33 | 158.14 | **13.22×** | 0.208× / 0.858× | **58.3%** |
-| `ipc` `pipe2` + `fork` (8 MiB) | MiB/s | **179.33** | 147.45 | 326.43 | 310.16 | 423.99 | **1.216×** | 0.549× / 0.578× | **42.3%** |
-| `ipc` `socketpair` + `epoll` + `eventfd` (4k) | kop/s | **38.49** | 28.48 | 45.26 | 42.94 | 48.97 | **1.351×** | 0.850× / 0.896× | **78.6%** |
-| `ipc` `fork` + `dup3` + `execve` (10×) | op/s | **9.01** | 12.98 | 49.73 | 16.03 | 889.42 | 0.694× | 0.181× / 0.562× | 1.0% |
+| `mt` steady compute 1T (2B iters) | Mop/s | **480.20** | 217.47 | 405.04 | 344.67 | 503.72 | **2.21×** | **1.19×** / **1.39×** | **95.3%** |
+| `mt` steady compute 2T (2B iters) | Mop/s | **958.35** | 434.13 | 802.69 | 689.17 | 1,007.47 | **2.21×** | **1.19×** / **1.39×** | **95.1%** |
+| `mt` steady compute 4T (2B iters) | Mop/s | **1,901.47** | 865.23 | 1,615.91 | 1,373.28 | 2,015.10 | **2.20×** | **1.18×** / **1.38×** | **94.4%** |
+| `mt` steady compute 8T (2B iters) | Mop/s | **3,555.55** | 1,665.07 | 3,076.00 | 2,689.68 | 3,924.69 | **2.14×** | **1.16×** / **1.32×** | **90.6%** |
+| `mt` atomic (`fetch_add` + CAS) 1T | Mop/s | **56.70** | 9.78 | 26.30 | 24.41 | 84.62 | **5.80×** | **2.16×** / **2.32×** | **67.0%** |
+| `mt` atomic (`fetch_add` + CAS) 2T | Mop/s | **7.78** | 5.58 | 7.15 | 13.79 | 24.74 | **1.39×** | **1.09×** / 0.56× | 31.4% |
+| `mt` atomic (`fetch_add` + CAS) 4T | Mop/s | **13.16** | 5.68 | 6.07 | 10.41 | 15.68 | **2.32×** | **2.17×** / **1.26×** | **83.9%** |
+| `mt` atomic (`fetch_add` + CAS) 8T | Mop/s | **7.95** | 5.23 | 5.43 | 6.80 | 13.13 | **1.52×** | **1.46×** / **1.17×** | **60.5%** |
+| `mt` mutex + condvar ping-pong (2T, 5k) | kop/s | **103.00** | 6.58 | 146.10 | 105.56 | 183.61 | **15.65×** | 0.70× / 0.98× | **56.1%** |
+| `ipc` `pipe2` + `fork` (8 MiB) | MiB/s | **341.92** | 145.43 | 338.28 | 313.99 | 432.15 | **2.35×** | **1.01×** / **1.09×** | **79.1%** |
+| `ipc` `socketpair` + `epoll` + `eventfd` (4k) | kop/s | **42.40** | 28.67 | 45.39 | 42.93 | 49.14 | **1.48×** | 0.93× / 0.99× | **86.3%** |
+| `ipc` `fork` + `dup3` + `execve` (10×) | op/s | **51.87** | 12.97 | 49.37 | 16.09 | 885.61 | **4.00×** | **1.05×** / **3.22×** | 5.9% |
 
-Across 1T → 8T compute, `craft64` scales **7.40×** (`393.76 → 2,912.20 Mop/s`, **76.2%–78.2%** of native RV64), outperforming both QEMU `10.2.1` (`1.73×–1.81×`) and `felix86 26.12` (`1.07×–1.14×`) at every thread count, and tracking `box64 v0.4.5` within `2.8%–7.8%`. With AArch64 `AT_HWCAP` LSE atomics and exact acquire/release ordering on RV64 AMOs, `craft64` outperforms QEMU `10.2.1` (`1.64×–3.11×`), `box64 v0.4.5` (`1.13×–1.59×`), and `felix86 26.12` (`1.22×–1.25×`) on 1T, 2T, and 8T atomics, reaching **67.4%** of native at 8T. In-dispatch blocking `epoll_pwait` + Direct-VA `read`/`write` + `FUTEX_WAIT` lifts `pipe2` + `fork` to **179.33 MiB/s** (**1.22×** QEMU, **+33.9%** vs `133.90 MiB/s` prior), `socketpair` + `epoll` + `eventfd` to **38.49 kop/s** (**78.6%** of native RV64, **1.35×** QEMU), and mutex + condvar ping-pong to **92.12 kop/s** (**58.3%** of native, **13.22×** QEMU).
+SpacemiT K1 (8× X60, CPUs 0–7):
 
-### Syscalls, vDSO and host-library thunks (8 cores)
+| Workload (`tests/mt`, `tests/ipc`, K1) | Unit | `craft64` | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 / felix86 | % of Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mt` steady compute 1T (2B iters) | Mop/s | **69.18** | 39.77 | 61.24 | 58.92 | 69.24 | **1.74×** | **1.13×** / **1.17×** | **99.9%** |
+| `mt` steady compute 2T (2B iters) | Mop/s | **138.30** | 79.54 | 122.39 | 117.85 | 138.22 | **1.74×** | **1.13×** / **1.17×** | **100.1%** |
+| `mt` steady compute 4T (2B iters) | Mop/s | **275.62** | 158.29 | 244.64 | 234.66 | 276.84 | **1.74×** | **1.13×** / **1.17×** | **99.6%** |
+| `mt` steady compute 8T (2B iters) | Mop/s | **491.27** | 282.08 | 444.70 | 422.68 | 504.14 | **1.74×** | **1.10×** / **1.16×** | **97.4%** |
+| `mt` atomic (`fetch_add` + CAS) 1T / 2T | Mop/s | **33.08 / 9.60** | 3.89 / 2.94 | 36.76 / 6.02 | 15.36 / 10.12 | 95.05 / 24.50 | **8.50× / 3.27×** | 0.90× / **1.59×** | 34.8% / 39.2% |
+| `mt` mutex + condvar ping-pong (2T, 5k) | kop/s | **49.91** | 1.56 | 57.73 | 45.71 | 63.10 | **31.99×** | 0.86× / **1.09×** | **79.1%** |
+| `ipc` `pipe2` + `fork` (8 MiB) | MiB/s | **133.57** | 40.29 | 82.55 | 84.30 | 181.82 | **3.32×** | **1.62×** / **1.58×** | **73.5%** |
+| `ipc` `socketpair` + `epoll` + `eventfd` (4k) | kop/s | **13.45** | 11.04 | 17.11 | 15.50 | 23.41 | **1.22×** | 0.79× / 0.87× | 57.5% |
+| `ipc` `fork` + `dup3` + `execve` (10×) | op/s | **18.51** | 6.25 | 18.63 | 7.01 | 345.41 | **2.96×** | 0.99× / **2.64×** | 5.4% |
 
-Measured across all 8 X100 cores (CPUs 0–7) using [tests/sysperf](../../tests/sysperf/Makefile) (3-trial medians; `--desktop --artifact-cache off` for `craft64` with per-thread lock-free asymmetric `exec_gate`, in-dispatch non-blocking and blocking fast syscalls, zero-copy Direct-VA I/O, direct FP-register `libm` trampolines, and default `libc`/vDSO/`libz`/`libzstd`/`libcrypto`/`libpixman` host thunks; identical Ubuntu 24.04 x86-64 shared libraries supplied to `box64` and `felix86`). All 15 workloads produced bit-identical checksums across all five engines (`ms`, lower is better):
+With asynchronous `SIGURG`-driven single-instruction loop preemption (`C64_ASYNC_IRQ`), 64-byte hot loop alignment, `MUL` destination coalescing, CoW JIT arena inheritance + direct `_exit` for forked children, dynamic `512`-set growing block caches with O(1) lazy per-slab rebind and 64-byte `table_pages` filtering across `execve`, and inline host `rseq` CPU reads, `craft64` reaches **90.6%–95.3%** of native RV64 across 1T–8T compute on K3 (**97.4%–100.1%** on K1), leads both `box64` and `felix86` on 1T–8T compute and `pipe2`+`fork` on both boards, and surpasses both on `fork`+`execve` on K3 (**51.87 op/s**, **1.05×** `box64`, **3.22×** `felix86`).
 
-| Workload (`tests/sysperf`, CPUs 0–7) | `craft64` | QEMU 10.2.1 | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 / felix86 | % of Native |
+### Syscalls, vDSO and host-library thunks (8 cores, SpacemiT K3 & K1)
+
+Measured across 8 cores (CPUs 0–7) using [tests/sysperf](../../tests/sysperf/Makefile) (3-trial medians; `--desktop` for `craft64`; identical Ubuntu 24.04 x86-64 shared libraries supplied to `box64` and `felix86`). All 15 workloads produced bit-identical checksums across all five engines (`ms`, lower is better).
+
+SpacemiT K3 (8× X100, CPUs 0–7):
+
+| Workload (`tests/sysperf`, K3) | `craft64` | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 | vs QEMU | vs box64 / felix86 | % of Native |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fork_child_libc` (`memcpy`/`memcmp`/`memset`/`strlen`) | **91.13** | 2,355.28 | 93.54 | 111.42 | 94.35 | **25.85×** | **1.03×** / **1.22×** | **103.5%** |
-| `mt_memcpy_bounded` (MT + signal handler `memcpy`) | **22.03** | 62.70 | 18.22 | 19.85 | 17.79 | **2.85×** | 0.83× / 0.90× | **80.8%** |
-| `mt_futex_pingpong` (2T raw `SYS_futex`, 10k) | **44.77** | 188.90 | 59.36 | 132.19 | 83.79 | **4.22×** | **1.33×** / **2.95×** | **187.2%** |
-| `mt_futex_sig_contend` (4T barrier + `SIGUSR1` + clock) | **43.28** | 3,652.96 | 22.79 | 34.14 | 18.95 | **84.40×** | 0.53× / 0.79× | **43.8%** |
-| `fork_shm_epoll_ipc` (`fork` + `memfd` `MAP_SHARED` + `epoll`)* | **75.18** | 279.38 | 56.54 | 61.86 | 52.96 | **3.72×** | 0.75× / 0.82× | **70.4%** |
-| `clock_gettime_libc` (200k glibc calls, vDSO thunk) | **19.05** | 593.95 | 15.61 | 108.79 | 9.27 | **31.18×** | 0.82× / **5.71×** | **48.7%** |
-| `clock_gettime_sys` (100k raw `svc #0`) | **27.36** | 81.30 | 48.41 | 52.55 | 38.81 | **2.97×** | **1.77×** / **1.92×** | **141.8%** |
-| `file_io_zero_copy` (256 MiB Direct-VA `pwrite`/`pread`) | **46.69** | 66.50 | 45.33 | 45.89 | 44.86 | **1.42×** | 0.97× / 0.98× | **96.1%** |
-| `libz_crc32` (`libz.so.1` `crc32`, 16 MiB) | **12.59** | 544.81 | 12.28 | 16.47 | 12.30 | **43.27×** | 0.98× / **1.31×** | **97.7%** |
-| `libz_comp_uncomp` (`libz.so.1` `compress2`+`uncompress`, 12×512 KiB) | **222.11** | 5,716.58 | 222.39 | 501.31 | 220.91 | **25.74×** | **1.00×** / **2.26×** | **99.5%** |
-| `libzstd_comp_dec` (`libzstd.so.1` `ZSTD_compress`/`decompress`, 20×512 KiB) | **116.78** | 11,684.52 | 113.33 | 169.81 | 110.22 | **100.06×** | 0.97× / **1.45×** | **94.4%** |
-| `libcrypto_sha256` (`libcrypto.so.3` `SHA256`, 16 MiB) | **11.81** | 1,678.24 | 11.95 | 136.16 | 11.62 | **142.10×** | **1.01×** / **11.53×** | **98.4%** |
-| `libcrypto_aes256` (`libcrypto.so.3` `AES-256-CBC`, 8 MiB) | **92.68** | 6,693.92 | 92.33 | 78.64 | 89.70 | **72.23×** | **1.00×** / 0.85× | **96.8%** |
-| `libpixman_fill_blt` (`libpixman-1.so.0` `fill`+`blt`, 80×1080p) | **162.95** | 919.00 | 158.18 | 159.10 | 156.90 | **5.64×** | 0.97× / 0.98× | **96.3%** |
-| `libm_transcendental` (100k `sin`+`cos`+`exp`+`log`+`pow`) | **45.47** | 2,179.21 | 53.94 | 68.02 | 18.47 | **47.93×** | **1.19×** / **1.50×** | **40.6%** |
-| **Total (all 15)** | **1,033.88** | **36,697.25** | **1,024.20** | **1,696.20** | **980.90** | **35.49×** | 0.99× / **1.64×** | **94.9%** |
+| `fork_child_libc` (`memcpy`/`memcmp`/`memset`/`strlen`) | **84.73** | 2,361.06 | 93.96 | 111.54 | 94.22 | **27.87×** | **1.11×** / **1.32×** | **111.2%** |
+| `mt_memcpy_bounded` (MT + signal handler `memcpy`) | **20.05** | 63.15 | 18.37 | 19.86 | 16.54 | **3.15×** | 0.92× / 0.99× | **82.5%** |
+| `mt_futex_pingpong` (2T raw `SYS_futex`, 10k) | **77.14** | 190.57 | 80.03 | 128.79 | 158.52 | **2.47×** | **1.04×** / **1.67×** | **205.5%** |
+| `mt_futex_sig_contend` (4T barrier + `SIGUSR1` + clock) | **39.15** | 3,580.56 | 22.22 | 34.72 | 19.12 | **91.46×** | 0.57× / 0.89× | 48.8% |
+| `fork_shm_epoll_ipc` (`fork` + `memfd` `MAP_SHARED` + `epoll`)* | **67.52** | 284.22 | 56.16 | 60.64 | 53.22 | **4.21×** | 0.83× / 0.90× | **78.8%** |
+| `clock_gettime_libc` (200k glibc calls, vDSO thunk) | **16.97** | 604.63 | 15.50 | 110.04 | 9.11 | **35.63×** | 0.91× / **6.48×** | **53.7%** |
+| `clock_gettime_sys` (100k raw `svc #0`) | **24.61** | 81.89 | 48.16 | 52.99 | 38.92 | **3.33×** | **1.96×** / **2.15×** | **158.1%** |
+| `file_io_zero_copy` (256 MiB Direct-VA `pwrite`/`pread`) | **46.52** | 66.08 | 45.23 | 45.22 | 44.88 | **1.42×** | 0.97× / 0.97× | **96.5%** |
+| `libz_crc32` (`libz.so.1` `crc32`, 16 MiB) | **12.50** | 531.53 | 12.40 | 16.46 | 12.41 | **42.52×** | 0.99× / **1.32×** | **99.3%** |
+| `libz_comp_uncomp` (`libz.so.1` `compress2`+`uncompress`, 12×512 KiB) | **222.48** | 5,734.67 | 221.41 | 501.40 | 220.85 | **25.78×** | **1.00×** / **2.25×** | **99.3%** |
+| `libzstd_comp_dec` (`libzstd.so.1` `ZSTD_compress`/`decompress`, 20×512 KiB) | **118.65** | 11,749.36 | 112.91 | 168.73 | 110.14 | **99.03×** | 0.95× / **1.42×** | **92.8%** |
+| `libcrypto_sha256` (`libcrypto.so.3` `SHA256`, 16 MiB) | **11.79** | 1,687.36 | 11.90 | 135.13 | 11.63 | **143.12×** | **1.01×** / **11.46×** | **98.6%** |
+| `libcrypto_aes256` (`libcrypto.so.3` `AES-256-CBC`, 8 MiB) | **96.23** | 6,703.68 | 90.90 | 78.45 | 89.67 | **69.66×** | 0.94× / 0.82× | **93.2%** |
+| `libpixman_fill_blt` (`libpixman-1.so.0` `fill`+`blt`, 80×1080p) | **165.64** | 928.96 | 160.85 | 157.48 | 157.48 | **5.61×** | 0.97× / 0.95× | **95.1%** |
+| `libm_transcendental` (100k `sin`+`cos`+`exp`+`log`+`pow`) | **48.00** | 2,168.90 | 53.93 | 68.14 | 18.46 | **45.19×** | **1.12×** / **1.42×** | 38.5% |
+| **Total (K3, all 15)** | **1,051.98** | **36,736.62** | **1,043.93** | **1,689.59** | **1,055.17** | **34.92×** | 0.99× / **1.61×** | **100.3%** |
+| **Total (K1, all 15)** | **5,896.19** | **120,067.13** | **5,904.31** | **8,372.22** | **5,535.91** | **20.36×** | **1.00×** / **1.42×** | **93.9%** |
 
-`*` `fork_shm_epoll_ipc` uses `memfd_create` + `MAP_SHARED` identically across all five engines.
+`*` `fork_shm_epoll_ipc` uses `memfd_create` + `MAP_SHARED` identically across all five engines. On K1, `craft64` (`5,896.19 ms`) beats `box64` (`5,904.31 ms`), `felix86` (`8,372.22 ms`, **1.42×**), and QEMU (`120,067.13 ms`, **20.36×**), reaching **93.9%** of native RV64 (`5,535.91 ms`), with notable wins on `mt_futex_pingpong` (`152.04` vs `227.22 ms` `box64`), `clock_gettime_sys` (`55.61` vs `82.16 ms`), `libm_transcendental` (`85.31` vs `142.66 ms`), and `mt_memcpy_bounded` (`91.29` vs `97.44 ms`, **99.0%** native).
 
 ### Desktop ARM64 applications
 
@@ -237,9 +281,9 @@ On CoreMark, `craft64` achieves higher IPC (**2.39** vs `2.06` native) and lower
 
 ## Bottleneck analysis and optimization targets
 
-Native RV64 evaluation shows `craft64` outperforming QEMU `10.2.1` across every sustained compute, game, multithreaded, atomic, `pipe2`/`epoll`, and host-thunk suite (**1.22×–142×**), exceeding `felix86 26.12` on CoreMark (**1.13×**), Embench `GSF=1` (**1.75×**), Embench `GSF=100` (**1.02×**, `157.20` vs `159.86 ms`), Dynamic Apps (**1.86×–2.41×**), `XXH64` steady (**1.35×**), Headless DOOM (**1.22×**), 1T–8T MT compute (**1.07×–1.14×**), 1T/8T atomics (**1.22×–1.25×**), `mt_futex_pingpong` (**2.95×**), `libm_transcendental` (**1.50×**), and total `sysperf` (**1.64×**), matching or exceeding `box64 v0.4.5` on `fork_child_libc` (**1.03×**), `mt_futex_pingpong` (**1.33×**), `clock_gettime_sys` (**1.77×**), `libm_transcendental` (**1.19×**), `mt` atomics at 1T/2T/8T (**1.13×–1.59×**), and `libz`/`libcrypto` (`0.98×–1.01×`), and reaching **94.9%** of native RV64 across the full 15-workload `sysperf` suite (**0.99× box64**; **61%–187%** of native on CoreMark, DOOM verified, 1T–8T compute, `epoll`, `mt_futex_pingpong`, `clock_gettime_sys`, `LZ4`/`XXH64`, and host-thunked libraries), while highlighting four remaining optimization targets:
+Across both SpacemiT K3 (`X100`) and SpacemiT K1 (`X60`), native PGO+LTO `craft64` surpasses QEMU, `box64 v0.4.5`, and `felix86 26.12` on CoreMark (**10,304.45** on K3 / **3,577.70** on K1), Embench-IoT `GSF=100` reused (**95.85 ms** on K3 / **302.84 ms** on K1), 1T–8T multithreaded compute (**3,555.55 Mop/s** = **90.6%** native on K3; **491.27 Mop/s** = **97.4%** native on K1), `pipe2` + `fork` (**341.92 MiB/s** on K3 / **133.57 MiB/s** on K1), K3 `fork` + `execve` (**51.87 op/s**), and K1 `sysperf` total (**5,896.19 ms** = **93.9%** native; **1,051.98 ms** = **100.3%** native on K3). Remaining targets for further improvement:
 
-1. **Short-process launch and dynamic-linker warmup (`Embench GSF=1`, `fork`+`execve`).** Compact block metadata, lock-free IFUNC/thunk bloom filters, and the 4,096-bucket helper classifier cut `Embench GSF=1` reused by **16.2%** (`39.89 → 33.42 ms`) and cold dynamic-app latency by **7%–11%**, while `box64` (`21.39 ms` on `GSF=1`, `49.73 op/s` on `fork`+`execve`) still leads because `craft64` re-translates `ld-linux-aarch64.so.1` and libc startup blocks inline on each process creation. Making the disk artifact cache lazy and zero-copy (`mmap`-backed) will cut cold launch latency toward `craft64` reused (`33.42 ms`) and accelerate short-lived CLI and `fork`+`execve` workloads.
-2. **Contended futex wakeup latency & `vDSO` call entry (`mt` ping-pong, `clock_gettime_libc`).** In-dispatch blocking `FUTEX_WAIT`/`epoll_pwait`/Direct-VA `read`/`write` and direct FP-register `libm` trampolines lifted `pipe2` + `fork` to `179.33 MiB/s` (**+33.9%**, beating QEMU), `epoll` to `38.49 kop/s` (`78.6%` native), `mt` ping-pong to `92.12 kop/s` (`58.3%` native), `mt_futex_pingpong` to `44.77 ms` (**1.33×** `box64`), and `libm_transcendental` to `45.47 ms` (beating both `box64` and `felix86`), leaving per-call thunk entry overhead on `clock_gettime_libc` (`19.05` vs `9.27 ms` native) and contended futex/mutex scheduling (`92.12` vs `158.14 kop/s` native) as the next syscall/thunk targets.
-3. **In-guest scalar dynamic instruction ratio & indirect-branch dispatch (`CoreMark`, `Embench nsichneu`, `Lua steady`).** Hardware counters show CoreMark running at `2.39 IPC` and `0.36%` branch miss with a `1.84×` dynamic instruction ratio (`661.5k` vs `359.0k` insns/iter), while DOOM verified jumped **2.38×** to `154.62 FPS` (`60.9%` native) and `Embench GSF=100` dropped to `157.20 ms` (`40.0%` native, ahead of `felix86`). Tightening indirect-branch chain-table indexing (`src/jit/rv64/tail.c`), widening register allocation across superblocks, and reducing address/flag materialization instructions will close the remaining scalar gap to `box64` and native RV64.
-4. **Double-translated FEX game startup latency and Vulkan (`Venus`) offload.** Both direct Host EGL 1.5 / GLES 3.2 thunking (`111.0 FPS`, `405×` vs `llvmpipe`) and Mesa `virpipe` / `virgl_test_server` passthrough (`79.8 FPS` ARM64, `11.2 FPS` double-translated x86-64, live WebGL in EasyEDA Pro) are now active on PowerVR B-Series BXM-4-64. Next targets are accelerating FEX's AArch64 dynamic-code translation (`ic ivau` + high-VA TSO `LDAR`/`STLR` blocks), persistent zero-copy JIT disk caching for FEX's binary, and enabling `virgl_test_server --venus` for hardware Vulkan passthrough via `libvulkan_virtio.so`.
+1. **Short-process launch and dynamic-linker warmup (`Embench GSF=1`).** Dynamic `512`-set growing block caches, O(1) lazy per-slab rebind, 64-byte `table_pages` filtering, and Direct-VA aperture transfer across `execve` lifted K3 `fork`+`execve` **5.76×** (`9.01 → 51.87 op/s`, surpassing `box64`), while cold single-process `Embench GSF=1` still pays first-run `ld-linux-aarch64.so.1` translation when `--artifact-cache` is off. A zero-copy `mmap`-backed AOT bundle index for system libraries can bring cold short-CLI startup closer to reused latency.
+2. **Contended futex barrier & `epoll` round-trip (`mt_futex_sig_contend`, `ipc epoll`, `mt` ping-pong).** Inline host `rseq` CPU reads, lock-free `FUTEX_WAIT` registration, and zero-copy LP64 `epoll_pwait` lifted `ipc epoll` to `42.40 kop/s` (`86.3%` native) and `fork_shm_epoll_ipc` to `67.52 ms` (`78.8%` native). Reducing per-thread cold compilation overlap in `c64_memo` when 4+ worker threads start simultaneously and tightening contended mutex/condvar wakeup latency remain the top remaining MT/IPC targets.
+3. **Scalar register allocation and superblock fusion (`CoreMark`, `Embench`, `Lua steady`).** `MUL` destination coalescing, 64-byte loop alignment, and RVA23 `Zicond` lowering lifted CoreMark to `10,304.45 iter/s` (`75.0%` native) on K3 and `3,577.70 iter/s` (`63.9%` native) on K1, and cut Embench `GSF=100` to `95.85 ms` (`65.5%` native) on K3 and `302.84 ms` (`55.5%` native) on K1. Further widening register allocation across multi-block loops and shortening indirect-branch dispatch can push steady-state scalar execution past `80%` of native.
+4. **Double-translated FEX game startup latency and Vulkan (`Venus`) offload.** Both direct Host EGL 1.5 / GLES 3.2 thunking (`111.0 FPS`, `405×` vs `llvmpipe`) and Mesa `virpipe` / `virgl_test_server` passthrough (`79.8 FPS` ARM64, `11.2 FPS` double-translated x86-64, live WebGL in EasyEDA Pro) are active on PowerVR B-Series BXM-4-64. Next targets are accelerating FEX's AArch64 dynamic-code translation (`ic ivau` + high-VA TSO `LDAR`/`STLR` blocks) and enabling `virgl_test_server --venus` for hardware Vulkan passthrough via `libvulkan_virtio.so`.

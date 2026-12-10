@@ -8,11 +8,14 @@
    Decode its value independently of the compiler's immediate selection. */
 static bool returns_token(const c64_artifact *a, uint32_t offset, uint64_t token) {
     rv_model m = {0};
+    bool skip_t3 = (a->key.flags & C64_CHAIN) && (a->key.flags & C64_OPEN_BUDGET) && !a->key.exact;
     for (uint32_t i = offset / 4; i < a->word_count && i < offset / 4 + 4; ++i) {
         rv_decoded d;
-        if (!rv_decode(a->words[i], &d))
+        if (!rv_decode_isa(a->words[i], a->key.flags, &d))
             return false;
-        if ((a->key.flags & C64_CHAIN) && d.opcode == RV_IMM && d.rd == R_T3 && d.rs1 == R_T3)
+        if ((a->key.flags & C64_CHAIN) &&
+            ((d.opcode == RV_IMM && d.rd == R_T3 && d.rs1 == R_T3) ||
+             (skip_t3 && i > offset / 4 && d.rd != R_A0)))
             return m.x[R_A0] == token;
         if (d.opcode == RV_JAL)
             return !d.rd && m.x[R_A0] == token;
@@ -50,11 +53,13 @@ bool c64_deopts_valid(const c64_artifact *a) {
             return false;
     }
     c64_guest_pc visited[C64_BLOCK_INSNS];
+    c64_guest_pc cur_pc = a->key.pc;
+    uint64_t lr = 0;
     for (uint32_t i = 0; i < a->key.count; ++i) {
         if (i && !(a->key.flags & C64_CHAIN) && !control_point(a, cursor++, i, true))
             return false;
         c64_decoded source;
-        c64_guest_pc pc = c64_key_pc(&a->key, i);
+        c64_guest_pc pc = cur_pc;
         visited[i] = pc;
         if (pc.value / C64_PAGE_SIZE != a->key.pc.value / C64_PAGE_SIZE)
             return false;
@@ -69,9 +74,9 @@ bool c64_deopts_valid(const c64_artifact *a) {
                     unsigned n =
                         (h.id == C64_H_CAS || h.id == C64_H_STXR || h.id == C64_H_STLXR) ? 2u : 1u;
                     unsigned acc = is_load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
-                    unsigned expect_op = is_load              ? RV_LOAD
-                                       : h.id == C64_H_STLR   ? RV_STORE
-                                                              : RV_AMO;
+                    unsigned expect_op = is_load                          ? RV_LOAD
+                                       : h.id == C64_H_STLR && h.size < 4 ? RV_STORE
+                                                                          : RV_AMO;
                     for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
                         if (cursor >= a->deopt_count)
                             return false;
@@ -85,6 +90,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
                             return false;
                     }
                 }
+                cur_pc.value += 4;
                 continue;
             }
             if ((a->key.flags & C64_RVV) && rv_vector_form(&h)) {
@@ -102,6 +108,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
                             return false;
                     }
                 }
+                cur_pc.value += 4;
                 continue;
             }
         }
@@ -120,10 +127,17 @@ bool c64_deopts_valid(const c64_artifact *a) {
                     break;
                 }
         }
+        bool inline_call = (a->key.flags & C64_CHAIN) && !a->key.exact &&
+                           source.info->opcode == C64_OP_BL && !lr;
+        bool inline_ret = (a->key.flags & C64_CHAIN) && !a->key.exact &&
+                          source.info->opcode == C64_OP_RET && a->key.source[i] == 0xd65f03c0u &&
+                          lr != 0;
         if ((effects & (C64_EFFECT_FLOW | C64_EFFECT_WRITE)) && i + 1 != a->key.count &&
             !((a->key.flags & C64_CHAIN) &&
-              (source.info->opcode == C64_OP_B || side_cond || (effects & C64_EFFECT_WRITE))))
+              (source.info->opcode == C64_OP_B || side_cond || inline_call || inline_ret ||
+               (effects & C64_EFFECT_WRITE))))
             return false;
+        cur_pc = c64_trace_step(pc, a->key.source[i], &lr);
         if (!(effects & (C64_EFFECT_READ | C64_EFFECT_WRITE)))
             continue;
         bool store = (effects & C64_EFFECT_WRITE) != 0;
@@ -151,7 +165,8 @@ bool c64_deopts_valid(const c64_artifact *a) {
                 (store ? (!direct && access.rs2 != R_A2)
                        : (!access.rd || (!(a->key.flags & C64_CHAIN) && access.rd != R_A0))) ||
                 (1u << (access.f3 & 3)) != d.size ||
-                (!store && d.size < 8 && access.f3 < 4 && !signed_source) ||
+                (!store && d.size < 8 && access.f3 < 4 && !signed_source &&
+                 !(d.size == 4 && access.f3 == 2 && (a->key.flags & C64_CHAIN))) ||
                 !returns_token(a, d.recovery,
                                C64_EXIT_FAULT | (uint64_t)i << 8 | (uint64_t)faults << 16))
                 return false;
@@ -166,8 +181,12 @@ void c64_fault_map_destroy(c64_fault_map *map) {
         free(map->points);
     *map = (c64_fault_map){0};
 }
-static c64_status build_map(const c64_artifact *a, uintptr_t base, struct c64_rx_slab *slab,
-                            c64_fault_map *out) {
+static uintptr_t map_fault_pc(uintptr_t base, uintptr_t cold_base, uint32_t split_off,
+                              uint32_t off) {
+    return split_off && off >= split_off ? cold_base + (off - split_off) : base + off;
+}
+static c64_status build_map(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
+                            uint32_t split_off, struct c64_rx_slab *slab, c64_fault_map *out) {
     if (!out || !a)
         return C64_ERR_ARGUMENT;
     *out = (c64_fault_map){0};
@@ -195,25 +214,27 @@ static c64_status build_map(const c64_artifact *a, uintptr_t base, struct c64_rx
             c64_fault_map_destroy(out);
             return C64_ERR_FORMAT;
         }
-        out->points[out->count++] = (c64_fault_state){base + d.offset,
-                                                      base + d.recovery,
-                                                      base + d.slow,
-                                                      c64_key_pc(&a->key, d.instruction),
-                                                      d.instruction,
-                                                      d.element,
-                                                      a->key.source[d.instruction],
-                                                      d.access,
-                                                      d.size};
+        out->points[out->count++] = (c64_fault_state){
+            map_fault_pc(base, cold_base, split_off, d.offset),
+            map_fault_pc(base, cold_base, split_off, d.recovery),
+            map_fault_pc(base, cold_base, split_off, d.slow),
+            c64_key_pc(&a->key, d.instruction),
+            d.instruction,
+            d.element,
+            a->key.source[d.instruction],
+            d.access,
+            d.size};
     }
     return C64_OK;
 }
 
 c64_status c64_fault_map_build(const c64_artifact *a, uintptr_t base, c64_fault_map *out) {
-    return build_map(a, base, nullptr, out);
+    return build_map(a, base, 0, 0, nullptr, out);
 }
 
 c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out) {
-    return build_map(a, (uintptr_t)rx->base, rx->slab, out);
+    uint32_t split_off = rx->cold_base && rx->cold_size ? rx->size : 0;
+    return build_map(a, (uintptr_t)rx->base, (uintptr_t)rx->cold_base, split_off, rx->slab, out);
 }
 
 const c64_fault_state *c64_fault_find(const c64_fault_map *map, uintptr_t pc) {

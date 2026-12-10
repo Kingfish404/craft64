@@ -12,8 +12,10 @@ typedef struct c64_page {
     unsigned refs;
     bool shared_writable;
     bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */
+    bool heap_data;     /* Lazy heap-allocated 4 KiB payload in shared_host; free() on release. */
     bool private_file; /* Read-only demand-paged host MAP_PRIVATE file page. */
     bool direct_only;  /* Payload lives solely in Direct-VA alias; struct has no trailing data[]. */
+    bool zero_clean;   /* Anonymous page whose data[] is still all-zero (skip Direct-VA copy). */
     bool translated; /* At least one JIT block was frozen from this page since last code write. */
     uint64_t shm_base; /* Guest attachment address for System V shared memory. */
     uint64_t anon_id; /* Linux private mapping identity, used only at syscall boundaries. */
@@ -158,7 +160,7 @@ typedef struct {
     uint64_t last;
 } c64_code_inval;
 
-enum { C64_CODE_INVAL_SLOTS = 256 };
+enum { C64_CODE_INVAL_SLOTS = 1024 };
 
 struct c64_vm {
     c64_page **pages; /* Sorted by guest page number. */
@@ -168,6 +170,7 @@ struct c64_vm {
     c64_tlb_entry tlb[64];
     c64_direct_va direct;
     uint64_t code_epoch;
+    uint64_t exec_map_epoch;
     size_t capacity;
     struct c64_remote *remote;
     pthread_rwlock_t lock;
@@ -183,6 +186,8 @@ struct c64_vm {
     uint64_t shared_bloom[32];
     uint64_t shared_wide_bloom[16];
     uint64_t id;
+    void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
+    void *before_direct_unmap_ctx;
     c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
 };
 
@@ -201,22 +206,39 @@ void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissi
                             uint64_t offset);
 void c64_direct_zero(c64_vm *vm, c64_guest_range range);
 bool c64_direct_fork_child(c64_vm *vm);
+bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm);
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range);
 /* A file page mapped at more than one guest address. Writes through any member
    must publish a new version to all of them. */
 static inline bool c64_page_aliased(const c64_page *p) {
     return p->alias_next && p->alias_next != p;
 }
+/* Effective host permissions mapped in vm->direct.bias for a guest page.
+   Pages without C64_PERM_READ are mapped PROT_NONE in d->bias (so checked
+   slow paths handle write-only/exec-only semantics), and aliased shared
+   pages are mapped read-only in d->bias (so writes update peer generations). */
+static inline uint8_t c64_direct_perm_bits(unsigned perm, bool aliased) {
+    if (!(perm & C64_PERM_READ))
+        return 0;
+    if (aliased)
+        perm &= ~(unsigned)C64_PERM_WRITE;
+    return (uint8_t)perm;
+}
 static inline bool c64_in_aperture(uint64_t page_number) {
     return page_number < C64_APERTURE / C64_PAGE_SIZE;
 }
+extern const uint8_t c64_zero_page[C64_PAGE_SIZE];
 static inline uint8_t *c64_page_data(const c64_vm *vm, c64_page *p) {
     if (p->shared_host)
         return p->shared_host;
-    return (vm->direct.alias && c64_in_aperture(p->number))
-               ? vm->direct.alias + p->number * C64_PAGE_SIZE
-               : p->data;
+    if (vm->direct.alias && c64_in_aperture(p->number))
+        return vm->direct.alias + p->number * C64_PAGE_SIZE;
+    if (p->direct_only)
+        return (uint8_t *)(uintptr_t)c64_zero_page;
+    return p->data;
 }
+bool c64_page_materialize(c64_vm *vm, c64_page *p);
+c64_status c64_vm_map_zero_slim(c64_vm *vm, c64_guest_range range, unsigned permissions);
 
 /* A direct store updates the dense generation map without chasing a page
    descriptor. Mapping changes copy the current generations back to pages. */

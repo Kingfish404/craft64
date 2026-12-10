@@ -104,6 +104,7 @@ static c64_binfmt_context detect_binfmt(void) {
 }
 
 int main(int argc, char **argv) {
+    c64_set_host_argv(argc, argv);
     c64_cli_options options;
     c64_binfmt_context binfmt = detect_binfmt();
     int code = c64_cli_parse_binfmt(argc, argv, environ, c64_host_capabilities().available_cpus,

@@ -27,6 +27,7 @@ while IFS= read -r fixture; do
         hello-stdio|hello-stdio-exec|hello-stdio-static|hello-stdio-static-pie) printf 'Hello, World!\n' >"$work/golden.out" ;;
         auxv) printf 'auxv ok\n' >"$work/golden.out" ;;
         abi) printf 'abi ok\n' >"$work/golden.out"; printf 'abi stderr\n' >"$work/golden.err" ;;
+        armv9) printf 'armv9 ok\n' >"$work/golden.out" ;;
         exit-42) status=42 ;;
         memory) status=23 ;;
         tls_atomic) ;;
@@ -34,7 +35,7 @@ while IFS= read -r fixture; do
     esac
     case "$fixture" in
         hello-pie|hello-stdio-static-pie) expected='DYN static' ;;
-        hello-stdio|auxv|abi) expected='DYN /lib/ld-linux-aarch64.so.1' ;;
+        hello-stdio|auxv|abi|armv9) expected='DYN /lib/ld-linux-aarch64.so.1' ;;
         hello-stdio-exec) expected='EXEC /lib/ld-linux-aarch64.so.1' ;;
         *) expected='EXEC static' ;;
     esac
@@ -71,5 +72,5 @@ while IFS= read -r fixture; do
         "$(wc -c <"$work/arm.out" | tr -d ' ')" "$(wc -c <"$work/arm.err" | tr -d ' ')" "$status"
     count=$((count + 1))
 done <"$fixtures/programs.txt"
-test "$count" -eq 12
+test "$count" -eq 13
 echo "Fixtures: $count/$count matched on all 5 configurations ($((count * 5)) executions, RV64 interp/jit/auto)"

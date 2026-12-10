@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "compiler/storage.h"
 #include "base/endian.h"
+#include "host/linux/host.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +30,7 @@ static bool prefix_matches(const c64_block_key *request, const c64_block_key *bu
            !memcmp(request->profile.bytes, built->profile.bytes, 32) &&
            !memcmp(request->source, built->source, count * sizeof(request->source[0]));
 }
-bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a) {
+static bool rebind_artifact_impl(c64_frozen *r, c64_artifact *a, bool reseal) {
     if (!prefix_matches(&r->key, &a->key))
         return false;
     if (a->key.generation != r->key.generation || a->key.mapping_epoch != r->key.mapping_epoch ||
@@ -37,35 +38,57 @@ bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a) {
         a->key.generation = r->key.generation;
         a->key.mapping_epoch = r->key.mapping_epoch;
         a->key.image = r->key.image;
-        if (c64_artifact_seal(a) != C64_OK)
+        if (reseal && c64_artifact_seal(a) != C64_OK)
             return false;
     }
     r->key.count = a->key.count;
     r->key.flags = a->key.flags;
     return true;
 }
-bool c64_pack_get(c64_storage *s, c64_frozen *r, c64_artifact *a) {
+bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a) {
+    return rebind_artifact_impl(r, a, true);
+}
+static bool pack_get_impl(c64_storage *s, c64_frozen *r, c64_artifact *a, bool reseal,
+                          c64_digest *out_id, bool *have_id) {
+    if (have_id)
+        *have_id = false;
     c64_digest id;
     if (s->dir < 0 || !c64_pack_id(&r->key, &id))
         return false;
-    c64_byte_span file = c64_storage_read(s, &id, false, 80 + C64_ART_WIRE_MAX, nullptr);
+    if (out_id && have_id) {
+        *out_id = id;
+        *have_id = true;
+    }
+    uint8_t buf[80 + C64_ART_WIRE_MAX];
+    size_t sz = c64_storage_read_pack(s, &id, buf, sizeof(buf));
     c64_digest tag;
-    bool ok = file.size >= 80 + 32 && !memcmp(file.data, "C64PACK1", 8) &&
-              c64_load_le32(file.data + 8) == 2 && c64_load_le32(file.data + 12) == file.size - 80 &&
-              !memcmp(file.data + 16, id.bytes, 32) &&
-              c64_storage_tag(s, "pack.tag", &id, file.data + file.size - 32, &tag) &&
-              !memcmp(tag.bytes, file.data + 48, 32) &&
-              c64_artifact_decode((c64_byte_span){file.data + 80, file.size - 80}, a) == C64_OK &&
-              c64_rebind_artifact(r, a);
-    c64_storage_unmap(file);
-    return ok;
+    return sz >= 80 + 32 && !memcmp(buf, "C64PACK1", 8) &&
+           c64_load_le32(buf + 8) == 2 && c64_load_le32(buf + 12) == sz - 80 &&
+           !memcmp(buf + 16, id.bytes, 32) &&
+           c64_storage_tag(s, "pack.tag", &id, buf + sz - 32, &tag) &&
+           !memcmp(tag.bytes, buf + 48, 32) &&
+           c64_artifact_decode((c64_byte_span){buf + 80, sz - 80}, a) == C64_OK &&
+           rebind_artifact_impl(r, a, reseal);
 }
-bool c64_pack_put(c64_storage *s, const c64_block_key *request, const c64_artifact *a) {
+bool c64_pack_get(c64_storage *s, c64_frozen *r, c64_artifact *a) {
+    return pack_get_impl(s, r, a, true, nullptr, nullptr);
+}
+bool c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a, c64_digest *out_id,
+                       bool *have_id) {
+    return pack_get_impl(s, r, a, false, out_id, have_id);
+}
+bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_artifact *a,
+                     const c64_digest *known_id) {
     uint8_t bytes[80 + C64_ART_WIRE_MAX] = "C64PACK1";
     c64_digest id;
     size_t n;
-    if (s->dir < 0 || !prefix_matches(request, &a->key) || !c64_pack_id(request, &id) ||
-        c64_artifact_encode(a, bytes + 80, C64_ART_WIRE_MAX, &n) != C64_OK)
+    if (s->dir < 0 || !prefix_matches(request, &a->key))
+        return false;
+    if (known_id)
+        id = *known_id;
+    else if (!c64_pack_id(request, &id))
+        return false;
+    if (c64_artifact_encode(a, bytes + 80, C64_ART_WIRE_MAX, &n) != C64_OK)
         return false;
     c64_digest tag;
     if (!c64_storage_tag(s, "pack.tag", &id, a->digest.bytes, &tag))
@@ -76,14 +99,27 @@ bool c64_pack_put(c64_storage *s, const c64_block_key *request, const c64_artifa
     memcpy(bytes + 16, id.bytes, 32);
     return c64_storage_write(s, &id, false, (c64_byte_span){bytes, n + 80});
 }
+bool c64_pack_put(c64_storage *s, const c64_block_key *request, const c64_artifact *a) {
+    return c64_pack_put_id(s, request, a, nullptr);
+}
 
 /* Guest threads translate the same library code. One thread's locally compiled
    result is stored in a compact in-process record and reused by other threads
    without SHA-256 hashing or wire serialization. Entries are bump-allocated
    from mmap slabs so glibc's heap stays lean and forked children can release
    inherited slabs in O(1) without Copy-on-Write page faults. */
-enum { MEMO_BUCKETS = 1u << 13, MEMO_SLAB_BYTES = 2u << 20 };
-static const size_t memo_budget = (size_t)16 << 20;
+enum { MEMO_BUCKETS = 1u << 16, MEMO_SLAB_BYTES = 2u << 20 };
+static size_t memo_budget_bytes(void) {
+    uint64_t avail = c64_host_memory_available();
+    if (avail < (UINT64_C(512) << 20))
+        return (size_t)8 << 20;
+    uint64_t target = avail / 64u;
+    if (target < (UINT64_C(16) << 20))
+        target = UINT64_C(16) << 20;
+    if (target > (UINT64_C(128) << 20))
+        target = UINT64_C(128) << 20;
+    return (size_t)target;
+}
 typedef struct memo_slab {
     struct memo_slab *next;
     size_t used, capacity;
@@ -97,7 +133,7 @@ typedef struct memo_entry {
     uint32_t req_count, req_flags, abi;
     uint32_t built_count, built_flags;
     uint32_t word_count, reloc_count, deopt_count, link_count;
-    uint32_t deferred_edges;
+    uint32_t deferred_edges, cold_offset;
     bool exact, kills_entry_flags;
     uint8_t host[32];
     alignas(8) uint8_t payload[];
@@ -109,7 +145,7 @@ static pthread_mutex_t memo_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *memo_alloc_locked(size_t total) {
     total = (total + 7u) & ~(size_t)7u;
-    if (memo_bytes + total > memo_budget)
+    if (memo_bytes + total > memo_budget_bytes())
         return nullptr;
     memo_slab *s = memo_slabs;
     if (!s || s->capacity - s->used < total) {
@@ -137,11 +173,26 @@ static void *memo_alloc_locked(size_t total) {
     return out;
 }
 
+void c64_memo_prefork(void) {
+    pthread_mutex_lock(&memo_lock);
+}
+
+void c64_memo_postfork_parent(void) {
+    pthread_mutex_unlock(&memo_lock);
+}
+
 void c64_memo_fork_child(void) {
-    /* Called in single-threaded child right after fork(): drop all parent memo
-       slabs with munmap so zygotes and child processes never retain or CoW-dirty
-       parent compilation artifacts. */
+    /* Called in single-threaded child right after fork(): retain small parent
+       memo slabs via Linux CoW (sealing the head slab to avoid CoW faults on
+       parent pages) so fork/exec children skip recompiling ld.so and libc.
+       Drop large (>8 MiB) memos so heavy desktop zygotes stay isolated. */
+    pthread_mutex_unlock(&memo_lock);
     memo_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    if (memo_bytes <= (size_t)8 << 20) {
+        if (memo_slabs)
+            memo_slabs->used = memo_slabs->capacity;
+        return;
+    }
     memo_slab *s = memo_slabs;
     memo_slabs = nullptr;
     memo_bytes = 0;
@@ -218,6 +269,7 @@ bool c64_memo_get(c64_frozen *r, c64_artifact *a) {
     a->deopt_count = m->deopt_count;
     a->link_count = m->link_count;
     a->deferred_edges = m->deferred_edges;
+    a->cold_offset = m->cold_offset;
     a->kills_entry_flags = m->kills_entry_flags;
     memcpy(a->host, m->host, sizeof(a->host));
     const uint8_t *p = m->payload + align8(m->req_count * sizeof(uint32_t));
@@ -272,6 +324,7 @@ void c64_memo_put(const c64_block_key *request, c64_artifact *a) {
         m->deopt_count = a->deopt_count;
         m->link_count = a->link_count;
         m->deferred_edges = a->deferred_edges;
+        m->cold_offset = a->cold_offset;
         m->exact = request->exact;
         m->kills_entry_flags = a->kills_entry_flags;
         memcpy(m->host, a->host, sizeof(m->host));

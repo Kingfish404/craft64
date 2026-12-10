@@ -5,6 +5,9 @@ BUILD_DIR ?= $(if $(PGO),$(BUILD_ROOT)/pgo/$(notdir $(firstword $(CC)))/$(PGO),$
 CROSS_COMPILE ?= riscv64-linux-gnu-
 c23_compiler = $(shell for tool in $(1); do \
 	if command -v $$tool >/dev/null && $$tool -std=c23 -E -x c /dev/null >/dev/null 2>&1; \
+	then echo $$tool; exit; fi; done; \
+	for tool in $(1); do \
+	if command -v $$tool >/dev/null && $$tool -std=c2x -E -x c /dev/null >/dev/null 2>&1; \
 	then echo $$tool; exit; fi; done; echo $(firstword $(1)))
 ifneq ($(filter default undefined,$(origin CC)),)
 CC := $(call c23_compiler,cc clang gcc gcc-16 gcc-15 gcc-14)
@@ -20,16 +23,23 @@ RV64_AR ?= $(CROSS_COMPILE)ar
 RV64_CFLAGS ?= -march=rv64gc -mabi=lp64d
 QEMU_RISCV64 ?= qemu-riscv64
 QEMU_CPU ?= sifive-u54
+QEMU_RVA22_CPU ?= rv64,zba=true,zbb=true,zbs=true
+QEMU_RVA22_VECTOR_CPU ?= $(QEMU_RVA22_CPU),v=true,vext_spec=v1.0
 QEMU_SCALAR_CPU ?= rv64,zba=true,zbb=true,zbs=true,zicond=true
 QEMU_VECTOR_CPU ?= $(QEMU_SCALAR_CPU),v=true,vext_spec=v1.0
 QEMU_LD_PREFIX ?= /usr/riscv64-linux-gnu
 RV64_RUN = $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) $(if $(QEMU_CPU),-cpu $(QEMU_CPU))
 
-STRICT := -std=c23 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
+C23_STD := $(shell if $(CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1; then echo -std=c23; else echo -std=c2x; fi)
+STRICT := $(C23_STD) -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
           -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common
 CFLAGS ?= -O2 -g
 LTO ?= 0
-K3_CFLAGS ?= -march=rv64gcv_zba_zbb_zbs_zicond -mabi=lp64d
+# Omit 'v' from host C codegen so auto-vectorization cannot emit unaligned
+# vle{16,32,64}.v instructions that trap SIGBUS on strict-alignment RVV cores.
+# Generated JIT code probes Zba/Zbb/Zbs/Zicond and RVV 1.0 dynamically at runtime.
+RVA22_CFLAGS ?= -march=rv64gc_zba_zbb_zbs -mabi=lp64d
+RVA23_CFLAGS ?= -march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d
 ifneq ($(PGO),)
 ifneq ($(PGO),gen)
 ifneq ($(PGO),use)
@@ -38,7 +48,9 @@ endif
 endif
 PGO_DIR ?= $(abspath $(BUILD_ROOT)/pgo/$(notdir $(firstword $(CC)))/profiles)
 override LTO := 1
-ARCH_FLAGS ?= $(K3_CFLAGS)
+ifeq ($(shell uname -m),riscv64)
+ARCH_FLAGS ?= $(shell tools/rv64/detect-isa.sh --cflags)
+endif
 pgo_clang := $(findstring clang,$(shell $(CC) --version))
 pgo_path := $(abspath $(PGO_DIR))
 ifeq ($(PGO),gen)
@@ -58,7 +70,8 @@ pgo_object = -dumpdir c64- -dumpbase $(subst /,+,$*)
 endif
 pgo_flags += -O3
 endif
-LTO_FLAG := $(if $(filter 1,$(LTO)),-flto)
+lto_clang := $(findstring clang,$(shell $(CC) --version))
+LTO_FLAG := $(if $(filter 1,$(LTO)),$(if $(lto_clang),-flto,-flto=auto))
 ifeq ($(LTO),1)
 ifneq ($(filter default undefined,$(origin AR)),)
 # Index bitcode with the selected compiler's archiver plugin.
@@ -72,7 +85,7 @@ LINK = $(CC) $(CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(if $(PGO),-Werro
 BASE := src/base/types.c src/base/profile.c src/base/context.c src/base/arena.c src/base/sha256.c src/base/format.c
 DECODER := src/aarch64/decode.c src/aarch64/operands.c
 LIFTER := src/aarch64/lift.c src/aarch64/lift_integer.c src/aarch64/lift_control.c src/aarch64/lift_memory.c
-HELPERS := src/aarch64/helpers.c src/aarch64/system.c src/aarch64/atomic.c src/aarch64/fp.c src/aarch64/neon.c
+HELPERS := src/aarch64/helpers.c src/aarch64/system.c src/aarch64/atomic.c src/aarch64/fp.c src/aarch64/neon.c src/aarch64/crypto.c src/aarch64/sve.c
 IR := src/ir/builder.c src/ir/verify.c src/ir/fold.c src/ir/upper_bits.c src/ir/cfg.c src/ir/liveness.c src/ir/region.c src/ir/pointer_proof.c
 VM := src/vm/pages.c src/vm/mapping.c src/vm/checked_memory.c src/vm/tlb.c
 CPU := src/cpu/engine.c src/cpu/session.c src/cpu/exits.c src/cpu/interpreter.c
@@ -99,7 +112,7 @@ LDLIBS += -lm -ldl $(THREAD_FLAGS)
 
 $(BUILD_DIR)/src/aarch64/fp.o: COMMON += -fno-fast-math -frounding-math -ffp-contract=off
 
-.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check k3-pgo install uninstall install-binfmt uninstall-binfmt
+.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install uninstall install-binfmt uninstall-binfmt
 all: $(LIB) $(CLI) $(WORKER)
 	@echo "Built $(LIB), $(CLI) and $(WORKER)"
 
@@ -196,12 +209,11 @@ tsan:
 release:
 	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/release$(if $(LTO_FLAG),-lto)$(if $(PGO),-$(PGO)) CFLAGS="-O3 -DNDEBUG" all
 
-.PHONY: k3-install
-k3-install:
-	@tools/k3/install.sh
+rv64-install:
+	@tools/rv64/install.sh
 
-k3-pgo:
-	+@CC="$(CC)" K3_CFLAGS="$(K3_CFLAGS)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" tools/k3/pgo.sh
+rv64-pgo:
+	+@CC="$(CC)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" tools/rv64/pgo.sh
 
 cross-build:
 	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/rv64 CC="$(RV64_CC)" AR="$(RV64_AR)" \
@@ -211,7 +223,9 @@ rv64-test: export CRAFT64_STALE_WORKER := $(abspath $(WORKER))
 rv64-test: cross-build $(TEST) $(WORKER)
 	@echo "Testing RV64GC on $(QEMU_CPU)"
 	@CRAFT64_TEST_ISA=gc $(RV64_RUN) $(BUILD_ROOT)/rv64/unit-tests
-	@echo "Testing Zba, Zbb, Zbs and Zicond on $(QEMU_SCALAR_CPU)"
+	@echo "Testing RVA22 scalar (Zba, Zbb, Zbs) on $(QEMU_RVA22_CPU)"
+	@CRAFT64_TEST_ISA=rva22 CRAFT64_TEST_RVV=off $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_RVA22_CPU) $(BUILD_ROOT)/rv64/unit-tests
+	@echo "Testing RVA23 scalar (Zba, Zbb, Zbs, Zicond) on $(QEMU_SCALAR_CPU)"
 	@CRAFT64_TEST_ISA=rva23 CRAFT64_TEST_RVV=off $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_SCALAR_CPU) $(BUILD_ROOT)/rv64/unit-tests
 	@set -e; for vl in 128 256; do \
 	    echo "Testing RVA23 RVV 1.0 VLEN=$$vl"; \
@@ -264,8 +278,8 @@ help:
 	  'compiler-throughput     Measure deterministic parallel compilation' \
 	  'mt-test / ipc-test       Verify pthread and IPC benchmarks on host and RV64' \
 	  'concurrency-test        Run both pthread and IPC smoke suites' \
-	  'k3-install              Build, verify and install natively on K3' \
-	  'k3-pgo                  Train and rebuild natively on K3' \
+	  'rv64-install            Build, verify and deploy to an RV64 Linux host (RV64_HOST)' \
+	  'rv64-pgo                Train and rebuild natively with PGO+LTO on RV64 Linux' \
 	  'bench                   Record standalone release measurements' \
 	  'install / uninstall     Install runtime, headers, pkg-config and binfmt.d' \
 	  'install-binfmt          Register craft64 with Linux binfmt_misc (root)' \

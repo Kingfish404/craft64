@@ -745,6 +745,49 @@ static void atomic_cold_exit_preserves_deferred_flags(void) {
     c64_engine_destroy(jit);
 }
 
+static void unaligned_segment_load_store(void) {
+    c64_test_begin("unaligned LD2/ST2 segment accesses guard against strict-alignment RVV SIGBUS");
+    const uint32_t prog[] = {
+        0x4c408a82u, /* ld2 {v2.4s, v3.4s}, [x20] */
+        0x4c9f8ea2u, /* st2 {v2.2d, v3.2d}, [x21], #32 */
+        0x4c408e80u, /* ld2 {v0.2d, v1.2d}, [x20] */
+        0x4c008aa0u, /* st2 {v0.4s, v1.4s}, [x21] */
+        0xd4000001u, /* svc #0 */
+    };
+    const c64_va_mode modes[] = {C64_VA_BIASED, C64_VA_PORTABLE};
+    for (unsigned m = 0; m < C64_COUNT(modes); ++m) {
+        c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+        C64_REQUIRE(ref);
+        ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+        const uint64_t page = 0x54000;
+        C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{page}, {4096}}, 3) == C64_OK);
+        uint8_t src[128];
+        for (unsigned i = 0; i < sizeof(src); ++i)
+            src[i] = (uint8_t)(i * 17u + 3u);
+        C64_REQUIRE(c64_vm_write(ref->vm, page, src, sizeof(src), nullptr) == C64_OK);
+        /* Odd offsets (+1, +65) force misaligned e32/e64 segment accesses. */
+        ref->context.x[20] = page + 1;
+        ref->context.x[21] = page + 65;
+        C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+        c64_run_config cfg = c64_run_config_default();
+        cfg.pretranslate = C64_PRETRANSLATE_OFF;
+        cfg.va_mode = modes[m];
+        cfg.engine = C64_ENGINE_JIT;
+        C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+        c64_report_view first = c64_engine_run(ref, (c64_budget){true, 16});
+        c64_report_view actual = c64_engine_run(jit, (c64_budget){true, 16});
+        C64_CHECK(first.kind == actual.kind && actual.pc.value == first.pc.value);
+        C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+        C64_CHECK(ref->context.x[21] == jit->context.x[21]);
+        uint8_t ref_mem[128], jit_mem[128];
+        C64_REQUIRE(c64_vm_read(ref->vm, page, ref_mem, sizeof(ref_mem), nullptr) == C64_OK);
+        C64_REQUIRE(c64_vm_read(jit->vm, page, jit_mem, sizeof(jit_mem), nullptr) == C64_OK);
+        C64_CHECK(!memcmp(ref_mem, jit_mem, sizeof(ref_mem)));
+        c64_engine_destroy(ref);
+        c64_engine_destroy(jit);
+    }
+}
+
 void c64_test_rvv(void) {
     catalogue();
     c64_test_begin("RVV feature qualification and encoded vector lengths");
@@ -772,5 +815,6 @@ void c64_test_rvv(void) {
         simd_stnp_ldnp_pair();
         high_va_cas_and_host_thunk_bounds();
         atomic_cold_exit_preserves_deferred_flags();
+        unaligned_segment_load_store();
     }
 }

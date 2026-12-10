@@ -490,7 +490,9 @@ static void scalar_extensions(void) {
     unsigned isa = c64_host_capabilities().scalar_isa;
     const char *override = getenv("CRAFT64_TEST_ISA");
     if (c64_native_available() && override)
-        C64_CHECK(isa == (!strcmp(override, "rva23") ? C64_SCALAR_ISA : 0u));
+        C64_CHECK(isa == (!strcmp(override, "rva23") ? C64_SCALAR_ISA
+                          : !strcmp(override, "rva22") ? (C64_ZBA | C64_ZBB | C64_ZBS)
+                                                       : 0u));
     const uint64_t inputs[] = {0, 1, UINT64_MAX, UINT64_C(0x8000000180000000),
                                UINT64_C(0x123456789abcdef0)};
     for (unsigned i = 0; i < C64_COUNT(vectors); ++i) {

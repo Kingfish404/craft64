@@ -82,7 +82,10 @@ bool c64_serve_buffer(c64_vm *vm, c64_vm *stage, unsigned op, c64_byte_span req,
         c64_page *page = c64_translate_page(stage, addr / C64_PAGE_SIZE);
         if (access != C64_ACCESS_WRITE || !page || (addr % C64_PAGE_SIZE) || size != C64_PAGE_SIZE)
             return false;
-        memcpy(page->data, req.data + C64_BUF_HEADER, C64_PAGE_SIZE);
+        if (!c64_page_materialize(stage, page))
+            return false;
+        page->zero_clean = false;
+        memcpy(c64_page_data(stage, page), req.data + C64_BUF_HEADER, C64_PAGE_SIZE);
         break;
     }
     case C64_BUF_PROBE:

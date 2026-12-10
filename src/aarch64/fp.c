@@ -383,6 +383,13 @@ uint64_t c64_fp_lane_convert(c64_guest_context *c, const c64_helper *h, uint64_t
                       : from_int(c, h, a, h->size * 8u, unsign);
 }
 
+uint64_t c64_fp_int_convert(c64_guest_context *c, unsigned fp_size, unsigned int_size,
+                            bool to_integer, bool unsign, uint64_t a) {
+    c64_helper tmp = {.size = (uint8_t)fp_size, .shift = 0};
+    return to_integer ? to_int(c, &tmp, a, int_size * 8u, 3u, unsign)
+                      : from_int(c, &tmp, a, int_size * 8u, unsign);
+}
+
 uint64_t c64_fp_round(c64_guest_context *c, c64_helper_id id, unsigned size, uint64_t bits) {
     format f = layout(size);
     bits = operand(c, bits, f);
@@ -513,6 +520,148 @@ uint32_t c64_fp_compare(c64_guest_context *c, unsigned size, uint64_t a, uint64_
     return x == y ? 0x60000000 : x < y ? 0x80000000 : 0x20000000;
 }
 
+static uint32_t bf16_to_f32_fz(uint16_t x) {
+    if ((x & 0x7f80u) == 0)
+        return (uint32_t)(x & 0x8000u) << 16;
+    return (uint32_t)x << 16;
+}
+
+static uint32_t f32_bf_canonical(uint32_t u) {
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0)
+        return 0x7fc00000u;
+    if ((u & 0x7f800000u) == 0)
+        return u & 0x80000000u;
+    return u;
+}
+
+uint16_t c64_bf16_convert(c64_guest_context *c, uint32_t f32) {
+    if ((f32 & 0x7f800000u) == 0x7f800000u) {
+        if (f32 & 0x007fffffu) {
+            if (!(f32 & 0x00400000u))
+                c->fpsr |= IOC;
+            return (c->fpcr & DN) ? 0x7fc0u : (uint16_t)((f32 >> 16) | 0x0040u);
+        }
+        return (uint16_t)(f32 >> 16);
+    }
+    if ((f32 & 0x7f800000u) == 0) {
+        if (!(f32 & 0x007fffffu))
+            return (uint16_t)((f32 >> 16) & 0x8000u);
+        if (c->fpcr & FZ) {
+            c->fpsr |= IDC;
+            return (uint16_t)((f32 >> 16) & 0x8000u);
+        }
+        uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
+        uint32_t rounded = (f32 + bias) >> 16;
+        if (f32 & 0xffffu) {
+            c->fpsr |= IXC;
+            if ((rounded & 0x7f80u) == 0)
+                c->fpsr |= UFC;
+        }
+        return (uint16_t)rounded;
+    }
+    uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
+    uint32_t rounded = (f32 + bias) >> 16;
+    if (f32 & 0xffffu)
+        c->fpsr |= IXC;
+    if ((rounded & 0x7f80u) == 0x7f80u)
+        c->fpsr |= OFC | IXC;
+    return (uint16_t)rounded;
+}
+
+uint32_t c64_bf16_mla(uint32_t acc, uint16_t a, uint16_t b) {
+    c64_guest_context def = {.fpcr = 0};
+    c64_fp_env saved;
+    enter_fp(&def, &saved);
+    float fa = unpack32(bf16_to_f32_fz(a));
+    float fb = unpack32(bf16_to_f32_fz(b));
+    float fc = unpack32(f32_bf_canonical(acc));
+    float r = fmaf(fa, fb, fc);
+    leave_fp(&saved);
+    return f32_bf_canonical((uint32_t)pack32(r));
+}
+
+static uint32_t bf_add_rto(uint32_t ua, uint32_t ub) {
+    ua = f32_bf_canonical(ua);
+    ub = f32_bf_canonical(ub);
+    bool a_nan = (ua & 0x7f800000u) == 0x7f800000u && (ua & 0x007fffffu) != 0;
+    bool b_nan = (ub & 0x7f800000u) == 0x7f800000u && (ub & 0x007fffffu) != 0;
+    if (a_nan || b_nan)
+        return 0x7fc00000u;
+    bool a_inf = (ua & 0x7fffffffu) == 0x7f800000u;
+    bool b_inf = (ub & 0x7fffffffu) == 0x7f800000u;
+    if (a_inf || b_inf) {
+        if (a_inf && b_inf && ((ua ^ ub) & 0x80000000u))
+            return 0x7fc00000u;
+        return a_inf ? ua : ub;
+    }
+    bool a_zero = (ua & 0x7fffffffu) == 0;
+    bool b_zero = (ub & 0x7fffffffu) == 0;
+    if (a_zero && b_zero)
+        return ua & ub & 0x80000000u;
+    if (a_zero)
+        return ub;
+    if (b_zero)
+        return ua;
+    uint32_t sa = ua >> 31, sb = ub >> 31;
+    int ea = (int)((ua >> 23) & 0xffu), eb = (int)((ub >> 23) & 0xffu);
+    uint64_t ma = (uint64_t)((ua & 0x7fffffu) | 0x800000u) << 3;
+    uint64_t mb = (uint64_t)((ub & 0x7fffffu) | 0x800000u) << 3;
+    if (eb > ea || (eb == ea && mb > ma)) {
+        uint32_t ts = sa; sa = sb; sb = ts;
+        int te = ea; ea = eb; eb = te;
+        uint64_t tm = ma; ma = mb; mb = tm;
+    }
+    int diff = ea - eb;
+    if (diff >= 28)
+        mb = 1u;
+    else if (diff > 0) {
+        uint64_t lost = mb & c64_low_mask((unsigned)diff);
+        mb = (mb >> (unsigned)diff) | (lost ? 1u : 0u);
+    }
+    uint64_t m;
+    if (sa == sb) {
+        m = ma + mb;
+        if (m >= (UINT64_C(1) << 27)) {
+            uint64_t st = m & 1u;
+            m = (m >> 1) | st;
+            ++ea;
+        }
+    } else {
+        m = ma - mb;
+        if (m == 0u)
+            return 0u;
+        while (m < (UINT64_C(1) << 26)) {
+            m <<= 1;
+            --ea;
+        }
+    }
+    if (ea <= 0)
+        return sa << 31;
+    if (ea >= 255)
+        return (sa << 31) | 0x7f800000u;
+    uint32_t sig = (uint32_t)(m >> 3);
+    if ((m & 7u) != 0u)
+        sig |= 1u;
+    return (sa << 31) | ((uint32_t)ea << 23) | (sig & 0x7fffffu);
+}
+
+uint32_t c64_bf16_dot(uint32_t acc, const uint16_t *a, const uint16_t *b, unsigned count) {
+    c64_guest_context def = {.fpcr = 0};
+    c64_fp_env saved;
+    enter_fp(&def, &saved);
+    uint32_t p[4] = {0};
+    for (unsigned k = 0; k < count; ++k) {
+        float fa = unpack32(bf16_to_f32_fz(a[k]));
+        float fb = unpack32(bf16_to_f32_fz(b[k]));
+        p[k] = f32_bf_canonical((uint32_t)pack32(fa * fb));
+    }
+    leave_fp(&saved);
+    uint32_t psum = bf_add_rto(p[0], p[1]);
+    if (count == 4u)
+        psum = bf_add_rto(psum, bf_add_rto(p[2], p[3]));
+    return bf_add_rto(acc, psum);
+}
+
 c64_exit_kind c64_fp(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     c64_guest_context *c = &e->context;
     if (h->id == C64_H_VLDR_LITERAL) {
@@ -623,6 +772,7 @@ c64_exit_kind c64_fp(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     case C64_H_FCVT_D_H: result = c64_fp_precision(c, h->size, 8, a); break;
     case C64_H_FCVT_H_S:
     case C64_H_FCVT_H_D: result = c64_fp_precision(c, h->size, 2, a); break;
+    case C64_H_BFCVT: result = c64_bf16_convert(c, (uint32_t)a); break;
     case C64_H_LANE_SCVTF:
     case C64_H_LANE_UCVTF:
     case C64_H_LANE_FIXED_SCVTF:

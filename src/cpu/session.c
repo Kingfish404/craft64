@@ -1,6 +1,7 @@
 #include "jit/frontend.h"
 #include "base/checked.h"
 #include <stdlib.h>
+#include <string.h>
 
 static c64_engine *allocate_engine(void) {
     c64_engine *e = aligned_alloc(alignof(c64_engine), sizeof(c64_engine));
@@ -47,6 +48,9 @@ c64_status c64_engine_clone(const c64_engine *src, c64_engine **out) {
     e->exited = src->exited;
     e->exit_code = src->exit_code;
     e->zva_bytes = src->zva_bytes;
+    e->dit = src->dit;
+    memcpy(e->sve_p, src->sve_p, sizeof(e->sve_p));
+    e->sve_ffr = src->sve_ffr;
     c64_status st = c64_vm_clone(src->vm, &e->vm);
     if (st != C64_OK) {
         free(e);
@@ -68,7 +72,8 @@ c64_status c64_engine_clone(const c64_engine *src, c64_engine **out) {
     *out = e;
     return C64_OK;
 }
-c64_status c64_engine_create_thread(c64_engine *parent, c64_engine **out) {
+c64_status c64_engine_create_thread_with_jit(c64_engine *parent, struct c64_jit *pooled,
+                                             c64_engine **out) {
     if (!parent || !out)
         return C64_ERR_ARGUMENT;
     *out = nullptr;
@@ -80,17 +85,27 @@ c64_status c64_engine_create_thread(c64_engine *parent, c64_engine **out) {
     e->wall_clock_counter = parent->wall_clock_counter;
     e->vm = parent->vm;
     e->zva_bytes = parent->zva_bytes;
+    e->dit = parent->dit;
+    memcpy(e->sve_p, parent->sve_p, sizeof(e->sve_p));
+    e->sve_ffr = parent->sve_ffr;
     e->shared_vm = true;
     e->reservation.address = &e->context.exclusive_address;
     if (parent->jit) {
-        c64_status st = c64_jit_enable_thread(e, parent->jit);
-        if (st != C64_OK) {
-            free(e);
-            return st;
+        if (pooled) {
+            e->jit = pooled;
+        } else {
+            c64_status st = c64_jit_enable_thread(e, parent->jit);
+            if (st != C64_OK) {
+                free(e);
+                return st;
+            }
         }
     }
     *out = e;
     return C64_OK;
+}
+c64_status c64_engine_create_thread(c64_engine *parent, c64_engine **out) {
+    return c64_engine_create_thread_with_jit(parent, nullptr, out);
 }
 
 void c64_engine_destroy(c64_engine *e) {

@@ -13,11 +13,14 @@ typedef struct c64_thread {
     c64_file *active_fast_file;
     uint64_t futex_cache_epoch, futex_cache_pg;
     c64_page *futex_cache_page;
+    uintptr_t futex_host_addr;
+    struct c64_thread *futex_prev, *futex_next;
     pthread_t host;
     int tid;
     uint64_t rseq_area;
-    uint32_t rseq_sig, rseq_cpu, rseq_node;
-    uint64_t clear_child_tid, robust_head, sigmask;
+    uint32_t rseq_sig, rseq_cpu, rseq_node, rseq_tick;
+    uint64_t clear_child_tid, robust_head, sigmask, host_sigmask;
+    bool host_sigmask_valid;
     uint8_t altstack[24];
     uint64_t pending, wait_mask;
     struct c64_queued_signal *signals;
@@ -87,4 +90,5 @@ void c64_gate_leave_shared(c64_thread *t);
    exclusively. The caller must not hold the gate or thread_lock. */
 void c64_gate_exclusive(c64_process *p);
 void c64_gate_release(c64_process *p);
+void c64_crash_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif

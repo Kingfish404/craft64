@@ -83,7 +83,8 @@ c64_report_view c64_execute_helper(c64_engine *e, const c64_helper *helper) {
     c64_exit_kind kind = c64_helper_execute_verified(e, helper, &fault);
     if (kind == C64_EXIT_BLOCK)
         e->context.pc.value += 4;
-    c64_report_view exit = c64_boundary(e, kind, kind == C64_EXIT_BLOCK ? 1u : 0u);
+    c64_report_view exit =
+        c64_boundary(e, kind, (kind == C64_EXIT_BLOCK || kind == C64_EXIT_BRANCH) ? 1u : 0u);
     exit.fault = fault;
     return c64_instruction_exit(exit, pc, helper->word);
 }

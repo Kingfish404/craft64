@@ -29,8 +29,11 @@ static void atomic_hi_tlb_fill(c64_engine *e, uint64_t addr, c64_page *page, boo
         case C64_H_LDXR:                                                                           \
         case C64_H_LDAXR:                                                                          \
         case C64_H_LDAR:                                                                           \
-        case C64_H_LDAPR: old = __atomic_load_n(_p, __ATOMIC_SEQ_CST); break;                      \
-        case C64_H_STLR: __atomic_store_n(_p, (T)(rt), __ATOMIC_SEQ_CST); break;                   \
+        case C64_H_LDAPR:                                                                          \
+        case C64_H_LDAPUR:                                                                         \
+        case C64_H_LDAPURS: old = __atomic_load_n(_p, __ATOMIC_SEQ_CST); break;                    \
+        case C64_H_STLR:                                                                           \
+        case C64_H_STLUR: __atomic_store_n(_p, (T)(rt), __ATOMIC_SEQ_CST); break;                  \
         case C64_H_STXR:                                                                           \
         case C64_H_STLXR: {                                                                        \
             T _e = (T)(exp);                                                                       \
@@ -85,12 +88,19 @@ static void atomic_hi_tlb_fill(c64_engine *e, uint64_t addr, c64_page *page, boo
    translators. A lock-free algorithm that depends on detecting ABA by
    exclusive monitors alone must use counted pointers, as it must under
    LDXR/STXR on implementations with a global monitor of coarse granularity. */
+static uint64_t atomic_extend(const c64_helper *h, uint64_t val, unsigned size) {
+    if (h->id != C64_H_LDAPURS)
+        return val;
+    val = c64_sign_extend(val, 8u * size);
+    return (h->word & (1u << 22)) ? (uint32_t)val : val;
+}
+
 static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_t addr,
                                      unsigned size, c64_fault *fault) {
     c64_guest_context *c = &e->context;
     uint64_t rt = c64_gpr(c, h->rd), rs = c64_gpr(c, h->rm);
     bool load = h->id == C64_H_LDXR || h->id == C64_H_LDAXR || h->id == C64_H_LDAR ||
-                h->id == C64_H_LDAPR;
+                h->id == C64_H_LDAPR || h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS;
     bool sc = h->id == C64_H_STXR || h->id == C64_H_STLXR;
     bool rmw = h->id == C64_H_CAS || h->id == C64_H_LDADD || h->id == C64_H_LDCLR ||
                h->id == C64_H_LDEOR || h->id == C64_H_LDSET || h->id == C64_H_SWP ||
@@ -108,11 +118,12 @@ static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_
     }
     c64_access access = load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
     bool lse2_relaxed =
-        (h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_STLR) && e->wall_clock_counter;
+        h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS || h->id == C64_H_STLUR ||
+        ((h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_STLR) && e->wall_clock_counter);
     unsigned align = lse2_relaxed ? 1u : size;
     c64_vm *vm = e->vm;
     if (lse2_relaxed && (addr & (size - 1)) != 0) {
-        /* FEAT_LSE2 permits unaligned LDAR/STLR without Alignment fault. */
+        /* FEAT_LSE2 / FEAT_LRCPC2 permit unaligned accesses without Alignment fault. */
         uint8_t bytes[8] = {0};
         if (load) {
             if (c64_vm_read(vm, addr, bytes, size, fault) != C64_OK) {
@@ -120,7 +131,7 @@ static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_
                 return C64_EXIT_FAULT;
             }
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            c64_set_gpr(c, h->rd, c64_load_le64(bytes));
+            c64_set_gpr(c, h->rd, atomic_extend(h, c64_load_le64(bytes), size));
         } else {
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             c64_store_le64(bytes, rt);
@@ -156,13 +167,14 @@ static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_
     default: c64_vm_rdunlock(vm); return C64_EXIT_INTERNAL;
     }
     if (load) {
-        if (h->id != C64_H_LDAR && h->id != C64_H_LDAPR) {
+        if (h->id != C64_H_LDAR && h->id != C64_H_LDAPR &&
+            h->id != C64_H_LDAPUR && h->id != C64_H_LDAPURS) {
             e->reservation.size = size;
             e->reservation.value = old;
             e->reservation.epoch = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
             c->exclusive_address = addr;
         }
-        c64_set_gpr(c, h->rd, old);
+        c64_set_gpr(c, h->rd, atomic_extend(h, old, size));
     } else {
         bool stored = ok && (h->id != C64_H_CAS || old == (rs & c64_low_mask(8 * size)));
         /* Only code pages and multiply mapped file pages have observers of
@@ -388,7 +400,8 @@ c64_exit_kind c64_atomic(c64_engine *e, const c64_helper *h, c64_fault *fault) {
         return C64_EXIT_BLOCK;
     }
     c64_guest_context *c = &e->context;
-    uint64_t addr = *c64_base_reg(c, h->rn);
+    bool unscaled = h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS || h->id == C64_H_STLUR;
+    uint64_t addr = *c64_base_reg(c, h->rn) + (unscaled ? h->offset : 0);
     unsigned size = h->size;
     bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
     if (h->id == C64_H_CASP)
@@ -400,7 +413,7 @@ c64_exit_kind c64_atomic(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     uint64_t rt = c64_gpr(c, h->rd), rs = c64_gpr(c, h->rm);
     uint8_t bytes[8] = {0};
     bool load = h->id == C64_H_LDXR || h->id == C64_H_LDAXR || h->id == C64_H_LDAR ||
-                h->id == C64_H_LDAPR;
+                h->id == C64_H_LDAPR || h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS;
     bool sc = h->id == C64_H_STXR || h->id == C64_H_STLXR;
     if (sc) {
         bool match = e->reservation.size == size && c->exclusive_address == addr &&
@@ -413,7 +426,7 @@ c64_exit_kind c64_atomic(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     }
     c64_access access = load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
     unsigned align =
-        ((h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_STLR) && e->wall_clock_counter)
+        (unscaled || ((h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_STLR) && e->wall_clock_counter))
             ? 1u
             : size;
     if (c64_vm_probe(e->vm, addr, size, access, align, fault) != C64_OK)
@@ -430,13 +443,14 @@ c64_exit_kind c64_atomic(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     }
     uint64_t old = c64_load_le64(bytes);
     if (load) {
-        if (h->id != C64_H_LDAR && h->id != C64_H_LDAPR) {
+        if (h->id != C64_H_LDAR && h->id != C64_H_LDAPR &&
+            h->id != C64_H_LDAPUR && h->id != C64_H_LDAPURS) {
             e->reservation.size = size;
             e->reservation.value = old;
             e->reservation.epoch = e->vm->mutation;
             c->exclusive_address = addr;
         }
-        c64_set_gpr(c, h->rd, old);
+        c64_set_gpr(c, h->rd, atomic_extend(h, old, size));
     } else {
         uint64_t mask = c64_low_mask(8 * size);
         bool store = h->id != C64_H_CAS || old == (rs & mask);

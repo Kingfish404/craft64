@@ -122,14 +122,40 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
             rv_alu(e, out, 3, 0, v, 0); /* snez */
         return;
     }
-    unsigned l = rv_input(e, fp->a, R_A3), r = rv_input(e, fp->b, R_A4);
+    const c64_ir_op *rb = fp->b ? &e->unit->ops[e->unit->definitions[fp->b - 1]] : nullptr;
     if (cond <= C64_NE) {
-        if (!r) {
+        unsigned l = rv_input(e, fp->a, R_A3);
+        if (fp->type == C64_I32 && l && rv_is_sign32(e, fp->a)) {
+            rv_extend(e, R_A3, l, 32, false);
+            l = R_A3;
+        }
+        if (!fp->b || (rb && rb->tag == C64_IR_CONST && rb->imm == 0)) {
             if (cond == C64_EQ)
                 rv_put(e, rv_i(RV_IMM, out, 3, l, 1));
             else
                 rv_alu(e, out, 3, 0, l, 0);
+        } else if (!fp->mode) {
+            unsigned r = rv_input(e, fp->b, R_A4);
+            if (fp->type == C64_I32)
+                rv_put(e, rv_r(RV_OPW, out, 0, l, r, 0)); /* addw */
+            else
+                rv_alu(e, out, 0, l, r, 0); /* add */
+            if (cond == C64_EQ)
+                rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
+            else
+                rv_alu(e, out, 3, 0, out, 0);
+        } else if (rb && rb->tag == C64_IR_CONST && rb->imm <= 2047) {
+            rv_put(e, rv_i(RV_IMM, out, 4, l, (int)rb->imm)); /* xori */
+            if (cond == C64_EQ)
+                rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
+            else
+                rv_alu(e, out, 3, 0, out, 0);
         } else {
+            unsigned r = rv_input(e, fp->b, R_A4);
+            if (fp->type == C64_I32 && r && rv_is_sign32(e, fp->b)) {
+                rv_extend(e, R_A4, r, 32, false);
+                r = R_A4;
+            }
             rv_alu(e, out, 4, l, r, 0);
             if (cond == C64_EQ)
                 rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
@@ -139,17 +165,80 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
         return;
     }
     bool sign = cond >= C64_GE;
-    if (sign && fp->type == C64_I32) {
-        if (l) {
-            rv_extend(e, R_A3, l, 32, true);
-            l = R_A3;
-        }
-        if (r) {
-            rv_extend(e, R_A4, r, 32, true);
-            r = R_A4;
+    bool swap = cond == C64_GT || cond == C64_LE || cond == C64_HI || cond == C64_LS;
+    if (rb && rb->tag == C64_IR_CONST && (fp->mode || sign)) {
+        int64_t k = fp->type == C64_I32 ? (int64_t)(int32_t)rb->imm : (int64_t)rb->imm;
+        uint64_t uk = fp->type == C64_I32 ? (uint32_t)rb->imm : rb->imm;
+        bool cmn_min = !fp->mode && (fp->type == C64_I32 ? k == INT32_MIN : k == INT64_MIN);
+        if (!cmn_min) {
+            if (!fp->mode) {
+                k = -k;
+                uk = (uint64_t)k;
+            }
+            bool fits = false;
+            int imm = 0;
+            bool invert = false;
+            if (!swap) {
+                fits = sign ? (k >= -2048 && k <= 2047) : (uk <= 2047);
+                imm = sign ? (int)k : (int)uk;
+                invert = cond == C64_CS || cond == C64_GE;
+            } else if (sign ? (k >= -2049 && k < 2047) : (uk < 2047)) {
+                fits = true;
+                imm = sign ? (int)(k + 1) : (int)(uk + 1);
+                invert = cond == C64_GT || cond == C64_HI;
+            }
+            if (fits) {
+                unsigned l = rv_input(e, fp->a, R_A3);
+                if (fp->type == C64_I32 && l) {
+                    if (sign && !rv_is_sign32(e, fp->a)) {
+                        rv_extend(e, R_A3, l, 32, true);
+                        l = R_A3;
+                    } else if (!sign && rv_is_sign32(e, fp->a)) {
+                        rv_extend(e, R_A3, l, 32, false);
+                        l = R_A3;
+                    }
+                }
+                rv_put(e, rv_i(RV_IMM, out, sign ? 2u : 3u, l, imm)); /* slti / sltiu */
+                if (invert)
+                    rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
+                return;
+            }
+            if (!fp->mode) {
+                unsigned l = rv_input(e, fp->a, R_A3);
+                if (fp->type == C64_I32 && l && !rv_is_sign32(e, fp->a)) {
+                    rv_extend(e, R_A3, l, 32, true);
+                    l = R_A3;
+                }
+                rv_li(e, R_A4, (uint64_t)k);
+                rv_alu(e, out, 2u, swap ? R_A4 : l, swap ? l : R_A4, 0);
+                if (cond == C64_GE || cond == C64_LE)
+                    rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
+                return;
+            }
         }
     }
-    bool swap = cond == C64_GT || cond == C64_LE || cond == C64_HI || cond == C64_LS;
+    unsigned l = rv_input(e, fp->a, R_A3), r = rv_input(e, fp->b, R_A4);
+    if (fp->type == C64_I32) {
+        if (sign) {
+            if (l && !rv_is_sign32(e, fp->a)) {
+                rv_extend(e, R_A3, l, 32, true);
+                l = R_A3;
+            }
+            if (r && !rv_is_sign32(e, fp->b)) {
+                rv_extend(e, R_A4, r, 32, true);
+                r = R_A4;
+            }
+        } else {
+            if (l && rv_is_sign32(e, fp->a)) {
+                rv_extend(e, R_A3, l, 32, false);
+                l = R_A3;
+            }
+            if (r && rv_is_sign32(e, fp->b)) {
+                rv_extend(e, R_A4, r, 32, false);
+                r = R_A4;
+            }
+        }
+    }
     rv_alu(e, out, sign ? 2u : 3u, swap ? r : l, swap ? l : r, 0);
     if (cond == C64_CS || cond == C64_LS || cond == C64_GE || cond == C64_LE)
         rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
@@ -208,6 +297,14 @@ void rv_defer_flags(rv_emitter *e, const c64_ir_op *p) {
     bool word = p->type == C64_I32;
     if (word && p->mode && (p->tag == C64_IR_FLAGS || p->tag == C64_IR_COND_FLAGS)) {
         /* A canonical W operand is itself the descriptor for a W compare. */
+        if (rv_is_sign32(e, p->a)) {
+            rv_extend(e, R_T0, a, 32, false);
+            a = R_T0;
+        }
+        if (p->b && rv_is_sign32(e, p->b)) {
+            rv_extend(e, R_T1, b, 32, false);
+            b = R_T1;
+        }
         rv_put(e, rv_s(RV_STORE, 3, R_FRAME, a, offsetof(c64_native_frame, flag_kind)));
         rv_put(e, rv_s(RV_STORE, 3, R_FRAME, b, offsetof(c64_native_frame, flag_right)));
         return;

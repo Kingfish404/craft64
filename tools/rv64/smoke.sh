@@ -6,13 +6,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export CRAFT64_FIXTURE='stack bytes' CRAFT64_ARTIFACT_CACHE=off
 prefix=() worker=() limit=()
+rv64_cpu=${RV64_CPU:-${K3_CPU:-}}
 if [[ -n ${CRAFT64_INSTRUCTION_LIMIT:-} ]]; then limit=(--max-instructions "$CRAFT64_INSTRUCTION_LIMIT"); fi
 if [[ -n ${QEMU_RISCV64:-} ]]; then
-    export KIT_ROOT="$kit" K3_CPU QEMU_RISCV64
-    prefix=("$QEMU_RISCV64" -L "$kit/host" -cpu "${K3_CPU:?CPU model required}")
+    export KIT_ROOT="$kit" RV64_CPU="${rv64_cpu:?CPU model required}" QEMU_RISCV64
+    prefix=("$QEMU_RISCV64" -L "$kit/host" -cpu "$RV64_CPU")
     cat > "$tmp/worker" <<'WORKER'
 #!/bin/sh
-exec "$QEMU_RISCV64" -L "$KIT_ROOT/host" -cpu "$K3_CPU" "$KIT_ROOT/bin/craft64-compiler-worker"
+exec "$QEMU_RISCV64" -L "$KIT_ROOT/host" -cpu "$RV64_CPU" "$KIT_ROOT/bin/craft64-compiler-worker"
 WORKER
     chmod 700 "$tmp/worker"
     worker=(--compiler-worker "$tmp/worker")
@@ -35,6 +36,7 @@ while IFS= read -r name; do
         tls_atomic) ;;
         auxv) printf 'auxv ok\n' > "$tmp/out" ;;
         abi) printf 'abi ok\n' > "$tmp/out"; printf 'abi stderr\n' > "$tmp/err" ;;
+        armv9) printf 'armv9 ok\n' > "$tmp/out" ;;
         *) exit 1 ;;
     esac
     "${run[@]}" -- "fixtures/$name" --engine 'two words' > "$tmp/actual" 2> "$tmp/diagnostics" || status=$?
@@ -43,7 +45,7 @@ while IFS= read -r name; do
     cmp "$tmp/err" "$tmp/diagnostics"
     ((count+=1))
 done < fixtures/programs.txt
-[[ $count == 12 ]]
+[[ $count == 13 ]]
 printf 'hello\n' > "$tmp/out"
 "${prefix[@]}" bin/craft64-static --artifact-cache off --engine jit -- fixtures/hello > "$tmp/actual"
 cmp "$tmp/out" "$tmp/actual"
@@ -62,7 +64,13 @@ done
 cmp neon/expected "$tmp/scalar"
 "${run[@]}" --jit-stats -- neon/guest > "$tmp/actual" 2> "$tmp/stats"
 cmp "$tmp/scalar" "$tmp/actual"
-if grep -qx 'tier=rva23-k3' BUILD-INFO; then
+expect_rvv=0
+if [[ -n ${QEMU_RISCV64:-} ]]; then
+    if [[ $rv64_cpu == *v=true* ]]; then expect_rvv=1; fi
+elif [[ ${RV64_EXPECT_RVV:-} == 1 ]] || grep -qx 'tier=rva23' BUILD-INFO; then
+    expect_rvv=1
+fi
+if [[ $expect_rvv == 1 ]]; then
     grep -Eq 'vector_instructions=[1-9]' "$tmp/stats"
     "${prefix[@]}" neon/native > "$tmp/actual"
     cmp "$tmp/scalar" "$tmp/actual"
@@ -82,4 +90,4 @@ for arch in aarch64 rv64; do
          /crcstate /{t=$NF=="0x8e3a"} /^Total ticks /{d=$NF>=10000} /^Correct operation validated/{v=1}
          END {exit !(s && l && m && t && d && v)}' "$tmp/coremark"
 done
-echo '12/12 fixtures, static CLI, process worker/executor, cold/fresh AOT, vector bytes, 19/19 paired Embench and both CoreMark CRCs passed'
+echo '13/13 fixtures, static CLI, process worker/executor, cold/fresh AOT, vector bytes, 19/19 paired Embench and both CoreMark CRCs passed'

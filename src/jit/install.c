@@ -11,16 +11,23 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
         r->key.exact != e->jit->exact || (r->key.flags & mode_mask) != (e->jit->flags & mode_mask) ||
         memcmp(r->key.profile.bytes, e->jit->profile.bytes, 32) ||
         memcmp(r->key.image.bytes, e->jit->image.bytes, 32) ||
-        (check_source && (c64_block_identity(&r->key, &expected) != C64_OK ||
-                          memcmp(a->identity.bytes, expected.bytes, 32))))
+        (check_source &&
+         (locally_compiled
+              ? (a->key.abi != r->key.abi || a->key.exact != r->key.exact ||
+                 a->key.pc.value != r->key.pc.value || a->key.count != r->key.count ||
+                 a->key.flags != r->key.flags ||
+                 memcmp(a->key.source, r->key.source, r->key.count * sizeof(r->key.source[0])) != 0)
+              : (c64_block_identity(&r->key, &expected) != C64_OK ||
+                 memcmp(a->identity.bytes, expected.bytes, 32) != 0))))
         return C64_ERR_FORMAT;
     c64_guest_pc pc = r->key.pc;
+    uint64_t lr = 0;
     for (uint32_t i = 0; check_source && i < r->key.count; ++i) {
         uint32_t word;
         if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK ||
             word != r->key.source[i])
             return C64_ERR_FORMAT;
-        pc = c64_trace_next(pc, word);
+        pc = c64_trace_step(pc, word, &lr);
     }
     c64_status st = c64_publish_links(a, e->jit, locally_compiled, &block->rx);
     if (st == C64_OK) {

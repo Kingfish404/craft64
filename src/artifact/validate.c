@@ -25,8 +25,12 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
         return C64_ERR_ARGUMENT;
     const c64_block_key *k = &a->key;
     if (k->abi != C64_NATIVE_ABI || k->exact > 1 || !k->count || k->count > C64_BLOCK_INSNS ||
-        (k->pc.value & 3) || k->flags >= 16384 || ((k->flags & C64_RVV) && !(k->flags & C64_CHAIN)) ||
+        (k->pc.value & 3) ||
+        (k->flags & ~(unsigned)(C64_MODE_MASK | C64_DEAD_TAKEN | C64_DEAD_NEXT | C64_DEAD_SIDE_MASK)) ||
+        ((k->flags & C64_RVV) && !(k->flags & C64_CHAIN)) ||
         ((k->flags & C64_OPEN_BUDGET) && !(k->flags & C64_CHAIN)) ||
+        ((k->flags & C64_ASYNC_IRQ) &&
+         (!(k->flags & C64_CHAIN) || (k->flags & C64_OPEN_BUDGET) || k->exact)) ||
         ((k->flags & C64_FAST_STORES) && !(k->flags & C64_CHAIN)) ||
         ((k->flags & (C64_BIASED | C64_GUARD)) && !(k->flags & C64_DIRECT_VA)) ||
         ((k->flags & C64_INDEX_GUARD) && !(k->flags & C64_GUARD)) ||
@@ -36,11 +40,13 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
         return C64_ERR_FORMAT;
     uint32_t resident = 0;
     unsigned slots = 0;
+    bool open_unexact = (k->flags & C64_OPEN_BUDGET) && !k->exact;
     for (unsigned g = 0; g < 32; ++g) {
         unsigned r = a->host[g];
         if (!r)
             continue;
-        if (!(k->flags & C64_CHAIN) || !(r == 9 || (r >= 15 && r <= 27) || r == 30))
+        if (!(k->flags & C64_CHAIN) ||
+            !(r == 9 || (r >= 15 && r <= 27) || r == 30 || (open_unexact && r == R_T3)))
             return C64_ERR_FORMAT;
         uint32_t bit = UINT32_C(1) << r;
         if (resident & bit)
@@ -48,12 +54,21 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
         resident |= bit;
         ++slots;
     }
-    if ((k->flags & C64_CHAIN) && (slots < 12 || slots > 15))
+    if ((k->flags & C64_CHAIN) && (slots < 12 || slots > (open_unexact ? 16u : 15u)))
         return C64_ERR_FORMAT;
     if (a->link_count > C64_LINKS || a->deferred_edges >= (1u << a->link_count))
         return C64_ERR_FORMAT;
     for (uint32_t i = 0; i < a->link_count; ++i) {
         c64_direct_link l = a->links[i];
+        if (l.target.value == UINT64_MAX) {
+            if (!(k->flags & C64_CHAIN) || !(k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES)) ||
+                k->exact || ((l.address | l.check | l.jump) & 3) || l.address != l.jump ||
+                l.jump != l.check || l.address / 4 + 1 >= a->word_count ||
+                a->words[l.address / 4] != rv_u(RV_AUIPC, R_T1, 0) ||
+                a->words[l.address / 4 + 1] != rv_i(RV_IMM, R_T1, 0, R_T1, 0))
+                return C64_ERR_FORMAT;
+            continue;
+        }
         if (!(k->flags & C64_CHAIN) || ((l.target.value | l.address | l.check | l.jump) & 3) ||
             l.check / 4 >= a->word_count || l.address > l.jump || l.jump >= l.check)
             return C64_ERR_FORMAT;
@@ -66,7 +81,9 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
                 return C64_ERR_FORMAT;
             continue;
         }
-        if (l.check / 4 + 2 >= a->word_count || a->words[l.address / 4] != rv_j(0, 0) ||
+        if (l.check / 4 + 2 >= a->word_count ||
+            (a->words[l.address / 4] != rv_j(0, 0) &&
+             a->words[l.address / 4] != rv_j(R_RA, 0)) ||
             a->words[l.check / 4] != rv_u(RV_AUIPC, R_T1, 0))
             return C64_ERR_FORMAT;
         if (l.address == l.jump) {

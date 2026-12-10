@@ -1,18 +1,26 @@
 # Offline RV64 releases and native qualification
 
-The `package` target creates `craft64-<version>-rv64gc.tar.gz` and `craft64-<version>-rva23-k3.tar.gz`, each with an adjacent `.sha256` file. RV64GC uses `-march=rv64gc -mabi=lp64d`. The K3 binary uses `-march=rv64gcv_zba_zbb_zbs_zicond -mabi=lp64d`. This names the extensions required by this binary. Generated code still uses runtime capability checks. The independently compiled `neon/native` probe requires RVV and runs on the vector tier.
+The `package` target creates three ISA-tiered offline kits — `craft64-<version>-rv64gc.tar.gz`, `craft64-<version>-rva22.tar.gz`, and `craft64-<version>-rva23.tar.gz` — each with an adjacent `.sha256` file, and the `deb` target builds matching `craft64`, `craft64-rva22`, and `craft64-rva23` Debian packages. Every tier omits `v` from host C codegen so auto-vectorization cannot emit unaligned vector loads on strict-alignment RVV cores, while the JIT probes `Zba`/`Zbb`/`Zbs`/`Zicond` and RVV 1.0 dynamically at runtime.
+
+| ISA tier | Host C `-march` / `-mabi` | Representative RV64 silicon | Notes |
+| --- | --- | --- | --- |
+| `rv64gc` | `-march=rv64gc -mabi=lp64d` | XuanTie C920, StarFive JH7110, generic RV64GC | Universal binary; runs on all RV64 Linux hosts and still enables JIT Zba/Zbb/Zbs/Zicond/RVV 1.0 dynamically |
+| `rva22` | `-march=rv64gc_zba_zbb_zbs -mabi=lp64d` | SpacemiT K1 (X60, RVV 1.0 `VLEN=256`), SiFive P550 (scalar RVA22) | Enables RVA22 scalar bitmanip in the C runtime; safe on both vector (K1) and scalar-only (P550) RVA22 cores |
+| `rva23` | `-march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d` | SpacemiT K3 (X100, RVV 1.0 `VLEN=256`) and RVA23 cores | Adds conditional-zero (`Zicond`) in the C runtime alongside runtime RVV 1.0 JIT emission |
+
+The independently compiled `neon/native` probe requires RVV 1.0 and runs on vector-capable hosts.
 
 | Extracted path | Contents |
 | --- | --- |
 | `bin/` and `lib/` | Dynamic launcher, static launcher, process compiler worker, static C library and CLI objects for relinking |
 | `host/lib/` | LP64D dynamic linker, libc and libm used by the RV64 executables |
 | `rootfs/` | AArch64 interpreter, libc, libm, libgcc_s, libstdc++, libpthread, libdl, a scratch directory and the fixture file probe |
-| `fixtures/` | Twelve guest ELFs and their inventory |
+| `fixtures/` | Thirteen guest ELFs (including ARMv9-A) and their inventory |
 | `bench/` and `neon/` | CoreMark and 19 Embench programs for both architectures, shared workload list, guest NEON, RV64 scalar and RVV probes, checked outputs |
 | `source/` and `notices/` | Project source and manual, hosted workload sources and ports, copyrights and license texts |
 | `SHA256SUMS`, `BUILD-INFO`, `SOURCES.tsv`, `SYSROOT-PACKAGES` | File hashes, runtime version, ISA, ABI, build flags, source identity, toolchain versions, workload snapshot dates, archive digests and library provenance |
 
-Check the outer checksum alongside the download, extract to a new directory, then run the packaged targets from that directory. The following commands verify its contents and run a dynamic guest using the bundled rootfs. They also work on a GC board with the GC archive.
+Check the outer checksum alongside the download, extract to a new directory, then run the packaged targets from that directory. The following commands verify its contents and run a dynamic guest using the bundled rootfs. They work identically on RV64GC, RVA22, and RVA23 boards with the matching archive.
 
 <!-- run: kit -->
 ```sh
@@ -20,23 +28,23 @@ make verify
 make run GUEST=fixtures/hello-stdio
 ```
 
-The package `smoke` target checks fixture output and exit codes, the static CLI, actual process-worker compilation, a cold and fresh AOT run with the process executor, kernel bytes, all 19 native and translated Embench self-checks and validated CoreMark on both architectures. A vector kit additionally checks nonzero RVV issue counts and the native RVV probe. Shell, Make and coreutils suffice. The optional benchmark commands use Python 3. [Packaged Makefile](../../tools/k3/Makefile) · [Smoke implementation](../../tools/k3/smoke.sh)
+The package `smoke` target checks fixture output and exit codes, the static CLI, actual process-worker compilation, a cold and fresh AOT run with the process executor, kernel bytes, all 19 native and translated Embench self-checks and validated CoreMark on both architectures. On RVV 1.0 hosts (or when `RV64_EXPECT_RVV=1` is set), smoke additionally checks nonzero RVV issue counts and the native RVV probe. Shell, Make and coreutils suffice. The optional benchmark commands use Python 3. [Packaged Makefile](../../tools/rv64/Makefile) · [Smoke implementation](../../tools/rv64/smoke.sh) · [ISA detector](../../tools/rv64/detect-isa.sh)
 
-The host `package-test` target verifies the archive checksum, unpacks into a temporary directory, recomputes the complete member inventory, checks dynamic dependencies against the packaged LP64D prefix and runs that same smoke target under QEMU. It uses a fresh HOME, TMPDIR and cache. A disposable manifest-member edit must fail verification after smoke. [Archive builder](../../tools/cross/package.sh) · [Package integration test](../../tests/integration/package.sh)
+The host `package-test` target verifies the archive checksums, unpacks each tier into a temporary directory, recomputes the complete member inventory, checks dynamic dependencies against the packaged LP64D prefix and runs that same smoke target under QEMU (`rv64gc`, `rva22`, and `rva23`). It uses a fresh HOME, TMPDIR and cache. A disposable manifest-member edit must fail verification after smoke. [Archive builder](../../tools/cross/package.sh) · [Package integration test](../../tests/integration/package.sh)
 
 ## User installation and concurrency benchmarks
 
-The `k3-install` target deploys a cross-compiled or board-built RVA23 release to a remote RV64 host (`K3_HOST=<user@rv64-host>`) over SSH. The default remote source directory is `~/craft64-install-src`. Choose an empty directory for the first sync because later syncs remove obsolete source files. The installer builds with GCC and LTO, checks VLEN 256 with the native unit suite, and installs the launcher and compiler worker under `~/.local/bin`. Set `K3_HOST`, `K3_REMOTE_DIR`, or `K3_PREFIX` to change those destinations. Compiler and verification settings are in the [installer](../../tools/k3/install.sh).
+The `rv64-install` target deploys a cross-compiled or board-built release to any remote RV64 Linux host (`RV64_HOST=<user@rv64-host>`) over SSH. By default (`RV64_PROFILE=auto`), the installer probes `/proc/cpuinfo` on the target board via [detect-isa.sh](../../tools/rv64/detect-isa.sh) and automatically selects `rv64gc` (e.g. C920), `rva22` (e.g. K1 or P550), or `rva23` (e.g. K3) so the same command runs safely across boards without manual flag tuning. The default remote source directory is `~/craft64-install-src`. Choose an empty directory for the first sync because later syncs remove obsolete source files. The installer builds with GCC and LTO, runs the native unit suite, and atomically installs the launcher and compiler worker under `~/.local/bin`. Set `RV64_HOST`, `RV64_PROFILE`, `RV64_CFLAGS`, `RV64_REMOTE_DIR`, `RV64_PREFIX`, or `RV64_EXPECT_VLEN` to override those settings. Compiler and verification settings are in the [installer](../../tools/rv64/install.sh).
 
 The `concurrency-test` target runs the fast pthread and IPC comparisons on the development host. The IPC self-exec smoke tests use the host's AArch64 and RV64 QEMU binfmt handlers. For full measurements, build the default targets in [tests/mt](../../tests/mt/Makefile) and [tests/ipc](../../tests/ipc/Makefile) on the development host. Copy the `*-aarch64` and `*-rv64` binaries to the corresponding `build/bench/mt/` and `build/bench/ipc/` directories in the synced RV64 tree.
 
-From that tree, run `python3 tests/concurrency/bench.py --k3-native --craft64 ~/.local/bin/craft64 --rootfs /path/to/aarch64-rootfs` with the board's guest rootfs. The table reports throughput, percentage of native throughput, and compute and atomic throughput relative to one thread. Ping-pong always uses two threads.
+From that tree, run `python3 tests/concurrency/bench.py --rv64-native --craft64 ~/.local/bin/craft64 --rootfs /path/to/aarch64-rootfs` with the board's guest rootfs. The table reports throughput, percentage of native throughput, and compute and atomic throughput relative to one thread. Ping-pong always uses two threads.
 
 ## Reference RV64 testbed
 
 Hardware qualification uses a SpacemiT K3 Pico ITX running Linux 6.18.3-generic (`PREEMPT_DYNAMIC`, LP64D, 4 KiB pages). Linux enumerates eight X100 cores on CPUs 0–7 at 614.4–2,400 MHz and eight A100 cores on CPUs 8–15 at 614.4–2,000 MHz. Single-core measurements pin to CPU 6 on the X100 cluster under the performance governor; multi-core suites run across CPUs 0–7. Each core provides 64 KiB each of L1I and L1D, backed by four unified L2 caches totaling 10 MiB and 31 GiB RAM.
 
-Native execution detects `Zba`, `Zbb`, `Zbs`, `Zicond`, and RVV 1.0 with `VLEN=256`. Release binaries are built with `-O3 -DNDEBUG -flto=auto -march=rv64gcv_zba_zbb_zbs_zicond -mabi=lp64d` (`1,404/1,404` native unit tests, `294/294` helpers, `73/73` RVV arrangements, `1,096` interpreter/JIT observations). [Build settings](../build.md) · [Verified workloads](parity.md)
+Native execution detects `Zba`, `Zbb`, `Zbs`, `Zicond`, and RVV 1.0 with `VLEN=256`. Release binaries are built with `-O3 -DNDEBUG -flto=auto -march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d` (`1,405/1,405` native unit tests, `294/294` helpers, `73/73` RVV arrangements, `1,096` interpreter/JIT observations). [Build settings](../build.md) · [Verified workloads](parity.md)
 
 The board-installed QEMU AArch64 `10.2.1` provides the reference for every guest except SQLite, where it exits 1 with a SQL logic error on RV64; an additional QEMU AArch64 `8.2.2` build verified the identical SQLite rows. [Application results](../ecosystem.md) · [Full benchmark tables](benchmarks.md)
 

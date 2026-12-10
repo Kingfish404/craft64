@@ -278,9 +278,12 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
     if (rv_has(e, C64_ZBA) && p->type == C64_I64 && p->tag == C64_IR_BITFIELD &&
         p->mode == C64_FIELD_UNSIGNED && p->bits == 31 && p->imm > 31)
         return pattern(RV_SLLI_UW, p->a, 0, 64 - (unsigned)p->imm);
-    if (rv_has(e, C64_ZBA) && p->tag == C64_IR_LSL && a->tag == C64_IR_EXTEND && !a->mode &&
-        a->bits == 32)
-        return pattern(RV_SLLI_UW, a->a, 0, (unsigned)p->imm);
+    if (rv_has(e, C64_ZBA) && p->tag == C64_IR_LSL && p->type == C64_I64) {
+        if (a->tag == C64_IR_EXTEND && !a->mode && a->bits == 32)
+            return pattern(RV_SLLI_UW, a->a, 0, (unsigned)p->imm);
+        if (a->type == C64_I32 && a->tag != C64_IR_CONST)
+            return pattern(RV_SLLI_UW, p->a, 0, (unsigned)p->imm);
+    }
     if (!b)
         return (struct rv_pattern){0};
     for (unsigned side = 0; side < 2; ++side) {
@@ -298,6 +301,17 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
             }
             if (v->tag == C64_IR_EXTEND && !v->mode && v->bits == 32)
                 return pattern(RV_ADD_UW, v->a, other, 0);
+            if (p->type == C64_I64 && v->type == C64_I32 && v->tag != C64_IR_CONST) {
+                const c64_ir_op *o = definition(u, other);
+                bool imm12 = o && o->tag == C64_IR_CONST && o->imm == c64_sign_extend(o->imm, 12);
+                bool zero32 = (v->tag == C64_IR_LSR && v->imm != 0) ||
+                              (v->tag == C64_IR_LOAD && !v->mode) ||
+                              (v->tag == C64_IR_BITFIELD && v->mode == C64_FIELD_UNSIGNED &&
+                               v->imm <= v->bits) ||
+                              (v->tag == C64_IR_EXTEND && !v->mode && v->bits <= 32);
+                if (!(imm12 && zero32))
+                    return pattern(RV_ADD_UW, v->dst, other, 0);
+            }
         }
         if (p->tag != C64_IR_AND && p->tag != C64_IR_OR && p->tag != C64_IR_XOR)
             continue;
@@ -329,6 +343,15 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
                                : p->tag == C64_IR_OR ? RV_BSET
                                                      : RV_BINV,
                                other, arg->b, 0);
+        }
+        if (rv_has(e, C64_ZICOND) && p->tag == C64_IR_AND) {
+            const c64_ir_op *bf = v;
+            if (bf->tag == C64_IR_EXTEND && !bf->mode && bf->bits == 32)
+                bf = definition(u, bf->a);
+            if (bf && bf->tag == C64_IR_BITFIELD && bf->mode == C64_FIELD_SIGNED &&
+                bf->imm == bf->bits && (bf->type == p->type || p->type == C64_I32) &&
+                (bf->bits == 0 || rv_has(e, C64_ZBS)))
+                return pattern(RV_CZERO_EQZ, other, bf->a, (unsigned)bf->bits);
         }
         if (rv_has(e, C64_ZBB) && invert)
             return pattern(p->tag == C64_IR_AND  ? RV_ANDN

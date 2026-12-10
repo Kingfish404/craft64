@@ -463,7 +463,8 @@ static void slow(rv_emitter *e, unsigned i) {
                          e->fflags_pending || e->loop_defers_fflags);
     rv_fault_defer_flags_origin(e, i);
     rv_capsule_transfer(e, false);
-    rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - i));
+    if (!rv_no_budget_count(e))
+        rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - i));
     rv_li(e, R_A1, e->unit->origins[i].pc.value);
     rv_li(e, R_A2, e->unit->entry.value);
     rv_li(e, R_A0, C64_GUARD_EXIT);
@@ -482,7 +483,7 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
     if (store) {
         if (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC))
             return nullptr;
-        if (!f->exact && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
+        if (!(f->exact & 1u) && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
             c64_reservation *r = (c64_reservation *)f->reservation;
             if (r && (r->size || *r->address))
                 c64_reservation_clear(r);
@@ -499,7 +500,7 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
         if (vm->direct.generations && c64_in_aperture(p->number))
             __atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELAXED);
     }
-    if (!f->exact && f->hi_tlb && !c64_in_aperture(p->number)) {
+    if (!(f->exact & 1u) && f->hi_tlb && !c64_in_aperture(p->number)) {
         uint64_t vpn = p->number;
         uint64_t tlb_flags = (p->permissions & C64_PERM_READ) ? 1u : 0u;
         bool fast_stores = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) ||
@@ -687,7 +688,8 @@ void rv_vector_cold(rv_emitter *e) {
             flush_deferred_zext(e, vc->origin, true);
             rv_fault_defer_flags_origin(e, vc->origin + 1);
             rv_capsule_transfer(e, false);
-            rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - vc->origin - 1));
+            if (!rv_no_budget_count(e))
+                rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - vc->origin - 1));
             rv_li(e, R_A1, e->unit->origins[vc->origin].pc.value + 4);
             rv_li(e, R_A2, e->unit->entry.value);
             rv_li(e, R_A0, C64_EXIT_BLOCK | ((uint64_t)(vc->origin + 1) << 8));
@@ -700,11 +702,34 @@ void rv_vector_cold(rv_emitter *e) {
         rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, vc->flush_fflags);
         rv_fault_defer_flags_origin(e, vc->origin);
         rv_capsule_transfer(e, false);
-        rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - vc->origin));
+        if (!rv_no_budget_count(e))
+            rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - vc->origin));
         rv_li(e, R_A1, e->unit->origins[vc->origin].pc.value);
         rv_li(e, R_A2, e->unit->entry.value);
         rv_li(e, R_A0, C64_GUARD_EXIT);
         rv_chain_return(e);
+        if (vc->has_hi_tlb) {
+            rv_bind(e, vc->hi_tlb_br, rv_offset(e));
+            unsigned r_tbl = vc->hi_tlb_keep_t0 ? R_T1 : R_T0;
+            unsigned r_idx = vc->hi_tlb_keep_t0 ? R_T2 : R_T1;
+            unsigned r_tmp = vc->hi_tlb_keep_t0 ? R_A3 : R_T2;
+            rv_put(e, rv_i(RV_LOAD, r_tbl, 3, R_FRAME, offsetof(c64_native_frame, hi_tlb)));
+            rv_bind(e, rv_edge(e, rv_b(0, r_tbl, 0, 0)), slow_off);
+            rv_shift_i(e, R_A2, R_A1, 12, C64_SHIFT_LSR);
+            rv_shift_i(e, r_idx, R_A2, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
+            rv_shift_i(e, r_idx, r_idx, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
+            rv_alu(e, r_tbl, 0, r_tbl, r_idx, 0);
+            rv_put(e, rv_i(RV_LOAD, r_idx, 3, r_tbl, offsetof(c64_hi_tlb_entry, tag)));
+            rv_shift_i(e, r_tmp, R_A2, 2, C64_SHIFT_LSL);
+            rv_alu(e, r_idx, 4, r_idx, r_tmp, 0);
+            rv_shift_i(e, r_tmp, r_idx, 2, C64_SHIFT_LSR);
+            rv_bind(e, rv_edge(e, rv_b(1, r_tmp, 0, 0)), slow_off);
+            rv_put(e, rv_i(RV_IMM, r_idx, 7, r_idx, vc->hi_tlb_write ? 2 : 1));
+            rv_bind(e, rv_edge(e, rv_b(0, r_idx, 0, 0)), slow_off);
+            rv_put(e, rv_i(RV_LOAD, R_A2, 3, r_tbl, offsetof(c64_hi_tlb_entry, host)));
+            rv_alu(e, R_A2, 0, R_A2, R_A1, 0);
+            rv_bind(e, rv_edge(e, rv_j(0, 0)), vc->hi_tlb_resume);
+        }
     }
 }
 static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
@@ -943,6 +968,18 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
         }
     } else if (is_ldst) {
         unsigned elem = 1u << ((h->word >> 10) & 3u);
+        if (elem > 1) {
+            /* Strict-alignment RVV cores (e.g. X60) raise SIGBUS (BUS_ADRALN)
+               on vlseg/vsseg when the effective address is not elem-aligned. */
+            rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, (int)(elem - 1)));
+            if (vc) {
+                vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+            } else {
+                uint32_t aligned_ok = rv_edge(e, rv_b(0, R_T0, 0, 0));
+                slow(e, i);
+                rv_bind(e, aligned_ok, rv_offset(e));
+            }
+        }
         if (!h->load) {
             config(e, 1);
             for (unsigned k = 0; k < h->count; ++k) {
@@ -2241,8 +2278,8 @@ static void atomic_clear_monitor(rv_emitter *e) {
 }
 
 static void atomic_stamp_write(rv_emitter *e, bool skip_gen) {
-    atomic_clear_monitor(e);
     if (!skip_gen) {
+        atomic_clear_monitor(e);
         rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, generations)));
         rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
         rv_shift_i(e, R_A3, R_A3, 3, C64_SHIFT_LSL);
@@ -2466,30 +2503,16 @@ static void atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 
         rv_shift_i(e, R_T1, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
         if (!e->art->key.exact) {
-            uint32_t to_hi = rv_edge(e, rv_b(1, R_T1, 0, 0));
+            vc->hi_tlb_br = rv_edge(e, rv_b(1, R_T1, 0, 0));
+            vc->has_hi_tlb = true;
+            vc->hi_tlb_write = true;
+            vc->hi_tlb_keep_t0 = true;
             if (rv_has(e, C64_BIASED)) {
                 rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
                 rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
             } else
                 rv_move(e, R_A2, R_A1);
-            uint32_t ptr_ready = rv_edge(e, rv_j(0, 0));
-            rv_bind(e, to_hi, rv_offset(e));
-            rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, hi_tlb)));
-            vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
-            rv_shift_i(e, R_A2, R_A1, 12, C64_SHIFT_LSR);
-            rv_shift_i(e, R_T2, R_A2, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
-            rv_shift_i(e, R_T2, R_T2, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
-            rv_alu(e, R_T1, 0, R_T1, R_T2, 0);
-            rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_hi_tlb_entry, tag)));
-            rv_shift_i(e, R_A3, R_A2, 2, C64_SHIFT_LSL);
-            rv_alu(e, R_T2, 4, R_T2, R_A3, 0);
-            rv_shift_i(e, R_A3, R_T2, 2, C64_SHIFT_LSR);
-            vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A3, 0, 0));
-            rv_put(e, rv_i(RV_IMM, R_T2, 7, R_T2, 2));
-            vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
-            rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T1, offsetof(c64_hi_tlb_entry, host)));
-            rv_alu(e, R_A2, 0, R_A2, R_A1, 0);
-            rv_bind(e, ptr_ready, rv_offset(e));
+            vc->hi_tlb_resume = rv_offset(e);
         } else {
             vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
             if (rv_has(e, C64_BIASED)) {
@@ -2560,7 +2583,7 @@ static void atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
     /* Validate Direct-VA aperture + alignment (FEAT_LSE2 relaxes LDAR/STLR in
        non-exact desktop mode to any non-page-crossing access and probes hi_tlb
        for high-VA accesses). */
-    bool lse2 = (h->id == C64_H_LDAR || h->id == C64_H_STLR) && skip_gen;
+    bool lse2 = (h->id == C64_H_LDAR || (h->id == C64_H_STLR && w < 2)) && skip_gen;
     if (lse2 && h->size > 1) {
         rv_addi(e, R_T0, R_A1, (int)h->size - 1);
         rv_alu(e, R_T0, 4, R_T0, R_A1, 0);
@@ -2573,40 +2596,31 @@ static void atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
     if (is_write && !skip_gen)
         vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T4, 0, 0));
 
-    /* Compute host pointer in R_A2 (with hi_tlb fallback for high-VA atomics). */
-    rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
-    if (!e->art->key.exact) {
-        uint32_t to_hi = rv_edge(e, rv_b(1, R_T0, 0, 0));
-        if (rv_has(e, C64_BIASED)) {
-            rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-            rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
-        } else
-            rv_move(e, R_A2, R_A1);
-        uint32_t ptr_ready = rv_edge(e, rv_j(0, 0));
-        rv_bind(e, to_hi, rv_offset(e));
-        rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, hi_tlb)));
-        vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
-        rv_shift_i(e, R_A2, R_A1, 12, C64_SHIFT_LSR);
-        rv_shift_i(e, R_T1, R_A2, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
-        rv_shift_i(e, R_T1, R_T1, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
-        rv_alu(e, R_T0, 0, R_T0, R_T1, 0);
-        rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T0, offsetof(c64_hi_tlb_entry, tag)));
-        rv_shift_i(e, R_T2, R_A2, 2, C64_SHIFT_LSL);
-        rv_alu(e, R_T1, 4, R_T1, R_T2, 0);
-        rv_shift_i(e, R_T2, R_T1, 2, C64_SHIFT_LSR);
-        vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T2, 0, 0));
-        rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, is_write ? 2 : 1));
-        vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
-        rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T0, offsetof(c64_hi_tlb_entry, host)));
-        rv_alu(e, R_A2, 0, R_A2, R_A1, 0);
-        rv_bind(e, ptr_ready, rv_offset(e));
+    /* Compute host pointer in R_A2 (with out-of-line hi_tlb fallback for high-VA). */
+    bool ptr_checked = !e->art->key.exact && !rv_has(e, C64_BIASED) && rv_has(e, C64_GUARD) &&
+                       h->id != C64_H_LDR_LITERAL && (e->checked_gpr & (UINT32_C(1) << h->rn));
+    if (ptr_checked) {
+        rv_move(e, R_A2, R_A1);
     } else {
-        vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-        if (rv_has(e, C64_BIASED)) {
-            rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-            rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
-        } else
-            rv_move(e, R_A2, R_A1);
+        rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+        if (!e->art->key.exact) {
+            vc->hi_tlb_br = rv_edge(e, rv_b(1, R_T0, 0, 0));
+            vc->has_hi_tlb = true;
+            vc->hi_tlb_write = is_write;
+            if (rv_has(e, C64_BIASED)) {
+                rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+                rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+            } else
+                rv_move(e, R_A2, R_A1);
+            vc->hi_tlb_resume = rv_offset(e);
+        } else {
+            vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+            if (rv_has(e, C64_BIASED)) {
+                rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+                rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+            } else
+                rv_move(e, R_A2, R_A1);
+        }
     }
 
     switch (h->id) {
@@ -2647,10 +2661,16 @@ static void atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
         return;
     case C64_H_STLR: {
         unsigned val = gpr(e, h->rd, R_T0, false);
-        rv_put(e, rv_fence(0x3, 0x1)); /* fence rw, w */
-        atomic_deopt(e, vc, C64_ACCESS_WRITE, h->size, i);
-        rv_put(e, rv_s(RV_STORE, w, R_A2, val, 0));
-        rv_put(e, rv_fence(0x3, 0x3)); /* fence rw, rw (RCsc) */
+        if (w >= 2 && !lse2) {
+            /* Aligned 32/64-bit STLR: single RCsc amoswap.aqrl avoids two fences. */
+            atomic_deopt(e, vc, C64_ACCESS_WRITE, h->size, i);
+            rv_put(e, rv_atomic(0, w, R_A2, val, 1u, true, true));
+        } else {
+            rv_put(e, rv_fence(0x3, 0x1)); /* fence rw, w */
+            atomic_deopt(e, vc, C64_ACCESS_WRITE, h->size, i);
+            rv_put(e, rv_s(RV_STORE, w, R_A2, val, 0));
+            rv_put(e, rv_fence(0x3, 0x3)); /* fence rw, rw (RCsc) */
+        }
         atomic_stamp_write(e, skip_gen);
         rv_count(e, offsetof(c64_native_frame, direct_stores));
         return;
@@ -2708,8 +2728,7 @@ static void atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
         rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
         uint32_t hi_verified = rv_edge(e, rv_b(1, R_T0, 0, 0));
         rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
-        rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, vm)));
-        rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_vm, direct.permissions)));
+        rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
         vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
         rv_alu(e, R_T0, 0, R_T0, R_A3, 0);
         rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));

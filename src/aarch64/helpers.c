@@ -49,7 +49,8 @@ typedef enum {
     STRUCT_ONE,
     STRUCT_TWO,
     STRUCT_THREE,
-    STRUCT_FOUR
+    STRUCT_FOUR,
+    SVE
 } shape;
 enum {
     MEM = C64_H_MEM,
@@ -73,6 +74,8 @@ typedef struct {
 #define features_atomic C64_FEATURE_BASE
 #define features_fp C64_FEATURE_FP
 #define features_neon C64_FEATURE_NEON
+#define features_crypto C64_FEATURE_NEON
+#define features_sve (C64_FEATURE_FP | C64_FEATURE_NEON)
 static const form forms[] = {
 #define C64_HELPER(id, family, mask, value, layout, regs, reads, writes)                               \
     [C64_H_##id] = {#id, c64_##family, mask, value, layout, regs, reads, writes, features_##family},
@@ -216,15 +219,65 @@ static bool resolve(c64_helper *h, shape layout) {
             h->size = 8;
             return true;
         }
-        if (h->id == C64_H_DOT || h->id == C64_H_DOT_ELEM) {
+        if (h->id == C64_H_DOT || h->id == C64_H_DOT_ELEM || h->id == C64_H_BFDOT ||
+            h->id == C64_H_BFDOT_ELEM || h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM) {
             h->size = 4;
-            if (h->id == C64_H_DOT_ELEM) {
+            if (h->id == C64_H_DOT_ELEM || h->id == C64_H_BFDOT_ELEM || h->id == C64_H_USDOT_ELEM) {
                 unsigned hi = (w >> 11) & 1u, lo = (w >> 21) & 1u;
                 h->lane_index = (uint8_t)((hi << 1) | lo);
             }
             return true;
         }
+        if (h->id == C64_H_BFMLAL_ELEM) {
+            h->lane_index = (uint8_t)(((w >> 9) & 4u) | ((w >> 20) & 3u));
+            h->rm &= 15u;
+            return true;
+        }
+        if (h->id == C64_H_BFCVTN) {
+            if (h->length == 16)
+                h->effects.read_vec |= bit(h->rd);
+            return true;
+        }
+        if (h->id == C64_H_MMLA)
+            return !((w & (1u << 29)) && (w & (1u << 11)));
+        if (h->id == C64_H_SHA_2 || h->id == C64_H_SHA256_3)
+            return ((w >> 12) & 3u) != 3u;
+        if (h->id == C64_H_FCADD || h->id == C64_H_FCMLA) {
+            if (size < 2u || (size == 3u && h->length != 16))
+                return false;
+            h->size = (uint8_t)(1u << size);
+            h->features |= C64_FEATURE_FP;
+            return true;
+        }
+        if (h->id == C64_H_FCMLA_ELEM) {
+            h->size = 4;
+            h->lane_index = (uint8_t)((w >> 11) & 1u);
+            h->features |= C64_FEATURE_FP;
+            return true;
+        }
+        if (h->id == C64_H_MOPS_CPY) {
+            if (((w >> 22) & 3u) == 3u)
+                return false;
+            unsigned op2 = (w >> 12) & 15u;
+            if ((op2 & 3u) != 0u)
+                return false;
+            if (h->rd == 31 || h->rn == 31 || h->rm == 31 || h->rd == h->rn || h->rd == h->rm ||
+                h->rn == h->rm)
+                return false;
+            h->effects.write_gpr |= gpr_bit(h->rn);
+            return true;
+        }
+        if (h->id == C64_H_MOPS_SET) {
+            unsigned op2 = (w >> 12) & 15u;
+            if ((op2 & 3u) != 0u || op2 >= 12u)
+                return false;
+            if (h->rd == 31 || h->rn == 31 || h->rd == h->rn || h->rd == h->rm || h->rn == h->rm)
+                return false;
+            h->effects.write_gpr |= gpr_bit(h->rn);
+            return true;
+        }
         return true;
+    case SVE: return c64_sve_classify(h);
     case LITERAL:
         if (h->id == C64_H_VLDR_LITERAL) {
             unsigned opc = w >> 30;
@@ -251,6 +304,14 @@ static bool resolve(c64_helper *h, shape layout) {
                 h->effects.write_gpr |= gpr_bit(h->ra);
             else
                 h->effects.read_gpr |= gpr_bit(h->ra);
+        } else if (h->id == C64_H_STLUR || h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS) {
+            unsigned sz = w >> 30;
+            if (h->id == C64_H_LDAPURS && sz == 3u)
+                return false;
+            if (h->id == C64_H_LDAPURS && sz == 2u && (w & (1u << 22)))
+                return false;
+            h->size = (uint8_t)(1u << sz);
+            h->offset = c64_sign_extend((w >> 12) & 511u, 9);
         } else
             h->size = (uint8_t)(1u << (w >> 30));
         bool ordered =
@@ -336,6 +397,11 @@ static bool resolve(c64_helper *h, shape layout) {
             return false;
         if (h->id == C64_H_MLA_ELEM && !(w & (1u << 29)) && !(w & (1u << 13)))
             return false;
+        if (h->id == C64_H_SQRDMLAH_ELEM && (w & (1u << 28))) {
+            if (h->length != 16)
+                return false;
+            h->length = (uint8_t)(1u << size);
+        }
         unsigned index = ((w >> 10) & 2u) | ((w >> 21) & 1u);
         if (size == 1) {
             index = (index << 1) | (h->rm >> 4);
@@ -374,6 +440,18 @@ static bool resolve(c64_helper *h, shape layout) {
             return false;
         [[fallthrough]];
     case LANES3:
+        if (h->id == C64_H_SQRDMLAH) {
+            if (size != 1 && size != 2)
+                return false;
+            h->size = (uint8_t)(1u << size);
+            if (w & (1u << 28)) {
+                if (h->length != 16)
+                    return false;
+                h->length = h->size;
+                return true;
+            }
+            return h->size < h->length;
+        }
         if (size == 3 || (h->id == C64_H_REV32 && size >= 2) || (h->id == C64_H_REV16 && size >= 1) ||
             (h->id == C64_H_QDMULH && size == 0) ||
             (h->id == C64_H_UHADD && (w & (1u << 13)) && (w & (1u << 12))))
@@ -449,7 +527,7 @@ typedef struct {
 typedef struct {
     uint16_t start, count;
 } helper_bucket;
-enum { HELPER_BUCKETS = 4096, HELPER_ENTRIES_CAP = 4096 };
+enum { HELPER_BUCKETS = 4096, HELPER_ENTRIES_CAP = 8192 };
 static_assert(C64_HELPER_COUNT <= UINT16_MAX);
 static helper_bucket helper_buckets[HELPER_BUCKETS];
 static helper_bucket_entry helper_entries[HELPER_ENTRIES_CAP];

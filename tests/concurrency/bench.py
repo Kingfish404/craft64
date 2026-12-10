@@ -66,7 +66,7 @@ def workloads(suite, full):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("suite", choices=["mt", "ipc", "all"], default="all", nargs="?")
-    p.add_argument("--bench", "--k3-native", action="store_true",
+    p.add_argument("--bench", "--rv64-native", "--k3-native", action="store_true",
                    help="run full workloads locally and print Markdown throughput and scaling")
     p.add_argument("--build-root", type=Path, default=ROOT / "build")
     p.add_argument("--rootfs", type=Path, help="guest rootfs (default: BUILD_ROOT/cross/aarch64-rootfs)")

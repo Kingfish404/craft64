@@ -89,7 +89,7 @@ exec "${CRAFT64_BIN:-craft64}" \
 - Icons: `$HOME/Applications/icons/craft64-weixin.{png,svg}` installed to:
   - `~/.local/share/icons/hicolor/128x128/apps/craft64-weixin.png`
   - `~/.local/share/icons/hicolor/scalable/apps/craft64-weixin.svg`
-- Desktop Entry: `~/.local/share/applications/craft64-weixin.desktop` (mirrored to `~/Desktop/WeChat.desktop`), with `StartupWMClass=wechat`, `Categories=Network;InstantMessaging;`, and right-click actions:
+- Desktop Entry: `~/.local/share/applications/craft64-weixin.desktop` (mirrored to `~/Desktop/WeChat.desktop`, mode `0755`, marked trusted via `gio set -t string ~/Desktop/WeChat.desktop metadata::trust true` and `metadata::trusted true` + `touch` so `pcmanfm-qt` shows no `!` badge), with `StartupWMClass=wechat`, `Categories=Network;InstantMessaging;`, and right-click actions:
   - `Restart`: `craft64-appctl restart weixin`
   - `Quit`: `craft64-appctl quit weixin`
 - Pinned in `tint2rc` launcher and `openbox/menu.xml` (`Craft64 Applications` + window-frame right-click `Quit App Completely`).

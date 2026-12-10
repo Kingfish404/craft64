@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysinfo.h>
 #endif
 #ifndef __linux__
 #include <errno.h>
@@ -66,6 +67,75 @@ static bool linux_mem_available(uint64_t *bytes) {
     return true;
 }
 #endif
+
+static uint64_t probe_memory_available(void) {
+    uint64_t avail = 0;
+    bool have = false;
+#ifdef __linux__
+    /* Prefer /proc/meminfo MemAvailable (includes reclaimable page cache;
+       sysinfo() freeram+bufferram omits Linux page cache and under-reports by
+       5-10x on warm systems). Opened O_CLOEXEC and closed synchronously so no
+       host descriptor leaks across calls or execve. */
+    if (linux_mem_available(&avail))
+        have = true;
+    if (!have) {
+        struct sysinfo info;
+        if (sysinfo(&info) == 0 && info.mem_unit) {
+            uint64_t unit = info.mem_unit;
+            uint64_t free_ram = (uint64_t)info.freeram + (uint64_t)info.bufferram;
+            avail = free_ram <= UINT64_MAX / unit ? free_ram * unit : UINT64_MAX;
+            have = true;
+        }
+    }
+#endif
+#if defined(_SC_AVPHYS_PAGES) || defined(_SC_PHYS_PAGES)
+    if (!have) {
+#ifdef _SC_AVPHYS_PAGES
+        long pages = sysconf(_SC_AVPHYS_PAGES);
+#else
+        long pages = sysconf(_SC_PHYS_PAGES);
+#endif
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (pages >= 0 && page_size > 0) {
+            uint64_t unit = (uint64_t)page_size;
+            avail = (uint64_t)pages <= UINT64_MAX / unit ? (uint64_t)pages * unit : UINT64_MAX;
+            have = true;
+        }
+    }
+#endif
+    if (!have)
+        avail = UINT64_C(2) << 30;
+#ifdef RLIMIT_AS
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_AS, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        (uint64_t)limit.rlim_cur < avail)
+        avail = (uint64_t)limit.rlim_cur;
+#endif
+    return avail;
+}
+
+/* Cached host MemAvailable query (2 s monotonic TTL) so JIT caches and
+   memos can scale up for speed on roomy hosts and shed cold memory under
+   pressure without per-block /proc/meminfo overhead. */
+uint64_t c64_host_memory_available(void) {
+    static int64_t cached_sec = -10;
+    static uint64_t cached_bytes = 0;
+    int64_t sec = 0;
+    uint32_t ns = 0;
+    bool have_time = c64_host_time(1, &sec, &ns);
+    if (have_time) {
+        int64_t last = __atomic_load_n(&cached_sec, __ATOMIC_RELAXED);
+        uint64_t val = __atomic_load_n(&cached_bytes, __ATOMIC_RELAXED);
+        if (val && sec >= last && sec - last < 2)
+            return val;
+    }
+    uint64_t avail = probe_memory_available();
+    if (have_time) {
+        __atomic_store_n(&cached_bytes, avail, __ATOMIC_RELAXED);
+        __atomic_store_n(&cached_sec, sec, __ATOMIC_RELAXED);
+    }
+    return avail;
+}
 
 /* An eagerly backed request must fit the host address space and physical
    backing. The allocator can still report pressure after this admission check. */

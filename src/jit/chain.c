@@ -187,9 +187,25 @@ void c64_chain_destroy(c64_jit *j) {
     j->bucket_count = 0;
     j->bucket_cap = 0;
     j->host_count = 0;
+    j->pic_head = nullptr;
+}
+
+static void clear_pics(c64_jit *j) {
+    for (c64_bound_link *l = j->pic_head; l; l = l->next)
+        l->pc = 1;
 }
 static size_t slot(uint64_t pc) {
     return rv_chain_slot(pc);
+}
+
+static_assert((RV_CHAIN_SIZE * sizeof(c64_chain_entry)) == 512u * 4096u);
+static inline bool table_page_live(const c64_jit *j, size_t idx) {
+    size_t pg = (idx * sizeof(c64_chain_entry)) >> 12;
+    return (j->table_pages[pg >> 6] & (UINT64_C(1) << (pg & 63u))) != 0;
+}
+static inline void table_page_mark(c64_jit *j, size_t idx) {
+    size_t pg = (idx * sizeof(c64_chain_entry)) >> 12;
+    j->table_pages[pg >> 6] |= UINT64_C(1) << (pg & 63u);
 }
 
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
@@ -210,20 +226,30 @@ static void refresh(c64_jit *j, uint64_t pc, const c64_jit_block *b) {
 }
 
 static void unlink_block(c64_jit *j, const c64_jit_block *b) {
-    if (b != &j->prefix)
+    bool active = b->key.mapping_epoch >= j->rebind_epoch;
+    if (b != &j->prefix && active) {
         refresh(j, b->key.pc.value, nullptr);
-    for (unsigned k = 0; k < b->rx.link_count; ++k) {
-        c64_bound_link *l = &b->rx.links[k];
-        if (l->previous) {
-            *l->previous = l->next;
-            if (l->next)
-                l->next->previous = l->previous;
-            l->previous = nullptr;
+        clear_pics(j);
+    }
+    if (b->incoming_epoch == j->incoming_epoch) {
+        for (unsigned k = 0; k < b->rx.link_count; ++k) {
+            c64_bound_link *l = &b->rx.links[k];
+            if (l->previous) {
+                *l->previous = l->next;
+                if (l->next)
+                    l->next->previous = l->previous;
+                l->previous = nullptr;
+            }
         }
     }
-    c64_chain_entry *cell = &j->table[slot(b->key.pc.value)];
-    if (cell->entry == b->rx.base)
-        *cell = (c64_chain_entry){0};
+    if (active) {
+        size_t sidx = slot(b->key.pc.value);
+        if (table_page_live(j, sidx)) {
+            c64_chain_entry *cell = &j->table[sidx];
+            if (cell->entry == b->rx.base)
+                *cell = (c64_chain_entry){0};
+        }
+    }
 }
 
 /* A slab occupies one contiguous address range within its arena bucket. Retire
@@ -322,6 +348,7 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
    re-enters via find() + c64_chain_publish() in O(1) without recompiling and
    promotes the arena back to SEALED. */
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+    clear_pics(j);
     size_t bi = 0;
     if (j->bucket_count && j->buckets[0].start != 0)
         bi = bucket_lower_bound(j, start);
@@ -333,7 +360,7 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
             continue;
         for (size_t i = 0; i < bk->count; ++i) {
             c64_jit_block *b = bk->blocks[i];
-            if (b == &j->prefix)
+            if (b == &j->prefix || b->key.mapping_epoch < j->rebind_epoch)
                 continue;
             uintptr_t addr = (uintptr_t)b->rx.base;
             if (addr < start || addr >= limit)
@@ -341,9 +368,12 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
             uint64_t pc = b->key.pc.value;
             b->published = false;
             refresh(j, pc, nullptr);
-            c64_chain_entry *cell = &j->table[slot(pc)];
-            if (cell->entry == b->rx.base)
-                *cell = (c64_chain_entry){0};
+            size_t sidx = slot(pc);
+            if (table_page_live(j, sidx)) {
+                c64_chain_entry *cell = &j->table[sidx];
+                if (cell->entry == b->rx.base)
+                    *cell = (c64_chain_entry){0};
+            }
         }
     }
 }
@@ -354,9 +384,11 @@ static void publish_target(c64_jit *j, c64_jit_block *b, c64_page *page) {
     uint64_t pc = b->key.pc.value;
     refresh(j, pc, b);
     b->published = true;
-    j->table[slot(pc)] = (c64_chain_entry){.pc = pc, .count = b->key.count,
-                                           .entry = b->rx.base,
-                                           .kills_flags = b->kills_flags};
+    size_t sidx = slot(pc);
+    table_page_mark(j, sidx);
+    j->table[sidx] = (c64_chain_entry){.pc = pc, .count = b->key.count,
+                                       .entry = b->rx.base,
+                                       .kills_flags = b->kills_flags};
 }
 void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
     if (!b->rx.base)
@@ -364,10 +396,11 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
     c64_jit *j = e->jit;
     uint64_t pc = b->key.pc.value;
     size_t idx = slot(pc);
-    if (j->table[idx].entry == b->rx.base)
+    if (table_page_live(j, idx) && j->table[idx].entry == b->rx.base)
         return;
     if (b->published && b != &j->prefix) {
         c64_slab_touch(j, b->rx.slab);
+        table_page_mark(j, idx);
         j->table[idx] = (c64_chain_entry){.pc = pc, .count = b->key.count,
                                           .entry = b->rx.base,
                                           .kills_flags = b->kills_flags};
@@ -381,21 +414,34 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
     c64_host_bucket *bk = ensure_bucket(j, start, limit);
     if (bk && bucket_insert(bk, b)) {
         ++j->host_count;
+        b->incoming_epoch = j->incoming_epoch;
         for (unsigned k = 0; k < b->rx.link_count; ++k) {
             c64_bound_link *l = &b->rx.links[k];
+            if (l->is_pic) {
+                l->pc = 1;
+                l->previous = &j->pic_head;
+                l->next = j->pic_head;
+                if (j->pic_head)
+                    j->pic_head->previous = &l->next;
+                j->pic_head = l;
+                continue;
+            }
             c64_bound_link **head = &j->incoming[bucket(j, l->pc)];
             l->previous = head;
             l->next = *head;
             if (*head)
                 (*head)->previous = &l->next;
             *head = l;
-            const c64_chain_entry *target = &j->table[slot(l->pc)];
-            if (target->entry && target->pc == l->pc &&
-                (!l->fixed_entry || l->fixed_entry == target->entry)) {
-                l->count = target->count;
-                l->entry = target->entry;
-                if (l->rw_jump && (!l->needs_flags_kill || target->kills_flags))
-                    c64_link_patch(j, l, target->entry);
+            size_t tidx = slot(l->pc);
+            if (table_page_live(j, tidx)) {
+                const c64_chain_entry *target = &j->table[tidx];
+                if (target->entry && target->pc == l->pc &&
+                    (!l->fixed_entry || l->fixed_entry == target->entry)) {
+                    l->count = target->count;
+                    l->entry = target->entry;
+                    if (l->rw_jump && (!l->needs_flags_kill || target->kills_flags))
+                        c64_link_patch(j, l, target->entry);
+                }
             }
         }
     }
@@ -408,9 +454,10 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 void c64_chain_sync(c64_engine *e) {
     c64_jit *j = e->jit;
     bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-    bool fast_stores = !j->exact && (j->open_budget || threaded);
+    bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
     bool mode_match =
         ((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
+        ((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
         ((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
         (j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) == e->vm->direct.flags;
     uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
@@ -418,8 +465,9 @@ void c64_chain_sync(c64_engine *e) {
         return;
     /* Pure data-page mmap/munmap/mprotect/brk does not change code_epoch or
        direct-VA mode; skip the O(N) block-table rescan when direct-VA is
-       already settled. */
-    if (mode_match && j->mapping_epoch != 0 && !j->has_suspended && j->code_epoch == vm_code &&
+       already settled and no new executable pages arrived for suspended slabs. */
+    bool suspended_check = j->has_suspended && j->exec_map_epoch != e->vm->exec_map_epoch;
+    if (mode_match && j->mapping_epoch != 0 && !suspended_check && j->code_epoch == vm_code &&
         (j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded)) {
         j->mapping_epoch = e->vm->mapping_epoch;
         return;
@@ -427,7 +475,7 @@ void c64_chain_sync(c64_engine *e) {
     /* Surgical page-range invalidation: when a guest JIT (e.g. V8) modifies or
        protects a few code pages, discard only overlapping slabs instead of
        clearing and relinking every block in libcef.so. */
-    if (mode_match && j->mapping_epoch != 0 && !j->has_suspended && vm_code > j->code_epoch &&
+    if (mode_match && j->mapping_epoch != 0 && !suspended_check && vm_code > j->code_epoch &&
         vm_code - j->code_epoch <= C64_CODE_INVAL_SLOTS &&
         (j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded)) {
         uint64_t ranges_first[C64_CODE_INVAL_SLOTS], ranges_last[C64_CODE_INVAL_SLOTS];
@@ -495,7 +543,8 @@ void c64_chain_sync(c64_engine *e) {
     for (size_t bi = 0; bi < j->bucket_count; ++bi) {
         c64_host_bucket *bk = &j->buckets[bi];
         for (size_t i = 0; i < bk->count; ++i)
-            bk->blocks[i]->published = false;
+            if (bk->blocks[i]->key.mapping_epoch >= j->rebind_epoch)
+                bk->blocks[i]->published = false;
     }
     for (unsigned s = 0; s < j->set_count; ++s) {
         for (c64_bound_link *l = j->incoming[s]; l; l = l->next) {
@@ -505,16 +554,20 @@ void c64_chain_sync(c64_engine *e) {
                 c64_link_patch(j, l, nullptr);
         }
     }
-    if (j->table)
+    clear_pics(j);
+    if (j->table) {
         c64_chain_table_reset(j->table);
+        memset(j->table_pages, 0, sizeof(j->table_pages));
+    }
     /* Opening the aperture is a structural VM change. Once guest threads share
        the VM, only the exclusive holder of the execution gate may open it. */
     if (!threaded)
         c64_direct_open(e->vm, j->va_mode);
     j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
-               (fast_stores ? C64_FAST_STORES : 0u);
+               (j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u);
     j->mapping_epoch = e->vm->mapping_epoch;
     j->code_epoch = e->vm->code_epoch;
+    j->exec_map_epoch = e->vm->exec_map_epoch;
     /* A block contains no host page, TLB or bias pointer. Renew an installed
        block's lease if its source page and code-generation modes match.
        Suspended slabs from an earlier loader run re-verify every member's
@@ -529,7 +582,8 @@ void c64_chain_sync(c64_engine *e) {
             unsigned mask =
                 b->unguarded ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
                              : C64_MODE_MASK;
-            if (b == &j->prefix || (b->key.flags & mask) != (j->flags & mask)) {
+            if (b == &j->prefix || b->key.mapping_epoch < j->rebind_epoch ||
+                (b->key.flags & mask) != (j->flags & mask)) {
                 ++i;
                 continue;
             }
@@ -547,6 +601,7 @@ void c64_chain_sync(c64_engine *e) {
                         continue;
                     }
                     c64_guest_pc pc = mb->key.pc;
+                    uint64_t lr = 0;
                     uint64_t h = UINT64_C(14695981039346656037);
                     for (unsigned k = 0; k < mb->key.count; ++k) {
                         uint32_t word;
@@ -556,7 +611,7 @@ void c64_chain_sync(c64_engine *e) {
                         }
                         h ^= word;
                         h *= UINT64_C(1099511628211);
-                        pc = c64_trace_next(pc, word);
+                        pc = c64_trace_step(pc, word, &lr);
                     }
                     if (!mismatch && h != mb->key.source_hash)
                         mismatch = true;
@@ -601,6 +656,123 @@ void c64_chain_sync(c64_engine *e) {
     j->has_suspended = any_suspended;
 }
 
+static bool reactivate_verify_block(c64_engine *e, c64_jit *j, c64_jit_block *mb, bool *mapped) {
+    unsigned mask = mb->unguarded
+                        ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
+                        : C64_MODE_MASK;
+    if ((mb->key.flags & mask) != (j->flags & mask))
+        return false;
+    c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
+    if (!mp || !(mp->permissions & C64_PERM_EXEC)) {
+        *mapped = false;
+        return true;
+    }
+    c64_guest_pc pc = mb->key.pc;
+    uint64_t lr = 0;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (unsigned k = 0; k < mb->key.count; ++k) {
+        uint32_t word;
+        if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK)
+            return false;
+        h ^= word;
+        h *= UINT64_C(1099511628211);
+        pc = c64_trace_step(pc, word, &lr);
+    }
+    return h == mb->key.source_hash;
+}
+
+static void reactivate_wire_links(c64_jit *j, c64_jit_block *mb) {
+    for (unsigned k = 0; k < mb->rx.link_count; ++k) {
+        c64_bound_link *l = &mb->rx.links[k];
+        if (l->is_pic) {
+            l->pc = 1;
+            l->previous = &j->pic_head;
+            l->next = j->pic_head;
+            if (j->pic_head)
+                j->pic_head->previous = &l->next;
+            j->pic_head = l;
+            continue;
+        }
+        c64_bound_link **head = &j->incoming[bucket(j, l->pc)];
+        l->previous = head;
+        l->next = *head;
+        if (*head)
+            (*head)->previous = &l->next;
+        *head = l;
+        size_t tidx = slot(l->pc);
+        const c64_chain_entry *target = table_page_live(j, tidx) ? &j->table[tidx] : nullptr;
+        bool valid = target && target->entry && target->pc == l->pc &&
+                     (!l->fixed_entry || l->fixed_entry == target->entry);
+        l->count = valid ? target->count : UINT64_MAX;
+        l->entry = valid ? target->entry : l->miss;
+        if (l->rw_jump)
+            c64_link_patch(j, l,
+                           (valid && (!l->needs_flags_kill || target->kills_flags))
+                               ? target->entry
+                               : nullptr);
+    }
+}
+
+bool c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
+    c64_jit *j = e->jit;
+    if (!b || !b->rx.base || b == &j->prefix || b->key.mapping_epoch >= j->rebind_epoch)
+        return false;
+    if (c64_slab_is_single(b->rx.slab)) {
+        bool mapped = true;
+        if (!reactivate_verify_block(e, j, b, &mapped)) {
+            c64_chain_discard_slab(j, b);
+            return false;
+        }
+        if (!mapped)
+            return false;
+        c64_page *mp = c64_translate_page(e->vm, b->key.pc.value / C64_PAGE_SIZE);
+        b->key.generation = mp->generation;
+        b->key.mapping_epoch = j->mapping_epoch;
+        b->incoming_epoch = j->incoming_epoch;
+        b->published = false;
+        publish_target(j, b, mp);
+        reactivate_wire_links(j, b);
+        return true;
+    }
+    uintptr_t start = 0, limit = 0;
+    if (!c64_slab_arena_range(b->rx.slab, &start, &limit)) {
+        start = 0;
+        limit = 0;
+    }
+    size_t bi = bucket_lower_bound(j, start);
+    if (bi >= j->bucket_count || j->buckets[bi].start != start)
+        return false;
+    c64_host_bucket *bk = &j->buckets[bi];
+    c64_rx_slab *slab = b->rx.slab;
+    size_t first = block_index(bk, slab ? c64_slab_base(slab) : (uintptr_t)b->rx.base);
+    size_t end = first;
+    while (end < bk->count && (slab ? bk->blocks[end]->rx.slab == slab : bk->blocks[end] == b))
+        ++end;
+    if (first >= end)
+        return false;
+    bool all_mapped = true;
+    for (size_t m = first; m < end; ++m) {
+        if (!reactivate_verify_block(e, j, bk->blocks[m], &all_mapped)) {
+            c64_chain_discard_slab(j, b);
+            return false;
+        }
+    }
+    if (!all_mapped)
+        return false;
+    for (size_t m = first; m < end; ++m) {
+        c64_jit_block *mb = bk->blocks[m];
+        c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
+        mb->key.generation = mp->generation;
+        mb->key.mapping_epoch = j->mapping_epoch;
+        mb->incoming_epoch = j->incoming_epoch;
+        mb->published = false;
+        publish_target(j, mb, mp);
+    }
+    for (size_t m = first; m < end; ++m)
+        reactivate_wire_links(j, bk->blocks[m]);
+    return true;
+}
+
 c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc) {
     size_t index = ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) % j->set_count;
     c64_jit_block *ways = &j->blocks[index * j->way_count];
@@ -629,13 +801,14 @@ c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *b, unsigned count, c64
         .unguarded = b->unguarded,
     };
     c64_guest_pc pc = b->key.pc;
+    uint64_t lr = 0;
     for (unsigned k = 0; k < count; ++k) {
         uint32_t word;
         c64_status fst = c64_vm_fetch(e->vm, pc.value, &word, nullptr);
         if (fst != C64_OK)
             return fst;
         r.key.source[k] = word;
-        pc = c64_trace_next(pc, word);
+        pc = c64_trace_step(pc, word, &lr);
     }
     c64_block_meta meta = c64_block_meta_from_key(&r.key);
     c64_jit_block *p = &e->jit->prefix;

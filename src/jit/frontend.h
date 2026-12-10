@@ -6,6 +6,7 @@
 enum {
     C64_JIT_BATCH = 1,
     C64_THREAD_JIT_BATCH = 1,
+    C64_CACHE_INIT_SETS = 512,
     C64_CACHE_SETS = 16384,
     C64_CACHE_WAYS = 8,
     C64_THREAD_CACHE_SETS = 1024,
@@ -47,19 +48,22 @@ typedef struct {
     c64_block_meta key;
     c64_executable rx;
     c64_fault_map faults;
+    uint64_t incoming_epoch;
     uint8_t guard_fails;
     bool negative, helper, kills_flags, unguarded, published;
 } c64_jit_block;
 typedef struct c64_bound_link {
     uint64_t count;
-    void *entry, *fixed_entry, *miss;
-    bool needs_flags_kill, patched;
+    void *entry;
+    uint64_t pc;
+    void *fixed_entry, *miss;
+    bool needs_flags_kill, patched, is_pic;
     int16_t admit_delta;
     uint32_t orig_word;
-    uint64_t pc;
     uint32_t *jump, *rw_jump;
     struct c64_bound_link *next, **previous;
 } c64_bound_link;
+static_assert(offsetof(c64_bound_link, entry) == 8 && offsetof(c64_bound_link, pc) == 16);
 typedef struct {
     uintptr_t start, limit;
     uint64_t low_min_page, low_max_page;
@@ -75,7 +79,7 @@ typedef struct c64_jit {
     bool exact;
     unsigned isa, flags;
     c64_va_mode va_mode;
-    uint64_t mapping_epoch, code_epoch;
+    uint64_t mapping_epoch, code_epoch, exec_map_epoch, rebind_epoch, incoming_epoch;
     c64_hi_tlb_entry *hi_tlb;
     uint64_t hi_tlb_mapping_epoch, hi_tlb_code_epoch;
     uint64_t last_ivau_page;
@@ -85,19 +89,23 @@ typedef struct c64_jit {
     c64_executable trampoline;
     size_t exit_offset, ras_offset, slow_offset;
     c64_chain_entry *table;
+    uint64_t table_pages[8];
     c64_jit_block prefix;
-    unsigned set_count, way_count;
+    unsigned set_count, max_sets, way_count;
     c64_host_bucket *buckets;
     size_t bucket_count, bucket_cap;
     size_t host_count;
     c64_bound_link **incoming;
+    c64_bound_link *pic_head;
     c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
     unsigned arena_count, arena_limit;
     uint32_t gc_epoch;
     c64_rx_slab *building;
     struct c64_backend *backend;
-    bool batching, open_budget, no_guard, icache_dirty, has_suspended;
-    unsigned batch_cap, unguards;
+    bool batching, open_budget, async_irq, no_guard, icache_dirty, has_suspended, borrowed_trampoline,
+        use_memo, neg_overflow, is_worker;
+    unsigned batch_cap, unguards, negative_count;
+    uint32_t neg_slots[64];
     bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
     int perf_fd;
     c64_rx_slab *profiled_slabs;
@@ -120,6 +128,7 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_destroy(c64_jit *j);
 void c64_chain_sync(c64_engine *e);
+bool c64_chain_reactivate(c64_engine *e, c64_jit_block *b);
 c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc);
 c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *block, unsigned count, c64_jit_block **out);
 c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count);
@@ -127,10 +136,14 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
                              c64_executable *out);
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target);
 uintptr_t c64_slab_base(const c64_rx_slab *slab);
+bool c64_slab_is_single(const c64_rx_slab *slab);
 bool c64_slab_arena_range(const c64_rx_slab *slab, uintptr_t *start, uintptr_t *limit);
 void c64_slab_touch(c64_jit *j, const c64_rx_slab *slab);
 void c64_jit_detach_arena(c64_jit *j);
+void c64_jit_arena_prefork(c64_jit *j);
+void c64_jit_prefork(c64_jit *j);
 void c64_jit_fork_child(c64_jit *j);
+bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm);
 bool c64_signals_enable(void);
 void c64_signal_frame(c64_native_frame *f);
 /* Called from a SIGURG handler on the interrupted thread. Shortens the native
@@ -139,7 +152,9 @@ void c64_signal_interrupt(void *ucontext);
 c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_digest *image);
 c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent);
 void c64_jit_rebind(c64_engine *e, c64_jit *j);
+void c64_jit_rebind_exec(c64_engine *e, c64_jit *j);
 void c64_jit_destroy(c64_jit *jit);
+void c64_jit_destroy_detached(c64_jit *jit);
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile,
                          unsigned flags, c64_decoded *d, c64_helper *helper);
 bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, c64_decoded *d);
@@ -169,4 +184,5 @@ c64_report_view c64_jit_recover(c64_engine *e, const c64_jit_block *block, const
 void c64_jit_metrics(c64_jit_stats *stats, const c64_artifact *a);
 void c64_profile_block(c64_jit *j, const c64_jit_block *block);
 void c64_profile_close(c64_jit *j);
+void c64_jit_reset_exec(c64_jit *j);
 #endif

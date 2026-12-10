@@ -14,21 +14,29 @@
 #endif
 
 enum { HEAD = 65536 };
-static bool low_hole(void) {
+static pthread_once_t low_hole_once = PTHREAD_ONCE_INIT;
+static bool low_hole_cached;
+
+static void probe_low_hole(void) {
     unsigned long minimum = 0;
     FILE *f = fopen("/proc/sys/vm/mmap_min_addr", "r");
     if (!f)
-        return false;
+        return;
     int n = fscanf(f, "%lu", &minimum);
     fclose(f);
     if (n != 1 || minimum < HEAD)
-        return false;
+        return;
     for (uintptr_t p = 0; p < HEAD; p += C64_PAGE_SIZE) {
         unsigned char vec;
         if (mincore((void *)p, C64_PAGE_SIZE, &vec) == 0 || errno != ENOMEM)
-            return false;
+            return;
     }
-    return true;
+    low_hole_cached = true;
+}
+
+static bool low_hole(void) {
+    pthread_once(&low_hole_once, probe_low_hole);
+    return low_hole_cached;
 }
 
 static bool reserve(c64_direct_va *d, bool exact, uint64_t tail) {
@@ -81,6 +89,12 @@ void c64_direct_close(c64_vm *vm, bool preserve) {
                     }
                 }
             }
+        /* Wake and drain any sibling threads sleeping in SYS_futex on d->alias
+           before unmapping it; otherwise their futex keys become permanently
+           orphaned once pages migrate to heap-backed p->data. */
+        if (preserve && vm->before_direct_unmap)
+            vm->before_direct_unmap(vm->before_direct_unmap_ctx, (uintptr_t)d->alias,
+                                    (uintptr_t)d->alias + C64_APERTURE);
         munmap(d->alias, C64_APERTURE);
     }
     if (d->fd >= 0)
@@ -95,7 +109,9 @@ void c64_direct_close(c64_vm *vm, bool preserve) {
 }
 
 static int host_protection(unsigned permissions) {
-    int prot = permissions ? PROT_READ : PROT_NONE;
+    if (!(permissions & C64_PERM_READ))
+        return PROT_NONE;
+    int prot = PROT_READ;
     if ((permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE)
         prot |= PROT_WRITE;
     return prot;
@@ -106,7 +122,6 @@ void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions)
     if (!d->mapping || range.start.value >= C64_APERTURE)
         return;
     if (range.size.value > C64_APERTURE - range.start.value ||
-        (permissions && !(permissions & C64_PERM_READ)) ||
         mprotect((void *)(d->bias + range.start.value), range.size.value, host_protection(permissions)))
         c64_direct_close(vm, true);
 }
@@ -116,8 +131,7 @@ static void direct_map_impl(c64_vm *vm, c64_guest_range range, unsigned permissi
     if (!d->mapping || range.start.value >= C64_APERTURE)
         return;
     if (d->fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
-        (!(d->flags & C64_BIASED) && range.start.value < HEAD) ||
-        (permissions && !(permissions & C64_PERM_READ))) {
+        (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
         c64_direct_close(vm, true);
         return;
     }
@@ -157,8 +171,7 @@ void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissio
     if (!d->mapping || range.start.value >= C64_APERTURE)
         return;
     if (fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
-        (!(d->flags & C64_BIASED) && range.start.value < HEAD) ||
-        (permissions && !(permissions & C64_PERM_READ))) {
+        (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
         c64_direct_close(vm, true);
         return;
     }
@@ -174,8 +187,7 @@ void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissi
     if (!d->mapping || range.start.value >= C64_APERTURE)
         return;
     if (fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
-        (!(d->flags & C64_BIASED) && range.start.value < HEAD) ||
-        (permissions && !(permissions & C64_PERM_READ))) {
+        (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
         c64_direct_close(vm, true);
         return;
     }
@@ -313,7 +325,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
         return;
     for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
         c64_page *p = vm->pages[i];
-        if ((p->shared_host && !p->private_file) || (p->permissions && !(p->permissions & C64_PERM_READ)))
+        if (p->shared_host && !p->private_file)
             return;
     }
     c64_direct_va *d = &vm->direct;
@@ -359,9 +371,11 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
             c64_page *q = vm->pages[j];
             d->generations[q->number] = q->generation;
             if (d->permissions)
-                d->permissions[q->number] = (uint8_t)q->permissions;
-            memcpy(d->alias + q->number * C64_PAGE_SIZE, q->shared_host ? q->shared_host : q->data,
-                   C64_PAGE_SIZE);
+                d->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
+            if (!q->zero_clean) {
+                memcpy(d->alias + q->number * C64_PAGE_SIZE,
+                       q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
+            }
             ++j;
         } while (j < vm->count && c64_in_aperture(vm->pages[j]->number) &&
                  vm->pages[j]->number == p->number + j - i &&
@@ -376,6 +390,12 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
     size_t shrunk = 0;
     for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
         c64_page *p = vm->pages[i];
+        p->zero_clean = false;
+        if (p->heap_data) {
+            free(p->shared_host);
+            p->shared_host = nullptr;
+            p->heap_data = false;
+        }
         if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
             c64_page *slim = malloc(sizeof(*slim));
             if (slim) {
@@ -398,6 +418,89 @@ fail:
     if (fd >= 0)
         close(fd);
     c64_direct_close(vm, false);
+}
+
+/* Reuse old_vm's Direct-VA aperture, memfd, alias, generations and permissions
+   in new_vm across in-process execve(), avoiding 64 GiB/32 GiB munmap+mmap
+   and memfd_create churn on every exec. */
+bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
+    if (!old_vm || !new_vm || !old_vm->direct.mapping || old_vm->direct.fd < 0 ||
+        !old_vm->direct.alias || !old_vm->direct.generations || !old_vm->direct.permissions ||
+        new_vm->direct.mapping)
+        return false;
+    if (!(old_vm->direct.flags & C64_BIASED) && new_vm->count &&
+        new_vm->pages[0]->number < HEAD / C64_PAGE_SIZE)
+        return false;
+    for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number); ++i) {
+        c64_page *p = new_vm->pages[i];
+        if (p->shared_host && !p->private_file)
+            return false;
+    }
+    c64_direct_va *d = &old_vm->direct;
+    for (size_t i = 0; i < old_vm->count && c64_in_aperture(old_vm->pages[i]->number);) {
+        c64_page *p = old_vm->pages[i];
+        size_t j = i + 1;
+        while (j < old_vm->count && c64_in_aperture(old_vm->pages[j]->number) &&
+               old_vm->pages[j]->number == p->number + (j - i))
+            ++j;
+        uint64_t addr = p->number * C64_PAGE_SIZE;
+        size_t pages = j - i;
+        size_t bytes = pages * C64_PAGE_SIZE;
+        if (mmap((void *)(d->bias + addr), bytes, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return false;
+        if (fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)addr,
+                      (off_t)bytes) != 0)
+            memset(d->alias + addr, 0, bytes);
+        memset(d->generations + p->number, 0, pages * sizeof(*d->generations));
+        memset(d->permissions + p->number, 0, pages);
+        i = j;
+    }
+    new_vm->direct = *d;
+    *d = (c64_direct_va){0};
+    c64_direct_va *nd = &new_vm->direct;
+    for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number);) {
+        c64_page *p = new_vm->pages[i];
+        size_t j = i;
+        do {
+            c64_page *q = new_vm->pages[j];
+            nd->generations[q->number] = q->generation;
+            nd->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
+            if (!q->zero_clean)
+                memcpy(nd->alias + q->number * C64_PAGE_SIZE,
+                       q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
+            ++j;
+        } while (j < new_vm->count && c64_in_aperture(new_vm->pages[j]->number) &&
+                 new_vm->pages[j]->number == p->number + j - i &&
+                 new_vm->pages[j]->permissions == p->permissions);
+        uint64_t addr = p->number * C64_PAGE_SIZE;
+        if (mmap((void *)(nd->bias + addr), (j - i) * C64_PAGE_SIZE,
+                 host_protection(p->permissions), MAP_SHARED | MAP_FIXED, nd->fd,
+                 (off_t)addr) == MAP_FAILED) {
+            c64_direct_close(new_vm, false);
+            return false;
+        }
+        i = j;
+    }
+    for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number); ++i) {
+        c64_page *p = new_vm->pages[i];
+        p->zero_clean = false;
+        if (p->heap_data) {
+            free(p->shared_host);
+            p->shared_host = nullptr;
+            p->heap_data = false;
+        }
+        if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
+            c64_page *slim = malloc(sizeof(*slim));
+            if (slim) {
+                *slim = *p;
+                slim->direct_only = true;
+                new_vm->pages[i] = slim;
+                free(p);
+            }
+        }
+    }
+    return true;
 }
 #else
 void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions) {
@@ -428,6 +531,11 @@ void c64_direct_zero(c64_vm *vm, c64_guest_range range) {
 }
 bool c64_direct_fork_child(c64_vm *vm) {
     (void)vm;
+    return false;
+}
+bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
+    (void)old_vm;
+    (void)new_vm;
     return false;
 }
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {

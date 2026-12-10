@@ -98,7 +98,7 @@ craft64-wps /path/to/doc.docx    # Opens directly in WPS Writer
 ## 5. Desktop Registration
 
 - Icon: `$HOME/Applications/icons/craft64-wps.png` (`128x128` RGBA) installed to `~/.local/share/icons/hicolor/128x128/apps/craft64-wps.png`.
-- Desktop Entry: `~/.local/share/applications/craft64-wps.desktop` (mirrored to `~/Desktop/WPS-Office.desktop`), with `StartupWMClass=wps`, Office document `MimeType=` associations (`.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.pdf`, `.txt`), and right-click actions:
+- Desktop Entry: `~/.local/share/applications/craft64-wps.desktop` (mirrored to `~/Desktop/WPS-Office.desktop`, mode `0755`, marked trusted via `gio set -t string ~/Desktop/WPS-Office.desktop metadata::trust true` and `metadata::trusted true` + `touch` so `pcmanfm-qt` shows no `!` badge), with `StartupWMClass=wps`, Office document `MimeType=` associations (`.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.pdf`, `.txt`), and right-click actions:
   - `Writer`: `env WPS_APP=wps craft64-wps %U`
   - `Spreadsheets`: `env WPS_APP=et craft64-wps %U`
   - `Presentation`: `env WPS_APP=wpp craft64-wps %U`

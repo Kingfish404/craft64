@@ -197,11 +197,11 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
                             12, 0,
                             13, 0,
                             14, 0,
-                            16, 0x0810a983, /* FP|ASIMD|CRC32|ATOMICS|CPUID|JSCVT|LRCPC|ASIMDDP|FLAGM */
+                            16, UINT64_C(0x2f52f9fb), /* FP|ASIMD|AES|PMULL|SHA1|SHA2|CRC32|ATOMICS|CPUID|RDM|JSCVT|FCMA|LRCPC|SHA3|DP|SVE|DIT|USCAT|ILRCPC|FLAGM|SB */
                             17, 100,
                             23, 0,
                             25, random_ptr,
-                            26, 0x80, /* HWCAP2_FLAGM2 */
+                            26, UINT64_C(0x180000017382), /* SVE2|FLAGM2|FRINT|SVEI8MM|SVEBF16|I8MM|BF16|RNG|MOPS|HBC */
                             15, platform,
                             31, c64_load_le64(vec + 8),
                             33, image->vdso,
@@ -212,9 +212,17 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
     pos = (pos - words * 8) & ~(size_t)15;
     memcpy(stack + pos, vec, words * 8);
     st = c64_vm_create(48, &staged);
-    if (st == C64_OK)
-        st = c64_vm_map(staged, (c64_guest_range){{C64_STACK_TOP - C64_STACK_SIZE}, {C64_STACK_SIZE}},
-                        C64_PERM_READ | C64_PERM_WRITE);
+    if (st == C64_OK) {
+        uint64_t stack_bottom = C64_STACK_TOP - C64_STACK_SIZE;
+        uint64_t args_page = (ARGS_BOTTOM + pos) & ~UINT64_C(4095);
+        if (args_page > stack_bottom)
+            st = c64_vm_map_zero_slim(staged,
+                                      (c64_guest_range){{stack_bottom}, {args_page - stack_bottom}},
+                                      C64_PERM_READ | C64_PERM_WRITE);
+        if (st == C64_OK)
+            st = c64_vm_map(staged, (c64_guest_range){{args_page}, {C64_STACK_TOP - args_page}},
+                            C64_PERM_READ | C64_PERM_WRITE);
+    }
     if (st == C64_OK)
         st = c64_vm_write(staged, ARGS_BOTTOM + pos, stack + pos, C64_STACK_ARGS - pos, nullptr);
     if (st == C64_OK && image->vdso) {

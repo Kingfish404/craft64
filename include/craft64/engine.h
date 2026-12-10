@@ -120,4 +120,5 @@ c64_report_view c64_engine_run(c64_engine *engine, c64_budget budget);
 c64_report_view c64_run_report_view(const c64_run_report *report);
 void c64_run_report_destroy(c64_run_report *report);
 
+void c64_set_host_argv(int argc, char **argv);
 #endif

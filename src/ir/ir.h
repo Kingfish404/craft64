@@ -114,7 +114,7 @@ uint32_t c64_ir_flags(uint64_t a, uint64_t b, uint64_t result, c64_ir_type type,
 uint64_t c64_ir_evaluate(const c64_ir_op *op, uint64_t a, uint64_t b, uint32_t nzcv);
 enum { C64_CFG_LIMIT = 32 };
 typedef struct {
-    c64_guest_pc pc, successor[2], side_targets[6];
+    c64_guest_pc pc, successor[2], side_targets[14];
     uint32_t predecessors;
     uint8_t count, side_count, dead_edges;
     bool reads_flags, kills_flags, is_call, has_wflags;
@@ -123,10 +123,12 @@ void c64_cfg_liveness(c64_cfg_node *nodes, unsigned count);
 void c64_region_forward(c64_ir *u);
 void c64_ir_dead_flags(const c64_ir *u, bool *dead);
 bool c64_ir_flags_killed(const c64_ir *u);
+bool c64_ir_flags_killed_mem(const c64_ir *u, bool ignore_mem);
 typedef struct {
     c64_value base, index;
     int64_t offset;
-    bool indexed, constant;
+    uint8_t index_shift;
+    bool indexed, constant, index_sxtw;
 } c64_pointer_proof;
 bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed_guard,
                           c64_pointer_proof *proof);
@@ -155,6 +157,20 @@ static inline c64_guest_pc c64_trace_next(c64_guest_pc pc, uint32_t word) {
         pc.value += c64_sign_extend(word & 0x3ffffff, 26) << 2;
     else
         pc.value += 4;
+    return pc;
+}
+static inline c64_guest_pc c64_trace_step(c64_guest_pc pc, uint32_t word, uint64_t *lr) {
+    if ((word >> 26) == 5) {
+        pc.value += c64_sign_extend(word & 0x3ffffff, 26) << 2;
+    } else if ((word >> 26) == 37 && lr && !*lr) {
+        *lr = pc.value + 4;
+        pc.value += c64_sign_extend(word & 0x3ffffff, 26) << 2;
+    } else if (word == 0xd65f03c0u && lr && *lr) {
+        pc.value = *lr;
+        *lr = 0;
+    } else {
+        pc.value += 4;
+    }
     return pc;
 }
 #endif

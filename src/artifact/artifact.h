@@ -4,11 +4,11 @@
 
 enum {
     C64_ART_SCHEMA = 3,
-    C64_NATIVE_ABI = 6,
-    C64_BLOCK_INSNS = 96,
+    C64_NATIVE_ABI = 7,
+    C64_BLOCK_INSNS = 192,
     C64_CODE_WORDS = 8192,
     C64_RELOCS = 512,
-    C64_LINKS = 8,
+    C64_LINKS = 16,
     C64_FAULTS = 2 * C64_BLOCK_INSNS,
     C64_DEOPTS = 3 * C64_BLOCK_INSNS,
     C64_ART_WIRE_MAX = 65536
@@ -28,9 +28,15 @@ enum {
     C64_OPEN_BUDGET = 2048,
     C64_RVV = 4096,
     C64_FAST_STORES = 8192,
-    C64_MODE_MASK = 511 | C64_OPEN_BUDGET | C64_RVV | C64_FAST_STORES,
+    C64_FAST_LUI_MEM = 16384,
+    C64_ASYNC_IRQ = 32768,
+    C64_MODE_MASK =
+        511 | C64_OPEN_BUDGET | C64_RVV | C64_FAST_STORES | C64_FAST_LUI_MEM | C64_ASYNC_IRQ,
     C64_DEAD_TAKEN = 512,
-    C64_DEAD_NEXT = 1024
+    C64_DEAD_NEXT = 1024,
+    C64_DEAD_SIDE_SHIFT = 16,
+    C64_DEAD_INT_SIDES = 0x04000000u,
+    C64_DEAD_SIDE_MASK = 0x0fff0000u
 };
 
 typedef enum { C64_RELOC_BRANCH = 1, C64_RELOC_JAL = 2 } c64_reloc_kind;
@@ -79,6 +85,7 @@ typedef struct {
     uint32_t word_count, reloc_count, deopt_count, link_count;
     /* Private compiler facts. Imported artifacts are always linked conservatively. */
     unsigned deferred_edges;
+    uint32_t cold_offset;
     bool kills_entry_flags;
     c64_direct_link links[C64_LINKS];
     uint8_t host[32];
@@ -104,9 +111,11 @@ const c64_fault_state *c64_fault_lookup(uintptr_t pc);
 
 typedef struct {
     void *base;
+    void *cold_base;
     struct c64_rx_slab *slab;
     struct c64_bound_link *links;
     uint32_t size;
+    uint32_t cold_size;
     uint32_t link_count;
 } c64_executable;
 bool c64_native_available(void);

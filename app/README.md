@@ -1,6 +1,6 @@
 # Craft64 Desktop Applications Guide (for Agents & Operators)
 
-This directory standardizes how ARM64 Linux desktop applications are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated under `craft64` on RISC-V (SpacemiT K3 / RV64 Linux). Each application has a dedicated runbook:
+This directory standardizes how ARM64 Linux desktop applications are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated under `craft64` on RV64 Linux hosts (e.g., SiFive P550, SpacemiT K1/K3, XuanTie C920). Each application has a dedicated runbook:
 
 | Application | Runbook | Install Directory | Launcher Command | Pre-Setup Warning |
 | --- | --- | --- | --- | --- |
@@ -8,6 +8,8 @@ This directory standardizes how ARM64 Linux desktop applications are obtained, i
 | WPS Office (ARM64) | [wps.md](wps.md) | `$HOME/Applications/wps` | `craft64-wps` | None |
 | WeChat / 微信 (ARM64) | [weixin.md](weixin.md) | `$HOME/Applications/weixin` | `craft64-weixin` | **Account-ban risk — confirmation required** |
 | EasyEDA Pro / 嘉立创EDA专业版 (ARM64) | [easyeda-pro.md](easyeda-pro.md) | `$HOME/Applications/easyeda-pro` | `craft64-easyeda-pro` | None |
+| Feishu / 飞书 (ARM64) | [feishu.md](feishu.md) | `$HOME/Applications/feishu` | `craft64-feishu` | None |
+| DingTalk / 钉钉 (ARM64) | [dingtalk.md](dingtalk.md) | `$HOME/Applications/dingtalk` | `craft64-dingtalk` | None |
 
 ## 0. Agent Runbook Standards (Mandatory for AI Agents)
 
@@ -58,7 +60,7 @@ All GUI applications share `$HOME/Applications/desktop-rootfs` (~1.8 GiB, Ubuntu
 Every Craft64 desktop application MUST provide a valid XDG `.desktop` entry in `~/.local/share/applications/craft64-<app>.desktop` (and optionally a copy in `~/Desktop/`):
 
 1. **Absolute `Exec=` paths**: Desktop sessions (such as `lxqt-session` / `openbox`) often omit `$HOME/.local/bin` from `PATH`. Always use full paths (`/home/<user>/.local/bin/craft64-<app> %U`).
-2. **Themed `Icon=` name**: Use `Icon=craft64-<app>` matching the file installed in `~/.local/share/icons/hicolor/128x128/apps/craft64-<app>.png` (and `scalable/apps/` when SVG is available).
+2. **Absolute `Icon=` path**: Install the icon into `~/.local/share/icons/hicolor/{128x128,256x256}/apps/craft64-<app>.png` (and `scalable/apps/` when SVG is available), and point `Icon=` in `.desktop` files to the absolute file path (e.g., `Icon=/home/<user>/.local/share/icons/hicolor/256x256/apps/craft64-<app>.png`) so LXQt/`pcmanfm-qt` renders it immediately without showing a `?` placeholder.
 3. **`StartupWMClass=`**: Set to the window's X11 `WM_CLASS` (verify with `xprop WM_CLASS`) so taskbars and launchers associate running windows with the entry.
 4. **Right-Click Desktop Actions (`Actions=`)**: Always include at least a `Quit` action (and `Restart` or sub-app actions where useful) backed by `craft64-appctl`, because closing the main window of CEF/Qt apps (Steam, WeChat, WPS) leaves helper or tray daemons running in the background:
 
@@ -82,6 +84,19 @@ After updating `.desktop` files or icons, run:
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor"
 update-desktop-database "$HOME/.local/share/applications"
 ```
+
+5. **Mandatory Desktop Shortcut Trust Metadata & Icon Paths (Preventing `!` and `?` Badges)**:
+   - On LXQt / `pcmanfm-qt` (`libfm-qt`) and GNOME/XFCE desktops (both X11/Openbox and Wayland/`labwc`), any `~/Desktop/*.desktop` launcher lacking GVFS trust metadata displays an untrusted exclamation-mark (`!`) badge and pops up a confirmation dialog on double-click.
+   - Additionally, `pcmanfm-qt` on LXQt does not always reload newly installed icon names from `~/.local/share/icons/hicolor/` without a session restart, displaying a placeholder `?` icon. Use an **absolute `Icon=` file path** (e.g., `Icon=/home/<user>/.local/share/icons/hicolor/256x256/apps/craft64-<app>.png`) in `.desktop` files so icons render reliably immediately across both X11 and Wayland LXQt desktops.
+   - Whenever creating or updating any `$HOME/Desktop/<App>.desktop` file, **ALWAYS** set `0755` permissions and **both** `metadata::trust` and `metadata::trusted` via `gio set` against the user session bus, then `touch` the file so `pcmanfm-qt` refreshes immediately:
+   ```sh
+   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
+     gio set -t string "$HOME/Desktop/<App>.desktop" metadata::trust true
+   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
+     gio set -t string "$HOME/Desktop/<App>.desktop" metadata::trusted true
+   touch "$HOME/Desktop/<App>.desktop"
+   ```
+   - Verify with `gio info -a "metadata::trust,metadata::trusted" "$HOME/Desktop/<App>.desktop"` (both must report `true`).
 
 ### 3.2 Panel Launcher (`tint2`) & Window-Frame Right-Click Menu (`openbox`)
 
@@ -118,12 +133,21 @@ openbox --reconfigure
 
 ### 3.3 Unified Lifecycle Helper (`craft64-appctl`)
 
-`$HOME/.local/bin/craft64-appctl` provides safe, full-tree lifecycle management for all Craft64 applications:
+Deploy [tools/desktop/craft64-appctl](../tools/desktop/craft64-appctl) to `$HOME/.local/bin/craft64-appctl` (`chmod +x`) for safe, full-tree lifecycle management across all Craft64 applications (including children re-executed in-process via `--cmdline-fd` when launchers export `CRAFT64_APP=<app>`):
 
-- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, and `easyeda-pro`.
-- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
-- `craft64-appctl restart <steam|weixin|wps|easyeda-pro>`: Cleanly quits then relaunches the app detached.
-- `craft64-appctl kill-active`: Invoked by Openbox's window-frame right-click menu; inspects `_NET_ACTIVE_WINDOW` via `xprop`, maps `_NET_WM_PID` / process ancestry / `WM_CLASS` to the owning Craft64 application, and terminates the entire process tree while protecting core desktop services (`openbox`, `tint2`, `pcmanfm-qt`, `lxqt-*`, `Xtigervnc`, `sshd`, `craft64-wm-decor`, `craft64-virgl-server`).
+- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, `easyeda-pro`, `feishu`, and `dingtalk`.
+- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
+- `craft64-appctl restart <steam|weixin|wps|easyeda-pro|feishu|dingtalk>`: Cleanly quits then relaunches the app detached.
+- `craft64-appctl kill-active`: Invoked by Openbox's window-frame right-click menu; inspects `_NET_ACTIVE_WINDOW` via `xprop`, maps `_NET_WM_PID` / process ancestry / `WM_CLASS` to the owning Craft64 application, and terminates the entire process tree while protecting core desktop services (`openbox`, `tint2`, `labwc`, `wayvnc`, `Xwayland`, `pcmanfm-qt`, `lxqt-*`, `Xtigervnc`, `sshd`, `craft64-wm-decor`, `craft64-virgl-server`).
+
+### 3.4 Wayland + Xwayland / `wayvnc` Desktop Sessions (e.g., LXQt Wayland / `labwc`)
+
+On RV64 distributions that run a Wayland compositor (`labwc`) + `Xwayland :0` + `wayvnc` + `lxqt-session` (`pcmanfm-qt --desktop` + `lxqt-panel`), such as Bianbu on SpacemiT K1:
+
+- **No `~/.Xauthority` file**: `Xwayland :0` typically accepts local connections without a `~/.Xauthority` file. Guard `XAUTHORITY` in launchers with `[ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ] && export XAUTHORITY="$HOME/.Xauthority"` instead of pointing it unconditionally at a nonexistent path.
+- **Force X11/XCB inside guest apps**: Export `DISPLAY="${DISPLAY:-:0}"`, `XDG_SESSION_TYPE=x11`, `unset WAYLAND_DISPLAY`, and `QT_QPA_PLATFORM=xcb` (for Qt apps) so guest ARM64 apps connect over `Xwayland :0` and display/interact seamlessly over `wayvnc`.
+- **Desktop & Panel Icons**: Install `.desktop` files (mode `0755`, absolute `Exec=` paths) in both `~/.local/share/applications/craft64-<app>.desktop` (picked up by `lxqt-panel`) and `~/Desktop/<App>.desktop` (rendered by `pcmanfm-qt --desktop`), mark every `~/Desktop/<App>.desktop` as trusted with `gio set -t string ... metadata::trust true` and `metadata::trusted true` (plus `touch`) so `pcmanfm-qt` renders clean icons with no exclamation-mark badge, and run `gtk-update-icon-cache` and `update-desktop-database`.
+- **VNC Screenshots for Verification**: Capture the live compositor output with `WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="/run/user/$(id -u)" grim /tmp/screen.png`.
 
 ## 4. GPU Hardware Acceleration (Route 1 & Route 2)
 
@@ -150,19 +174,19 @@ openbox --reconfigure
 
 ## 5. Runtime Conventions & Operational Pitfalls (Read Before Acting)
 
-1. **X11 / VNC Desktop Environment**:
-   - Export `DISPLAY="${DISPLAY:-:0}"`, `XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"` (matching your active X11/VNC session), `XDG_SESSION_TYPE=x11`, and `unset WAYLAND_DISPLAY`.
+1. **X11 / Wayland VNC Desktop Environment**:
+   - Export `DISPLAY="${DISPLAY:-:0}"`, `XDG_SESSION_TYPE=x11`, and `unset WAYLAND_DISPLAY`. Export `XAUTHORITY` only when a readable authority file exists (`[ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ] && export XAUTHORITY="$HOME/.Xauthority"`), so Wayland/`Xwayland :0` sessions without `~/.Xauthority` connect cleanly.
    - Select the graphics backend via `CRAFT64_GPU_MODE` (`virgl` for Route 2 hardware GPU over `craft64-virgl-server`, `thunk` for Route 1 direct Host EGL/GLES3 thunk, or `sw` for software `llvmpipe` fallback).
-   - For Qt5/Qt6 apps (WeChat, WPS): set `QT_QPA_PLATFORM=xcb`.
+   - For Qt5/Qt6 apps (WeChat, WPS, DingTalk): set `QT_QPA_PLATFORM=xcb` (and `QT_ENABLE_REGEXP_JIT=0` for WPS/DingTalk).
 2. **`craft64` Launch Flags**:
    - Desktop apps require `--desktop --rootfs "$HOME/Applications/desktop-rootfs"`.
-   - Use `--artifact-cache off` by default unless benchmarking/testing disk cache behavior.
+   - Use `--artifact-cache off` by default unless benchmarking/testing disk cache behavior (critical on eMMC hosts such as SpacemiT K1 for large binaries like Feishu).
    - Host library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`) are enabled automatically in desktop mode; `CRAFT64_HOST_THUNKS=1` explicitly enables extended host thunks.
 3. **Never Run Broad `pkill -9 -f craft64`**:
    - Broad `pkill` patterns can kill your own SSH shell command line or unrelated services. Always use `craft64-appctl quit <app>` or narrow bracketed patterns (`pkill -9 -f "[s]teamrtarm64"`, `pkill -9 -f "[w]ps-office/office6"`).
 4. **Atomic Binary Deployment on RV64 Hosts**:
    - Never overwrite a running `~/.local/bin/craft64` in place (`ETXTBSY` or corrupt active mapping). Stage to `~/.local/bin/craft64.new`, `chmod +x`, and atomically `mv -f ~/.local/bin/craft64.new ~/.local/bin/craft64`.
 5. **Detached Background Daemons**:
-   - WPS spawns `wpscloudsvr` and `promecefpluginhost` in new sessions (`setsid`); Steam spawns `steamwebhelper` children; WeChat spawns `crashpad_handler`. Always verify cleanup with `craft64-appctl status` before running CPU/memory benchmarks.
+   - WPS spawns `wpscloudsvr` and `promecefpluginhost` in new sessions (`setsid`); Steam spawns `steamwebhelper` children; WeChat spawns `crashpad_handler`; Feishu keeps `backend`, `monitor`, `jsruntime_service`, and a tray icon alive; DingTalk minimizes to tray with `dtwebview` helpers. Always verify cleanup with `craft64-appctl status` before running CPU/memory benchmarks.
 6. **Clean Benchmark Environment**:
    - Stop heavy desktop apps (`craft64-appctl quit all`) and verify low load (`uptime`) and free RAM (`free -h`) before running performance suites.

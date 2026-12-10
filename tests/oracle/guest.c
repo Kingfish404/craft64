@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -16,16 +17,42 @@ static uint64_t host_tls;
 static uint8_t altstack[65536];
 extern uint64_t oracle_tls(uint64_t replacement);
 
-static struct fpsimd_context *fp_record(mcontext_t *mc) {
+static struct _aarch64_ctx *find_record(mcontext_t *mc, uint32_t magic, size_t min_size) {
     for (size_t offset = 0; offset + sizeof(struct _aarch64_ctx) <= sizeof(mc->__reserved);) {
         struct _aarch64_ctx *header = (void *)(mc->__reserved + offset);
         if (!header->size || header->size > sizeof(mc->__reserved) - offset)
             break;
-        if (header->magic == FPSIMD_MAGIC && header->size >= sizeof(struct fpsimd_context))
-            return (void *)header;
+        if (header->magic == magic && header->size >= min_size)
+            return header;
         offset += header->size;
     }
-    _exit(111);
+    return NULL;
+}
+
+static struct fpsimd_context *fp_record(mcontext_t *mc) {
+    struct _aarch64_ctx *h = find_record(mc, FPSIMD_MAGIC, sizeof(struct fpsimd_context));
+    if (!h)
+        _exit(111);
+    return (void *)h;
+}
+
+static void sve_sync(mcontext_t *mc, uint64_t v[32][2], bool write_to_frame) {
+    struct sve_context *sve =
+        (void *)find_record(mc, SVE_MAGIC, sizeof(struct sve_context));
+    if (!sve || !sve_vl_valid(sve->vl))
+        return;
+    unsigned vq = sve_vq_from_vl(sve->vl);
+    if (sve->head.size < SVE_SIG_CONTEXT_SIZE(vq))
+        return;
+    uint8_t *base = (uint8_t *)sve;
+    if (write_to_frame) {
+        memset(base + SVE_SIG_ZREGS_OFFSET, 0, SVE_SIG_CONTEXT_SIZE(vq) - SVE_SIG_ZREGS_OFFSET);
+        for (unsigned i = 0; i < 32; ++i)
+            memcpy(base + SVE_SIG_ZREG_OFFSET(vq, i), v[i], 16);
+    } else {
+        for (unsigned i = 0; i < 32; ++i)
+            memcpy(v[i], base + SVE_SIG_ZREG_OFFSET(vq, i), 16);
+    }
 }
 
 static void handler(int sig, siginfo_t *info, void *opaque) {
@@ -36,6 +63,7 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
         struct fpsimd_context *fp = fp_record(mc);
         memcpy(mc->regs, s->x, sizeof(s->x));
         memcpy(fp->vregs, s->v, sizeof(s->v));
+        sve_sync(mc, s->v, true);
         fp->fpsr = s->fpsr;
         fp->fpcr = s->fpcr;
         mc->sp = s->sp;
@@ -48,6 +76,7 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
     struct fpsimd_context *fp = fp_record(mc);
     memcpy(output.x, mc->regs, sizeof(output.x));
     memcpy(output.v, fp->vregs, sizeof(output.v));
+    sve_sync(mc, output.v, false);
     output.sp = mc->sp;
     output.pc = mc->pc;
     output.nzcv = (uint32_t)mc->pstate & 0xf0000000;
@@ -109,5 +138,6 @@ int main(void) {
         if (sigaction(signals[i], &action, NULL))
             return 7;
     alarm(3);
+    (void)prctl(50, 16, 0, 0, 0); /* PR_SVE_SET_VL = 16 bytes (128-bit) */
     return raise(SIGUSR1) ? 8 : 9;
 }

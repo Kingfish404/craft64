@@ -153,6 +153,7 @@ static int fill(c64_vm *staged, c64_guest_range range, int fd, uint64_t offset) 
                 if (chunk > (size_t)n - done)
                     chunk = (size_t)n - done;
                 memcpy(staged->pages[pg]->data + off, buf + done, chunk);
+                staged->pages[pg]->zero_clean = false;
                 done += chunk;
             }
         } else if (c64_exec_write(staged, range.start.value + pos, buf, (size_t)n, nullptr) != C64_OK)
@@ -255,7 +256,7 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
         reserve = true;
     if ((reserve || sparse_shared || (fixed && p->sparse_count)) && !c64_sparse_room(p))
         return -C64_ENOMEM;
-    bool private_ro_file = p->desktop && !p->vm->remote && !anon && (flags & MAP_PRIVATE_GUEST) &&
+    bool private_ro_file = !p->vm->remote && !anon && (flags & MAP_PRIVATE_GUEST) &&
                            !((unsigned)a[2] & C64_PERM_WRITE) && ((unsigned)a[2] & C64_PERM_READ);
     if (!reserve && !sparse_shared && !private_ro_file && !shared_ro &&
         !c64_backing_fits(p->vm, size, replaced))
@@ -499,8 +500,10 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
         st = c64_vm_map(stage, (c64_guest_range){{dst}, {size}}, perm);
     for (size_t i = 0; st == C64_OK && i < stage->count; ++i) {
         stage->pages[i]->anon_id = id;
-        if (i < old / C64_PAGE_SIZE)
+        if (i < old / C64_PAGE_SIZE) {
+            stage->pages[i]->zero_clean = false;
             st = c64_exec_read(p->vm, addr + i * C64_PAGE_SIZE, stage->pages[i]->data, C64_PAGE_SIZE, nullptr);
+        }
     }
     if (st == C64_OK)
         st = c64_exec_install(p->vm, stage, fixed);

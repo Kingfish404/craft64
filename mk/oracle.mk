@@ -23,7 +23,7 @@ $(ORACLE_DIR)/guest: $(ORACLE_DIR)/guest.o $(ORACLE_DIR)/tls.o
 
 $(ORACLE_DIR)/corpus.S: tests/oracle/corpus.tsv
 	@mkdir -p $(@D)
-	@awk -F '\t' 'BEGIN { print ".arch armv8.5-a+lse+rcpc+jscvt+dotprod+flagm+sb+crc\n.text" } /^D[012]\t/ { print $$6 }' $< > $@
+	@awk -F '\t' 'BEGIN { print ".arch armv9.4-a+sve2+bf16+i8mm+sha3+rdm+mops+hbc+rng+crypto\n.text" } /^D[012]\t/ { print $$6 }' $< > $@
 
 $(ORACLE_DIR)/corpus.bin: $(ORACLE_DIR)/corpus.S
 	$(AARCH64_AS) -o $(ORACLE_DIR)/corpus.o $<

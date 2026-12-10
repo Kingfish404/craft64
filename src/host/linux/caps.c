@@ -24,6 +24,7 @@ static uint32_t available_cpus(void) {
 
 c64_host_caps c64_host_capabilities(void) {
     unsigned isa = 0, vlenb = 0;
+    bool fast_lui_mem = false;
 #if defined(__riscv)
     bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
 #endif
@@ -39,6 +40,8 @@ c64_host_caps c64_host_capabilities(void) {
             isa |= C64_ZBS;
         if (p.value & (UINT64_C(1) << 35))
             isa |= C64_ZICOND;
+        if (p.value & (UINT64_C(1) << 32))
+            fast_lui_mem = true;
     }
 #endif
 #if defined(__riscv)
@@ -64,7 +67,9 @@ c64_host_caps c64_host_capabilities(void) {
     const char *disable = secure_getenv("CRAFT64_TEST_RVV");
     if (disable && !strcmp(disable, "off"))
         vlenb = 0;
-    if (override && !strcmp(override, "rva23"))
+    if (override && !strcmp(override, "rva22"))
+        isa = C64_ZBA | C64_ZBB | C64_ZBS;
+    else if (override && !strcmp(override, "rva23"))
         isa = C64_SCALAR_ISA;
 #endif
     return (c64_host_caps){.scalar_isa = isa,
@@ -72,6 +77,7 @@ c64_host_caps c64_host_capabilities(void) {
                            .probed_isa = probed,
                            .available_cpus = available_cpus(),
                            .hwcap = getauxval(AT_HWCAP),
-                           .hwcap2 = getauxval(AT_HWCAP2)};
+                           .hwcap2 = getauxval(AT_HWCAP2),
+                           .fast_lui_mem = fast_lui_mem};
 }
 #endif

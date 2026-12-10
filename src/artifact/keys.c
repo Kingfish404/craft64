@@ -6,8 +6,9 @@
 
 c64_guest_pc c64_key_pc(const c64_block_key *k, uint32_t index) {
     c64_guest_pc p = k->pc;
+    uint64_t lr = 0;
     for (uint32_t i = 0; i < index; ++i)
-        p = c64_trace_next(p, k->source[i]);
+        p = c64_trace_step(p, k->source[i], &lr);
     return p;
 }
 

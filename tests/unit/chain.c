@@ -20,7 +20,7 @@ static void layout(void) {
         mask |= bit;
         ++count;
     }
-    C64_CHECK(count == 12 && rv_core[30] == 27 && rv_core[23] == 30);
+    C64_CHECK(count == 14 && rv_core[30] == 27 && rv_core[23] == 30);
 }
 
 c64_engine *c64_test_chain_program(uint64_t pc, const uint32_t *words, unsigned n) {

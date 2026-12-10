@@ -27,7 +27,26 @@ static c64_value alu(c64_builder *b, const c64_decoded *d, c64_ir_type t, c64_va
     if (d->info->effects & C64_EFFECT_WFLAGS) {
         if (logical)
             c64_ir_emit(b, (c64_ir_op){.tag = C64_IR_LOGIC_FLAGS, .type = t, .a = result});
-        else
+        else if (!sub && form != C64_FORM_EXT && form != C64_FORM_ARITH_SHIFT) {
+            unsigned w = c64_ir_width(t);
+            uint64_t imm = d->imm.value & c64_low_mask(w);
+            if (imm && imm != (UINT64_C(1) << (w - 1))) {
+                c64_value neg = c64_lift_const(b, t, (uint64_t)(0 - imm));
+                c64_ir_emit(b, (c64_ir_op){.tag = C64_IR_FLAGS,
+                                           .type = t,
+                                           .a = a,
+                                           .b = neg,
+                                           .c = result,
+                                           .mode = 1});
+            } else {
+                c64_ir_emit(b, (c64_ir_op){.tag = C64_IR_FLAGS,
+                                           .type = t,
+                                           .a = a,
+                                           .b = rhs,
+                                           .c = result,
+                                           .mode = 0});
+            }
+        } else
             c64_ir_emit(
                 b, (c64_ir_op){
                        .tag = C64_IR_FLAGS, .type = t, .a = a, .b = rhs, .c = result, .mode = sub});
@@ -45,6 +64,8 @@ static c64_value multiply(c64_builder *b, const c64_decoded *d, c64_ir_type t, c
         rhs = c64_ir_emit(b, ext);
     }
     c64_value product = c64_lift_binary(b, C64_IR_MUL, t, a, rhs);
+    if (!(d->word & 0x8000) && d->ra.role == C64_REG_ZR)
+        return product;
     c64_value acc = c64_lift_read(b, d->ra);
     return c64_lift_binary(b, (d->word & 0x8000) ? C64_IR_SUB : C64_IR_ADD, t, acc, product);
 }

@@ -25,6 +25,6 @@
 
 ## Verification
 
-[Oracle and replay](testing/oracle.md) · [Cross tests](testing/cross.md) · [Native RV64 and offline verification](testing/k3.md) · [Benchmarks](testing/benchmarks.md) · [Capability ledger](testing/parity.md)
+[Oracle and replay](testing/oracle.md) · [Cross tests](testing/cross.md) · [Native RV64 and offline verification](testing/rv64-kit.md) · [Benchmarks](testing/benchmarks.md) · [Capability ledger](testing/parity.md)
 
 [Project overview](../README.md)

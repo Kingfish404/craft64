@@ -60,6 +60,12 @@ uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_a
         probe_unlocked(vm, address, size, access, 1, nullptr) != C64_OK)
         return nullptr;
     c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
+    if (access == C64_ACCESS_WRITE) {
+        if (!c64_page_materialize(vm, p))
+            return nullptr;
+        if (p->zero_clean)
+            p->zero_clean = false;
+    }
     return c64_page_data(vm, p) + address % C64_PAGE_SIZE;
 }
 
@@ -176,6 +182,12 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
     while (size) {
         c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
         size_t n = chunk(address, size);
+        if (!c64_page_materialize(vm, p)) {
+            c64_vm_rdunlock(vm);
+            return C64_ERR_NOMEM;
+        }
+        if (p->zero_clean)
+            p->zero_clean = false;
         memcpy(c64_page_data(vm, p) + address % C64_PAGE_SIZE, src, n);
         c64_vm_publish_write(vm, p, mut);
         src += n;

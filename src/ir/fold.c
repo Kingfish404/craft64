@@ -194,8 +194,18 @@ void c64_ir_fold(c64_ir *u) {
                         u->ops[right].imm == c64_low_mask(c64_ir_width(op.type));
             bool one = op.b && u->ops[right].tag == C64_IR_CONST && u->ops[right].imm == 1;
             bool same = op.a && op.a == op.b;
+            unsigned load_bits = op.a && u->ops[left].tag == C64_IR_LOAD &&
+                                         u->ops[left].size > 0 && u->ops[left].size <= 2
+                                     ? (unsigned)u->ops[left].size * 8u
+                                     : 0u;
+            bool subload_mask =
+                load_bits && op.type == u->ops[left].type &&
+                ((op.tag == C64_IR_AND && op.b && u->ops[right].tag == C64_IR_CONST &&
+                  (u->ops[right].imm & c64_low_mask(load_bits)) == c64_low_mask(load_bits)) ||
+                 (op.tag == C64_IR_EXTEND && !op.mode && op.bits >= load_bits));
             if ((op.tag == C64_IR_EXTEND && op.type == u->ops[left].type &&
                  op.bits == c64_ir_width(op.type)) ||
+                subload_mask ||
                 (ones && op.tag == C64_IR_AND) ||
                 (one && (op.tag == C64_IR_MUL || op.tag == C64_IR_DIV)) ||
                 (same && (op.tag == C64_IR_AND || op.tag == C64_IR_OR)) ||

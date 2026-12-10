@@ -50,7 +50,8 @@ c64_exit_kind c64_helper_execute(c64_engine *engine, const c64_helper *helper, c
 c64_exit_kind c64_helper_execute_verified(c64_engine *engine, const c64_helper *helper,
                                           c64_fault *fault);
 typedef c64_exit_kind c64_helper_fn(c64_engine *, const c64_helper *, c64_fault *);
-c64_helper_fn c64_system, c64_atomic, c64_fp, c64_neon;
+c64_helper_fn c64_system, c64_atomic, c64_fp, c64_neon, c64_crypto, c64_sve;
+bool c64_sve_classify(c64_helper *h);
 uint64_t c64_fp_arithmetic(c64_guest_context *ctx, c64_helper_id id, unsigned size, uint64_t n,
                            uint64_t m, uint64_t addend);
 uint64_t c64_fp_precision(c64_guest_context *c, unsigned size, unsigned dest, uint64_t bits);
@@ -60,6 +61,11 @@ uint64_t c64_fp_recip(c64_guest_context *c, unsigned size, uint64_t bits, bool r
 uint64_t c64_fp_recip_step(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b, bool rsqrt);
 uint64_t c64_fp_lane_convert(c64_guest_context *ctx, const c64_helper *h, uint64_t a,
                              bool to_integer, bool unsign);
+uint64_t c64_fp_int_convert(c64_guest_context *ctx, unsigned fp_size, unsigned int_size,
+                            bool to_integer, bool unsign, uint64_t a);
+uint16_t c64_bf16_convert(c64_guest_context *c, uint32_t f32);
+uint32_t c64_bf16_mla(uint32_t acc, uint16_t a, uint16_t b);
+uint32_t c64_bf16_dot(uint32_t acc, const uint16_t *a, const uint16_t *b, unsigned count);
 
 static inline uint64_t c64_gpr(const c64_guest_context *c, unsigned i) {
     return i < 31 ? c->x[i] : 0;

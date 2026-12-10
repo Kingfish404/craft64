@@ -1,6 +1,12 @@
+#include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include "test.h"
 #include "vm/vm.h"
+#include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 void c64_test_vm(void) {
     c64_test_begin("sparse mapping transactions, permissions, page generations and TLB invalidation");
@@ -100,5 +106,44 @@ void c64_test_vm(void) {
     C64_CHECK(c64_vm_read(vm, gva, out, 1, &fault) == C64_ERR_NOT_FOUND);
     /* External backing must remain intact and un-munmapped after guest unmap. */
     C64_CHECK(!memcmp(host_buf + 37, bytes, 8) && host_buf[0] == 0x5a);
+
+    c64_test_begin("write-only direct-VA pages clear direct.permissions and reject libc thunks safely");
+    c64_guest_range wo = {{0x200000}, {4096}};
+    C64_REQUIRE(c64_vm_map(vm, wo, C64_PERM_WRITE) == C64_OK);
+    C64_CHECK(!had_direct || vm->direct.mapping != nullptr);
+    if (vm->direct.permissions)
+        C64_CHECK(vm->direct.permissions[wo.start.value >> 12] == 0);
+    C64_CHECK(c64_vm_write(vm, wo.start.value, bytes, 8, &fault) == C64_OK);
+    C64_CHECK(c64_vm_read(vm, wo.start.value, out, 8, &fault) == C64_ERR_PERMISSION);
+    c64_native_frame fake = {.vm = vm, .bias = vm->direct.bias};
+    C64_CHECK(c64_native_libc_thunk(&fake, wo.start.value, low.start.value, 8, C64_LIBC_MEMMOVE) == 0);
+    C64_CHECK(c64_native_libc_thunk(&fake, wo.start.value, 0x33, 8, C64_LIBC_MEMSET) == 0);
+    C64_REQUIRE(c64_vm_protect(vm, wo, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+    if (vm->direct.permissions)
+        C64_CHECK(vm->direct.permissions[wo.start.value >> 12] == (C64_PERM_READ | C64_PERM_WRITE));
+    memset(out, 0, sizeof(out));
+    C64_CHECK(c64_vm_read(vm, wo.start.value, out, 8, &fault) == C64_OK && !memcmp(out, bytes, 8));
+#ifdef __linux__
+    {
+        char tmpl[] = "/tmp/c64-wo-XXXXXX";
+        int fd = mkstemp(tmpl);
+        C64_REQUIRE(fd >= 0);
+        unlink(tmpl);
+        C64_REQUIRE(ftruncate(fd, 4096) == 0);
+        c64_guest_range wo_sh = {{0x210000}, {4096}};
+        C64_REQUIRE(c64_vm_map_shared(vm, wo_sh, C64_PERM_WRITE, fd, 0, true) == C64_OK);
+        C64_CHECK(!had_direct || vm->direct.mapping != nullptr);
+        if (vm->direct.permissions)
+            C64_CHECK(vm->direct.permissions[wo_sh.start.value >> 12] == 0);
+        C64_CHECK(c64_native_libc_thunk(&fake, wo_sh.start.value, low.start.value, 8,
+                                        C64_LIBC_MEMMOVE) == 0);
+        C64_CHECK(c64_vm_write(vm, wo_sh.start.value, bytes, 8, &fault) == C64_OK);
+        C64_CHECK(c64_vm_read(vm, wo_sh.start.value, out, 8, &fault) == C64_ERR_PERMISSION);
+        uint8_t file_bytes[8] = {0};
+        C64_CHECK(pread(fd, file_bytes, 8, 0) == 8 && !memcmp(file_bytes, bytes, 8));
+        C64_REQUIRE(c64_vm_unmap(vm, wo_sh) == C64_OK);
+        close(fd);
+    }
+#endif
     c64_vm_destroy(vm);
 }

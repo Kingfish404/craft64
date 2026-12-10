@@ -4,9 +4,16 @@
 #ifdef __linux__
 #include "cpu/session.h"
 #include <sched.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__riscv) && defined(__GLIBC__) && defined(__has_include)
+#if __has_include(<sys/rseq.h>)
+#include <sys/rseq.h>
+#define C64_HOST_RSEQ 1
+#endif
+#endif
 
 /* Linux's original 32-byte ABI, including the node and mm_cid fields that
    fit in its padding. Each guest thread refreshes its reported CPU/node at
@@ -20,7 +27,22 @@ static_assert(sizeof(guest_rseq) == 32);
 
 static bool update_cpu(c64_thread *t, bool force) {
     if (!force) {
+#ifdef C64_HOST_RSEQ
+        int fast_cpu = -1;
+        if (__rseq_size >= 8u) {
+            const volatile uint32_t *cp =
+                (const volatile uint32_t *)(const void *)((const char *)__builtin_thread_pointer() +
+                                                          __rseq_offset +
+                                                          offsetof(struct rseq, cpu_id));
+            uint32_t id = *cp;
+            if (id < (uint32_t)INT32_MAX)
+                fast_cpu = (int)id;
+        }
+        if (fast_cpu < 0)
+            fast_cpu = sched_getcpu();
+#else
         int fast_cpu = sched_getcpu();
+#endif
         if (fast_cpu >= 0 && (unsigned)fast_cpu == t->rseq_cpu)
             return true;
     }

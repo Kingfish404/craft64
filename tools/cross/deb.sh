@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build reproducible Debian/Ubuntu .deb packages for RV64GC and RVA23-K3 with binfmt_misc support.
+# Build reproducible Debian/Ubuntu .deb packages for RV64GC, RVA22, and RVA23 tiers with binfmt_misc support.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$PWD
@@ -104,11 +104,16 @@ EOF
     (cd "$stage" && sha256sum "$debfile" > "$debfile.sha256")
 }
 
-build_deb "craft64" "$build/release-rv64gc" "RV64GC baseline" ""
-build_deb "craft64-rva23" "$build/release-rva23" "RVA23+RVV 1.0 K3 tier" \
+build_deb "craft64" "$build/release-rv64gc" "RV64GC universal baseline" ""
+build_deb "craft64-rva22" "$build/release-rva22" "RVA22 scalar + runtime RVV 1.0 tier" \
     "Provides: craft64
-Conflicts: craft64
-Replaces: craft64
+Conflicts: craft64, craft64-rva23
+Replaces: craft64, craft64-rva23
+"
+build_deb "craft64-rva23" "$build/release-rva23" "RVA23 scalar + runtime RVV 1.0 tier" \
+    "Provides: craft64
+Conflicts: craft64, craft64-rva22
+Replaces: craft64, craft64-rva22
 "
 
 exec 9<"$out"

@@ -5,11 +5,13 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
     c64_artifact a = {0};
     rv_emitter e = {.art = &a, .chain = true};
     const unsigned saved[] = {R_RA, R_FRAME, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
-    rv_addi(&e, R_SP, R_SP, -112);
+    rv_addi(&e, R_SP, R_SP, -208);
     for (unsigned i = 0; i < sizeof(saved) / sizeof(*saved); ++i)
         rv_put(&e, rv_s(RV_STORE, 3, R_SP, saved[i], (int)i * 8));
     rv_put(&e, rv_csr(R_T0, 1, 0, 3)); /* Save host FCSR, establish frm=0 (RNE) and fflags=0. */
     rv_put(&e, rv_s(RV_STORE, 3, R_SP, R_T0, 104));
+    for (unsigned i = 0; i < RV_FLOAT_CALLEE; ++i)
+        rv_put(&e, rv_s(RV_FSTORE, 3, R_SP, rv_float_scratch(i), 112 + (int)i * 8));
     rv_move(&e, R_FRAME, R_A0);
     rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_SP, offsetof(c64_native_frame, anchor)));
     rv_addi(&e, R_T0, 0, RV_FLAGS_PACKED);
@@ -43,19 +45,31 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
     uint32_t m0 = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
     rv_put(&e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
     uint32_t m1 = rv_edge(&e, rv_b(0, R_T2, 0, 0));
+    rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
+    uint32_t open_fast = rv_edge(&e, rv_b(0, R_T0, 0, 0));
     rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, count)));
     uint32_t m2 = rv_edge(&e, rv_b(6, R_T3, R_T0, 0));
     rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
+    rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_T0, 1));
     uint32_t prod = rv_edge(&e, rv_b(0, R_T0, 0, 0));
     rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, chain_hits)));
     rv_addi(&e, R_T0, R_T0, 1);
     rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, chain_hits)));
+    rv_bind(&e, open_fast, rv_offset(&e));
     rv_bind(&e, prod, rv_offset(&e));
     rv_put(&e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+    /* Cold RAS/chain-table miss: in open-budget non-exact mode RET omits a0/a2 on
+       the hot path, so synthesize a valid C64_EXIT_BRANCH token before exit. */
+    uint32_t ras_miss = rv_offset(&e);
+    rv_bind(&e, m0, ras_miss);
+    rv_bind(&e, m1, ras_miss);
+    rv_bind(&e, m2, ras_miss);
+    rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
+    uint32_t keep_exact = rv_edge(&e, rv_b(1, R_T0, 0, 0));
+    rv_li(&e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+    rv_li(&e, R_A2, 0);
     *exit_offset = rv_offset(&e);
-    rv_bind(&e, m0, (uint32_t)*exit_offset);
-    rv_bind(&e, m1, (uint32_t)*exit_offset);
-    rv_bind(&e, m2, (uint32_t)*exit_offset);
+    rv_bind(&e, keep_exact, (uint32_t)*exit_offset);
     rv_addi(&e, R_T4, R_T4, -1);
     rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_T4, offsetof(c64_native_frame, mutation)));
     rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_T3, offsetof(c64_native_frame, remaining)));
@@ -65,11 +79,13 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
         if (rv_core[g])
             rv_put(&e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
     rv_put(&e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
+    for (unsigned i = 0; i < RV_FLOAT_CALLEE; ++i)
+        rv_put(&e, rv_i(RV_FLOAD, rv_float_scratch(i), 3, R_SP, 112 + (int)i * 8));
     rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_SP, 104));
     rv_put(&e, rv_csr(0, 1, R_T0, 3)); /* Restore host FCSR. */
     for (unsigned i = 0; i < sizeof(saved) / sizeof(*saved); ++i)
         rv_put(&e, rv_i(RV_LOAD, saved[i], 3, R_SP, (int)i * 8));
-    rv_addi(&e, R_SP, R_SP, 112);
+    rv_addi(&e, R_SP, R_SP, 208);
     rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
     /* Shared cold slow-memory trampoline: inline per-thread high-VA TLB fast path
        (avoids saving 30 registers + C call on V8 Sandbox / >64 GiB accesses),
@@ -79,6 +95,8 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
     *slow_offset = rv_offset(&e);
     const unsigned call_regs[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6,
                                   R_A7, R_A1, R_A2, R_T1, R_T2, R_T0};
+    static_assert(sizeof(call_regs) / sizeof(*call_regs) <=
+                  sizeof(((c64_native_frame *)0)->saved) / sizeof(uint64_t));
     for (unsigned i = 8; i < 12; ++i)
         rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, call_regs[i],
                         (int)offsetof(c64_native_frame, saved) + (int)i * 8));
@@ -190,7 +208,7 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
         if (i < 8 || i >= 12)
             rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, call_regs[i],
                             (int)offsetof(c64_native_frame, saved) + (int)i * 8));
-    for (unsigned i = 0; i < RV_FLOAT_SCRATCH; ++i)
+    for (unsigned i = RV_FLOAT_CALLEE; i < RV_FLOAT_SCRATCH; ++i)
         rv_put(&e, rv_s(RV_FSTORE, 3, R_FRAME, rv_float_scratch(i),
                         (int)offsetof(c64_native_frame, slots) + (int)i * 8));
     for (unsigned i = 0; i < 8; ++i)
@@ -206,7 +224,7 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
     for (unsigned i = 0; i < 8; ++i)
         rv_put(&e, rv_i(RV_FLOAD, 10u + i, 3, R_FRAME,
                         (int)offsetof(c64_native_frame, slots) + (int)(184 + i) * 8));
-    for (unsigned i = 0; i < RV_FLOAT_SCRATCH; ++i)
+    for (unsigned i = RV_FLOAT_CALLEE; i < RV_FLOAT_SCRATCH; ++i)
         rv_put(&e, rv_i(RV_FLOAD, rv_float_scratch(i), 3, R_FRAME,
                         (int)offsetof(c64_native_frame, slots) + (int)i * 8));
     for (unsigned i = 0; i < sizeof(call_regs) / sizeof(*call_regs); ++i)
@@ -240,7 +258,7 @@ void rv_call_preserve(rv_emitter *e, bool restore) {
         rv_put(e, restore ? rv_i(RV_LOAD, regs[i], 3, R_FRAME, offset)
                           : rv_s(RV_STORE, 3, R_FRAME, regs[i], offset));
     }
-    for (unsigned i = 0; i < e->spills && i < RV_FLOAT_SCRATCH; ++i) {
+    for (unsigned i = RV_FLOAT_CALLEE; i < e->spills && i < RV_FLOAT_SCRATCH; ++i) {
         unsigned reg = rv_float_scratch(i);
         int offset = (int)offsetof(c64_native_frame, slots) + (int)i * 8;
         rv_put(e, restore ? rv_i(RV_FLOAD, reg, 3, R_FRAME, offset)

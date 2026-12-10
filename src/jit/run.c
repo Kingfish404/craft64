@@ -1,10 +1,35 @@
 #include "jit/frontend.h"
 #include "compiler/storage.h"
+#include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "host/linux/host.h"
+
+static c64_report_view jit_internal_exit(c64_engine *e, uint64_t retired, const char *site,
+                                         uint64_t a, uint64_t b, uint64_t c) {
+    const char *t = getenv("CRAFT64_TRACE_CRASH");
+    if (t && t[0] && t[0] != '0') {
+        int fd = STDERR_FILENO;
+        bool close_fd = false;
+        if (t[0] == '/') {
+            fd = open(t, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd >= 0)
+                close_fd = true;
+            else
+                fd = STDERR_FILENO;
+        }
+        (void)dprintf(fd,
+                      "craft64-internal: pid=%d site=%s pc=0x%" PRIx64 " a=0x%" PRIx64
+                      " b=0x%" PRIx64 " c=0x%" PRIx64 "\n",
+                      (int)getpid(), site, e->context.pc.value, a, b, c);
+        if (close_fd)
+            close(fd);
+    }
+    return c64_boundary(e, C64_EXIT_INTERNAL, retired);
+}
 
 static int helper_profile_enabled(void) {
     static int state = -1;
@@ -39,6 +64,28 @@ static void helper_profile_record(c64_helper_id kind) {
     fclose(fp);
 }
 
+static pthread_once_t shared_tramp_once = PTHREAD_ONCE_INIT;
+static c64_executable shared_tramp;
+static size_t shared_exit_off, shared_ras_off, shared_slow_off;
+static c64_status shared_tramp_status = C64_ERR_ENGINE_UNAVAILABLE;
+
+static void init_shared_trampoline(void) {
+    shared_tramp_status =
+        rv_trampoline(&shared_tramp, &shared_exit_off, &shared_ras_off, &shared_slow_off);
+}
+
+static c64_status acquire_trampoline(c64_jit *j) {
+    pthread_once(&shared_tramp_once, init_shared_trampoline);
+    if (shared_tramp_status != C64_OK)
+        return shared_tramp_status;
+    j->trampoline = shared_tramp;
+    j->exit_offset = shared_exit_off;
+    j->ras_offset = shared_ras_off;
+    j->slow_offset = shared_slow_off;
+    j->borrowed_trampoline = true;
+    return C64_OK;
+}
+
 static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
     size_t total = (size_t)sets * ways;
     j->set_count = sets;
@@ -68,10 +115,12 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
         return C64_OK;
     }
     c64_jit *j = calloc(1, sizeof(*j));
-    if (!j || !alloc_cache(j, C64_CACHE_SETS, C64_CACHE_WAYS)) {
+    if (!j || !alloc_cache(j, C64_CACHE_INIT_SETS, C64_CACHE_WAYS)) {
         c64_jit_destroy(j);
         return C64_ERR_NOMEM;
     }
+    j->max_sets = C64_CACHE_SETS;
+    j->is_worker = false;
     j->exact = run->jit_stats;
     j->arena_limit = C64_ARENA_LIMIT;
     j->region_diagnostics = run->region_diagnostics;
@@ -80,9 +129,11 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
     j->perf_dump = run->perf_dump && run->perf_map;
     j->perf_fd = -1;
     j->open_budget = image && !run->budget.present;
+    j->use_memo = run->desktop;
     j->va_mode = run->va_mode;
     c64_host_caps caps = c64_host_capabilities();
-    j->isa = caps.scalar_isa | (caps.vlenb ? C64_RVV : 0u);
+    j->isa = caps.scalar_isa | (caps.vlenb ? C64_RVV : 0u) |
+             (caps.fast_lui_mem ? C64_FAST_LUI_MEM : 0u);
     if (!c64_signals_enable())
         j->va_mode = C64_VA_PORTABLE;
     j->table = c64_chain_table_create();
@@ -90,8 +141,7 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
         c64_jit_destroy(j);
         return C64_ERR_NOMEM;
     }
-    c64_status tramp =
-        rv_trampoline(&j->trampoline, &j->exit_offset, &j->ras_offset, &j->slow_offset);
+    c64_status tramp = acquire_trampoline(j);
     if (tramp != C64_OK) {
         c64_jit_destroy(j);
         return tramp;
@@ -107,7 +157,8 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
     j->backend->disk.dir = -1;
     j->backend->process = run->compiler == C64_COMPILER_PROCESS;
     j->backend->aot = run->pretranslate == C64_PRETRANSLATE_AOT;
-    if (image || run->cache_mode == C64_CACHE_DIRECTORY)
+    if (run->cache_mode == C64_CACHE_DIRECTORY ||
+        (image && (!run->desktop || run->pretranslate == C64_PRETRANSLATE_AOT)))
         c64_storage_open(&j->backend->disk, run);
     unsigned workers = run->compiler_workers ? run->compiler_workers :
                        c64_worker_count(run->pretranslate, caps.available_cpus);
@@ -137,13 +188,28 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
     if (!e || !parent)
         return C64_ERR_ARGUMENT;
+    uint64_t avail = c64_host_memory_available();
+    unsigned sets = C64_THREAD_CACHE_SETS;
+    unsigned arena_limit = C64_THREAD_ARENA_LIMIT;
+    if (avail >= (UINT64_C(6) << 30)) {
+        sets = C64_THREAD_CACHE_SETS * 8u;
+        arena_limit = C64_THREAD_ARENA_LIMIT * 8u;
+    } else if (avail >= (UINT64_C(4) << 30)) {
+        sets = C64_THREAD_CACHE_SETS * 4u;
+        arena_limit = C64_THREAD_ARENA_LIMIT * 4u;
+    } else if (avail >= (UINT64_C(2) << 30)) {
+        sets = C64_THREAD_CACHE_SETS * 2u;
+        arena_limit = C64_THREAD_ARENA_LIMIT * 2u;
+    }
     c64_jit *j = calloc(1, sizeof(*j));
-    if (!j || !alloc_cache(j, C64_THREAD_CACHE_SETS, C64_THREAD_CACHE_WAYS)) {
+    if (!j || !alloc_cache(j, C64_CACHE_INIT_SETS, C64_THREAD_CACHE_WAYS)) {
         c64_jit_destroy(j);
         return C64_ERR_NOMEM;
     }
+    j->max_sets = sets;
+    j->is_worker = true;
     j->exact = parent->exact;
-    j->arena_limit = C64_THREAD_ARENA_LIMIT;
+    j->arena_limit = arena_limit;
     j->region_diagnostics = parent->region_diagnostics;
     j->mesh_diagnostics = parent->mesh_diagnostics;
     j->perf_map = parent->perf_map;
@@ -151,6 +217,7 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
     j->perf_fd = -1;
     j->va_mode = parent->va_mode;
     j->no_guard = parent->no_guard;
+    j->use_memo = parent->use_memo;
     j->isa = parent->isa;
     j->profile = parent->profile;
     j->image = parent->image;
@@ -162,8 +229,7 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
     }
     j->backend->disk.dir = -1;
     j->backend->inline_demand = true;
-    c64_status st =
-        rv_trampoline(&j->trampoline, &j->exit_offset, &j->ras_offset, &j->slow_offset);
+    c64_status st = acquire_trampoline(j);
     if (st != C64_OK) {
         c64_jit_destroy(j);
         return st;
@@ -206,7 +272,8 @@ static uint64_t c64_native_cntvct(c64_native_frame *f) {
     return ++e->virtual_counter;
 }
 
-static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bool exact) {
+static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bool exact,
+                              bool real_open, bool async_irq) {
     memset(f, 0, offsetof(c64_native_frame, saved));
     f->ctx = &e->context;
     f->vm = e->vm;
@@ -220,7 +287,7 @@ static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bo
     j->ic_ivau = c64_native_ivau;
     j->cntvct = c64_native_cntvct;
     j->last_ivau_page = UINT64_MAX;
-    f->exact = exact;
+    f->exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
     f->jit = j;
     f->exit = (uint8_t *)j->trampoline.base + j->exit_offset;
     f->ras_exit = (uint8_t *)j->trampoline.base + j->ras_offset;
@@ -232,7 +299,6 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
     if (!limit)
         return c64_boundary(e, C64_EXIT_LIMIT, 0);
     c64_jit *j = e->jit;
-    j->open_budget = open_budget;
     bool exact = j->exact;
     c64_jit_stats *stats = &j->stats;
     int prof = helper_profile_enabled();
@@ -241,12 +307,16 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
     uint64_t total_retired = 0;
 
     for (;;) {
+        bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+        bool async_irq = open_budget && !exact && threaded;
+        bool real_open = open_budget && !async_irq;
+        j->open_budget = real_open;
+        j->async_irq = async_irq;
         uint64_t remaining = open_budget ? UINT64_MAX : limit - total_retired;
         if (!remaining)
             return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
-        if (!open_budget && c64_interrupt_pending())
+        if (!real_open && c64_interrupt_pending())
             return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
-        bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
         if (!exact && (open_budget || (threaded && remaining >= 65536)) &&
             e->vm->direct.permissions &&
             c64_vm_maybe_pending_ifunc(e->vm, e->context.pc.value)) {
@@ -282,7 +352,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
         void *entry = nullptr;
         bool fast_stores = !exact && (open_budget || threaded);
         if (!exact &&
-            ((j->flags & C64_OPEN_BUDGET) != 0) == open_budget &&
+            ((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
+            ((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
             ((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
             (j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) ==
                 e->vm->direct.flags &&
@@ -307,7 +378,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
                     }
                     continue;
                 }
-                return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+                return jit_internal_exit(e, total_retired, "lookup", (uint64_t)st, 0, 0);
             }
             if (b->negative) {
                 c64_helper dh;
@@ -338,7 +409,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
                         }
                         continue;
                     }
-                    return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+                    return jit_internal_exit(e, total_retired, "prefix", (uint64_t)pst, admitted, b->key.count);
                 }
             }
             entry = b->rx.base;
@@ -357,9 +428,10 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
             continue;
         }
         if (exact || !frame_ready) {
-            init_native_frame(&f, e, j, exact);
+            init_native_frame(&f, e, j, exact, real_open, async_irq);
             frame_ready = true;
         } else {
+            f.exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
             f.status = C64_OK;
             f.stop = 0;
             f.flag_kind = 0;
@@ -370,6 +442,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
         uint64_t start_mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
         f.mutation = start_mutation;
         f.generations = e->vm->direct.generations;
+        f.permissions = e->vm->direct.permissions;
         if (!exact && j->hi_tlb) {
             uint64_t vm_map = e->vm->mapping_epoch;
             if (j->hi_tlb_mapping_epoch != vm_map) {
@@ -397,14 +470,20 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
                 else if (f.mutation != start_mutation) {
                     e->reservation.size = 0;
                     e->reservation.epoch = 0;
+                    e->context.exclusive_address = 0;
                 }
             }
         }
         if ((int64_t)f.flag_kind != RV_FLAGS_PACKED)
             c64_native_resolve_flags(&f);
-        if (f.remaining > admitted)
-            return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
-        uint64_t retired = admitted - f.remaining;
+        uint64_t retired = 0;
+        if (!open_budget || exact) {
+            if (f.remaining > admitted)
+                return jit_internal_exit(e, total_retired, "remaining", f.remaining, admitted, result);
+            retired = admitted - f.remaining;
+        } else if (result != C64_GUARD_EXIT) {
+            retired = (result >> 8) & 255;
+        }
         total_retired += retired;
         if (exact) {
             ++stats->trampoline_calls;
@@ -440,14 +519,20 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
             continue;
         }
         c64_exit_kind kind = (c64_exit_kind)(result & 255);
-        if ((kind == C64_EXIT_BLOCK || kind == C64_EXIT_BRANCH) &&
-            (open_budget || total_retired < limit)) {
-            unsigned local = (unsigned)(result >> 8) & 255;
-            if (!local || local > retired)
-                return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
-            continue;
+        if (kind == C64_EXIT_BLOCK || kind == C64_EXIT_BRANCH) {
+            if (async_irq && (f.remaining == 0 || c64_interrupt_pending()))
+                return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+            if (open_budget || total_retired < limit) {
+                unsigned local = (unsigned)(result >> 8) & 255;
+                if (!local || !retired || ((!open_budget || exact) && local > retired))
+                    return jit_internal_exit(e, total_retired, "branch_ret", local, retired, result);
+                continue;
+            }
+            if (!exact && !f.source_pc)
+                return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
         }
-        if (kind == C64_EXIT_SYSCALL && !exact && e->fast_syscall && !c64_interrupt_pending()) {
+        if (kind == C64_EXIT_SYSCALL && !exact && e->fast_syscall && !c64_interrupt_pending() &&
+            !(async_irq && f.remaining == 0)) {
             uint64_t svc_pc = e->context.pc.value - 4;
             if (e->vm->direct.mapping && e->vm->direct.permissions && svc_pc < C64_APERTURE &&
                 (svc_pc & 3) == 0 && (e->vm->direct.permissions[svc_pc >> 12] & C64_PERM_READ)) {
@@ -456,7 +541,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
                 e->fast_syscall_yield = false;
                 if (svc_word == 0xd4000001u && e->fast_syscall(e->fast_syscall_opaque, e, 0)) {
                     if (!e->fast_syscall_yield && !c64_interrupt_pending() &&
-                        (open_budget || total_retired < limit))
+                        !(async_irq && f.remaining == 0) && (open_budget || total_retired < limit))
                         continue;
                     return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
                 }
@@ -465,7 +550,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
         if (!b || b->key.pc.value != f.source_pc)
             b = c64_chain_source(j, f.source_pc);
         if (!b)
-            return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+            return jit_internal_exit(e, total_retired, "no_src", f.source_pc, result, retired);
         if (kind == C64_EXIT_FAULT) {
             if (exact && c64_memory_exit(f.status) == C64_EXIT_FAULT)
                 ++stats->native_faults;
@@ -475,14 +560,15 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
         }
         unsigned local = (unsigned)(result >> 8) & 255;
         if (!local || local > b->key.count || local > retired)
-            return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+            return jit_internal_exit(e, total_retired, "local_oob", local, b->key.count, retired);
         c64_guest_pc origin = b->key.pc;
+        uint64_t lr = 0;
         uint32_t word = 0;
         for (unsigned step = 0; step < local; ++step) {
             if (c64_vm_fetch(e->vm, origin.value, &word, nullptr) != C64_OK)
-                return c64_boundary(e, C64_EXIT_INTERNAL, total_retired);
+                return jit_internal_exit(e, total_retired, "fetch", origin.value, local, step);
             if (step + 1 < local)
-                origin = c64_trace_next(origin, word);
+                origin = c64_trace_step(origin, word, &lr);
         }
         if (kind == C64_EXIT_SYSCALL) {
             if (exact)

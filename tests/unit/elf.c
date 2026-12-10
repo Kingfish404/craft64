@@ -224,8 +224,8 @@ static void initial_stack(void) {
     const uint64_t words[] = {
         2,  top - 8, top - 3, 0,          top - 12, 0,       3,  0x40000040, 4,  56, 5,  7,
         6,  4096,    7,       0x60000000, 8,        0,       9,  0x40000100, 11, 0,  12, 0,
-        13, 0,       14,      0,          16,       0x0810a983, 17, 100,        23, 0,  25, top - 36,
-        26, 0x80,    15,      top - 20,   31,       top - 8,    33, 0,          0,  0};
+        13, 0,       14,      0,          16,       UINT64_C(0x2f52f9fb), 17, 100, 23, 0, 25, top - 36,
+        26, UINT64_C(0x180000017382), 15, top - 20, 31, top - 8, 33, 0, 0, 0};
     uint8_t golden[416] = {0}, actual[416];
     for (size_t i = 0; i < C64_COUNT(words); ++i)
         c64_store_le64(golden + 8 * i, words[i]);

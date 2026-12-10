@@ -46,6 +46,15 @@ int64_t c64_affinity(c64_process *p, const uint64_t a[6]) {
 }
 
 int64_t c64_prctl(c64_process *p, const uint64_t a[6]) {
+    if (a[0] == 51) /* PR_SVE_GET_VL */
+        return 16;
+    if (a[0] == 50) { /* PR_SVE_SET_VL */
+        uint64_t vl = a[1] & 0xffffu;
+        uint64_t flags = a[1] & ~UINT64_C(0xffff);
+        if ((flags & ~UINT64_C(0x70000)) || vl < 16 || (vl & 15))
+            return -C64_EINVAL;
+        return 16;
+    }
     if (a[0] == 16)
         return c64_copyout(p, a[1], p->name, sizeof(p->name));
     if (a[0] != 15)

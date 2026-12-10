@@ -52,7 +52,7 @@ static bool ensure_pages_cap(c64_vm *vm, size_t need) {
     return true;
 }
 
-c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
+static c64_status map_range_impl(c64_vm *vm, c64_guest_range range, unsigned perm, bool slim_zero) {
     if (!vm) return C64_ERR_ARGUMENT;
     c64_vm_wrlock(vm);
     page_range r;
@@ -82,7 +82,8 @@ c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
     c64_direct_map(vm, range, perm);
     bool direct_backed = vm->direct.mapping && vm->direct.alias &&
                          c64_in_aperture(r.number + r.pages - 1);
-    size_t pbytes = direct_backed ? sizeof(c64_page) : C64_PAGE_FULL_SIZE;
+    bool slim = direct_backed || slim_zero;
+    size_t pbytes = slim ? sizeof(c64_page) : C64_PAGE_FULL_SIZE;
     for (size_t i = 0; i < r.pages; ++i) {
         c64_page *p = calloc(1, pbytes);
         if (!p) {
@@ -97,7 +98,8 @@ c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
         p->refs = 1;
         p->number = r.number + i;
         p->permissions = perm;
-        p->direct_only = direct_backed;
+        p->direct_only = slim;
+        p->zero_clean = !vm->direct.mapping && !direct_backed;
         p->generation = vm->mutation + 1;
         added[i] = p;
     }
@@ -108,6 +110,8 @@ c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
     free(added);
     vm->count = total;
     ++vm->mapping_epoch;
+    if (perm & C64_PERM_EXEC)
+        ++vm->exec_map_epoch;
     c64_vm_mutated(vm);
     for (size_t i = 0; i < r.pages; ++i) {
         uint64_t n = r.number + i;
@@ -116,10 +120,18 @@ c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
         if (vm->direct.generations)
             vm->direct.generations[n] = vm->mutation;
         if (vm->direct.permissions)
-            vm->direct.permissions[n] = (uint8_t)perm;
+            vm->direct.permissions[n] = c64_direct_perm_bits(perm, false);
     }
     c64_vm_unlock(vm);
     return C64_OK;
+}
+
+c64_status c64_vm_map(c64_vm *vm, c64_guest_range range, unsigned perm) {
+    return map_range_impl(vm, range, perm, false);
+}
+
+c64_status c64_vm_map_zero_slim(c64_vm *vm, c64_guest_range range, unsigned perm) {
+    return map_range_impl(vm, range, perm, true);
 }
 
 c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, int fd,
@@ -274,7 +286,7 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
                 c64_direct_protect(vm, (c64_guest_range){{q->number * C64_PAGE_SIZE}, {C64_PAGE_SIZE}},
                                    q->permissions & ~(unsigned)C64_PERM_WRITE);
                 if (vm->direct.permissions && c64_in_aperture(q->number))
-                    vm->direct.permissions[q->number] = (uint8_t)(q->permissions & ~(unsigned)C64_PERM_WRITE);
+                    vm->direct.permissions[q->number] = c64_direct_perm_bits(q->permissions, true);
             }
             q = q->alias_next;
         } while (q != p && vm->direct.mapping);
@@ -286,6 +298,8 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
     free(added);
     vm->count = total;
     ++vm->mapping_epoch;
+    if (perm & C64_PERM_EXEC)
+        ++vm->exec_map_epoch;
     if (exec_changed)
         c64_vm_bump_code_epoch(vm, exec_first, exec_last);
     c64_vm_mutated(vm);
@@ -295,12 +309,9 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
             break;
         if (vm->direct.generations)
             vm->direct.generations[n] = vm->mutation;
-        if (vm->direct.permissions) {
-            unsigned dperm = c64_page_aliased(vm->pages[r.first + i])
-                                 ? (perm & ~(unsigned)C64_PERM_WRITE)
-                                 : perm;
-            vm->direct.permissions[n] = (uint8_t)dperm;
-        }
+        if (vm->direct.permissions)
+            vm->direct.permissions[n] =
+                c64_direct_perm_bits(perm, c64_page_aliased(vm->pages[r.first + i]));
     }
     c64_vm_unlock(vm);
     return C64_OK;
@@ -420,6 +431,8 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
     free(added);
     vm->count = total;
     ++vm->mapping_epoch;
+    if (perm & C64_PERM_EXEC)
+        ++vm->exec_map_epoch;
     if (exec_changed)
         c64_vm_bump_code_epoch(vm, exec_first, exec_last);
     c64_vm_mutated(vm);
@@ -430,7 +443,7 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
         if (vm->direct.generations)
             vm->direct.generations[n] = vm->mutation;
         if (vm->direct.permissions)
-            vm->direct.permissions[n] = (uint8_t)perm;
+            vm->direct.permissions[n] = c64_direct_perm_bits(perm, false);
     }
     c64_vm_unlock(vm);
     return C64_OK;
@@ -522,6 +535,8 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
             __atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST))
             exec_changed = true;
     ++vm->mapping_epoch;
+    if (perm & C64_PERM_EXEC)
+        ++vm->exec_map_epoch;
     if (exec_changed)
         c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);
     c64_vm_mutated(vm);
@@ -532,10 +547,9 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
         if (c64_in_aperture(p->number)) {
             if (vm->direct.generations)
                 vm->direct.generations[p->number] = vm->mutation;
-            if (vm->direct.permissions) {
-                unsigned dperm = c64_page_aliased(p) ? (perm & ~(unsigned)C64_PERM_WRITE) : perm;
-                vm->direct.permissions[p->number] = (uint8_t)dperm;
-            }
+            if (vm->direct.permissions)
+                vm->direct.permissions[p->number] =
+                    c64_direct_perm_bits(perm, c64_page_aliased(p));
         }
     }
     c64_vm_unlock(vm);
@@ -661,7 +675,7 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
         c64_page *p = staged->pages[i];
         if (!c64_in_aperture(p->number))
             break;
-        if (p->shared_host || (p->permissions && !(p->permissions & C64_PERM_READ)))
+        if (p->shared_host)
             live_direct = false;
     }
     if (!live_direct)
@@ -677,12 +691,15 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
         size_t j = i + 1;
         while (j < staged->count && c64_in_aperture(staged->pages[j]->number) &&
                staged->pages[j]->number == p->number + (j - i) &&
-               staged->pages[j]->permissions == p->permissions)
+               staged->pages[j]->permissions == p->permissions &&
+               staged->pages[j]->zero_clean == p->zero_clean)
             ++j;
-        c64_direct_map_nozero(vm,
-                              (c64_guest_range){{p->number * C64_PAGE_SIZE},
-                                                {(uint64_t)(j - i) * C64_PAGE_SIZE}},
-                              p->permissions);
+        c64_guest_range run = {{p->number * C64_PAGE_SIZE},
+                               {(uint64_t)(j - i) * C64_PAGE_SIZE}};
+        if (p->zero_clean)
+            c64_direct_map(vm, run, p->permissions);
+        else
+            c64_direct_map_nozero(vm, run, p->permissions);
         i = j;
     }
     live_direct = live_direct && vm->direct.mapping;
@@ -742,19 +759,36 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
     if (exec_changed)
         c64_vm_bump_code_epoch(vm, exec_first, exec_last);
     c64_vm_mutated(vm);
+    bool any_exec = false;
     for (size_t i = 0; i < staged->count; ++i) {
         c64_page *p = staged->pages[i];
         p->generation = vm->mutation;
+        if (live_direct && !c64_in_aperture(p->number))
+            p->zero_clean = false;
+        if (p->permissions & C64_PERM_EXEC)
+            any_exec = true;
     }
+    if (any_exec)
+        ++vm->exec_map_epoch;
     size_t shrunk = 0;
     for (size_t i = 0; live_direct && i < staged->count; ++i) {
         c64_page *p = staged->pages[i];
         if (!c64_in_aperture(p->number))
             break;
-        memcpy(vm->direct.alias + p->number * C64_PAGE_SIZE, p->data, C64_PAGE_SIZE);
+        if (p->zero_clean)
+            p->zero_clean = false;
+        else
+            memcpy(vm->direct.alias + p->number * C64_PAGE_SIZE,
+                   p->shared_host ? p->shared_host : p->data, C64_PAGE_SIZE);
+        if (p->heap_data) {
+            free(p->shared_host);
+            p->shared_host = nullptr;
+            p->heap_data = false;
+        }
         vm->direct.generations[p->number] = vm->mutation;
         if (vm->direct.permissions)
-            vm->direct.permissions[p->number] = (uint8_t)p->permissions;
+            vm->direct.permissions[p->number] =
+                c64_direct_perm_bits(p->permissions, c64_page_aliased(p));
         if (vm->direct.alias && !p->shared_host && !p->direct_only && p->refs == 1 &&
             !p->alias_next) {
             c64_page *slim = malloc(sizeof(*slim));
@@ -819,8 +853,10 @@ c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range) {
     }
     for (size_t i = r.first; i < r.end; ++i) {
         c64_page *p = vm->pages[i];
-        if (!vm->direct.alias || !c64_in_aperture(p->number))
-            memset(p->data, 0, C64_PAGE_SIZE);
+        if ((!vm->direct.alias || !c64_in_aperture(p->number)) && (!p->direct_only || p->shared_host)) {
+            memset(c64_page_data(vm, p), 0, C64_PAGE_SIZE);
+            p->zero_clean = false;
+        }
     }
     if (exec_changed)
         c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);

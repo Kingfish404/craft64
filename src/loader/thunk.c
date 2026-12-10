@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -150,10 +151,49 @@ static const sym_kind_map libm_syms[] = {
     {"ldexpf", C64_LIBM_LDEXPF},
 };
 
-static uint16_t lookup_sym_table(const sym_kind_map *tbl, size_t n, const char *name) {
-    for (size_t i = 0; i < n; ++i)
-        if (!strcmp(tbl[i].name, name))
-            return tbl[i].kind;
+typedef struct {
+    const sym_kind_map *slots[256];
+    uint64_t first_char_mask[4];
+} sym_hash_table;
+
+static uint32_t sym_name_hash(const char *s) {
+    uint32_t h = UINT32_C(2166136261);
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= *p;
+        h *= UINT32_C(16777619);
+    }
+    return h;
+}
+
+static void sym_hash_build(sym_hash_table *ht, const sym_kind_map *tbl, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)tbl[i].name[0];
+        ht->first_char_mask[c >> 6] |= UINT64_C(1) << (c & 63u);
+        uint32_t idx = sym_name_hash(tbl[i].name) & 255u;
+        while (ht->slots[idx])
+            idx = (idx + 1u) & 255u;
+        ht->slots[idx] = &tbl[i];
+    }
+}
+
+static pthread_once_t sym_hash_once = PTHREAD_ONCE_INIT;
+static sym_hash_table libc_sym_ht, libm_sym_ht;
+
+static void init_sym_hashes(void) {
+    sym_hash_build(&libc_sym_ht, libc_syms, sizeof(libc_syms) / sizeof(*libc_syms));
+    sym_hash_build(&libm_sym_ht, libm_syms, sizeof(libm_syms) / sizeof(*libm_syms));
+}
+
+static uint16_t lookup_sym_hash(const sym_hash_table *ht, const char *name) {
+    unsigned char c = (unsigned char)name[0];
+    if (!(ht->first_char_mask[c >> 6] & (UINT64_C(1) << (c & 63u))))
+        return C64_LIBC_NONE;
+    uint32_t idx = sym_name_hash(name) & 255u;
+    while (ht->slots[idx]) {
+        if (!strcmp(ht->slots[idx]->name, name))
+            return ht->slots[idx]->kind;
+        idx = (idx + 1u) & 255u;
+    }
     return C64_LIBC_NONE;
 }
 
@@ -236,10 +276,50 @@ void c64_vm_register_thunk_pc(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_if
     pthread_mutex_unlock(&thunk_lock);
 }
 
+typedef struct {
+    bool valid;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    uint64_t map_off;
+    uint64_t bias_sub; /* load_bias = map_addr - bias_sub */
+    unsigned count;
+    struct {
+        uint64_t st_value;
+        uint16_t kind;
+        bool is_ifunc;
+    } syms[128];
+} libc_elf_cache_entry;
+
+static libc_elf_cache_entry libc_elf_cache[4];
+static unsigned libc_elf_cache_next;
+
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
                               uint64_t map_size) {
     if (!vm || fd < 0 || !map_size)
         return;
+    struct stat st;
+    bool have_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    if (have_stat) {
+        pthread_mutex_lock(&thunk_lock);
+        for (unsigned ci = 0; ci < 4; ++ci) {
+            const libc_elf_cache_entry *ce = &libc_elf_cache[ci];
+            if (ce->valid && ce->dev == st.st_dev && ce->ino == st.st_ino &&
+                ce->size == st.st_size && ce->mtime.tv_sec == st.st_mtim.tv_sec &&
+                ce->mtime.tv_nsec == st.st_mtim.tv_nsec && ce->map_off == map_off) {
+                uint64_t load_bias = map_addr - ce->bias_sub;
+                for (unsigned si = 0; si < ce->count; ++si) {
+                    uint64_t pc = load_bias + ce->syms[si].st_value;
+                    if (pc >= map_addr && pc < map_addr + map_size)
+                        register_slot(vm, pc, ce->syms[si].kind, ce->syms[si].is_ifunc);
+                }
+                pthread_mutex_unlock(&thunk_lock);
+                return;
+            }
+        }
+        pthread_mutex_unlock(&thunk_lock);
+    }
     uint8_t eh[64];
     if (!pread_full(fd, eh, sizeof(eh), 0))
         return;
@@ -337,6 +417,18 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
         pread_full(fd, strbuf, (size_t)str_sz, str_off)) {
         strbuf[str_sz] = '\0';
         if (is_libc || is_libm) {
+            pthread_once(&sym_hash_once, init_sym_hashes);
+            const sym_hash_table *ht = is_libc ? &libc_sym_ht : &libm_sym_ht;
+            libc_elf_cache_entry cached = {
+                .valid = have_stat,
+                .dev = have_stat ? st.st_dev : 0,
+                .ino = have_stat ? st.st_ino : 0,
+                .size = have_stat ? st.st_size : 0,
+                .mtime = have_stat ? st.st_mtim : (struct timespec){0},
+                .map_off = map_off,
+                .bias_sub = map_addr - load_bias,
+            };
+            bool cache_ok = have_stat;
             pthread_mutex_lock(&thunk_lock);
             for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
                 const uint8_t *s = symbuf + off;
@@ -347,17 +439,27 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
                 unsigned type = st_info & 15u;
                 if (!st_shndx || !st_value || st_name >= str_sz || (type != 2u && type != 10u))
                     continue;
-                uint16_t kind =
-                    is_libc
-                        ? lookup_sym_table(libc_syms, sizeof(libc_syms) / sizeof(*libc_syms),
-                                           strbuf + st_name)
-                        : lookup_sym_table(libm_syms, sizeof(libm_syms) / sizeof(*libm_syms),
-                                           strbuf + st_name);
+                uint16_t kind = lookup_sym_hash(ht, strbuf + st_name);
                 if (!kind)
                     continue;
                 uint64_t pc = load_bias + st_value;
-                if (pc >= map_addr && pc < map_addr + map_size)
+                if (pc >= map_addr && pc < map_addr + map_size) {
                     register_slot(vm, pc, kind, type == 10u);
+                    if (cache_ok) {
+                        if (cached.count < 128u) {
+                            cached.syms[cached.count].st_value = st_value;
+                            cached.syms[cached.count].kind = kind;
+                            cached.syms[cached.count].is_ifunc = type == 10u;
+                            ++cached.count;
+                        } else {
+                            cache_ok = false;
+                        }
+                    }
+                }
+            }
+            if (cache_ok) {
+                libc_elf_cache[libc_elf_cache_next & 3u] = cached;
+                ++libc_elf_cache_next;
             }
             pthread_mutex_unlock(&thunk_lock);
         } else {
@@ -445,7 +547,8 @@ static bool pages_writable(const uint8_t *perm, uint64_t addr, uint64_t n) {
         return false;
     uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
     for (uint64_t p = first; p <= last; ++p)
-        if ((perm[p] & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE)
+        if ((perm[p] & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) !=
+            (C64_PERM_READ | C64_PERM_WRITE))
             return false;
     return true;
 }
@@ -739,7 +842,11 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
             return 0;
         if (x2) {
             if (dst.host && src.host) {
-                memmove(dst.host, src.host, (size_t)x2);
+                if ((c64_libc_kind)kind == C64_LIBC_MEMCPY &&
+                    (dst.host + x2 <= src.host || src.host + x2 <= dst.host))
+                    memcpy(dst.host, src.host, (size_t)x2);
+                else
+                    memmove(dst.host, src.host, (size_t)x2);
             } else {
                 if (x0 < x1 + x2 && x1 < x0 + x2)
                     return 0;
@@ -1234,16 +1341,28 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
         return 1;
     }
     case C64_LIBC_CLOCK_GETTIME: {
-        if (!vm->wall_clock)
+        if (!vm->wall_clock || !x1)
             return 0;
-        thunk_range ts;
-        if (!x1 || !validate_range(vm, perm, bias, x1, sizeof(struct timespec), true, &ts) ||
-            !ts.host)
-            return 0;
-        struct timespec now;
-        if (clock_gettime((clockid_t)(int32_t)x0, &now) != 0)
-            return 0;
-        memcpy(ts.host, &now, sizeof(now));
+        uint8_t *dst = nullptr;
+        if (x1 < C64_APERTURE - sizeof(struct timespec) &&
+            (x1 >> 12) == ((x1 + sizeof(struct timespec) - 1) >> 12) &&
+            (perm[x1 >> 12] & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE) {
+            dst = (uint8_t *)(bias + x1);
+        } else {
+            thunk_range ts;
+            if (!validate_range(vm, perm, bias, x1, sizeof(struct timespec), true, &ts) || !ts.host)
+                return 0;
+            dst = ts.host;
+        }
+        if (((uintptr_t)dst & (_Alignof(struct timespec) - 1)) == 0) {
+            if (clock_gettime((clockid_t)(int32_t)x0, (struct timespec *)(void *)dst) != 0)
+                return 0;
+        } else {
+            struct timespec now;
+            if (clock_gettime((clockid_t)(int32_t)x0, &now) != 0)
+                return 0;
+            memcpy(dst, &now, sizeof(now));
+        }
         if (f->reservation)
             c64_reservation_clear((c64_reservation *)f->reservation);
         f->thunk_ret = 0;

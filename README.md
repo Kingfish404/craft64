@@ -10,32 +10,32 @@ Unlike `x86-64 -> RV64` translators such as Box64, CRaft64 translates **AArch64 
 
 | Area | Highlights |
 | --- | --- |
-| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–8.5 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`) — **73** scalar IDs, **294** helpers, **1,208** oracle observations |
-| Host targets | RV64GC/LP64D with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128/256`); portable interpreter on x86-64 Linux |
-| JIT & memory | Superblock chaining, 64K chain table, Probation-CLOCK arena GC, 32 GiB Direct-VA + 4,096-entry `hi_tlb`, W^X slabs, parallel AOT, persistent disk cache |
+| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–9.0 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, SVE) — **73** scalar IDs, **347** helpers, **1,175** oracle observations |
+| Host targets | RV64GC/LP64D (e.g. C920, JH7110), RVA22 (e.g. K1, P550), and RVA23 (e.g. K3) with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128/256`); portable interpreter on x86-64 Linux |
+| JIT & memory | Superblock chaining, dynamic `512→16K` block cache, O(1) lazy `execve` slab rebind, 64K chain table, Probation-CLOCK arena GC, 32 GiB Direct-VA + 4,096-entry `hi_tlb`, W^X slabs, parallel AOT |
 | Desktop & GPU | `--desktop` threads/fork/exec/IPC/epoll/futex, native host thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`), Host EGL/GLES3/Vulkan thunks (**495** symbols), Mesa `virpipe` passthrough |
-| Verified apps | Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench, DOOM, Vice, ARM64 Steam (+ Stardew Valley via `FEX-Emu`), WPS Office, EasyEDA Pro, WeChat |
-| Distribution | `binfmt_misc` (`POCF`), Debian `.deb` (`craft64`, `craft64-rva23`), offline `.tar.gz` kits |
+| Verified apps | Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench, DOOM, Vice, ARM64 Steam (+ Stardew Valley via `FEX-Emu`), WPS Office, EasyEDA Pro, WeChat, Feishu, DingTalk |
+| Distribution | `binfmt_misc` (`POCF`), Debian `.deb` (`craft64`, `craft64-rva22`, `craft64-rva23`), offline `.tar.gz` kits |
 
 ## Performance
 
-Measured on a SpacemiT K3 (8× X100 @ 2.4 GHz, RVA23 + RVV 1.0 `VLEN=256`, LTO release):
+Measured with native PGO+LTO builds on **SpacemiT K3** (8× X100 @ 2.4 GHz, RVA23 + RVV 1.0 `VLEN=256`) and **SpacemiT K1** (8× X60 @ 1.6 GHz, RVA22 + Zicond + RVV 1.0 `VLEN=256`):
 
-| Workload | CRaft64 | vs Native | vs QEMU / Others |
-| --- | ---: | ---: | --- |
-| CoreMark (2K) | **8,523.83 iter/s** | **62.0%** (`2.39 IPC`) | **3.43×** QEMU · **1.13×** felix86 |
-| Embench-IoT `GSF=100` (19, reused) | **157.20 ms** | **40.0%** | **2.91×** QEMU · **1.02×** felix86 |
-| NEON `guest-steady` (1.31M ops) | **169.00 ms** | **48.9%** | **9.03×** QEMU |
-| DOOM E1M6 (600f render / verified) | **376.36 / 154.62 FPS** | **47.5% / 60.9%** | **2.96× / 2.37×** QEMU |
-| 8T compute (`--desktop`) | **2,912.20 Mop/s** | **76.4%** (`7.40×` scaling) | **1.73×** QEMU · **1.64×** QEMU 8T atomic |
-| Syscalls & host thunks (`sysperf` 15) | **1,033.88 ms** | **94.9%** | **35.5×** QEMU · **1.64×** felix86 · **0.99×** box64 |
-| Hardware GPU (`800×600×200` tris) | **111.0** (thunk) / **79.8** (`virpipe`) / **11.2 FPS** (FEX) | **94.9%** native `virpipe` | **405×** vs `llvmpipe` · live EasyEDA WebGL (`-37.6%` RSS) |
+| Workload | K3 (`X100`) | K1 (`X60`) | vs Native | vs QEMU / Box64 / Felix86 |
+| --- | ---: | ---: | ---: | --- |
+| CoreMark (2K, iter/s) | **10,304.45** | **3,577.70** | **75.0% / 63.9%** | **4.17–4.23×** QEMU · **1.02–1.16×** box64 · **1.36–1.51×** felix86 |
+| Embench `GSF=100` (19, reused) | **95.85 ms** | **302.84 ms** | **65.5% / 55.5%** | **4.25–4.77×** QEMU · **1.02–1.07×** box64 · **1.52–1.68×** felix86 |
+| NEON `guest-steady` (1.31M ops) | **150.18 ms** | **295.07 ms** | **55.3% / 64.8%** | **10.17×** (K3) / **13.31×** (K1) QEMU |
+| 8T compute (`--desktop`) | **3,555.55 Mop/s** | **491.27 Mop/s** | **90.6% / 97.4%** | **1.74–2.14×** QEMU · **1.10–1.16×** box64 · **1.16–1.32×** felix86 |
+| IPC `pipe2`+`fork` / `fork`+`exec` | **341.9 MiB/s · 51.9 op/s** | **133.6 MiB/s · 18.5 op/s** | **79.1% / 73.5%** pipe | **1.01–1.62×** box64 pipe · **1.05×** box64 / **3.22×** felix86 K3 exec |
+| Syscalls & thunks (`sysperf` 15) | **1,051.98 ms** | **5,896.19 ms** | **100.3% / 93.9%** | **20.4–34.9×** QEMU · **1.42–1.61×** felix86 · **0.99–1.00×** box64 |
+| Hardware GPU (`800×600×200` tris) | **111.0** (thunk) / **79.8** (`virpipe`) FPS | — | **94.9%** native `virpipe` | **405×** vs `llvmpipe` · live EasyEDA WebGL (`-37.6%` RSS) |
 
-Full 5-engine tables (`craft64`, QEMU `10.2.1`, `box64`, `felix86`, native RV64/RVV) and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
+Full 5-engine tables (`craft64`, QEMU, `box64`, `felix86`, native RV64/RVV) and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
 
 ## Quick Start
 
-On RV64 Linux, install `craft64_<version>_riscv64.deb` (RV64GC) or `craft64-rva23_<version>_riscv64.deb` (RVA23 + RVV 1.0) for `craft64`, `craft64-static`, `craft64-compiler-worker`, `craft64-binfmt`, bundled `/usr/share/craft64/rootfs`, and `libcraft64.a` ([binfmt guide](docs/binfmt.md) · [offline kits](docs/testing/k3.md)):
+On RV64 Linux, install `craft64_<version>_riscv64.deb` (RV64GC universal), `craft64-rva22_<version>_riscv64.deb` (RVA22, e.g. K1/P550), or `craft64-rva23_<version>_riscv64.deb` (RVA23, e.g. K3) for `craft64`, `craft64-static`, `craft64-compiler-worker`, `craft64-binfmt`, bundled `/usr/share/craft64/rootfs`, and `libcraft64.a` ([binfmt guide](docs/binfmt.md) · [offline kits](docs/testing/rv64-kit.md)):
 
 ```text
 sha256sum --strict -c SHA256SUMS --ignore-missing
@@ -87,10 +87,44 @@ See [Architecture](docs/architecture.md) for module ownership, W^X publication, 
 | [Build, test targets & packaging](docs/build.md) | Toolchains, all Make verification gates (`check`, `sanitize`, `tsan`, `rv64-test`, `doc-check`), PGO, `.deb` / `.tar.gz` |
 | [CLI and environment](docs/cli.md) | Launcher options, `CRAFT64_*` variables, exit codes |
 | [Desktop mode and GPU acceleration](docs/desktop-gpu.md) | `--desktop`, Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
-| [Desktop application runbooks](app/README.md) | Step-by-step setup for Steam, WPS Office, EasyEDA Pro, and WeChat |
+| [Desktop application runbooks](app/README.md) | Step-by-step setup for Steam, WPS Office, EasyEDA Pro, WeChat, Feishu, and DingTalk |
 | [Architecture](docs/architecture.md) · [Documentation index](docs/README.md) | Internal pipeline, C library API, ABI/IPC/fault specs, capability ledgers |
 | [Linux `binfmt_misc`](docs/binfmt.md) · [Benchmarks](docs/testing/benchmarks.md) | Transparent `POCF` execution, 5-engine benchmark tables, hardware PMU profiles |
 
 ## Security and License
 
 CRaft64 is a compatibility runtime, not a security sandbox—untrusted guests must run inside an OS isolation boundary ([Memory and faults](docs/specs/memory-faults.md)). Licensed under the [MIT License](LICENSE).
+
+## Citation
+
+```bibtex
+@software{jin2026craft64,
+  author       = {Jin, Yu},
+  title        = {{CRaft64}: An {AArch64} {Linux} Userspace Compatibility Runtime for {RV64} {Linux}},
+  year         = {2026},
+  version      = {0.1.0},
+  publisher    = {GitHub},
+  url          = {https://github.com/Kingfish404/craft64}
+}
+```
+
+## Acknowledgements
+
+- **Hardware & Cloud Resources**: We gratefully thank **SpacemiT (进迭时空)** and the **RISC-V Ecological Application Innovation Center (RISC-V生态应用创新中心)** for providing RISC-V cloud computing instances (**two SpacemiT K1 instances**) via [gdriscv.com](https://gdriscv.com/#/).
+- **Open-Source Ecosystem & Related Projects**: We appreciate the open-source communities behind **QEMU** (cross-architecture execution oracle), **Box64**, **felix86**, **FEX-Emu** (enabling nested x86-64 desktop/game workloads), and **Mesa (`virpipe`) / `virglrenderer`** (host GPU command-stream virtualization).
+
+## References
+
+CRaft64's JIT, memory model, and runtime optimizations draw on the following research papers and foundational systems:
+
+- Bala, V., Duesterwald, E., & Banerjia, S. (2000). Dynamo: A transparent dynamic optimization system. In *Proceedings of the ACM SIGPLAN 2000 Conference on Programming Language Design and Implementation (PLDI '00)* (pp. 1–12). Association for Computing Machinery. https://doi.org/10.1145/349299.349303
+- Bellard, F. (2005). QEMU, a fast and portable dynamic translator. In *Proceedings of the FREENIX Track: 2005 USENIX Annual Technical Conference (USENIX ATC '05)* (pp. 41–46). USENIX Association. https://www.usenix.org/conference/2005-usenix-annual-technical-conference/qemu-fast-and-portable-dynamic-translator
+- Clark, M., & Hoult, B. (2017). rv8: A high performance RISC-V to x86 binary translator. In *Proceedings of the First Workshop on Computer Architecture Research with RISC-V (CARRV 2017)*. https://carrv.github.io/2017/papers/clark-rv8-carrv2017.pdf
+- Corbató, F. J. (1969). A paging experiment with the Multics system. In H. Feshbach & K. U. Ingard (Eds.), *In honor of Philip M. Morse* (pp. 217–228). MIT Press.
+- d'Antras, A., Gorgovan, C., Garside, J., & Luján, M. (2016). Optimizing indirect branches in dynamic binary translators. *ACM Transactions on Architecture and Code Optimization*, *13*(1), Article 7, 1–25. https://doi.org/10.1145/2866573
+- Engelke, A., & Schulz, M. (2020). Instrew: Leveraging LLVM for high performance dynamic binary instrumentation. In *Proceedings of the 16th ACM SIGPLAN/SIGOPS International Conference on Virtual Execution Environments (VEE '20)* (pp. 172–184). Association for Computing Machinery. https://doi.org/10.1145/3381052.3381319
+- Hazelwood, K. M., & Smith, M. D. (2003). Generational cache management of code traces in dynamic optimization systems. In *Proceedings of the 36th Annual IEEE/ACM International Symposium on Microarchitecture (MICRO-36)* (pp. 169–179). IEEE Computer Society. https://doi.org/10.1109/MICRO.2003.1253193
+- Hong, D.-Y., Hsu, C.-C., Yew, P.-C., Wu, J.-J., Hsu, W.-C., Liu, P., Wang, C.-M., & Chung, Y.-C. (2012). HQEMU: A multi-threaded and retargetable dynamic binary translator on multicores. In *Proceedings of the Tenth International Symposium on Code Generation and Optimization (CGO '12)* (pp. 104–113). Association for Computing Machinery. https://doi.org/10.1145/2259016.2259030
+- Hwu, W.-M. W., Mahlke, S. A., Chen, W. Y., Chang, P. P., Warter, N. J., Bringmann, R. A., Ouellette, R. G., Hank, R. E., Kiyohara, T., Haab, G. E., Holm, J. G., & Lavery, D. M. (1993). The superblock: An effective technique for VLIW and superscalar compilation. *The Journal of Supercomputing*, *7*(1–2), 229–248. https://doi.org/10.1007/BF01205185
+- Spink, T., Wagstaff, H., & Franke, B. (2016). Hardware-accelerated cross-architecture full-system virtualization. *ACM Transactions on Architecture and Code Optimization*, *13*(4), Article 36, 1–25. https://doi.org/10.1145/2996798
+

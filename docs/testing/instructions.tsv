@@ -1,8 +1,8 @@
 layer	case	word_index	encoding	scalar_id	helper_form	lowering	ir_tags	terminator	observation_sha256
 D0	decode.add_imm	0	91400fe5	1	-	scalar IR	2,1,3,24	1	-
 D1	scalar.add_imm	0	91400fe5	1	-	scalar IR	2,1,3,24	1	95a332e144229203ae65813d88683f85126e07ce75c53e8a111ee1d94d1907f5
-D0	decode.adds_imm	0	313ffd9f	2	-	scalar IR	2,1,3,25	1	-
-D1	scalar.adds_imm	0	313ffd9f	2	-	scalar IR	2,1,3,25	1	e6f49116afab175dee9a85a8d2cde323f4287142d0f9d7763b1161182948713a
+D0	decode.adds_imm	0	313ffd9f	2	-	scalar IR	2,1,3,1,25	1	-
+D1	scalar.adds_imm	0	313ffd9f	2	-	scalar IR	2,1,3,1,25	1	e6f49116afab175dee9a85a8d2cde323f4287142d0f9d7763b1161182948713a
 D0	decode.sub_imm	0	510007ff	3	-	scalar IR	2,1,4,24	1	-
 D1	scalar.sub_imm	0	510007ff	3	-	scalar IR	2,1,4,24	1	2fc967b0b84ea123e86fc7486af37fa327441c897a3f14ca407b1bedcacc66e0
 D0	decode.subs_imm	0	f101ffe9	4	-	scalar IR	2,1,4,25,24	1	-
@@ -82,16 +82,16 @@ D0	decode.tbnz	0	37000062	41	-	scalar IR	2,1,7	5	-
 D1	scalar.tbnz	0	37000062	41	-	scalar IR	2,1,7	5	f982613448c68a7a94c716ae8998753ceb200108c1cbb2efce23165d9d5da178
 D0	decode.csel	0	1a9f17e4	42	-	scalar IR	1,1,19,24	1	-
 D1	scalar.csel	0	1a9f17e4	42	-	scalar IR	1,1,19,24	1	42ce31c1da12a3769ce1fd4c05a1edd82572d1dbed879860e8b0a1c25c4b9bfc
-D0	decode.madd	0	9b027c20	43	-	scalar IR	2,2,5,1,3,24	1	-
-D1	scalar.madd	0	9b027c20	43	-	scalar IR	2,2,5,1,3,24	1	2363de9cef4edf24ca3c645e27e577b1b199965436b253dbc2dbe6f31a5c559b
+D0	decode.madd	0	9b027c20	43	-	scalar IR	2,2,5,24	1	-
+D1	scalar.madd	0	9b027c20	43	-	scalar IR	2,2,5,24	1	2363de9cef4edf24ca3c645e27e577b1b199965436b253dbc2dbe6f31a5c559b
 D0	decode.msub	0	1b0cb56a	44	-	scalar IR	2,2,5,2,4,24	1	-
 D1	scalar.msub	0	1b0cb56a	44	-	scalar IR	2,2,5,2,4,24	1	3e3b253c230ffe580408290822e2dadbd42b61390892f7c35f600ca7e87f342c
 D0	decode.smaddl	0	9b221023	45	-	scalar IR	2,2,17,17,5,2,3,24	1	-
 D1	scalar.smaddl	0	9b221023	45	-	scalar IR	2,2,17,17,5,2,3,24	1	2eaf4351117cbf16540f9f9ff1fe90c3bdd85dc8ee589d9913150d6692f03af0
 D0	decode.smsubl	0	9b2dfd8b	46	-	scalar IR	2,2,17,17,5,1,4,24	1	-
 D1	scalar.smsubl	0	9b2dfd8b	46	-	scalar IR	2,2,17,17,5,1,4,24	1	f5172503879f1eafbad1d7381916e8ce237db38ab0c613e3c4fef228257cdd20
-D0	decode.umaddl	0	9ba87ce6	47	-	scalar IR	2,2,17,17,5,1,3,24	1	-
-D1	scalar.umaddl	0	9ba87ce6	47	-	scalar IR	2,2,17,17,5,1,3,24	1	1a912b6118344fba157f652ddb3c10638287a6d07450d21537a14d32cc48f7ba
+D0	decode.umaddl	0	9ba87ce6	47	-	scalar IR	2,2,17,17,5,24	1	-
+D1	scalar.umaddl	0	9ba87ce6	47	-	scalar IR	2,2,17,17,5,24	1	1a912b6118344fba157f652ddb3c10638287a6d07450d21537a14d32cc48f7ba
 D0	decode.umsubl	0	9ba39041	48	-	scalar IR	2,2,17,17,5,2,4,24	1	-
 D1	scalar.umsubl	0	9ba39041	48	-	scalar IR	2,2,17,17,5,2,4,24	1	7f057d34fd2a47b8e6d25ae12d2fc0fac3b784f51e125009af04f79d38b93d97
 D0	decode.ccmp	0	fa5fbbed	49	-	scalar IR	1,1,4,27	1	-
@@ -651,7 +651,7 @@ D1	edge.fused	0	1f420c20	-	FMADD	RVV eligible / GC helper	-	-	da676821af67d067bb
 D2	program.integer-loop	0	d2800080	11	-	scalar IR	1,24	1	c78f6b8fff44f940f992c40191eab2446c1bae7a95dc9c67e982671f0b9f87ee
 D2	program.integer-loop	1	d1000400	3	-	scalar IR	2,1,4,24	1	c78f6b8fff44f940f992c40191eab2446c1bae7a95dc9c67e982671f0b9f87ee
 D2	program.integer-loop	2	b5ffffe0	22	-	scalar IR	2	5	c78f6b8fff44f940f992c40191eab2446c1bae7a95dc9c67e982671f0b9f87ee
-D2	program.integer-loop	3	b1000401	2	-	scalar IR	2,1,3,25,24	1	c78f6b8fff44f940f992c40191eab2446c1bae7a95dc9c67e982671f0b9f87ee
+D2	program.integer-loop	3	b1000401	2	-	scalar IR	2,1,3,1,25,24	1	c78f6b8fff44f940f992c40191eab2446c1bae7a95dc9c67e982671f0b9f87ee
 D2	program.blr-lr	0	d63f03c0	63	-	scalar IR	2,1,24	3	fd814ffec590c9ca0cef03150ebb6ab740890536ed2cc7307b59b68ad4bde78d
 D2	program.store-load	0	f9000280	10	-	scalar IR	2,20,2,23	1	e3b24ff47f772f7962db7ad588e1f4834343c1657a4c63ebe876e029769758fc
 D2	program.store-load	1	f9400281	9	-	scalar IR	2,20,22,24	1	e3b24ff47f772f7962db7ad588e1f4834343c1657a4c63ebe876e029769758fc
@@ -1207,3 +1207,163 @@ D1	isa.xaflag	0	d500403f	-	XAFLAG	helper	-	-	dfde1c1f2fb3fcff8a296956d9287b6cc29
 D1	isa.rmif	0	ba02842b	-	RMIF	helper	-	-	a89a0a7da8ee2402c31ec77c244edeec06b9d65949c45051738a61990e15fd73
 D1	isa.setf8	0	3a00082d	-	SETF	helper	-	-	a00bfb86fb9ecfa63068fb48a755f456a651053a9594358c1a57a5509f8663db
 D1	isa.setf16	0	3a00482d	-	SETF	helper	-	-	2b8cf8cf5bba1ad8b614046d2c57d3994e4aa97b4a0069884c31fadf9a647d14
+D1	armv9.aese	0	4e284820	-	AES_ED	helper	-	-	ea5857aa681e27186494f87be83ba29b88417d84d34151e27d08b98a46015514
+D1	armv9.aesd	0	4e285820	-	AES_ED	helper	-	-	3a49cd1224a4bed0bc54781cd0f7bd9dec87b6a16e6656421b67a61c563315a3
+D1	armv9.aesmc	0	4e286820	-	AES_MC	helper	-	-	5a4d3221aa570c56c7b2ef80f11b4a19ee8efbfd39875d0d9c0262d28b4cf932
+D1	armv9.aesimc	0	4e287820	-	AES_MC	helper	-	-	527c9abbda0330794fa66d3b13625cb97d2dcff777e90a5a00d70c228786eb1c
+D1	armv9.pmull.1q	0	0ee2e020	-	PMULL_64	helper	-	-	f0b3195481478c11318f5e0fe17ed6de88230ef7d6275897b988ef61b13f4897
+D1	armv9.pmull2.1q	0	4ee2e020	-	PMULL_64	helper	-	-	ac47afad04f3d6c245bfcfed5fda3d61647ff208e450005660d59813dee6fcb2
+D1	armv9.sha1c	0	5e020020	-	SHA1_3	helper	-	-	0a7b6ce63c15ad886a8896c6c14188b229a1b2296c730f007e8a23ab5e25d912
+D1	armv9.sha1p	0	5e021020	-	SHA1_3	helper	-	-	bd8f193fc5264ad638e17fce1b6ed566ebef433b52d3b69f71ea5c760c492b82
+D1	armv9.sha1m	0	5e022020	-	SHA1_3	helper	-	-	2b510a683968cad3f899f4d583d940600ddc7b685b74f8fd492f43fd202a6b39
+D1	armv9.sha1su0	0	5e023020	-	SHA1_3	helper	-	-	8a2f1ab9b8eaf5ef2c397e0b8e22b7bdbf95730e8a8637251bbf7ab178f4dcfa
+D1	armv9.sha1h	0	5e280820	-	SHA_2	helper	-	-	bd7b641bf60bd1b46170373c26a28cc311c763ea9c11da83ba11045985dcb92f
+D1	armv9.sha1su1	0	5e281820	-	SHA_2	helper	-	-	40eb403e120f36d0325ddd2f71976a93402d6a4a9491873d78c2c5e7c4b7387e
+D1	armv9.sha256su0	0	5e282820	-	SHA_2	helper	-	-	19e70a2acc3f599f21943d3b541f7607bddc5b96b0b2b67f1802207c36fc758b
+D1	armv9.sha256h	0	5e024020	-	SHA256_3	helper	-	-	6d83d35d4ba3599a527cf11c29ed9f59d7056c13a92f2edd27716c012351931e
+D1	armv9.sha256h2	0	5e025020	-	SHA256_3	helper	-	-	5ed76b00f6dcea574b2b7a6399a5200fb01a62263f88319f0428733a48702e5f
+D1	armv9.sha256su1	0	5e026020	-	SHA256_3	helper	-	-	e934137ba17bcd716f066a6b48bf8e52425f7e1200bc0483e494983459e467a6
+D1	armv9.eor3	0	ce020c20	-	SHA3_3	helper	-	-	41e720a8bbcd31cf9c9d4792780ce270f65c67be67baa5964b12bd1b65c99ee1
+D1	armv9.bcax	0	ce220c20	-	SHA3_3	helper	-	-	e1fd956f7283256f2786bb1d8b6dc9363225486ccf32cf3fdad4f6f558b57d42
+D1	armv9.rax1	0	ce628c20	-	RAX1	helper	-	-	bee729752ecefe8ff7d87835ad3ead9695061302eb4e8ec963dcbde147e29393
+D1	armv9.xar	0	ce823420	-	XAR	helper	-	-	3249e181045ef707bcbc9be813fb338f4cd522d294260899732f06f90d76c40a
+D1	armv9.sqrdmlah.4s	0	6e828420	-	SQRDMLAH	helper	-	-	4e2441b3029ca43003590593bf0b3386304004257254b72bed78b17a2ea98ed1
+D1	armv9.sqrdmlsh.8h	0	6e428c20	-	SQRDMLAH	helper	-	-	c2926ac5366b558422774857d206d8827bf91cd8babd0d7c5d30795395780e47
+D1	armv9.sqrdmlah.scalar.s	0	7e828420	-	SQRDMLAH	helper	-	-	2108314925bdb5242825a213033f056442a3b793e881713d1a683cad0eaac4ec
+D1	armv9.sqrdmlah.elem.4s	0	6fa2d820	-	SQRDMLAH_ELEM	helper	-	-	5e21af6e8c5673983879ae151ce89b10ccf9b5feaceed5205c2efb3e8bd0883f
+D1	armv9.sqrdmlsh.elem.h	0	7f72f820	-	SQRDMLAH_ELEM	helper	-	-	da5d2edb72da2a84966ec33f660ad5db0b7ed89199143d6e822c1069ebaf9d7f
+D1	armv9.fcadd.90.4s	0	6e82e420	-	FCADD	helper	-	-	844db21799c4984322118ffa9975e02ed1a6e08c4741a9b7a621e7031c2ecbc4
+D1	armv9.fcadd.270.2d	0	6ec2f420	-	FCADD	helper	-	-	d85926ffbbb0d8b385a655c80d66b7f36dadda69557e242379705ba64fa3f135
+D1	armv9.fcmla.90.4s	0	6e82cc20	-	FCMLA	helper	-	-	d282425bb4ea3f3b0c97017e7a74fb5cc7135823afc0a6de587abb894f71021c
+D1	armv9.fcmla.270.2d	0	6ec2dc20	-	FCMLA	helper	-	-	efdf0c690d8ca732962768cad7dc70c163be488a68ba50a2970df0a50c64d6a4
+D1	armv9.fcmla.elem.180.4s	0	6f825820	-	FCMLA_ELEM	helper	-	-	916a2726b8162e1ba3b11ff41b91b200792bb6be4929d5afdc7ee9ac0942f7ae
+D1	armv9.stlur.x	0	d9010281	-	STLUR	helper	-	-	d3652d9cd412b785d629aea3c788865aff08f5ac01b223682026ed7d4d8f4690
+D1	armv9.ldapur.w	0	99408280	-	LDAPUR	helper	-	-	a27df253cf08179c6af5ccc166b1ca2a2e178eb7cbd83706c3290e8002062fe9
+D1	armv9.ldapursb.x	0	19807280	-	LDAPURS	helper	-	-	c46dbb7c9ff188566eaed928c0dbc263ca127de6f97a4b036f64d8546477432c
+D1	armv9.ldapursw.x	0	99804280	-	LDAPURS	helper	-	-	7fea882234197e9516c11c59f4d4e914328de272a1495beff9c11f34cf35b9a9
+D1	armv9.bfcvt	0	1e634020	-	BFCVT	helper	-	-	38cdfa07c91a63d1e67f224781db0fa8c39eaa6ec39fd68d00f0fa62ae2e1d35
+D1	armv9.bfcvtn	0	0ea16820	-	BFCVTN	helper	-	-	0a4285cd373b39ae37f8e72d59b9980a497169d75d4284ad5ab430b414e03890
+D1	armv9.bfcvtn2	0	4ea16820	-	BFCVTN	helper	-	-	76157686cf5e4fe0b424d26c69f4bf0e8fff2be4f0177ff802ae12a4397cd610
+D1	armv9.bfdot.4s	0	6e42fc20	-	BFDOT	helper	-	-	acb6e47a8f19ce8b63ac4d5a87bdef5bd1f1fdb0c10ebfe4252af92d34b2399d
+D1	armv9.bfdot.elem.4s	0	4f62f820	-	BFDOT_ELEM	helper	-	-	3670087e7cd2926248da90e77263605e69522d0c05aff763d87931ac7b7483b0
+D1	armv9.bfmlalb.4s	0	2ec2fc20	-	BFMLAL	helper	-	-	d25bf7476824cd3e7a72aab2e09d0e175ccdabd42c768afbe80ae5e72b445b94
+D1	armv9.bfmlalt.elem.4s	0	4fe2f820	-	BFMLAL_ELEM	helper	-	-	4de57d770fd8ad75913945e2a938b2e3f189419f09ffe6719a031814bf2252af
+D1	armv9.bfmmla	0	6e42ec20	-	BFMMLA	helper	-	-	dad04cfb5f9ff983fb24baa315f09b6e848d35a8cb21f495de158d52052a0f63
+D1	armv9.smmla	0	4e82a420	-	MMLA	helper	-	-	ab6e96cf5870e786ec35636f6e03bf54fd79109fd21cb6843f65e621896db426
+D1	armv9.ummla	0	6e82a420	-	MMLA	helper	-	-	8a5b2cf0345983a82d245818859f99dc065d268245b3273b2be2aa7e0f0fb503
+D1	armv9.usmmla	0	4e82ac20	-	MMLA	helper	-	-	1d65085296b772cabeea9f639d1094990913b3ef4dd2b317016ba5527d07ddf0
+D1	armv9.usdot.4s	0	4e829c20	-	USDOT	helper	-	-	b8ed105e11b1e4e74a67f4de4e9e7e4b027eea794b4a469363c7aa945424e933
+D1	armv9.usdot.elem.4s	0	4fa2f820	-	USDOT_ELEM	helper	-	-	f193a84c584c670eb17e12d359e1d5c1f41edcbcee3f7e2f6df7ff945aac055c
+D1	armv9.sudot.elem.4s	0	4f02f820	-	USDOT_ELEM	helper	-	-	38c2055b631d4b6879bb03754e7cac247413827fe80969200b851e5d37c1f206
+D2	armv9.dit.roundtrip	0	d503415f	-	MSR_DIT_IMM	helper	-	-	024776c9e0e0353ea8bb0e0976eb5d6d75b0759ffcf0c47bbd269eb406f67ad3
+D2	armv9.dit.roundtrip	1	d53b42a0	-	READ_DIT	helper	-	-	024776c9e0e0353ea8bb0e0976eb5d6d75b0759ffcf0c47bbd269eb406f67ad3
+D2	armv9.dit.roundtrip	2	d51b42a1	-	WRITE_DIT	helper	-	-	024776c9e0e0353ea8bb0e0976eb5d6d75b0759ffcf0c47bbd269eb406f67ad3
+D2	armv9.dit.roundtrip	3	d53b42a2	-	READ_DIT	helper	-	-	024776c9e0e0353ea8bb0e0976eb5d6d75b0759ffcf0c47bbd269eb406f67ad3
+D2	armv9.rndr.status	0	d53b241f	-	READ_RNDR	helper	-	-	ccf6ab5d40200711ba47dd78196927e4d5547f59145c0b3126b306457cb24117
+D2	armv9.rndr.status	1	9a9f17e1	42	-	scalar IR	1,1,19,24	1	ccf6ab5d40200711ba47dd78196927e4d5547f59145c0b3126b306457cb24117
+D2	armv9.rndr.status	2	d53b243f	-	READ_RNDR	helper	-	-	ccf6ab5d40200711ba47dd78196927e4d5547f59145c0b3126b306457cb24117
+D2	armv9.rndr.status	3	9a9f17e3	42	-	scalar IR	1,1,19,24	1	ccf6ab5d40200711ba47dd78196927e4d5547f59145c0b3126b306457cb24117
+D2	armv9.bc.taken	0	54000050	-	BC_COND	helper	-	-	6115c7ed1c854d87871ac9d117bc9fcdc62666d15171f6751338fee06fc53cd5
+D2	armv9.bc.taken	1	d2800020	11	-	scalar IR	1,24	1	6115c7ed1c854d87871ac9d117bc9fcdc62666d15171f6751338fee06fc53cd5
+D2	armv9.bc.taken	2	d2800041	11	-	scalar IR	1,24	1	6115c7ed1c854d87871ac9d117bc9fcdc62666d15171f6751338fee06fc53cd5
+D2	armv9.bc.nottaken	0	54000050	-	BC_COND	helper	-	-	bf53d91def86d69aeb2fd3871e16603fdb33922b26b76b0e6b28ab4dab9f2089
+D2	armv9.bc.nottaken	1	d2800020	11	-	scalar IR	1,24	1	bf53d91def86d69aeb2fd3871e16603fdb33922b26b76b0e6b28ab4dab9f2089
+D2	armv9.bc.nottaken	2	d2800041	11	-	scalar IR	1,24	1	bf53d91def86d69aeb2fd3871e16603fdb33922b26b76b0e6b28ab4dab9f2089
+D2	armv9.mops.cpy	0	1d010440	-	MOPS_CPY	helper	-	-	ad3b7b17565ef94d0a5e8cf38acb94ae47f27143b71083e1f826e20e9f273bd1
+D2	armv9.mops.cpy	1	1d410440	-	MOPS_CPY	helper	-	-	ad3b7b17565ef94d0a5e8cf38acb94ae47f27143b71083e1f826e20e9f273bd1
+D2	armv9.mops.cpy	2	1d810440	-	MOPS_CPY	helper	-	-	ad3b7b17565ef94d0a5e8cf38acb94ae47f27143b71083e1f826e20e9f273bd1
+D2	armv9.mops.cpy.overlap	0	1d010440	-	MOPS_CPY	helper	-	-	2e0e926768df470d709ed72a5f9cc0fa6c8222cbda83784f97a2346ad2f98f13
+D2	armv9.mops.cpy.overlap	1	1d410440	-	MOPS_CPY	helper	-	-	2e0e926768df470d709ed72a5f9cc0fa6c8222cbda83784f97a2346ad2f98f13
+D2	armv9.mops.cpy.overlap	2	1d810440	-	MOPS_CPY	helper	-	-	2e0e926768df470d709ed72a5f9cc0fa6c8222cbda83784f97a2346ad2f98f13
+D2	armv9.mops.cpyf	0	19010440	-	MOPS_CPY	helper	-	-	f60be215706adb980e77b193cbb2c63bcb3a1207e81b54d7159ea6975105ee47
+D2	armv9.mops.cpyf	1	19410440	-	MOPS_CPY	helper	-	-	f60be215706adb980e77b193cbb2c63bcb3a1207e81b54d7159ea6975105ee47
+D2	armv9.mops.cpyf	2	19810440	-	MOPS_CPY	helper	-	-	f60be215706adb980e77b193cbb2c63bcb3a1207e81b54d7159ea6975105ee47
+D2	armv9.mops.set	0	19c10440	-	MOPS_SET	helper	-	-	2cfa162d8fd50117a7c90abf985a696d58f0b70ecab86c6f4e589cc1dd45d6cc
+D2	armv9.mops.set	1	19c14440	-	MOPS_SET	helper	-	-	2cfa162d8fd50117a7c90abf985a696d58f0b70ecab86c6f4e589cc1dd45d6cc
+D2	armv9.mops.set	2	19c18440	-	MOPS_SET	helper	-	-	2cfa162d8fd50117a7c90abf985a696d58f0b70ecab86c6f4e589cc1dd45d6cc
+D2	armv9.sve.int.alu	0	2598e3e0	-	SVE_PRED	helper	-	-	cc724fb636a26ee2027bf17e3fec9e8eb9f9b1098188604e7bfbd7d63a6cef63
+D2	armv9.sve.int.alu	1	04a20020	-	SVE_INT	helper	-	-	cc724fb636a26ee2027bf17e3fec9e8eb9f9b1098188604e7bfbd7d63a6cef63
+D2	armv9.sve.int.alu	2	04a10443	-	SVE_INT	helper	-	-	cc724fb636a26ee2027bf17e3fec9e8eb9f9b1098188604e7bfbd7d63a6cef63
+D2	armv9.sve.int.alu	3	04900020	-	SVE_INT	helper	-	-	cc724fb636a26ee2027bf17e3fec9e8eb9f9b1098188604e7bfbd7d63a6cef63
+D2	armv9.sve.int.alu	4	04802004	-	SVE_INT	helper	-	-	cc724fb636a26ee2027bf17e3fec9e8eb9f9b1098188604e7bfbd7d63a6cef63
+D2	armv9.sve.int.shift.unary	0	2598e3e0	-	SVE_PRED	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.shift.unary	1	047e9020	-	SVE_INT	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.shift.unary	2	04639c22	-	SVE_INT	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.shift.unary	3	0496a023	-	SVE_INT	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.shift.unary	4	0499a024	-	SVE_INT	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.shift.unary	5	049aa025	-	SVE_INT	helper	-	-	a4524723b37070801d4caf75842708a30d4b7e6c4bafd11ff2e4aca6585e4e87
+D2	armv9.sve.int.permute	0	2598e040	-	SVE_PRED	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.permute	1	05a2c020	-	SVE_INT	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.permute	2	05a26023	-	SVE_INT	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.permute	3	05a26c24	-	SVE_INT	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.permute	4	05b83825	-	SVE_INT	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.permute	5	04a34026	-	SVE_INT	helper	-	-	45a151262cddb81e10f20823e9bb39fb0f9366f5740f6b7387f7edf4bb36fb0b
+D2	armv9.sve.int.vl	0	04bf5040	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.int.vl	1	04215022	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.int.vl	2	04615023	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.int.vl	3	04a0e3e4	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.int.vl	4	04b0e3e4	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.int.vl	5	0430e7e4	-	SVE_INT	helper	-	-	7fbe2ad217ebd124453491546bdf8d326348cf55ca8e49ea916d2cfc9cfab5e8
+D2	armv9.sve.pred.while	0	25a21420	-	SVE_PRED	helper	-	-	105cda74d0c0e0aaaf9fd619698cbe4b376a3c95bd20edf2541ce698dd7c25de
+D2	armv9.sve.pred.while	1	25a08000	-	SVE_PRED	helper	-	-	105cda74d0c0e0aaaf9fd619698cbe4b376a3c95bd20edf2541ce698dd7c25de
+D2	armv9.sve.pred.while	2	2598e3e1	-	SVE_PRED	helper	-	-	105cda74d0c0e0aaaf9fd619698cbe4b376a3c95bd20edf2541ce698dd7c25de
+D2	armv9.sve.pred.while	3	2482a422	-	SVE_PRED	helper	-	-	105cda74d0c0e0aaaf9fd619698cbe4b376a3c95bd20edf2541ce698dd7c25de
+D2	armv9.sve.pred.while	4	2550c400	-	SVE_PRED	helper	-	-	105cda74d0c0e0aaaf9fd619698cbe4b376a3c95bd20edf2541ce698dd7c25de
+D2	armv9.sve.sve2.dot.mmla	0	44820020	-	SVE2_INT	helper	-	-	d36e84eab92be654dd59ade87330275599b877373dc4f3f6e5f1d34e3488a9fe
+D2	armv9.sve.sve2.dot.mmla	1	45829823	-	SVE2_INT	helper	-	-	d36e84eab92be654dd59ade87330275599b877373dc4f3f6e5f1d34e3488a9fe
+D2	armv9.sve.sve2.dot.mmla	2	4582f824	-	SVE2_INT	helper	-	-	d36e84eab92be654dd59ade87330275599b877373dc4f3f6e5f1d34e3488a9fe
+D2	armv9.sve.sve2.dot.mmla	3	0420bc05	-	SVE_INT	helper	-	-	d36e84eab92be654dd59ade87330275599b877373dc4f3f6e5f1d34e3488a9fe
+D2	armv9.sve.sve2.dot.mmla	4	04213845	-	SVE_INT	helper	-	-	d36e84eab92be654dd59ade87330275599b877373dc4f3f6e5f1d34e3488a9fe
+D2	armv9.sve.sve2.widen.narrow	0	2598e3e0	-	SVE_PRED	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	1	45820020	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	2	45827423	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	3	44908060	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	4	45304004	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	5	45304464	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.sve2.widen.narrow	6	4522a025	-	SVE2_INT	helper	-	-	c191260bf79f2de63d40fcea023e59c4dee9a1232778a7708cf99c36771dc86d
+D2	armv9.sve.fp	0	2598e3e0	-	SVE_PRED	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	1	65810003	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	2	65a20020	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	3	658da044	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	4	65802005	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	5	659ca006	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	6	65814011	-	SVE_FP	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.fp	7	25a08020	-	SVE_PRED	helper	-	-	3480ee5546b661671ee41634ba615e15cdefb6ef3f5972769a72a672d94156c7
+D2	armv9.sve.bf16	0	2598e3e0	-	SVE_PRED	helper	-	-	14882c15a877cebdb4d319599ba873b28585232a864fb16f20494bec3432e1ba
+D2	armv9.sve.bf16	1	64628020	-	SVE_FP	helper	-	-	14882c15a877cebdb4d319599ba873b28585232a864fb16f20494bec3432e1ba
+D2	armv9.sve.bf16	2	6462e423	-	SVE_FP	helper	-	-	14882c15a877cebdb4d319599ba873b28585232a864fb16f20494bec3432e1ba
+D2	armv9.sve.bf16	3	658aa004	-	SVE_FP	helper	-	-	14882c15a877cebdb4d319599ba873b28585232a864fb16f20494bec3432e1ba
+D2	armv9.sve.mem.contig	0	2598e3e0	-	SVE_PRED	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	1	a540a280	-	SVE_LOAD	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	2	8541c281	-	SVE_LOAD32	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	3	04a10000	-	SVE_INT	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	4	e541e280	-	SVE_STORE	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	5	85804682	-	SVE_LOAD32	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.contig	6	e5804a82	-	SVE_STORE	helper	-	-	440f674b5d77257aaf0145f3d44e6ff4cd3631ddef91b3350f0e681cc9ba3c22
+D2	armv9.sve.mem.gather.scatter	0	2598e3e0	-	SVE_PRED	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.mem.gather.scatter	1	85214280	-	SVE_LOAD32	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.mem.gather.scatter	2	e544e280	-	SVE_STORE	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.mem.gather.scatter	3	25d8e3e1	-	SVE_PRED	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.mem.gather.scatter	4	c5e2c683	-	SVE_LOAD64	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.mem.gather.scatter	5	e5e5e683	-	SVE_STORE	helper	-	-	2c1ac2eccddea1547f2ae3d3923e34c4fa5be900940f1d0861342db467b03bfc
+D2	armv9.sve.loop.saxpy	0	91010283	1	-	scalar IR	2,1,3,24	1	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	1	25b8c062	-	SVE_PRED	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	2	25a21420	-	SVE_PRED	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	3	a5414280	-	SVE_LOAD	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	4	a5414061	-	SVE_LOAD	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	5	04824001	-	SVE_INT	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	6	e5414061	-	SVE_STORE	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	7	04b0e3e1	-	SVE_INT	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	8	25a21420	-	SVE_PRED	helper	-	-	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D2	armv9.sve.loop.saxpy	9	54ffff24	23	-	scalar IR		6	65bb43a8d925e1cdb3c233680285df96d9f2e2b45d6ef1a4aedf8bb3a5d3616c
+D1	scalar.cmeq.d	0	7ee28c20	-	CMEQ_D	helper	-	-	e140197095396670357543ff39ae5f182ed37c0d0f85897c62beb6af87fbf541
+D1	scalar.cmge.d	0	5ee23c20	-	CMGE_D	helper	-	-	81d6bc6b4f8233f3002eda2bfcff0854608f1d6e548fba47d8bb1dc5c0efa3eb
+D1	scalar.cmhi.d	0	7ee23420	-	CMHI_D	helper	-	-	baa8f9d1afdeab8899db22b132fa62cd811cc9d7dda6ee682e9cc73ac0b9be8e
+D1	scalar.cmhs.d	0	7ee23c20	-	CMHS_D	helper	-	-	7c909e35154eca36e1c0fdfe2c959dafadcd9ed7a944f99a11a4b03d2c48a5a8
+D1	scalar.cmtst.d	0	5ee28c20	-	CMTST_D	helper	-	-	f8845e8cd27dec1693ac9ab2e4245e904b88181e7c24056db17716fd239a9814
+D1	scalar.cmeq.d.zero	0	5ee09820	-	CMEQ_D_ZERO	helper	-	-	2cbebb347b5c20097c517dc45ba8c9b9f65446f895ee1512bfe52e3f51992472
+D1	scalar.cmgt.d.zero	0	5ee08820	-	CMGT_D_ZERO	helper	-	-	c06d57aeedece23060e496a86374c1a28be39471438c1ef2ca24d520589a45bb
+D1	scalar.cmlt.d.zero	0	5ee0a820	-	CMLT_D_ZERO	helper	-	-	d7dbf0bbc283068073e903dbb31b4a6556802641fad5710f18eeb923084a9d3d
+D1	scalar.cmle.d.zero	0	7ee09820	-	CMLE_D_ZERO	helper	-	-	2cbebb347b5c20097c517dc45ba8c9b9f65446f895ee1512bfe52e3f51992472
+D1	scalar.abs.d	0	5ee0b820	-	VABS_D	helper	-	-	790031e3abcc5911ff660f898b2d322646801fa9e514be851d710f90600c327e
+D1	scalar.neg.d	0	7ee0b820	-	VNEG_D	helper	-	-	3905740b1dc4a9d3cbc1c21ced92ab9e91dd1ec946c25938f95a6c1a3fd8d185

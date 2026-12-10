@@ -117,7 +117,7 @@ exec "${CRAFT64_BIN:-craft64}" \
 
 - Icons: `$HOME/Applications/icons/craft64-easyeda-pro.png` (`128x128`) and XDG hicolor sizes `128x128`, `256x256`, `512x512` under `~/.local/share/icons/hicolor/<size>/apps/craft64-easyeda-pro.png`.
 - MIME types: `~/.local/share/mime/packages/easyeda-pro.xml` (refresh via `update-mime-database ~/.local/share/mime`).
-- Desktop Entry: `~/.local/share/applications/craft64-easyeda-pro.desktop` (mirrored to `~/Desktop/EasyEDA-Pro.desktop`), with `StartupWMClass=EasyEDA Pro`, project `MimeType=` associations, and right-click actions:
+- Desktop Entry: `~/.local/share/applications/craft64-easyeda-pro.desktop` (mirrored to `~/Desktop/EasyEDA-Pro.desktop`, mode `0755`, marked trusted via `gio set -t string ~/Desktop/EasyEDA-Pro.desktop metadata::trust true` and `metadata::trusted true` + `touch` so `pcmanfm-qt` shows no `!` badge), with `StartupWMClass=EasyEDA Pro`, project `MimeType=` associations, and right-click actions:
   - `Restart`: `craft64-appctl restart easyeda-pro`
   - `Quit`: `craft64-appctl quit easyeda-pro`
 - Pinned in `tint2rc` launcher and `openbox/menu.xml` (`Craft64 Applications` + window-frame right-click `Quit App Completely`).

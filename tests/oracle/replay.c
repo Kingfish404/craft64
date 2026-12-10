@@ -15,7 +15,7 @@ bool oracle_replay(const char *qemu, const char *runner, const oracle_image *ima
     if (posix_spawn_file_actions_init(&actions))
         goto done;
     pid_t child;
-    char *args[] = {(char *)qemu, "-cpu", "max,sve=off,sme=off", (char *)runner, nullptr};
+    char *args[] = {(char *)qemu, "-cpu", "max,sve=on,sve128=on,sve256=off,sme=off", (char *)runner, nullptr};
     int error = posix_spawn_file_actions_adddup2(&actions, fileno(input), STDIN_FILENO);
     if (!error)
         error = posix_spawn_file_actions_adddup2(&actions, fileno(output), STDOUT_FILENO);

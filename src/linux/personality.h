@@ -93,14 +93,15 @@ typedef struct {
 struct c64_process {
     c64_sparse_extent *sparse;
     size_t sparse_count, sparse_capacity;
-    bool desktop, locks_ready, fork_child;
+    bool desktop, locks_ready, fork_child, fork_keep_slice, fork_pool_stale;
     c64_run_config run;
     const char *rootfs_path;
     char *launcher_path;
     int launcher_fd;
     c64_file *initial_stdio[3];
     bool destroying_fds;
-    pthread_mutex_t fd_lock, thread_lock;
+    pthread_mutex_t fd_lock, thread_lock, futex_wait_lock;
+    struct c64_thread *futex_waiters;
     /* Asymmetric execution gate: guest threads publish their own in_gate flag
        and read the read-mostly gate_writers counter (zero shared cacheline
        writes on the fast path). Structural VM changes and fork take it
@@ -112,6 +113,8 @@ struct c64_process {
     uint8_t gate_pad1[60];
     pthread_cond_t thread_cond;
     unsigned live_threads;
+    struct c64_jit *jit_pool[16];
+    unsigned jit_pool_count;
     uint64_t sigreturn_pc;
     uint32_t personality;
     struct c64_thread *threads;
@@ -121,6 +124,8 @@ struct c64_process {
     int root;        /* Borrowed root directory descriptor or -1. */
     int exe_fd;      /* Borrowed read-only executable descriptor or -1. */
     const char *exe_path;
+    int cmdline_fd;
+    bool owns_exe_fd, owns_exe_path;
     union {
         c64_fd_table fd_table;
         c64_fd_slot fds[C64_FD_LIMIT];

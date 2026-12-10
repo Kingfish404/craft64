@@ -5,11 +5,12 @@ Two different QEMU user-mode executables take part. AArch64 QEMU executes guest 
 | RV64 CPU configuration | What runs |
 | --- | --- |
 | `sifive-u54` | Baseline RV64GC, optional scalar extensions and RVV disabled in code selection |
-| `rv64,zba=true,zbb=true,zbs=true,zicond=true` | Optional scalar lowerings with vector selection disabled |
+| `rv64,zba=true,zbb=true,zbs=true` | RVA22 scalar lowerings (`Zba`/`Zbb`/`Zbs`) without `Zicond` or RVV (e.g. SiFive P550, SpacemiT K1 scalar path) |
+| `rv64,zba=true,zbb=true,zbs=true,zicond=true` | RVA23 scalar lowerings with vector selection disabled |
 | Same scalar extensions plus `v=true,vext_spec=v1.0,vlen=128` | Vector code execution, full architectural comparisons and dirty-Q fault recovery |
 | Same with `vlen=256` | Longer hardware register length, same guest bytes and fault frontier |
 
-`rv64-test` checks all four configurations and compares the independently built host and RV64 registry dumps. `CRAFT64_TEST_ISA` and `CRAFT64_TEST_RVV` select tiers in the harness, and `CRAFT64_EXPECT_VLEN` asserts the observed length. `CRAFT64_TEST_VA` accepts `exact`, `biased`, `no-guard` or `portable`. A GC executable remains the entry point throughout the four-model unit suite. The separate K3 release kit compiles the runtime itself for its extension set. [Root build rules](../../Makefile) · [Capability probes](../../src/host/linux/caps.c)
+`rv64-test` checks all five configurations and compares the independently built host and RV64 registry dumps. `CRAFT64_TEST_ISA` (`gc`, `rva22`, `rva23`) and `CRAFT64_TEST_RVV` select tiers in the harness, and `CRAFT64_EXPECT_VLEN` asserts the observed length. `CRAFT64_TEST_VA` accepts `exact`, `biased`, `no-guard` or `portable`. A GC executable remains the entry point throughout the unit suite. The separate RVA22 and RVA23 release kits compile the runtime itself for those ISA profiles. [Root build rules](../../Makefile) · [Capability probes](../../src/host/linux/caps.c)
 
 From the checkout, run a dynamic AArch64 program via the GC launcher.
 

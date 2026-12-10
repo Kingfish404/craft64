@@ -85,6 +85,7 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
     if ((u->entry.value & 3) || c64_profile_validate(&u->profile) != C64_OK)
         return C64_VERIFY_ORIGIN;
     c64_guest_pc expected = u->entry;
+    uint64_t lr = 0;
     unsigned simd_count = 0;
     for (uint32_t i = 0; i < u->instructions; ++i) {
         const c64_origin *o = &u->origins[i];
@@ -129,10 +130,13 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
                     break;
                 }
         }
+        bool inline_call = decoded.info->opcode == C64_OP_BL && !lr;
+        bool inline_ret = decoded.info->opcode == C64_OP_RET && o->word == 0xd65f03c0u && lr != 0;
         if ((decoded.info->effects & C64_EFFECT_FLOW) && i != u->instructions - 1 &&
-            !(u->trace && (decoded.info->opcode == C64_OP_B || side_cond)))
+            !(u->trace &&
+              (decoded.info->opcode == C64_OP_B || side_cond || inline_call || inline_ret)))
             return C64_VERIFY_ORIGIN;
-        expected = c64_trace_next(o->pc, o->word);
+        expected = c64_trace_step(o->pc, o->word, &lr);
     }
     if (simd_count != u->vector_prefix)
         return C64_VERIFY_ORIGIN;

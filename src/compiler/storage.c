@@ -186,6 +186,32 @@ void c64_storage_discard_bundle(c64_storage *s, const c64_digest *id, ino_t inod
     }
     flock(s->dir, LOCK_UN);
 }
+size_t c64_storage_read_pack(const c64_storage *s, const c64_digest *id, uint8_t *buf, size_t max) {
+    if (s->dir < 0 || !buf || !max)
+        return 0;
+    char name[80];
+    filename(name, id, false);
+    int fd = openat(s->dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    size_t got = 0;
+    struct stat st;
+    if (!fstat(fd, &st) && owned_fd(&st) && st.st_size > 0 && (uintmax_t)st.st_size <= max) {
+        size_t need = (size_t)st.st_size;
+        while (got < need) {
+            ssize_t n = pread(fd, buf + got, need - got, (off_t)got);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                got = 0;
+                break;
+            }
+            got += (size_t)n;
+        }
+    }
+    close(fd);
+    return got;
+}
 c64_byte_span c64_storage_read(const c64_storage *s, const c64_digest *id, bool bundle, size_t max,
                                ino_t *inode) {
     c64_byte_span bytes = {0};

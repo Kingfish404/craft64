@@ -16,18 +16,25 @@ bool c64_storage_tag(const c64_storage *s, const char *domain, const c64_digest 
 void c64_storage_close(c64_storage *s);
 c64_byte_span c64_storage_read(const c64_storage *s, const c64_digest *id, bool bundle, size_t max,
                                ino_t *inode);
+size_t c64_storage_read_pack(const c64_storage *s, const c64_digest *id, uint8_t *buf, size_t max);
 bool c64_pack_exists(const c64_storage *s, const c64_block_key *key);
 void c64_storage_discard_bundle(c64_storage *s, const c64_digest *id, ino_t inode);
 void c64_storage_unmap(c64_byte_span span);
 bool c64_storage_write(c64_storage *s, const c64_digest *id, bool bundle, c64_byte_span bytes);
 bool c64_pack_id(const c64_block_key *key, c64_digest *out);
 bool c64_pack_get(c64_storage *s, c64_frozen *r, c64_artifact *a);
+bool c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a, c64_digest *out_id,
+                       bool *have_id);
 bool c64_pack_put(c64_storage *s, const c64_block_key *request, const c64_artifact *a);
+bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_artifact *a,
+                     const c64_digest *known_id);
 /* A process-wide memory of compiled translations shared by guest threads,
    each of which owns a JIT. Keys and lookups mirror the pack store. */
 bool c64_memo_exists(const c64_block_key *key);
 bool c64_memo_get(c64_frozen *r, c64_artifact *a);
 void c64_memo_put(const c64_block_key *request, c64_artifact *a);
+void c64_memo_prefork(void);
+void c64_memo_postfork_parent(void);
 void c64_memo_fork_child(void);
 /* Bind an already decoded and validated artifact to this request. */
 bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a);

@@ -110,7 +110,7 @@ static uint64_t native_memory_slow(c64_native_frame *f, uint64_t address, uint64
     uint8_t bytes[8] = {0};
     if (f->vm->direct.mapping && !threaded)
         c64_native_commit_stores(f);
-    if (f->exact) {
+    if (f->exact & 1u) {
         if (f->vm->direct.mapping)
             ++f->direct_slow;
         else
@@ -155,7 +155,7 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
     }
     bool threaded = __atomic_load_n(&f->vm->threaded, __ATOMIC_RELAXED);
     uint64_t off = address & (C64_PAGE_SIZE - 1);
-    if (!f->exact && off + size <= C64_PAGE_SIZE && (alignment <= 1 || !(address & (alignment - 1)))) {
+    if (!(f->exact & 1u) && off + size <= C64_PAGE_SIZE && (alignment <= 1 || !(address & (alignment - 1)))) {
         uint64_t vpn = address >> 12;
         c64_page *page = c64_translate_page(f->vm, vpn);
         if (page) {
@@ -218,17 +218,17 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
     bool store = p->tag == C64_IR_STORE;
     bool skip_gen = (rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !art->key.exact;
     unsigned width = p->size == 8 ? 3u : p->size == 4 ? 2u : p->size == 2 ? 1u : 0u;
-    int disp = e->displacement[op];
+    int disp = e->const_mem_active ? e->const_mem_disp : e->displacement[op];
     unsigned effective = a;
     bool guard_window = rv_has(e, C64_GUARD);
     c64_value addr_val = e->address_base[op] ? e->address_base[op] : p->a;
-    bool explicit_align = p->alignment > 1 && !e->aligned[op];
+    bool explicit_align = p->alignment > 1 && !e->aligned[op] && !e->const_mem_active;
     bool page_cross = store && !skip_gen && !explicit_align && p->size > 1 && !e->aligned[op];
     bool need_effective = (!e->guarded[op] && !guard_window) || explicit_align || page_cross ||
                           (store && !skip_gen);
     if (disp && need_effective) {
-        rv_addi(e, R_A3, a, disp);
-        effective = R_A3;
+        rv_addi(e, R_A0, a, disp);
+        effective = R_A0;
     }
     if (!e->guarded[op] && !(guard_window && e->checked_val[addr_val - 1])) {
         rv_shift_i(e, R_A4, guard_window ? a : effective, C64_APERTURE_BITS, C64_SHIFT_LSR);
@@ -323,12 +323,12 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
     if (store) {
         rv_put(e, rv_s(RV_STORE, width, base, b, disp));
         if (!skip_gen) {
+            rv_shift_i(e, R_A4, effective, 12, C64_SHIFT_LSR);
             unsigned table = e->generation_reg;
             if (!table) {
                 table = R_A0;
                 load64(e, table, R_FRAME, offsetof(c64_native_frame, generations));
             }
-            rv_shift_i(e, R_A4, effective, 12, C64_SHIFT_LSR);
             if (rv_has(e, C64_ZBA))
                 rv_put(e, rv_scalar(RV_SH3ADD, R_A0, R_A4, table));
             else {
@@ -349,6 +349,7 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 
 static void emit_slow_call(rv_emitter *e, uint32_t op_idx) {
     const c64_ir_op *p = &e->unit->ops[op_idx];
+    store64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
     c64_value base = e->address_base[op_idx];
     unsigned a = rv_input(e, base ? base : p->a, R_A0);
     if (a != R_A0 || e->displacement[op_idx])
@@ -359,6 +360,7 @@ static void emit_slow_call(rv_emitter *e, uint32_t op_idx) {
     rv_li(e, R_A3, p->size | (uint64_t)p->alignment << 8 | (uint64_t)store << 16);
     load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, memory_slow));
     rv_put(e, rv_i(RV_JALR, R_T0, 0, R_T0, 0));
+    load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 }
 
 void rv_memory_cold(rv_emitter *e) {
@@ -369,6 +371,8 @@ void rv_memory_cold(rv_emitter *e) {
         point->slow = rv_offset(e);
         for (unsigned j = 0; j < c->count; ++j)
             rv_bind(e, c->slow[j], point->slow);
+        if (!e->unit->vector_prefix)
+            store64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
         bool store = p->tag == C64_IR_STORE;
         uint32_t out_of_aperture = UINT32_MAX;
         if (e->stride_proven) {
@@ -405,23 +409,16 @@ void rv_memory_cold(rv_emitter *e) {
             }
             for (uint32_t off = wb_start; off < c->commit; off += 4)
                 rv_put(e, e->art->words[off / 4]);
-            uint32_t zext = e->deferred_zext;
             uint32_t next_op = c->op + 1;
             while (next_op < e->unit->count && e->unit->ops[next_op].origin == p->origin)
                 ++next_op;
-            for (uint32_t w = 0; w < next_op; ++w)
-                if (e->fault_zext_end[w] > next_op)
-                    zext |= UINT32_C(1) << e->unit->ops[w].reg;
-            while (zext) {
-                unsigned g = (unsigned)__builtin_ctz(zext);
-                unsigned r = e->art->host[g];
-                rv_extend(e, r, r, 32, false);
-                zext &= zext - 1;
-            }
+            rv_fault_zext(e, next_op);
             rv_fault_defer_flags(e, c->op);
+            rv_fault_const_writes(e, next_op);
             rv_vector_cold_state(e, 0, c->f_dirty, c->f_double, c->flush_fflags);
             rv_capsule_transfer(e, false);
-            rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin - 1));
+            if (!rv_no_budget_count(e))
+                rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin - 1));
             rv_li(e, R_A1, e->unit->origins[p->origin].pc.value + 4);
             rv_li(e, R_A2, e->unit->entry.value);
             rv_li(e, R_A0, C64_EXIT_BLOCK | (uint64_t)(p->origin + 1) << 8);
@@ -432,6 +429,8 @@ void rv_memory_cold(rv_emitter *e) {
             rv_vector_cold_reload(e, c->q_loaded, c->q_size);
         else if (c->q_size)
             rv_put(e, rv_vset(c->q_size));
+        if (!e->unit->vector_prefix)
+            load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
         if (!store) {
             unsigned rd = e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;
             if (e->signed_load[c->op])

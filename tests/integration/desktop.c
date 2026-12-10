@@ -3,6 +3,8 @@
 #include <dirent.h>
 #include <linux/filter.h>
 #include <linux/openat2.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/rseq.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -108,10 +110,19 @@ static void ipc(void) {
     assert(munmap(map, 4096) == 0);
     assert(fcntl(mem, F_ADD_SEALS, F_SEAL_WRITE) == 0);
     assert((fcntl(mem, F_GET_SEALS) & F_SEAL_WRITE) != 0);
+    errno = 0;
     map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, mem, 0);
-    assert(map != MAP_FAILED && *map == 987);
-    assert(mprotect(map, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
-    assert(munmap(map, 4096) == 0);
+    if (map == MAP_FAILED) {
+        /* Linux < 6.7 rejects MAP_SHARED PROT_READ on an F_SEAL_WRITE memfd with EPERM. */
+        assert(errno == EPERM || errno == EACCES);
+        map = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, mem, 0);
+        assert(map != MAP_FAILED && *map == 987);
+        assert(munmap(map, 4096) == 0);
+    } else {
+        assert(*map == 987);
+        assert(mprotect(map, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+        assert(munmap(map, 4096) == 0);
+    }
     int efd = eventfd(1, EFD_CLOEXEC), ep = epoll_create1(EPOLL_CLOEXEC);
     struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 0xabcdef0012345678ULL};
     assert(epoll_ctl(ep, EPOLL_CTL_ADD, efd, &ev) == 0);
@@ -572,6 +583,35 @@ int main(int argc, char **argv) {
         close(sv[0]);
         close(sv[1]);
         assert(munmap(hi, span) == 0);
+    }
+    {
+        /* SIOCGIFCONF must enumerate host network interfaces (including lo)
+           and support both length-query (ifc_buf == NULL) and buffer fill. */
+        int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        assert(s >= 0);
+        struct ifconf q = {.ifc_len = 0, .ifc_buf = NULL};
+        assert(ioctl(s, SIOCGIFCONF, &q) == 0);
+        assert(q.ifc_len >= (int)sizeof(struct ifreq));
+        struct ifreq reqs[32];
+        memset(reqs, 0, sizeof(reqs));
+        struct ifconf z = {.ifc_len = 0, .ifc_req = reqs};
+        assert(ioctl(s, SIOCGIFCONF, &z) == 0 && z.ifc_len == 0);
+        struct ifconf ifc = {.ifc_len = (int)sizeof(reqs), .ifc_req = reqs};
+        assert(ioctl(s, SIOCGIFCONF, &ifc) == 0);
+        assert(ifc.ifc_len >= (int)sizeof(struct ifreq));
+        int count = ifc.ifc_len / (int)sizeof(struct ifreq);
+        int found_lo = 0;
+        for (int i = 0; i < count; ++i) {
+            if (strcmp(reqs[i].ifr_name, "lo") == 0) {
+                found_lo = 1;
+                struct ifreq hw;
+                memset(&hw, 0, sizeof(hw));
+                memcpy(hw.ifr_name, reqs[i].ifr_name, IFNAMSIZ);
+                assert(ioctl(s, SIOCGIFHWADDR, &hw) == 0);
+            }
+        }
+        assert(found_lo);
+        close(s);
     }
     puts("Desktop threads, fork/exec, descriptor passing, shared mappings and epoll passed");
     return 0;

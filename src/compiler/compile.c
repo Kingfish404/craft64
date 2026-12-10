@@ -49,7 +49,8 @@ bool c64_freeze_decode(c64_byte_span wire, c64_frozen *out) {
     c64_digest id;
     if (!k->count || k->count > C64_BLOCK_INSNS || wire.size != 144 + 4 * k->count ||
         k->abi != C64_NATIVE_ABI || k->exact > 1 || k->pc.value % 4 || !k->mapping_epoch ||
-        !k->generation || (k->flags & ~(unsigned)(C64_MODE_MASK | C64_DEAD_TAKEN | C64_DEAD_NEXT)) ||
+        !k->generation ||
+        (k->flags & ~(unsigned)(C64_MODE_MASK | C64_DEAD_TAKEN | C64_DEAD_NEXT | C64_DEAD_SIDE_MASK)) ||
         c64_profile_identity(&r.profile, &id) != C64_OK || memcmp(id.bytes, k->profile.bytes, 32))
         return false;
     for (unsigned i = 0; i < k->count; ++i)

@@ -27,15 +27,35 @@ enum {
     machine = uc + 176,
     regs_at = machine + 8,
     fp_at = machine + 288,
+    used_frame_bytes = fp_at + 536,
     frame_bytes = fp_at + 4096
 };
+
+static inline uint8_t *sig_direct_ptr(c64_vm *vm, uint64_t addr, size_t len, bool write) {
+    if (!addr || !vm->direct.mapping || !vm->direct.permissions ||
+        addr >= C64_APERTURE || len > C64_APERTURE - addr)
+        return nullptr;
+    const uint8_t *perm = vm->direct.permissions;
+    uint64_t first = addr >> 12, last = (addr + len - 1) >> 12;
+    for (uint64_t pg = first; pg <= last; ++pg) {
+        if (write ? ((perm[pg] & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE)
+                  : !(perm[pg] & C64_PERM_READ))
+            return nullptr;
+    }
+    return (uint8_t *)(vm->direct.bias + addr);
+}
 
 static void set_mask(c64_thread *t, uint64_t mask) {
     mask &= ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
     __atomic_store_n(&t->sigmask, mask, __ATOMIC_RELEASE);
-    mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
-              (UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
-    (void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, nullptr, sizeof(mask));
+    uint64_t host_mask =
+        mask & ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
+                 (UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
+    if (!t->host_sigmask_valid || t->host_sigmask != host_mask) {
+        (void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &host_mask, nullptr, sizeof(host_mask));
+        t->host_sigmask = host_mask;
+        t->host_sigmask_valid = true;
+    }
 }
 
 static int trampoline(c64_process *p) {
@@ -137,25 +157,33 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
         if (index + 1 == SIGCHLD || index + 1 == SIGURG || index + 1 == SIGWINCH || index + 1 == SIGCONT)
             return true;
         if (trace_crash())
-            dprintf(STDERR_FILENO,
-                    "craft64-crash: pid=%d tid=%d fatal_sig=%u sync=%d si_code=%d addr=0x%" PRIx64
-                    " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
-                    (int)getpid(), t->tid, index + 1, (int)sync, si_code, fault_addr,
-                    t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp);
+            c64_crash_log(
+                "craft64-crash: pid=%d tid=%d fatal_sig=%u sync=%d si_code=%d addr=0x%" PRIx64
+                " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
+                (int)getpid(), t->tid, index + 1, (int)sync, si_code, fault_addr,
+                t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp);
         c64_desktop_exit_group(p, (uint8_t)(129 + index));
         return true;
     }
     if (sync && trace_crash())
-        dprintf(STDERR_FILENO,
-                "craft64-crash: pid=%d tid=%d handle_sig=%u handler=0x%" PRIx64 " si_code=%d addr=0x%" PRIx64
-                " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64
-                " x0=0x%" PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64 "\n",
-                (int)getpid(), t->tid, index + 1, handler, si_code, fault_addr,
-                t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp,
-                t->engine->context.x[0], t->engine->context.x[1],
-                t->engine->context.x[2], t->engine->context.x[3]);
+        c64_crash_log(
+            "craft64-crash: pid=%d tid=%d handle_sig=%u handler=0x%" PRIx64 " si_code=%d addr=0x%" PRIx64
+            " pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64
+            " x0=0x%" PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64 "\n",
+            (int)getpid(), t->tid, index + 1, handler, si_code, fault_addr,
+            t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp,
+            t->engine->context.x[0], t->engine->context.x[1],
+            t->engine->context.x[2], t->engine->context.x[3]);
     c64_guest_context *ctx = &t->engine->context;
-    uint8_t frame[frame_bytes] = {0};
+    uint64_t top = ctx->sp, alt = c64_load_le64(t->altstack), size = c64_load_le64(t->altstack + 16);
+    if ((flags & SA_ONSTACK) && !c64_load_le32(t->altstack + 8) && ctx->sp - alt >= size)
+        top = alt + size;
+    uint64_t sp = (top - frame_bytes) & ~UINT64_C(15);
+    uint8_t stack_frame[used_frame_bytes];
+    uint8_t *direct = sig_direct_ptr(p->vm, sp, used_frame_bytes, true);
+    uint8_t *frame = direct ? direct : stack_frame;
+    memset(frame, 0, fp_at);
+    memset(frame + fp_at + 528, 0, 8);
     c64_store_le32(frame, index + 1);
     if (sync) {
         c64_store_le32(frame + 8, (uint32_t)si_code);
@@ -174,11 +202,7 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
     c64_store_le32(frame + fp_at + 8, ctx->fpsr);
     c64_store_le32(frame + fp_at + 12, ctx->fpcr);
     memcpy(frame + fp_at + 16, ctx->v, sizeof(ctx->v));
-    uint64_t top = ctx->sp, alt = c64_load_le64(t->altstack), size = c64_load_le64(t->altstack + 16);
-    if ((flags & SA_ONSTACK) && !c64_load_le32(t->altstack + 8) && ctx->sp - alt >= size)
-        top = alt + size;
-    uint64_t sp = (top - sizeof(frame)) & ~UINT64_C(15);
-    if (c64_copyout(p, sp, frame, sizeof(frame))) {
+    if (!direct && c64_copyout(p, sp, frame, used_frame_bytes)) {
         c64_desktop_exit_group(p, 139);
         return true;
     }
@@ -214,10 +238,14 @@ bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t ad
 }
 
 static int64_t restore(c64_thread *t) {
-    uint8_t frame[frame_bytes];
+    uint8_t stack_frame[fp_at + 528];
     c64_guest_context *ctx = &t->engine->context;
-    if (!c64_desktop_read(t->process, ctx->sp, frame, sizeof(frame)))
-        return -EFAULT;
+    const uint8_t *frame = sig_direct_ptr(t->process->vm, ctx->sp, sizeof(stack_frame), false);
+    if (!frame) {
+        if (!c64_desktop_read(t->process, ctx->sp, stack_frame, sizeof(stack_frame)))
+            return -EFAULT;
+        frame = stack_frame;
+    }
     memcpy(ctx->x, frame + regs_at, sizeof(ctx->x));
     ctx->sp = c64_load_le64(frame + machine + 256);
     ctx->pc.value = c64_load_le64(frame + machine + 264);
@@ -265,6 +293,7 @@ static int64_t timed_wait(c64_thread *t, const uint64_t a[6]) {
     }
     pthread_mutex_unlock(&p->thread_lock);
     (void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, nullptr, sizeof(old));
+    t->host_sigmask_valid = false;
     if (sig > 0 && a[1] && c64_copyout(p, a[1], &info, sizeof(info)))
         return -EFAULT;
     return sig;
@@ -292,10 +321,10 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         if (nr == 129 && trace_crash()) {
             unsigned s = (unsigned)a[1];
             if (s == SIGKILL || s == SIGABRT || s == SIGSEGV || s == SIGILL || s == SIGTRAP)
-                dprintf(STDERR_FILENO, "craft64-crash: pid=%d kill target=%d sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
-                        (int)getpid(), (int)a[0], s,
-                        c64_current_thread ? c64_current_thread->engine->context.pc.value : 0,
-                        c64_current_thread ? c64_current_thread->engine->context.x[30] : 0);
+                c64_crash_log("craft64-crash: pid=%d kill target=%d sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
+                              (int)getpid(), (int)a[0], s,
+                              c64_current_thread ? c64_current_thread->engine->context.pc.value : 0,
+                              c64_current_thread ? c64_current_thread->engine->context.x[30] : 0);
         }
         *handled = false;
         return 0;
@@ -340,18 +369,18 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
         if (!blocked && (sig == SIGABRT || sig == SIGKILL)) {
             pthread_mutex_unlock(&p->thread_lock);
             if (trace_crash())
-                dprintf(STDERR_FILENO,
-                        "craft64-crash: pid=%d tid=%d self_kill sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
-                        (int)getpid(), t->tid, sig, t->engine->context.pc.value,
-                        t->engine->context.x[30]);
+                c64_crash_log(
+                    "craft64-crash: pid=%d tid=%d self_kill sig=%u pc=0x%" PRIx64 " lr=0x%" PRIx64 "\n",
+                    (int)getpid(), t->tid, sig, t->engine->context.pc.value,
+                    t->engine->context.x[30]);
             c64_desktop_exit_group(p, (uint8_t)(128 + sig));
             return 0;
         }
     }
     pthread_mutex_unlock(&p->thread_lock);
     if (trace_crash() && (sig == SIGKILL || sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP))
-        dprintf(STDERR_FILENO, "craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
-                (int)getpid(), nr, (int)a[0], sig);
+        c64_crash_log("craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
+                      (int)getpid(), nr, (int)a[0], sig);
     if (nr == 240)
         return c64_host_result(syscall(SYS_rt_tgsigqueueinfo, a[0], tid, sig, &info));
     if (nr == 129)

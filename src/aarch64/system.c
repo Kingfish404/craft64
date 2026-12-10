@@ -2,6 +2,7 @@
 #include "base/endian.h"
 #include "host/linux/host.h"
 #include <pthread.h>
+#include <string.h>
 
 static uint32_t crc32_tbl[256];
 static uint32_t crc32c_tbl[256];
@@ -51,18 +52,123 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
         unsigned crm = (h->word >> 8) & 7u, op2 = (h->word >> 5) & 7u;
         uint64_t id = 0;
         if (crm == 0 && op2 == 0)
-            id = 0x410fd034u; /* MIDR_EL1: ARMv8.0 Cortex-A53 generic */
+            id = 0x410fd400u; /* MIDR_EL1: ARMv9 Neoverse-V1 / Cortex-A710 compatible */
+        else if (crm == 4 && op2 == 0)
+            id = (UINT64_C(1) << 32) | (UINT64_C(1) << 48);
+        /* ID_AA64PFR0_EL1: SVE=1, DIT=1 */
+        else if (crm == 4 && op2 == 4)
+            id = UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44);
+        /* ID_AA64ZFR0_EL1: SVEver=1 (SVE2), BF16=1, I8MM=1 */
         else if (crm == 6 && op2 == 0)
-            id = UINT64_C(0x00210000) | (UINT64_C(1) << 44) | (UINT64_C(2) << 52);
-        /* ID_AA64ISAR0_EL1: CRC32=1, Atomic=2 (LSE), DP=1 (DotProd), TS=2 (FlagM2) */
+            id = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) | (UINT64_C(1) << 12) |
+                 (UINT64_C(1) << 16) | (UINT64_C(2) << 20) | (UINT64_C(1) << 28) |
+                 (UINT64_C(1) << 32) | (UINT64_C(1) << 44) | (UINT64_C(2) << 52) |
+                 (UINT64_C(1) << 60);
+        /* ID_AA64ISAR0_EL1: AES=2(PMULL), SHA1=1, SHA2=1, CRC32=1, LSE, RDM=1, SHA3=1, DP=1, TS=2, RNDR=1 */
         else if (crm == 6 && op2 == 1)
-            id = (UINT64_C(1) << 12) | (UINT64_C(1) << 20);
-        /* ID_AA64ISAR1_EL1: JSCVT=1, LRCPC=1 */
+            id = (UINT64_C(1) << 12) | (UINT64_C(1) << 16) | (UINT64_C(2) << 20) |
+                 (UINT64_C(1) << 32) | (UINT64_C(1) << 36) | (UINT64_C(1) << 44) |
+                 (UINT64_C(1) << 52);
+        /* ID_AA64ISAR1_EL1: JSCVT=1, FCMA=1, LRCPC=2, FRINTTS=1, SB=1, BF16=1, I8MM=1 */
+        else if (crm == 6 && op2 == 2)
+            id = (UINT64_C(1) << 16) | (UINT64_C(1) << 20);
+        /* ID_AA64ISAR2_EL1: MOPS=1, BC=1 (HBC) */
         else if (crm == 7 && op2 == 0)
             id = UINT64_C(0x00000002); /* ID_AA64MMFR0_EL1: 40-bit PA, 4 KiB granule */
         else if (crm == 7 && op2 == 2 && e->wall_clock_counter)
             id = UINT64_C(1) << 32; /* ID_AA64MMFR2_EL1: FEAT_LSE2 (AT=1) */
         c64_set_gpr(c, h->rd, id);
+        break;
+    }
+    case C64_H_READ_DIT: c64_set_gpr(c, h->rd, e->dit ? (UINT64_C(1) << 24) : 0); break;
+    case C64_H_WRITE_DIT: e->dit = (value & (UINT64_C(1) << 24)) != 0; break;
+    case C64_H_MSR_DIT_IMM: e->dit = ((h->word >> 8) & 1u) != 0; break;
+    case C64_H_READ_RNDR: {
+        uint8_t buf[8] = {0};
+        if (c64_host_entropy(buf, sizeof(buf), 0) == (int64_t)sizeof(buf)) {
+            uint64_t rnd = 0;
+            memcpy(&rnd, buf, sizeof(rnd));
+            c64_set_gpr(c, h->rd, rnd);
+            c->nzcv = 0;
+        } else {
+            c64_set_gpr(c, h->rd, 0);
+            c->nzcv = 0x40000000u;
+        }
+        break;
+    }
+    case C64_H_BC_COND: {
+        if (c64_condition_holds((c64_condition)(h->word & 15u), c->nzcv)) {
+            int64_t disp = (int64_t)c64_sign_extend((h->word >> 5) & 0x7ffffu, 19) << 2;
+            c->pc.value += (uint64_t)disp;
+            return C64_EXIT_BRANCH;
+        }
+        break;
+    }
+    case C64_H_MOPS_CPY: {
+        uint64_t dst = c64_gpr(c, h->rd);
+        uint64_t src = c64_gpr(c, h->rm);
+        uint64_t n = c64_gpr(c, h->rn);
+        unsigned op1 = (h->word >> 22) & 3u;
+        bool fwd_only = !(h->word & (1u << 26));
+        if (op1 == 0)
+            c->nzcv = 0;
+        if (!n)
+            break;
+        bool backward = !fwd_only && dst > src && (dst - src) < n;
+        uint8_t chunk[256];
+        uint64_t rem = n;
+        if (backward) {
+            while (rem) {
+                size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;
+                uint64_t off = rem - step;
+                if (c64_vm_read(e->vm, src + off, chunk, step, fault) != C64_OK)
+                    return C64_EXIT_FAULT;
+                c64_status st = c64_vm_write(e->vm, dst + off, chunk, step, fault);
+                if (st != C64_OK)
+                    return c64_memory_exit(st);
+                rem -= step;
+            }
+            c64_set_gpr(c, h->rn, 0);
+        } else {
+            uint64_t pos = 0;
+            while (rem) {
+                size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;
+                if (c64_vm_read(e->vm, src + pos, chunk, step, fault) != C64_OK)
+                    return C64_EXIT_FAULT;
+                c64_status st = c64_vm_write(e->vm, dst + pos, chunk, step, fault);
+                if (st != C64_OK)
+                    return c64_memory_exit(st);
+                pos += step;
+                rem -= step;
+            }
+            c64_set_gpr(c, h->rd, dst + n);
+            c64_set_gpr(c, h->rm, src + n);
+            c64_set_gpr(c, h->rn, 0);
+        }
+        break;
+    }
+    case C64_H_MOPS_SET: {
+        uint64_t dst = c64_gpr(c, h->rd);
+        uint64_t n = c64_gpr(c, h->rn);
+        uint8_t val = (uint8_t)c64_gpr(c, h->rm);
+        unsigned op2 = (h->word >> 12) & 15u;
+        if (op2 < 4)
+            c->nzcv = 0;
+        if (!n)
+            break;
+        uint8_t chunk[256];
+        memset(chunk, val, sizeof(chunk));
+        uint64_t pos = 0, rem = n;
+        while (rem) {
+            size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;
+            c64_status st = c64_vm_write(e->vm, dst + pos, chunk, step, fault);
+            if (st != C64_OK)
+                return c64_memory_exit(st);
+            pos += step;
+            rem -= step;
+        }
+        c64_set_gpr(c, h->rd, dst + n);
+        c64_set_gpr(c, h->rn, 0);
         break;
     }
     case C64_H_WRITE_TLS: c->tpidr_el0 = value; break;

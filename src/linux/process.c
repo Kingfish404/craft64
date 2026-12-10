@@ -2,6 +2,8 @@
 #include "linux/desktop.h"
 #include "linux/desktop_memory.h"
 #include "elf/elf.h"
+#include "jit/frontend.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <string.h>
 #include "executor/executor.h"
@@ -26,6 +28,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
                        .vm = c64_engine_memory(engine),
                        .root = root,
                        .exe_fd = -1,
+                       .cmdline_fd = -1,
                        .launcher_fd = -1,
                        .heap_floor = heap,
                        .brk = heap,
@@ -40,6 +43,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
     pthread_mutex_init(&p->fd_lock, nullptr);
     c64_gate_init(p);
     pthread_mutex_init(&p->thread_lock, nullptr);
+    pthread_mutex_init(&p->futex_wait_lock, nullptr);
     pthread_cond_init(&p->thread_cond, nullptr);
     p->locks_ready = true;
     for (unsigned i = 0; i < 3; ++i) {
@@ -88,17 +92,55 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
             } else
                 p->launcher_fd = self_fd;
         }
-        for (unsigned i = 3; i < C64_FD_LIMIT; ++i)
-            if (fcntl((int)i, F_GETFD) == 0 && fcntl((int)i, F_SETFD, FD_CLOEXEC) == 0)
-                (void)c64_desktop_install(p, (int)i, false, i);
+        DIR *fddir = opendir("/proc/self/fd");
+        if (fddir) {
+            int dfd = dirfd(fddir);
+            struct dirent *de;
+            while ((de = readdir(fddir))) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9')
+                    continue;
+                char *end = nullptr;
+                long v = strtol(de->d_name, &end, 10);
+                if (!end || *end || v < 3 || v >= C64_FD_LIMIT || v == dfd)
+                    continue;
+                int fd = (int)v;
+                if (fcntl(fd, F_GETFD) == 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0)
+                    (void)c64_desktop_install(p, fd, false, (unsigned)fd);
+            }
+            closedir(fddir);
+        } else {
+            for (unsigned i = 3; i < C64_FD_LIMIT; ++i)
+                if (fcntl((int)i, F_GETFD) == 0 && fcntl((int)i, F_SETFD, FD_CLOEXEC) == 0)
+                    (void)c64_desktop_install(p, (int)i, false, i);
+        }
     }
     if (!p->services.clock)
         p->started = c64_host_time(1, &p->started_sec, &p->started_nsec);
 }
 
 void c64_process_destroy(c64_process *p) {
+    for (unsigned i = 0; i < p->jit_pool_count; ++i) {
+        if (p->fork_pool_stale)
+            c64_jit_destroy_detached(p->jit_pool[i]);
+        else
+            c64_jit_destroy(p->jit_pool[i]);
+        p->jit_pool[i] = nullptr;
+    }
+    p->jit_pool_count = 0;
     c64_fds_destroy(p);
     c64_sparse_destroy(p);
+    if (p->owns_exe_fd && p->exe_fd >= 0) {
+        close(p->exe_fd);
+        p->exe_fd = -1;
+    }
+    if (p->cmdline_fd >= 0) {
+        close(p->cmdline_fd);
+        p->cmdline_fd = -1;
+    }
+    if (p->owns_exe_path) {
+        free((void *)p->exe_path);
+        p->exe_path = nullptr;
+    }
     free(p->launcher_path);
     if (p->launcher_fd >= 0) {
         close(p->launcher_fd);
@@ -106,6 +148,7 @@ void c64_process_destroy(c64_process *p) {
     }
     if (p->locks_ready) {
         pthread_cond_destroy(&p->thread_cond);
+        pthread_mutex_destroy(&p->futex_wait_lock);
         pthread_mutex_destroy(&p->thread_lock);
         c64_gate_destroy(p);
         pthread_mutex_destroy(&p->fd_lock);

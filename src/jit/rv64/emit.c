@@ -29,8 +29,40 @@ uint32_t rv_edge(rv_emitter *e, uint32_t w) {
     return index;
 }
 void rv_bind(rv_emitter *e, uint32_t edge, uint32_t offset) {
+    if (e->tramp_count) {
+        for (unsigned k = 0; k < e->tramp_count; ++k)
+            if (e->tramp_from[k] == edge) {
+                edge = e->tramp_to[k];
+                break;
+            }
+    }
     if (edge < e->art->reloc_count)
         e->art->relocs[edge].target = offset;
+}
+void rv_split_cold(rv_emitter *e) {
+    c64_artifact *a = e->art;
+    if (!e->chain || a->key.exact)
+        return;
+    uint32_t orig_relocs = a->reloc_count;
+    unsigned need = 0;
+    for (uint32_t i = 0; i < orig_relocs; ++i)
+        if (a->relocs[i].kind == C64_RELOC_BRANCH && a->relocs[i].target == UINT32_MAX)
+            ++need;
+    if (need > RV_COLD_TRAMPS || a->reloc_count + need > C64_RELOCS ||
+        a->word_count + need > C64_CODE_WORDS)
+        return;
+    for (uint32_t i = 0; i < orig_relocs; ++i) {
+        if (a->relocs[i].kind != C64_RELOC_BRANCH || a->relocs[i].target != UINT32_MAX)
+            continue;
+        uint32_t tramp = rv_edge(e, rv_j(0, 0));
+        if (tramp == UINT32_MAX)
+            return;
+        a->relocs[i].target = a->relocs[tramp].offset;
+        e->tramp_from[e->tramp_count] = (uint16_t)i;
+        e->tramp_to[e->tramp_count] = (uint16_t)tramp;
+        ++e->tramp_count;
+    }
+    a->cold_offset = rv_offset(e);
 }
 void rv_checkpoint(rv_emitter *e, c64_deopt point) {
     if (e->art->deopt_count == C64_DEOPTS)
@@ -85,11 +117,21 @@ void rv_li(rv_emitter *e, unsigned rd, uint64_t v) {
         rv_addi(e, rd, 0, low);
         return;
     }
+    if (e->page_base_live && e->page_base_reg && rd != e->page_base_reg) {
+        int64_t diff = (int64_t)(v - e->page_base_hi);
+        if (diff >= -2048 && diff <= 2047) {
+            rv_addi(e, rd, e->page_base_reg, (int)diff);
+            return;
+        }
+    }
     uint64_t upper = (v - (uint64_t)(int64_t)low) >> 12;
     if (v == c64_sign_extend(v, 32)) {
         rv_put(e, rv_u(RV_LUI, rd, (unsigned)upper & 0xfffff));
         if (low)
             rv_put(e, rv_i(RV_IMMW, rd, 0, rd, low));
+    } else if (v <= UINT32_MAX && rv_has(e, C64_ZBA)) {
+        rv_li(e, rd, c64_sign_extend(v, 32));
+        rv_extend(e, rd, rd, 32, false);
     } else {
         rv_li(e, rd, c64_sign_extend(upper, 52));
         rv_shift_i(e, rd, rd, 12, C64_SHIFT_LSL);
@@ -167,8 +209,8 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
         rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
         miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
     }
-    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A7};
-    unsigned nsave = rv_has(e, C64_ZBA) ? 5u : 6u;
+    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
+    unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
     for (unsigned i = 0; i < nsave; ++i)
         rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
                        (int)(offsetof(c64_native_frame, saved) + i * 8)));
@@ -191,7 +233,8 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
         rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
         rv_put(e, rv_s(RV_FSTORE, 2, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
     }
-    rv_addi(e, R_T3, R_T3, -1);
+    if (!rv_no_budget_count(e))
+        rv_addi(e, R_T3, R_T3, -1);
     rv_move(e, R_A1, rv_core[30]);
     rv_li(e, R_A2, e->unit->entry.value);
     rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
@@ -219,8 +262,8 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
         rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 16)); /* sltiu t0, x1, 16 */
         skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
     }
-    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A7};
-    unsigned nsave = rv_has(e, C64_ZBA) ? 5u : 6u;
+    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
+    unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
     for (unsigned i = 0; i < nsave; ++i)
         rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
                        (int)(offsetof(c64_native_frame, saved) + i * 8)));
@@ -254,7 +297,8 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
     uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
     if (!is_full)
         rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
-    rv_addi(e, R_T3, R_T3, -1);
+    if (!rv_no_budget_count(e))
+        rv_addi(e, R_T3, R_T3, -1);
     if (libc_thunk_writes_mem(kind))
         rv_addi(e, R_T4, R_T4, 1);
     rv_move(e, R_A1, rv_core[30]);
@@ -283,6 +327,7 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
             return C64_ERR_FORMAT;
     a->link_count = a->word_count = a->reloc_count = a->deopt_count = 0;
     a->deferred_edges = 0;
+    a->cold_offset = 0;
     a->kills_entry_flags = false;
     rv_emitter e;
     memset(&e, 0, offsetof(rv_emitter, instrumentation));
@@ -295,11 +340,13 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
     memset(e.locations, 0, u->values * sizeof(*e.locations));
     memset(e.omit, 0, u->values * sizeof(*e.omit));
     memset(e.patterns, 0, u->count * sizeof(*e.patterns));
+    memset(e.sel_fold, 0, u->count * sizeof(*e.sel_fold));
     memset(e.address_base, 0, u->count * sizeof(*e.address_base));
     memset(e.displacement, 0, u->count * sizeof(*e.displacement));
     memset(e.canonical_import, 0, u->values * sizeof(*e.canonical_import));
     memset(e.low_only, 0, u->values * sizeof(*e.low_only));
     memset(e.dead_write, 0, u->count * sizeof(*e.dead_write));
+    memset(e.word_store, 0, u->count * sizeof(*e.word_store));
     memset(e.aligned, 0, u->count * sizeof(*e.aligned));
     memset(e.signed_load, 0, u->count * sizeof(*e.signed_load));
     memset(e.dead_flags, 0, u->count * sizeof(*e.dead_flags));
@@ -308,6 +355,7 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
     memset(e.side_flag, 0, u->count * sizeof(*e.side_flag));
     memset(e.ccmp_flag, 0, u->count * sizeof(*e.ccmp_flag));
     memset(e.fault_zext_end, 0, u->count * sizeof(*e.fault_zext_end));
+    memset(e.dead_const_end, 0, u->count * sizeof(*e.dead_const_end));
     memset(e.flag_mode, 0, u->count * sizeof(*e.flag_mode));
     for (unsigned i = 0; i < 32; ++i)
         a->host[i] = 0;

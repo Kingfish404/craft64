@@ -170,6 +170,40 @@ static void passes(void) {
     c64_ir_fold(&u);
     C64_CHECK(c64_ir_verify(&u) == C64_VERIFY_OK && u.count == 6 && u.values == 4);
     C64_CHECK(u.ops[4].a == u.ops[5].a && u.effects == 2);
+    /* 64-bit load masked by 0xff must preserve the AND; 8-bit load masked by 0xff folds away,
+       while 8-bit load masked by 0x0f must preserve the AND. */
+    c64_arena_reset(&arena);
+    C64_REQUIRE(c64_ir_begin(&b, &u, &arena, (c64_guest_pc){0}, 1, 16) == C64_OK);
+    u.origins[0] = (c64_origin){{0}, 0xf9400000, C64_OP_LDR};
+    c64_value ptr = c64_lift_read(&b, (c64_register){C64_REG_GPR, 1, 64});
+    c64_value addr = c64_ir_emit(&b, (c64_ir_op){.tag = C64_IR_ADDRESS, .type = C64_ADDRESS, .a = ptr});
+    c64_value ld64 = c64_ir_emit(&b, (c64_ir_op){.tag = C64_IR_LOAD,
+                                                 .type = C64_I64,
+                                                 .a = addr,
+                                                 .size = 8,
+                                                 .alignment = 1,
+                                                 .access = C64_ACCESS_READ});
+    c64_value m64 = c64_lift_binary(&b, C64_IR_AND, C64_I64, ld64, c64_lift_const(&b, C64_I64, 0xff));
+    c64_lift_write(&b, (c64_register){C64_REG_GPR, 0, 64}, m64);
+    c64_value ld8 = c64_ir_emit(&b, (c64_ir_op){.tag = C64_IR_LOAD,
+                                                .type = C64_I32,
+                                                .a = addr,
+                                                .size = 1,
+                                                .alignment = 1,
+                                                .access = C64_ACCESS_READ});
+    c64_value m8_full = c64_lift_binary(&b, C64_IR_AND, C64_I32, ld8, c64_lift_const(&b, C64_I32, 0xff));
+    c64_value m8_part = c64_lift_binary(&b, C64_IR_AND, C64_I32, ld8, c64_lift_const(&b, C64_I32, 0x0f));
+    c64_lift_write(&b, (c64_register){C64_REG_GPR, 2, 32}, m8_full);
+    c64_lift_write(&b, (c64_register){C64_REG_GPR, 3, 32}, m8_part);
+    C64_REQUIRE(c64_ir_end(&b, (c64_terminator){.tag = C64_FALLTHROUGH, .next = {4}}) == C64_OK);
+    C64_REQUIRE(c64_ir_verify(&u) == C64_VERIFY_OK);
+    c64_ir_fold(&u);
+    C64_REQUIRE(c64_ir_verify(&u) == C64_VERIFY_OK);
+    unsigned ands = 0;
+    for (uint32_t i = 0; i < u.count; ++i)
+        if (u.ops[i].tag == C64_IR_AND)
+            ++ands;
+    C64_CHECK(ands == 2);
 }
 
 static void overflow(void) {

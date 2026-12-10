@@ -284,6 +284,8 @@ static bool extract_guest_cmdline(const c64_process *p, pid_t pid, char **out_bu
         free(raw);
         return false;
     }
+    while (used > 1 && raw[used - 1] == 0 && raw[used - 2] == 0)
+        --used;
     raw[used] = 0;
     size_t tok_cap = 32, ntok = 0;
     const char **toks = malloc(tok_cap * sizeof(*toks));
@@ -327,6 +329,72 @@ static bool extract_guest_cmdline(const c64_process *p, pid_t pid, char **out_bu
     const char *argv0 = nullptr;
     size_t guest = ntok;
     for (size_t i = start; i < ntok; ++i) {
+        if (!strcmp(toks[i], "--cmdline-fd") && i + 1 < ntok) {
+            char *end = nullptr;
+            long cfd = strtol(toks[i + 1], &end, 10);
+            if (end && !*end && cfd >= 0 && cfd < 65536) {
+                char fdpath[64];
+                snprintf(fdpath, sizeof(fdpath), "/proc/%d/fd/%ld", (int)pid, cfd);
+                int rfd = open(fdpath, O_RDONLY | O_CLOEXEC);
+                if (rfd >= 0) {
+                    size_t ncap = 4096, nused = 0;
+                    char *nraw = malloc(ncap);
+                    if (nraw) {
+                        for (;;) {
+                            if (nused + 1 >= ncap) {
+                                if (ncap >= 262144u)
+                                    break;
+                                char *grown = realloc(nraw, ncap * 2u);
+                                if (!grown) {
+                                    free(nraw);
+                                    nraw = nullptr;
+                                    break;
+                                }
+                                nraw = grown;
+                                ncap *= 2u;
+                            }
+                            ssize_t nr = read(rfd, nraw + nused, ncap - nused - 1);
+                            if (nr < 0 && errno == EINTR)
+                                continue;
+                            if (nr <= 0)
+                                break;
+                            nused += (size_t)nr;
+                        }
+                    }
+                    close(rfd);
+                    if (nraw && nused) {
+                        nraw[nused] = 0;
+                        free(raw);
+                        raw = nraw;
+                        used = nused;
+                        ntok = 0;
+                        for (size_t pos = 0; pos < used;) {
+                            if (ntok == tok_cap) {
+                                tok_cap *= 2u;
+                                const char **grown = realloc(toks, tok_cap * sizeof(*grown));
+                                if (!grown) {
+                                    free(toks);
+                                    free(raw);
+                                    return false;
+                                }
+                                toks = grown;
+                            }
+                            toks[ntok++] = raw + pos;
+                            pos += strlen(raw + pos) + 1;
+                        }
+                        argv0 = nullptr;
+                        guest = ntok;
+                        start = 0;
+                        i = 0;
+                        if (ntok >= 2 && !strcmp(toks[1], "--desktop"))
+                            i = 1;
+                        continue;
+                    }
+                    free(nraw);
+                }
+            }
+            break;
+        }
         if (!strcmp(toks[i], "--")) {
             guest = i + 1;
             break;
@@ -590,7 +658,8 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
             if (stat("/proc/self/task", &task) == 0 && record.stx_ino == task.st_ino &&
                 makedev(record.stx_dev_major, record.stx_dev_minor) == task.st_dev) {
                 pthread_mutex_lock(&p->thread_lock);
-                uint32_t threads = p->live_threads ? (uint32_t)p->live_threads : 1u;
+                unsigned lt = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED);
+                uint32_t threads = lt ? (uint32_t)lt : 1u;
                 pthread_mutex_unlock(&p->thread_lock);
                 record.stx_nlink = 2u + threads;
             }
@@ -918,6 +987,15 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
             if (prctl((int)a[0], &val, 0, 0, 0) < 0)
                 return -errno;
             return c64_copyout(p, a[1], &val, sizeof(val));
+        }
+        case 51: /* PR_SVE_GET_VL */
+            return 16;
+        case 50: { /* PR_SVE_SET_VL */
+            uint64_t vl = a[1] & 0xffffu;
+            uint64_t flags = a[1] & ~UINT64_C(0xffff);
+            if ((flags & ~UINT64_C(0x70000)) || vl < 16 || (vl & 15))
+                return -EINVAL;
+            return 16;
         }
         case PR_GET_SECCOMP:
         case 0x53564d41: /* PR_SET_VMA: guest VMA naming annotation */
@@ -1509,8 +1587,53 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
         return control(c, fd, a);
     case 29: {
         unsigned long op = a[1];
+        if (op == SIOCGIFCONF) {
+            struct ifconf ifc;
+            static_assert(sizeof(ifc) == 16);
+            if (!c64_desktop_read(p, a[2], &ifc, sizeof(ifc)))
+                return -EFAULT;
+            uint64_t guest_buf = (uint64_t)(uintptr_t)ifc.ifc_buf;
+            if (guest_buf == 0) {
+                struct ifconf host_ifc = {.ifc_len = 0, .ifc_buf = nullptr};
+                if (ioctl(fd, op, &host_ifc) < 0)
+                    return -errno;
+                ifc.ifc_len = host_ifc.ifc_len;
+                return c64_copyout(p, a[2], &ifc, sizeof(ifc));
+            }
+            if (ifc.ifc_len < 0)
+                return -EINVAL;
+            size_t cap = (size_t)ifc.ifc_len;
+            if (cap > (1u << 20))
+                cap = 1u << 20;
+            char dummy = 0;
+            char *buf = cap ? malloc(cap) : &dummy;
+            if (cap && !buf)
+                return -ENOMEM;
+            struct ifconf host_ifc = {.ifc_len = (int)cap, .ifc_buf = buf};
+            int rc = ioctl(fd, op, &host_ifc);
+            int err = errno;
+            if (rc < 0) {
+                if (cap)
+                    free(buf);
+                return -err;
+            }
+            int64_t out = 0;
+            size_t copy_n = host_ifc.ifc_len > 0 ? (size_t)host_ifc.ifc_len : 0;
+            if (copy_n > cap)
+                copy_n = cap;
+            if (copy_n > 0)
+                out = c64_copyout(p, guest_buf, buf, copy_n);
+            if (cap)
+                free(buf);
+            if (out < 0)
+                return out;
+            ifc.ifc_len = (int)copy_n;
+            return c64_copyout(p, a[2], &ifc, sizeof(ifc));
+        }
         if (op == SIOCGIFNAME || op == SIOCGIFINDEX || op == SIOCGIFFLAGS || op == SIOCGIFMTU ||
-            op == SIOCGIFADDR || op == SIOCGIFNETMASK || op == SIOCGIFHWADDR) {
+            op == SIOCGIFADDR || op == SIOCGIFDSTADDR || op == SIOCGIFBRDADDR ||
+            op == SIOCGIFNETMASK || op == SIOCGIFHWADDR || op == SIOCGIFMETRIC ||
+            op == SIOCGIFTXQLEN) {
             struct ifreq req;
             static_assert(sizeof(req) == 40);
             if (!c64_desktop_read(p, a[2], &req, sizeof(req)))

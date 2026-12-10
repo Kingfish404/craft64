@@ -1,6 +1,11 @@
 #define _GNU_SOURCE
 #include "linux/desktop.h"
+#include "linux/desktop_memory.h"
 #ifdef __linux__
+#include "base/endian.h"
+#include "elf/elf.h"
+#include "jit/frontend.h"
+#include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -12,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -86,15 +93,30 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
         bool changed;
     } map[C64_FD_LIMIT];
     int ret = 0;
+    DIR *fddir = opendir("/proc/self/fd");
     for (int i = 0; i < C64_FD_LIMIT; ++i) {
         c64_fd_slot slot = slots[i];
         int src = slot.file && !slot.cloexec ? slot.file->host : -1;
         if (slot.file && !slot.cloexec && src < 0)
             src = slot.file->kind == C64_OUTPUT ? 1 : slot.file->kind == C64_ERROR ? 2 : -1;
         map[i].source = src;
-        map[i].flags = fcntl(i, F_GETFD);
+        map[i].flags = fddir ? -1 : fcntl(i, F_GETFD);
         map[i].changed = false;
         map[i].saved = -1;
+    }
+    if (fddir) {
+        int dfd = dirfd(fddir);
+        struct dirent *de;
+        while ((de = readdir(fddir))) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9')
+                continue;
+            char *end = nullptr;
+            long v = strtol(de->d_name, &end, 10);
+            if (!end || *end || v < 0 || v >= C64_FD_LIMIT || v == dfd)
+                continue;
+            map[v].flags = fcntl((int)v, F_GETFD);
+        }
+        closedir(fddir);
     }
     int extra = -1;
     if (image_fd >= 0) {
@@ -244,7 +266,7 @@ static void *exec_thread(void *opaque) {
 static int execute(c64_process *p, const char *program, char *const argv[], char *const env[], int image_fd,
                    char *image_number, int launcher_fd) {
     pthread_mutex_lock(&p->thread_lock);
-    bool multiple = p->live_threads > 1;
+    bool multiple = __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) > 1;
     pthread_mutex_unlock(&p->thread_lock);
     if (multiple) {
         exec_request r = {p, program, argv, env, c64_fd_slots(p), image_fd, launcher_fd, 0, image_number};
@@ -341,6 +363,430 @@ static bool parse_shebang(int fd, char interp[256], char interp_arg[256]) {
     return true;
 }
 
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    uint8_t *bytes;
+} cached_elf_file;
+
+static cached_elf_file interp_cache;
+
+static int read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size) {
+    struct stat st;
+    if (fstat(fd, &st) < 0)
+        return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size < 64)
+        return -ENOEXEC;
+    if ((uintmax_t)st.st_size > 128u * 1024u * 1024u)
+        return 1;
+    size_t size = (size_t)st.st_size;
+    uint8_t *buf = malloc(size);
+    if (!buf)
+        return -ENOMEM;
+    for (size_t pos = 0; pos < size;) {
+        size_t chunk = size - pos;
+        if (chunk > 1024 * 1024)
+            chunk = 1024 * 1024;
+        ssize_t n = pread(fd, buf + pos, chunk, (off_t)pos);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            int err = n < 0 ? -errno : -ENOEXEC;
+            free(buf);
+            return err;
+        }
+        pos += (size_t)n;
+    }
+    *out_bytes = buf;
+    *out_size = size;
+    return 0;
+}
+
+static int load_cached_interp(const c64_process *p, const char *interp_name, c64_byte_span *out) {
+    int ifd = c64_root_file(p->root, interp_name, 0);
+    if (ifd < 0 && (errno == ENOENT || errno == ENOTDIR))
+        ifd = open(interp_name, O_RDONLY | O_CLOEXEC);
+    if (ifd < 0)
+        return -errno;
+    struct stat st;
+    if (fstat(ifd, &st) < 0) {
+        int err = -errno;
+        close(ifd);
+        return err;
+    }
+    if (interp_cache.bytes && interp_cache.dev == st.st_dev && interp_cache.ino == st.st_ino &&
+        interp_cache.size == st.st_size && interp_cache.mtime.tv_sec == st.st_mtim.tv_sec &&
+        interp_cache.mtime.tv_nsec == st.st_mtim.tv_nsec) {
+        close(ifd);
+        *out = (c64_byte_span){interp_cache.bytes, (size_t)interp_cache.size};
+        return 0;
+    }
+    uint8_t *buf = nullptr;
+    size_t size = 0;
+    int err = read_fd_all(ifd, &buf, &size);
+    close(ifd);
+    if (err)
+        return err;
+    free(interp_cache.bytes);
+    interp_cache = (cached_elf_file){
+        .dev = st.st_dev,
+        .ino = st.st_ino,
+        .size = st.st_size,
+        .mtime = st.st_mtim,
+        .bytes = buf,
+    };
+    *out = (c64_byte_span){buf, size};
+    return 0;
+}
+
+static char *host_arg_start;
+static size_t host_arg_len;
+
+void c64_set_host_argv(int argc, char **argv) {
+    if (argc <= 0 || !argv || !argv[0])
+        return;
+    char *start = argv[0];
+    char *end = start;
+    for (int i = 0; i < argc; ++i) {
+        if (!argv[i] || argv[i] < end)
+            return;
+        end = argv[i] + strlen(argv[i]) + 1;
+    }
+    /* Verify argv[0] backs the kernel /proc/<pid>/cmdline (false under qemu-user). */
+    int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        char comm[32] = {0};
+        ssize_t cn = read(cfd, comm, sizeof(comm) - 1);
+        close(cfd);
+        if (cn >= 5 && !memcmp(comm, "qemu-", 5))
+            return;
+    }
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/cmdline", (int)getpid());
+    int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    char probe[256];
+    ssize_t n = read(fd, probe, sizeof(probe));
+    close(fd);
+    size_t len0 = strlen(argv[0]) + 1;
+    if (n <= 0 || (size_t)n < (len0 < sizeof(probe) ? len0 : sizeof(probe)) ||
+        memcmp(probe, argv[0], len0 < sizeof(probe) ? len0 : sizeof(probe)) != 0)
+        return;
+    host_arg_start = start;
+    host_arg_len = (size_t)(end - start);
+}
+
+static size_t format_host_cmdline(char *dst, size_t cap, const c64_process *p, const char *path,
+                                  const strings *args) {
+    const char *lpath = p->launcher_path ? p->launcher_path : "craft64";
+    const char *base = strrchr(lpath, '/');
+    const char *prog = base ? base + 1 : lpath;
+    const char *argv0 = (args->count && strcmp(args->v[0], path) != 0) ? args->v[0] : nullptr;
+    size_t pos = 0;
+#define APPEND_TOK(s)                                                                              \
+    do {                                                                                           \
+        size_t _l = strlen(s) + 1;                                                                 \
+        if (pos + _l > cap)                                                                        \
+            return 0;                                                                              \
+        memcpy(dst + pos, (s), _l);                                                                \
+        pos += _l;                                                                                 \
+    } while (0)
+    APPEND_TOK(prog);
+    APPEND_TOK("--desktop");
+    if (argv0) {
+        APPEND_TOK("--argv0");
+        APPEND_TOK(argv0);
+    }
+    APPEND_TOK("--");
+    APPEND_TOK(path);
+    for (size_t i = 1; i < args->count; ++i)
+        APPEND_TOK(args->v[i]);
+#undef APPEND_TOK
+    return pos;
+}
+
+/* Fast in-process ARM64 ELF execve: skips host fork/execve of the launcher,
+   ld-linux-riscv64 startup, and JIT recompilation (retaining CoW c64_memo).
+   Returns 0 on success, 1 to fall back to host launcher exec, or <0 errno. */
+static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const strings *args,
+                                 const strings *env) {
+    c64_thread *cur = c64_current_thread;
+    if (!cur || cur->engine != p->engine || cur->engine->shared_vm || p->vm->remote ||
+        p->run.budget.present || p->run.engine == C64_ENGINE_INTERP || !host_arg_start)
+        return 1;
+    pthread_mutex_lock(&p->thread_lock);
+    bool single = __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) == 1;
+    pthread_mutex_unlock(&p->thread_lock);
+    if (!single)
+        return 1;
+    if (args->count > C64_STACK_ARGS / 8 || env->count > C64_STACK_ARGS / 8)
+        return 1;
+    char *cmdline_buf = malloc(host_arg_len);
+    if (!cmdline_buf)
+        return -ENOMEM;
+    int new_cmdline_fd = -1;
+    size_t cmdline_used = format_host_cmdline(cmdline_buf, host_arg_len, p, path, args);
+    if (!cmdline_used) {
+        size_t full_cap = strlen(path) + 128;
+        for (size_t i = 0; i < args->count; ++i)
+            full_cap += strlen(args->v[i]) + 1;
+        char *full_buf = malloc(full_cap);
+        size_t full_used = full_buf ? format_host_cmdline(full_buf, full_cap, p, path, args) : 0;
+        if (!full_used) {
+            free(full_buf);
+            free(cmdline_buf);
+            return 1;
+        }
+        int mfd = memfd_create("c64-cmdline", MFD_CLOEXEC);
+        if (mfd >= 0) {
+            int high = fcntl(mfd, F_DUPFD_CLOEXEC, C64_FD_LIMIT);
+            if (high >= 0) {
+                close(mfd);
+                mfd = high;
+            }
+            size_t written = 0;
+            while (written < full_used) {
+                ssize_t nw = write(mfd, full_buf + written, full_used - written);
+                if (nw < 0 && errno == EINTR)
+                    continue;
+                if (nw <= 0)
+                    break;
+                written += (size_t)nw;
+            }
+            if (written == full_used && lseek(mfd, 0, SEEK_SET) == 0)
+                new_cmdline_fd = mfd;
+            else
+                close(mfd);
+        }
+        free(full_buf);
+        if (new_cmdline_fd >= 0) {
+            const char *lpath = p->launcher_path ? p->launcher_path : "craft64";
+            const char *base = strrchr(lpath, '/');
+            const char *prog = base ? base + 1 : lpath;
+            char fdnum[16];
+            snprintf(fdnum, sizeof(fdnum), "%d", new_cmdline_fd);
+            size_t pos = 0;
+            const char *toks[4] = {prog, "--desktop", "--cmdline-fd", fdnum};
+            bool ok = true;
+            for (unsigned ti = 0; ti < 4; ++ti) {
+                size_t tl = strlen(toks[ti]) + 1;
+                if (pos + tl > host_arg_len) {
+                    ok = false;
+                    break;
+                }
+                memcpy(cmdline_buf + pos, toks[ti], tl);
+                pos += tl;
+            }
+            if (ok)
+                cmdline_used = pos;
+        }
+        if (!cmdline_used) {
+            if (new_cmdline_fd >= 0)
+                close(new_cmdline_fd);
+            free(cmdline_buf);
+            return 1;
+        }
+    }
+    uint8_t *main_bytes = nullptr;
+    size_t main_size = 0;
+    int err = read_fd_all(fd, &main_bytes, &main_size);
+    if (err) {
+        if (new_cmdline_fd >= 0)
+            close(new_cmdline_fd);
+        free(cmdline_buf);
+        return err;
+    }
+    c64_elf main_elf = {0}, interp_elf = {0};
+    c64_elf *interp_ptr = nullptr;
+    c64_vm *new_vm = nullptr;
+    c64_byte_span *spans = nullptr;
+    char *new_exe_path = nullptr;
+    int new_exe_fd = -1;
+    c64_status st = c64_elf_parse((c64_byte_span){main_bytes, main_size}, C64_PIE_BASE, &main_elf);
+    if (st != C64_OK) {
+        err = st == C64_ERR_NOMEM ? -ENOMEM : -ENOEXEC;
+        goto fail;
+    }
+    if (main_elf.interpreter) {
+        c64_byte_span interp_span = {0};
+        err = load_cached_interp(p, main_elf.interpreter, &interp_span);
+        if (err)
+            goto fail;
+        st = c64_elf_parse(interp_span, C64_INTERP_BASE, &interp_elf);
+        if (st != C64_OK) {
+            err = st == C64_ERR_NOMEM ? -ENOMEM : -ENOEXEC;
+            goto fail;
+        }
+        interp_ptr = &interp_elf;
+    }
+    st = c64_vm_create(cur->engine->profile.va_bits, &new_vm);
+    if (st != C64_OK) {
+        err = -ENOMEM;
+        goto fail;
+    }
+    c64_image_info img = {0};
+    st = c64_elf_map(new_vm, &main_elf, interp_ptr, &img);
+    if (st == C64_OK)
+        st = c64_vm_map(new_vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
+    if (st != C64_OK) {
+        err = st == C64_ERR_NOMEM ? -ENOMEM : -ENOEXEC;
+        goto fail;
+    }
+    if (!p->services.clock) {
+        img.vdso = C64_VDSO_BASE;
+        c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
+                                 C64_LIBC_CLOCK_GETTIME, false);
+        c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,
+                                 C64_LIBC_GETTIMEOFDAY, false);
+        c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETRES_OFF,
+                                 C64_LIBC_CLOCK_GETRES, false);
+    }
+    size_t total_spans = args->count + env->count;
+    spans = calloc(total_spans ? total_spans : 1u, sizeof(*spans));
+    if (!spans) {
+        err = -ENOMEM;
+        goto fail;
+    }
+    for (size_t i = 0; i < args->count; ++i)
+        spans[i] = (c64_byte_span){(const uint8_t *)args->v[i], strnlen(args->v[i], C64_STACK_ARGS)};
+    for (size_t i = 0; i < env->count; ++i)
+        spans[args->count + i] =
+            (c64_byte_span){(const uint8_t *)env->v[i], strnlen(env->v[i], C64_STACK_ARGS)};
+    uint8_t rand16[16];
+    if (!c64_random_bytes(p, rand16, sizeof(rand16))) {
+        err = -EIO;
+        goto fail;
+    }
+    uint64_t new_sp = 0, rand_addr = 0;
+    st = c64_elf_stack(new_vm, &img, spans, args->count, spans + args->count, env->count, rand16,
+                       &new_sp, &rand_addr);
+    if (st != C64_OK) {
+        err = st == C64_ERR_CAPACITY ? 1 : st == C64_ERR_NOMEM ? -ENOMEM : -E2BIG;
+        goto fail;
+    }
+    new_exe_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (new_exe_fd < 0) {
+        err = -errno;
+        goto fail;
+    }
+    new_exe_path = strdup(path);
+    if (!new_exe_path) {
+        err = -ENOMEM;
+        goto fail;
+    }
+    /* Point of no return: commit the new guest image in place. */
+    if (p->cmdline_fd >= 0)
+        close(p->cmdline_fd);
+    p->cmdline_fd = new_cmdline_fd;
+    memcpy(host_arg_start, cmdline_buf, cmdline_used);
+    if (cmdline_used < host_arg_len)
+        memset(host_arg_start + cmdline_used, 0, host_arg_len - cmdline_used);
+    free(cmdline_buf);
+    free(spans);
+    c64_elf_destroy(&interp_elf);
+    c64_elf_destroy(&main_elf);
+    free(main_bytes);
+    pthread_mutex_lock(&p->fd_lock);
+    c64_fd_slot *slots = c64_fd_slots(p);
+    for (unsigned k = 0; k < C64_FD_LIMIT; ++k) {
+        if (slots[k].file && slots[k].cloexec) {
+            c64_file *f = slots[k].file;
+            slots[k] = (c64_fd_slot){0};
+            c64_file_release(p, f);
+        }
+    }
+    pthread_mutex_unlock(&p->fd_lock);
+    c64_sparse_destroy(p);
+    for (unsigned s = 0; s < 64; ++s)
+        if (c64_load_le64(p->actions[s]) > 1)
+            memset(p->actions[s], 0, sizeof(p->actions[s]));
+    memset(p->altstack, 0, sizeof(p->altstack));
+    p->altstack[8] = 2;
+    memset(cur->altstack, 0, sizeof(cur->altstack));
+    cur->altstack[8] = 2;
+    p->sigreturn_pc = 0;
+    p->robust_head = 0;
+    cur->clear_child_tid = 0;
+    cur->robust_head = 0;
+    cur->rseq_area = 0;
+    cur->rseq_sig = 0;
+    cur->futex_cache_epoch = 0;
+    cur->futex_cache_page = nullptr;
+    if (p->owns_exe_fd && p->exe_fd >= 0)
+        close(p->exe_fd);
+    p->exe_fd = new_exe_fd;
+    p->owns_exe_fd = true;
+    if (p->owns_exe_path)
+        free((void *)p->exe_path);
+    p->exe_path = new_exe_path;
+    p->owns_exe_path = true;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash && slash[1] ? slash + 1 : path;
+    size_t nlen = strnlen(base, sizeof(p->name) - 1);
+    memcpy(p->name, base, nlen);
+    p->name[nlen] = 0;
+    (void)prctl(PR_SET_NAME, p->name, 0, 0, 0);
+    p->heap_floor = img.heap;
+    p->brk = img.heap;
+    p->mmap_cursor = 0x80000000;
+    p->fork_keep_slice = false;
+    if (p->fork_pool_stale) {
+        for (unsigned pi = 0; pi < p->jit_pool_count; ++pi) {
+            c64_jit_destroy_detached(p->jit_pool[pi]);
+            p->jit_pool[pi] = nullptr;
+        }
+        p->jit_pool_count = 0;
+        p->fork_pool_stale = false;
+    }
+    c64_jit *j = cur->engine->jit;
+    unsigned old_va_flags = p->vm->direct.flags;
+    uintptr_t old_va_bias = p->vm->direct.bias;
+    bool try_rebind = j && !j->exact && p->vm->direct.mapping;
+    bool transferred = try_rebind && c64_direct_transfer_exec(p->vm, new_vm);
+    if (j && !try_rebind)
+        c64_jit_reset_exec(j);
+    c64_vm *old_vm = p->vm;
+    new_vm->monitor = &cur->engine->reservation;
+    p->vm = new_vm;
+    cur->engine->vm = new_vm;
+    c64_vm_destroy(old_vm);
+    memset(cur->engine->cache, 0, sizeof(cur->engine->cache));
+    cur->engine->context = (c64_guest_context){.pc = {img.pc}, .sp = new_sp};
+    c64_clear_monitor(cur->engine);
+    if (j) {
+        if (try_rebind) {
+            if (!transferred)
+                c64_direct_open(new_vm, j->va_mode);
+            if (new_vm->direct.mapping && new_vm->direct.flags == old_va_flags &&
+                new_vm->direct.bias == old_va_bias) {
+                c64_jit_rebind_exec(cur->engine, j);
+            } else {
+                c64_jit_reset_exec(j);
+                c64_chain_sync(cur->engine);
+            }
+        } else {
+            c64_chain_sync(cur->engine);
+        }
+    }
+    return 0;
+fail:
+    if (new_cmdline_fd >= 0)
+        close(new_cmdline_fd);
+    free(cmdline_buf);
+    if (new_exe_fd >= 0)
+        close(new_exe_fd);
+    free(new_exe_path);
+    free(spans);
+    c64_vm_destroy(new_vm);
+    c64_elf_destroy(&interp_elf);
+    c64_elf_destroy(&main_elf);
+    free(main_bytes);
+    return err;
+}
+
 static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
     c64_process *p = c->p;
     unsigned i = at ? 1 : 0;
@@ -421,6 +867,15 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
     err = read_strings(p, a[i + 1], &args);
     if (!err)
         err = read_strings(p, a[i + 2], &env);
+    if (!err && arm && !shebang_arm) {
+        int inproc = exec_arm64_in_process(p, fd, path, &args, &env);
+        if (inproc <= 0) {
+            close(fd);
+            free_strings(&args);
+            free_strings(&env);
+            return inproc;
+        }
+    }
     if (!err && (arm || shebang_arm)) {
         char **v = calloc(args.count + 16, sizeof(*v));
         if (!p->launcher_path && p->launcher_fd < 0)

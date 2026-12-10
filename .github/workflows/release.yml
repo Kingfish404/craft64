@@ -148,10 +148,12 @@ jobs:
           Production RV64 Linux release packages for executing little-endian AArch64 Linux user programs with transparent \`binfmt_misc\` support.
 
           ### Artifacts
-          - \`craft64_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RV64GC baseline systems (includes \`craft64\`, \`craft64-static\`, \`craft64-compiler-worker\`, \`craft64-binfmt\`, bundled AArch64 runtime rootfs, \`systemd-binfmt\` / \`binfmt-support\` integration, static SDK and headers)
-          - \`craft64-rva23_${VERSION}_riscv64.deb\` — Debian/Ubuntu package tuned for RVA23 + RVV 1.0 silicon (e.g. SpacemiT K3)
+          - \`craft64_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RV64GC universal baseline systems (e.g. XuanTie C920, StarFive JH7110; JIT still probes Zba/Zbb/Zbs/Zicond and RVV 1.0 dynamically)
+          - \`craft64-rva22_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA22 silicon with runtime RVV 1.0 (e.g. SpacemiT K1, SiFive P550)
+          - \`craft64-rva23_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA23 silicon with runtime RVV 1.0 (e.g. SpacemiT K3)
           - \`craft64-${VERSION}-rv64gc.tar.gz\` — Self-contained offline RV64GC kit with verification smoke suite and \`make install\` / \`make install-binfmt\`
-          - \`craft64-${VERSION}-rva23-k3.tar.gz\` — Self-contained offline RVA23+RVV 1.0 kit
+          - \`craft64-${VERSION}-rva22.tar.gz\` — Self-contained offline RVA22 kit
+          - \`craft64-${VERSION}-rva23.tar.gz\` — Self-contained offline RVA23 kit
           - \`craft64-${VERSION}-src.tar.gz\` — Reproducible source archive
           - \`SHA256SUMS\` — Consolidated SHA-256 checksums
 

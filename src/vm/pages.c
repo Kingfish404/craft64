@@ -50,13 +50,31 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
         c64_vm_bump_code_epoch(vm, first, last);
 }
 
+alignas(64) const uint8_t c64_zero_page[C64_PAGE_SIZE];
+
+bool c64_page_materialize(c64_vm *vm, c64_page *p) {
+    if (!p->direct_only || p->shared_host || (vm->direct.alias && c64_in_aperture(p->number)))
+        return true;
+    uint8_t *buf = calloc(1, C64_PAGE_SIZE);
+    if (!buf)
+        return false;
+    p->shared_host = buf;
+    p->heap_data = true;
+    p->zero_clean = false;
+    return true;
+}
+
 void c64_page_free(c64_page *p) {
     if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
         return;
+    if (p->heap_data) {
+        free(p->shared_host);
+    } else {
 #ifdef __linux__
-    if (p->shared_host && !p->external_host)
-        munmap(p->shared_host, C64_PAGE_SIZE);
+        if (p->shared_host && !p->external_host)
+            munmap(p->shared_host, C64_PAGE_SIZE);
 #endif
+    }
     free(p);
 }
 
@@ -100,7 +118,7 @@ c64_status c64_vm_create(uint8_t va_bits, c64_vm **out) {
     if (!vm)
         return C64_ERR_NOMEM;
     vm->limit = UINT64_C(1) << va_bits;
-    vm->mapping_epoch = vm->mutation = vm->code_epoch = 1;
+    vm->mapping_epoch = vm->mutation = vm->code_epoch = vm->exec_map_epoch = 1;
     vm->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
     pthread_rwlock_init(&vm->lock, nullptr);
     *out = vm;
@@ -131,6 +149,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
     copy->mapping_epoch = source->mapping_epoch;
     copy->mutation = source->mutation;
     copy->code_epoch = source->code_epoch;
+    copy->exec_map_epoch = source->exec_map_epoch;
     copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
     if (source->count) {
         copy->pages = calloc(source->count, sizeof(*copy->pages));
@@ -140,18 +159,26 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
     }
     while (copy->count < source->count) {
         c64_page *src = source->pages[copy->count];
-        c64_page *p = malloc(C64_PAGE_FULL_SIZE);
+        bool zero = src->zero_clean && !source->direct.mapping &&
+                    !(source->direct.alias && c64_in_aperture(src->number));
+        bool slim = zero && src->direct_only;
+        c64_page *p = slim   ? calloc(1, sizeof(*p))
+                      : zero ? calloc(1, C64_PAGE_FULL_SIZE)
+                             : malloc(C64_PAGE_FULL_SIZE);
         if (!p)
             goto fail;
         memcpy(p, src, sizeof(*p));
         p->refs = 1;
         p->shared_host = nullptr;
         p->alias_next = nullptr;
-        p->direct_only = false;
+        p->direct_only = slim;
+        p->heap_data = false;
         p->private_file = false;
+        p->zero_clean = zero;
         p->shm_base = 0;
-        p->generation = c64_page_version(source, p);
-        memcpy(p->data, c64_page_data(source, src), C64_PAGE_SIZE);
+        p->generation = c64_page_version(source, src);
+        if (!zero)
+            memcpy(p->data, c64_page_data(source, src), C64_PAGE_SIZE);
         copy->pages[copy->count++] = p;
     }
     *out = copy;

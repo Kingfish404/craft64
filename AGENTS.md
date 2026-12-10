@@ -15,9 +15,9 @@ Instructions for AI coding and operations agents working in **CRaft64** (an AArc
   - `compiler/` & `artifact/` — Local/worker compilation, translation memo, disk artifact cache.
   - `host/linux/` — Executable arena allocator, Direct-VA `memfd`, signals, `pidfd`/IPC.
 - `tests/` — Unit tests, AArch64 oracle corpus, CLI/binfmt/desktop/concurrency/app/game/benchmark harnesses.
-- `tools/` — Build, cross-packaging, RV64 installer/benchmark runners, and desktop helpers (`tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
+- `tools/` — Build, cross-packaging, RV64 installer/benchmark runners, and desktop helpers (`tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
 - `docs/` — Architecture, ABI/IPC/memory specs, build guides, and RV64 benchmark reports.
-- `app/` — Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`).
+- `app/` — Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`).
 
 ## Build & Test Commands
 
@@ -32,15 +32,15 @@ make -j"$(nproc)" rv64-test rv64-desktop-test
 make -j"$(nproc)" doc-check
 ./tools/check/names.sh
 
-# Deploy and verify natively on an RV64 host (set K3_HOST explicitly)
-K3_HOST=<user@rv64-host> ./tools/k3/install.sh
+# Deploy and verify natively on an RV64 host (auto-detects rv64gc/rva22/rva23; set RV64_HOST explicitly)
+RV64_HOST=<user@rv64-host> ./tools/rv64/install.sh
 ```
 
 ## Coding & Verification Conventions
 
 - **Language & warnings**: Strict C23 (`-std=c23 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2`). Keep zero external runtime dependencies.
 - **Safety & concurrency**: Preserve strict W^X publication, signal-safe fault recovery, and `exec_gate` / `vm->lock` / `fd_lock` lock ordering. Any threading or atomic change must pass `sanitize` (ASan+UBSan) and `tsan` (Clang TSan).
-- **RV64 target coverage**: Verify JIT and memory changes across RV64GC, Zba/Zbb/Zbs/Zicond, and RVA23 RVV 1.0 (`VLEN=128` and `VLEN=256`) via `rv64-test` and `rv64-desktop-test`.
+- **RV64 target coverage**: Verify JIT and memory changes across RV64GC, RVA22 (`Zba`/`Zbb`/`Zbs`), RVA23 (`Zba`/`Zbb`/`Zbs`/`Zicond`), and RVV 1.0 (`VLEN=128` and `VLEN=256`) via `rv64-test` and `rv64-desktop-test`.
 - **Documentation & audits**: Keep docs free of dates, private hostnames, usernames, or machine-specific paths. Run `make doc-check` and `./tools/check/names.sh` (`0 findings`) after any doc or source edit.
 
 ## Desktop Application Runbooks (`app/`)

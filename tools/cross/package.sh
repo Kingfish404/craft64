@@ -9,10 +9,10 @@ mkdir -p "$out"
 stage=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 common="$stage/common"
-install -d "$common"/{fixtures,rootfs,host/lib,neon,tools/k3,tools/bench,lib,include/craft64,share/binfmt.d,share/binfmts,notices,source/craft64}
+install -d "$common"/{fixtures,rootfs,host/lib,neon,tools/rv64,tools/bench,lib,include/craft64,share/binfmt.d,share/binfmts,notices,source/craft64}
 install -m644 LICENSE "$common"
-install -m644 tools/k3/Makefile "$common"
-install tools/k3/smoke.sh "$common/tools/k3"
+install -m644 tools/rv64/Makefile "$common"
+install tools/rv64/smoke.sh tools/rv64/detect-isa.sh "$common/tools/rv64"
 install tools/bench/*.sh tools/bench/measure.py "$common/tools/bench"
 install -m644 include/craft64/*.h "$common/include/craft64/"
 install -m644 packaging/binfmt/craft64-aarch64.conf "$common/share/binfmt.d/"
@@ -102,9 +102,12 @@ GUIDE
 version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
 abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/artifact/artifact.h)
 source_id=$(cd "$common/source/craft64" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
-for tier in rv64gc rva23-k3; do
-    obj="$build/release-rv64gc"; flags=$RV64_CFLAGS
-    if [[ $tier == rva23-k3 ]]; then obj="$build/release-rva23"; flags=$K3_CFLAGS; fi
+for tier in rv64gc rva22 rva23; do
+    case "$tier" in
+        rv64gc) obj="$build/release-rv64gc"; flags=$RV64_CFLAGS ;;
+        rva22)  obj="$build/release-rva22";  flags=$RVA22_CFLAGS ;;
+        rva23)  obj="$build/release-rva23";  flags=$RVA23_CFLAGS ;;
+    esac
     name="craft64-$version-$tier"
     pkg="$stage/$name"
     cp -a "$common" "$pkg"

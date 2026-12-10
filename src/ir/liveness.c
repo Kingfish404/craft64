@@ -13,16 +13,19 @@ void c64_ir_last_uses(const c64_ir *u, uint32_t *last) {
         last[u->term.value - 1] = u->count;
 }
 
-bool c64_ir_flags_killed(const c64_ir *u) {
+bool c64_ir_flags_killed_mem(const c64_ir *u, bool ignore_mem) {
     for (uint32_t i = 0; i < u->count; ++i) {
         switch (u->ops[i].tag) {
         case C64_IR_FLAGS:
         case C64_IR_LOGIC_FLAGS:
             return true;
-        case C64_IR_COND_FLAGS:
-        case C64_IR_SELECT:
         case C64_IR_LOAD:
         case C64_IR_STORE:
+            if (!ignore_mem)
+                return false;
+            break;
+        case C64_IR_COND_FLAGS:
+        case C64_IR_SELECT:
         case C64_IR_SIDE_EXIT:
             return false;
         default:
@@ -30,6 +33,10 @@ bool c64_ir_flags_killed(const c64_ir *u) {
         }
     }
     return false;
+}
+
+bool c64_ir_flags_killed(const c64_ir *u) {
+    return c64_ir_flags_killed_mem(u, false);
 }
 
 void c64_ir_dead_flags(const c64_ir *u, bool *dead) {
