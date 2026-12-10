@@ -11,7 +11,9 @@
 #include <asm/hwprobe.h>
 #include <sys/syscall.h>
 #endif
+#if defined(__riscv)
 #include <sys/auxv.h>
+#endif
 #include <unistd.h>
 
 static uint32_t available_cpus(void) {
@@ -76,8 +78,6 @@ c64_host_caps c64_host_capabilities(void) {
                            .vlenb = vlenb,
                            .probed_isa = probed,
                            .available_cpus = available_cpus(),
-                           .hwcap = getauxval(AT_HWCAP),
-                           .hwcap2 = getauxval(AT_HWCAP2),
                            .fast_lui_mem = fast_lui_mem};
 }
 #endif

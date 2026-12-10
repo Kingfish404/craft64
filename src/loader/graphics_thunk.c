@@ -1941,6 +1941,10 @@ fail:
     return 0;
 }
 
+static const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name);
+static const c64_host_sym_desc *c64_graphics_find_egl_sym(const char *name);
+static const c64_host_sym_desc *c64_graphics_find_vk_sym(const char *name);
+
 static uint64_t thunk_egl_get_proc_addr(c64_native_frame *f, void *host_sym) {
     char nbuf[256];
     const char *name = nullptr;
@@ -2782,14 +2786,14 @@ static const c64_host_sym_desc *find_in(const c64_host_sym_desc *syms, size_t n,
     return nullptr;
 }
 
-const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name) {
+static const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name) {
     return find_in(gl_syms, sizeof(gl_syms) / sizeof(*gl_syms), name);
 }
 
-const c64_host_sym_desc *c64_graphics_find_egl_sym(const char *name) {
+static const c64_host_sym_desc *c64_graphics_find_egl_sym(const char *name) {
     return find_in(egl_syms, sizeof(egl_syms) / sizeof(*egl_syms), name);
 }
 
-const c64_host_sym_desc *c64_graphics_find_vk_sym(const char *name) {
+static const c64_host_sym_desc *c64_graphics_find_vk_sym(const char *name) {
     return find_in(vk_syms, sizeof(vk_syms) / sizeof(*vk_syms), name);
 }

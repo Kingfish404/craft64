@@ -582,7 +582,7 @@ def print_summary(data: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run CRaft64 physical RV64 cross-translator benchmarks.")
-    ap.add_argument("--host", default=os.environ.get("RV64_HOST") or os.environ.get("K3_HOST", ""),
+    ap.add_argument("--host", default=os.environ.get("RV64_HOST", ""),
                     help="SSH host for physical RV64 board (or set RV64_HOST)")
     ap.add_argument("--suites", default="coremark,neon,mt,ipc,sysperf", help="Comma-separated suites (coremark,neon,embench,mt,ipc,sysperf)")
     ap.add_argument("--engines", default="craft64,qemu,box64,felix86,native", help="Comma-separated engines (craft64,qemu,box64,felix86,native)")

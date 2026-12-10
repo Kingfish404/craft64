@@ -378,7 +378,6 @@ uint32_t rv_vseg(bool store, unsigned nf, unsigned size, unsigned reg, unsigned 
 uint32_t rv_vop(unsigned fn, unsigned mode, unsigned vd, unsigned vs2, unsigned vs1);
 void rv_vector_emit(rv_emitter *e, unsigned origin);
 void rv_vector_flush(rv_emitter *e);
-void rv_vector_sync(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask);
 void rv_vector_loop_sync(rv_emitter *e);
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);

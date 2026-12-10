@@ -32,7 +32,7 @@ void c64_fd_table_release(c64_process *p, c64_fd_table *table) {
         free(table);
 }
 
-int c64_desktop_errno(int err) {
+static int c64_desktop_errno(int err) {
     return err > 0 && err < 256 ? err : C64_EIO;
 }
 

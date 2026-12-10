@@ -104,9 +104,6 @@ c64_status c64_engine_create_thread_with_jit(c64_engine *parent, struct c64_jit 
     *out = e;
     return C64_OK;
 }
-c64_status c64_engine_create_thread(c64_engine *parent, c64_engine **out) {
-    return c64_engine_create_thread_with_jit(parent, nullptr, out);
-}
 
 void c64_engine_destroy(c64_engine *e) {
     if (e) {

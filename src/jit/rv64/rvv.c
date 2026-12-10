@@ -382,14 +382,6 @@ void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size) {
             rv_put(e, rv_vmem(false, sz, q, R_T0));
         }
 }
-void rv_vector_sync(rv_emitter *e) {
-    if (e->q_dirty) {
-        if (!e->q_size)
-            config(e, 1);
-        snapshot(e);
-        e->q_dirty = 0;
-    }
-}
 void rv_vector_flush(rv_emitter *e) {
     if (e->q_dirty) {
         snapshot(e);

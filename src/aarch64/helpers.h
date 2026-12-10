@@ -45,7 +45,6 @@ static inline uint32_t c64_modified_immediate(uint32_t word, unsigned size) {
 bool c64_helper_classify(uint32_t word, c64_helper *out);
 bool c64_helper_verify(const c64_helper *helper);
 const char *c64_helper_name(c64_helper_id id);
-c64_exit_kind c64_helper_execute(c64_engine *engine, const c64_helper *helper, c64_fault *fault);
 /* For cache entries admitted by c64_lift_word. */
 c64_exit_kind c64_helper_execute_verified(c64_engine *engine, const c64_helper *helper,
                                           c64_fault *fault);

@@ -34,7 +34,7 @@ for tier in rv64gc rva22 rva23; do
                 isa=rva22
                 ;;
             rva23)
-                model=${RVA23_CPU:-${K3_CPU:-rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256}}
+                model=${RVA23_CPU:-rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256}
                 isa=rva23
                 ;;
         esac

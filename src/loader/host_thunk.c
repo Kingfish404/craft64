@@ -163,7 +163,7 @@ void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool w
     return base ? (void *)(base + (guest_addr & (C64_PAGE_SIZE - 1))) : nullptr;
 }
 
-uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr) {
+static uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr) {
     if (!host_ptr)
         return 0;
     uintptr_t p = (uintptr_t)host_ptr;
@@ -172,7 +172,7 @@ uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr) {
     return (uint64_t)p;
 }
 
-uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
+static uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
     if (!vm || !host_str)
         return 0;
     size_t len = strlen(host_str) + 1;
@@ -300,8 +300,9 @@ c64_status c64_thunk_vm_unmap_host(c64_vm *vm, uint64_t guest_va, size_t mapped_
 
 /* --- Reverse-Callback Bridge (Host -> Guest Re-entrant Execution) --- */
 
-uint64_t c64_thunk_invoke_guest(uint64_t guest_pc, uint64_t a0, uint64_t a1, uint64_t a2,
-                                uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+static uint64_t c64_thunk_invoke_guest(uint64_t guest_pc, uint64_t a0, uint64_t a1, uint64_t a2,
+                                       uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                                       uint64_t a7) {
     c64_engine *e = active_thunk_engine;
 #ifdef __linux__
     c64_thread *t = c64_current_thread;
@@ -407,22 +408,6 @@ void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc) {
     return nullptr;
 }
 
-void c64_thunk_callback_free(void *host_fn) {
-    if (!host_fn)
-        return;
-    pthread_mutex_lock(&cb_lock);
-    for (unsigned i = 0; i < CB_SLOT_MAX; ++i) {
-        void *p = nullptr;
-        cb_fn_t fn = cb_table[i];
-        memcpy(&p, &fn, sizeof(p));
-        if (p == host_fn) {
-            cb_slots[i].in_use = false;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&cb_lock);
-}
-
 /* --- Generic Signature-Driven ABI Marshaller --- */
 
 static inline float ctx_f32(const c64_guest_context *c, unsigned r) {
@@ -463,8 +448,8 @@ static uint64_t read_guest_arg(c64_native_frame *f, unsigned idx) {
     return c64_thunk_read_arg(f, idx);
 }
 
-uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const char *sig,
-                            bool require_exact_va) {
+static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const char *sig,
+                                   bool require_exact_va) {
     if (!f || !host_sym || !sig)
         return 0;
     if (require_exact_va && f->bias != 0)

@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-RV64_HOST=${RV64_HOST:-${K3_HOST:-}}
+RV64_HOST=${RV64_HOST:-}
 if [[ -z $RV64_HOST ]]; then
     echo "Usage: RV64_HOST=<user@rv64-host> $0" >&2
     exit 1

@@ -42,7 +42,6 @@ typedef struct c64_desktop_call {
 } c64_desktop_call;
 c64_fd_table *c64_fd_table_copy(c64_fd_table *source);
 void c64_fd_table_release(c64_process *p, c64_fd_table *table);
-int c64_desktop_errno(int err);
 int64_t c64_host_result(long result);
 static inline bool c64_interrupt_requested(c64_process *p) {
     if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
@@ -81,7 +80,6 @@ bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t ad
 c64_desktop_handler c64_desktop_signal, c64_desktop_shm;
 c64_report_view c64_desktop_run(c64_process *p, c64_budget budget);
 void c64_gate_init(c64_process *p);
-void c64_gate_destroy(c64_process *p);
 /* Enter/leave the execution gate shared with zero shared cacheline writes on
    the fast path. Caller must not hold gate_writer_lock, fd_lock or thread_lock. */
 void c64_gate_enter_shared(c64_process *p, c64_thread *t);

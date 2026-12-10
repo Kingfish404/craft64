@@ -31,7 +31,6 @@ struct c64_engine {
     uint16_t sve_ffr;
     c64_cached_instruction cache[16];
 };
-c64_status c64_engine_create_thread(c64_engine *parent, c64_engine **out);
 c64_status c64_engine_create_thread_with_jit(c64_engine *parent, struct c64_jit *pooled,
                                              c64_engine **out);
 /* A per-thread request, raised from a signal handler, to end the current

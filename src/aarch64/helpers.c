@@ -638,13 +638,6 @@ bool c64_helper_verify(const c64_helper *h) {
 const char *c64_helper_name(c64_helper_id id) {
     return (unsigned)id < C64_HELPER_COUNT ? forms[id].name : "unknown";
 }
-c64_exit_kind c64_helper_execute(c64_engine *e, const c64_helper *h, c64_fault *fault) {
-    if (!e || !fault || !c64_helper_verify(h))
-        return C64_EXIT_INTERNAL;
-    if (!c64_profile_supports(&e->profile, h->features))
-        return C64_EXIT_UNSUPPORTED;
-    return c64_helper_execute_verified(e, h, fault);
-}
 c64_exit_kind c64_helper_execute_verified(c64_engine *e, const c64_helper *h, c64_fault *fault) {
     return forms[h->id].execute(e, h, fault);
 }

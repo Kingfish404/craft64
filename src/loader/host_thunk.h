@@ -50,30 +50,18 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind);
 
 /* Helper utilities shared between host_thunk.c and graphics_thunk.c. */
 void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool write);
-uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr);
 uint64_t c64_thunk_read_arg(c64_native_frame *f, unsigned idx);
-uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str);
 uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host_sym_desc *desc);
 c64_status c64_thunk_vm_map_host(c64_vm *vm, void *host_ptr, size_t size, unsigned perm,
                                  uint64_t *guest_va_out, size_t *mapped_size_out);
 c64_status c64_thunk_vm_unmap_host(c64_vm *vm, uint64_t guest_va, size_t mapped_size);
 
-/* Generic signature-driven marshaller (used directly or from custom wrappers). */
-uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const char *sig,
-                            bool require_exact_va);
-
 /* Reverse-callback bridge: wraps a guest AArch64 function PC into a native
    host C function pointer that re-entrantly executes guest code on the calling
    thread's engine. */
 void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc);
-void c64_thunk_callback_free(void *host_fn);
-uint64_t c64_thunk_invoke_guest(uint64_t guest_pc, uint64_t a0, uint64_t a1, uint64_t a2,
-                                uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 
 /* Graphics library descriptors provided by graphics_thunk.c. */
 const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count);
-const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name);
-const c64_host_sym_desc *c64_graphics_find_egl_sym(const char *name);
-const c64_host_sym_desc *c64_graphics_find_vk_sym(const char *name);
 
 #endif

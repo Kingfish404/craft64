@@ -115,11 +115,9 @@ uint64_t c64_ir_evaluate(const c64_ir_op *op, uint64_t a, uint64_t b, uint32_t n
 enum { C64_CFG_LIMIT = 32 };
 typedef struct {
     c64_guest_pc pc, successor[2], side_targets[14];
-    uint32_t predecessors;
     uint8_t count, side_count, dead_edges;
     bool reads_flags, kills_flags, is_call, has_wflags;
 } c64_cfg_node;
-void c64_cfg_liveness(c64_cfg_node *nodes, unsigned count);
 void c64_region_forward(c64_ir *u);
 void c64_ir_dead_flags(const c64_ir *u, bool *dead);
 bool c64_ir_flags_killed(const c64_ir *u);

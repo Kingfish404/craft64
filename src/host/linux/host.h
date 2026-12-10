@@ -4,7 +4,6 @@
 
 typedef struct {
     uint32_t available_cpus, scalar_isa, probed_isa, vlenb;
-    uint64_t hwcap, hwcap2; /* Host kernel values, private to host feature selection. */
     bool fast_lui_mem;
 } c64_host_caps;
 

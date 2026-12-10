@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export CRAFT64_FIXTURE='stack bytes' CRAFT64_ARTIFACT_CACHE=off
 prefix=() worker=() limit=()
-rv64_cpu=${RV64_CPU:-${K3_CPU:-}}
+rv64_cpu=${RV64_CPU:-}
 if [[ -n ${CRAFT64_INSTRUCTION_LIMIT:-} ]]; then limit=(--max-instructions "$CRAFT64_INSTRUCTION_LIMIT"); fi
 if [[ -n ${QEMU_RISCV64:-} ]]; then
     export KIT_ROOT="$kit" RV64_CPU="${rv64_cpu:?CPU model required}" QEMU_RISCV64

@@ -17,7 +17,7 @@ void c64_gate_init(c64_process *p) {
     __atomic_store_n(&p->gate_writers, 0u, __ATOMIC_RELAXED);
 }
 
-void c64_gate_destroy(c64_process *p) {
+static void c64_gate_destroy(c64_process *p) {
     pthread_cond_destroy(&p->gate_cond);
     pthread_mutex_destroy(&p->gate_writer_lock);
 }
