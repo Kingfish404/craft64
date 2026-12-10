@@ -17,67 +17,67 @@
 #include <unistd.h>
 
 static uint32_t available_cpus(void) {
-    cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
-        return (uint32_t)CPU_COUNT(&allowed);
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    return online > 0 && (unsigned long)online <= UINT32_MAX ? (uint32_t)online : 1;
+	cpu_set_t allowed;
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
+		return (uint32_t)CPU_COUNT(&allowed);
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	return online > 0 && (unsigned long)online <= UINT32_MAX ? (uint32_t)online : 1;
 }
 
 c64_host_caps c64_host_capabilities(void) {
-    unsigned isa = 0, vlenb = 0;
-    bool fast_lui_mem = false;
+	unsigned isa = 0, vlenb = 0;
+	bool fast_lui_mem = false;
 #if defined(__riscv)
-    bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
+	bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
 #endif
 #if defined(SYS_riscv_hwprobe) && defined(RISCV_HWPROBE_KEY_IMA_EXT_0)
-    struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_IMA_EXT_0};
-    if (!syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) && p.key >= 0) {
-        vector &= (p.value & RISCV_HWPROBE_IMA_V) != 0;
-        if (p.value & RISCV_HWPROBE_EXT_ZBA)
-            isa |= C64_ZBA;
-        if (p.value & RISCV_HWPROBE_EXT_ZBB)
-            isa |= C64_ZBB;
-        if (p.value & RISCV_HWPROBE_EXT_ZBS)
-            isa |= C64_ZBS;
-        if (p.value & (UINT64_C(1) << 35))
-            isa |= C64_ZICOND;
-        if (p.value & (UINT64_C(1) << 32))
-            fast_lui_mem = true;
-    }
+	struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_IMA_EXT_0};
+	if (!syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) && p.key >= 0) {
+		vector &= (p.value & RISCV_HWPROBE_IMA_V) != 0;
+		if (p.value & RISCV_HWPROBE_EXT_ZBA)
+			isa |= C64_ZBA;
+		if (p.value & RISCV_HWPROBE_EXT_ZBB)
+			isa |= C64_ZBB;
+		if (p.value & RISCV_HWPROBE_EXT_ZBS)
+			isa |= C64_ZBS;
+		if (p.value & (UINT64_C(1) << 35))
+			isa |= C64_ZICOND;
+		if (p.value & (UINT64_C(1) << 32))
+			fast_lui_mem = true;
+	}
 #endif
 #if defined(__riscv)
-    /* The B bit in the ELF capabilities denotes the complete B extension. */
-    if (getauxval(AT_HWCAP) & (1ul << ('B' - 'A')))
-        isa |= C64_ZBA | C64_ZBB | C64_ZBS;
+	/* The B bit in the ELF capabilities denotes the complete B extension. */
+	if (getauxval(AT_HWCAP) & (1ul << ('B' - 'A')))
+		isa |= C64_ZBA | C64_ZBB | C64_ZBS;
 #endif
-    unsigned probed = isa;
+	unsigned probed = isa;
 #if defined(__riscv)
-    int control = prctl(70 /* PR_RISCV_V_GET_CONTROL */, 0ul, 0ul, 0ul, 0ul);
-    if (vector &&
-        ((control >= 0 && (control & 3) == 2) || (control < 0 && (errno == EINVAL || errno == ENOSYS)))) {
-        unsigned long bytes;
-        __asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
-        if (bytes >= 16 && bytes <= 8192 && !(bytes & (bytes - 1)))
-            vlenb = (unsigned)bytes;
-    }
-    const char *override = secure_getenv("CRAFT64_TEST_ISA");
-    if (override && !strcmp(override, "gc")) {
-        isa = 0;
-        vlenb = 0;
-    }
-    const char *disable = secure_getenv("CRAFT64_TEST_RVV");
-    if (disable && !strcmp(disable, "off"))
-        vlenb = 0;
-    if (override && !strcmp(override, "rva22"))
-        isa = C64_ZBA | C64_ZBB | C64_ZBS;
-    else if (override && !strcmp(override, "rva23"))
-        isa = C64_SCALAR_ISA;
+	int control = prctl(70 /* PR_RISCV_V_GET_CONTROL */, 0ul, 0ul, 0ul, 0ul);
+	if (vector &&
+		((control >= 0 && (control & 3) == 2) || (control < 0 && (errno == EINVAL || errno == ENOSYS)))) {
+		unsigned long bytes;
+		__asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
+		if (bytes >= 16 && bytes <= 8192 && !(bytes & (bytes - 1)))
+			vlenb = (unsigned)bytes;
+	}
+	const char *override = secure_getenv("CRAFT64_TEST_ISA");
+	if (override && !strcmp(override, "gc")) {
+		isa = 0;
+		vlenb = 0;
+	}
+	const char *disable = secure_getenv("CRAFT64_TEST_RVV");
+	if (disable && !strcmp(disable, "off"))
+		vlenb = 0;
+	if (override && !strcmp(override, "rva22"))
+		isa = C64_ZBA | C64_ZBB | C64_ZBS;
+	else if (override && !strcmp(override, "rva23"))
+		isa = C64_SCALAR_ISA;
 #endif
-    return (c64_host_caps){.scalar_isa = isa,
-                           .vlenb = vlenb,
-                           .probed_isa = probed,
-                           .available_cpus = available_cpus(),
-                           .fast_lui_mem = fast_lui_mem};
+	return (c64_host_caps){.scalar_isa = isa,
+							.vlenb = vlenb,
+							.probed_isa = probed,
+							.available_cpus = available_cpus(),
+							.fast_lui_mem = fast_lui_mem};
 }
 #endif

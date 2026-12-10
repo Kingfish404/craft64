@@ -5,9 +5,9 @@
 #include <stdio.h>
 
 typedef struct {
-    char name[96], setup[384], digest[65];
-    unsigned layer, opcode;
-    uint32_t words[ORACLE_WORDS], count;
+	char name[96], setup[384], digest[65];
+	unsigned layer, opcode;
+	uint32_t words[ORACLE_WORDS], count;
 } oracle_case;
 int oracle_next(FILE *manifest, FILE *assembled, oracle_case *test);
 bool oracle_initial(const oracle_case *test, oracle_image *image);

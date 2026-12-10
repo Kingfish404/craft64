@@ -1,5 +1,5 @@
 /* Fixed bits, operand layout and architectural effects for fetched helpers.
-   A shape refines variable fields before this entry is admitted. */
+	A shape refines variable fields before this entry is admitted. */
 C64_HELPER(READ_DCZID, system, 0xffffffe0, 0xd53b00e0, PLAIN, XD_OUT, CONFIG, 0)
 C64_HELPER(READ_CTR, system, 0xffffffe0, 0xd53b0020, PLAIN, XD_OUT, CONFIG, 0)
 C64_HELPER(READ_CNTFRQ, system, 0xffffffe0, 0xd53be000, PLAIN, XD_OUT, CONFIG, 0)

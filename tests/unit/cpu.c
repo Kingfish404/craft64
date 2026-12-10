@@ -8,387 +8,387 @@
 #include <string.h>
 
 /* Join each input to the production classifier and its independent expected
-   observation. One line per word preserves multi-instruction fault cases. */
+	observation. One line per word preserves multi-instruction fault cases. */
 int c64_dump_evidence(void) {
-    FILE *file = fopen("tests/oracle/corpus.tsv", "r");
-    if (!file)
-        return 1;
-    c64_guest_profile profile = c64_profile_default();
-    profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-    puts("layer\tcase\tword_index\tencoding\tscalar_id\thelper_form\tlowering\tir_tags\tterminator\tobservation_sha256");
-    oracle_case test;
-    int parsed;
-    while ((parsed = oracle_next(file, nullptr, &test)) > 0) {
-        for (unsigned i = 0; i < test.count; ++i) {
-            uint8_t bytes[8192];
-            c64_arena arena = {.base = bytes, .capacity = sizeof(bytes)};
-            c64_translation t;
-            printf("D%u\t%s\t%u\t%08x\t", test.layer, test.name, i, test.words[i]);
-            c64_status st = c64_lift_word((c64_guest_pc){ORACLE_ENTRY + 4u * i},
-                                          test.words[i], &profile, &arena, &t);
-            if (st != C64_OK) {
-                printf("-\t-\tdecode exit\t-\t-");
-            } else if (t.is_helper) {
-                printf("-\t%s\t%s\t-\t-", c64_helper_name(t.helper.id),
-                       rv_vector_form(&t.helper) ? "RVV eligible / GC helper" : "helper");
-            } else {
-                const c64_ir *u = &t.ir;
-                printf("%u\t-\tscalar IR\t", (unsigned)u->origins[0].opcode);
-                for (uint32_t j = 0; j < u->count; ++j)
-                    printf("%s%u", j ? "," : "", (unsigned)u->ops[j].tag);
-                printf("\t%u", (unsigned)u->term.tag);
-            }
-            printf("\t%s\n", test.layer ? test.digest : "-");
-        }
-    }
-    fclose(file);
-    return parsed < 0 || ferror(stdout);
+	FILE *file = fopen("tests/oracle/corpus.tsv", "r");
+	if (!file)
+		return 1;
+	c64_guest_profile profile = c64_profile_default();
+	profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	puts("layer\tcase\tword_index\tencoding\tscalar_id\thelper_form\tlowering\tir_tags\tterminator\tobservation_sha256");
+	oracle_case test;
+	int parsed;
+	while ((parsed = oracle_next(file, nullptr, &test)) > 0) {
+		for (unsigned i = 0; i < test.count; ++i) {
+			uint8_t bytes[8192];
+			c64_arena arena = {.base = bytes, .capacity = sizeof(bytes)};
+			c64_translation t;
+			printf("D%u\t%s\t%u\t%08x\t", test.layer, test.name, i, test.words[i]);
+			c64_status st = c64_lift_word((c64_guest_pc){ORACLE_ENTRY + 4u * i},
+											test.words[i], &profile, &arena, &t);
+			if (st != C64_OK) {
+				printf("-\t-\tdecode exit\t-\t-");
+			} else if (t.is_helper) {
+				printf("-\t%s\t%s\t-\t-", c64_helper_name(t.helper.id),
+						rv_vector_form(&t.helper) ? "RVV eligible / GC helper" : "helper");
+			} else {
+				const c64_ir *u = &t.ir;
+				printf("%u\t-\tscalar IR\t", (unsigned)u->origins[0].opcode);
+				for (uint32_t j = 0; j < u->count; ++j)
+					printf("%s%u", j ? "," : "", (unsigned)u->ops[j].tag);
+				printf("\t%u", (unsigned)u->term.tag);
+			}
+			printf("\t%s\n", test.layer ? test.digest : "-");
+		}
+	}
+	fclose(file);
+	return parsed < 0 || ferror(stdout);
 }
 
 static c64_engine *machine(const uint32_t *words, size_t count) {
-    c64_engine *e = nullptr;
-    c64_guest_profile profile = c64_profile_default();
-    profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-    if (c64_engine_create(&profile, &e) != C64_OK)
-        return nullptr;
-    if (c64_vm_map(e->vm, (c64_guest_range){{0x1000}, {4096}}, 7) ||
-        c64_vm_map(e->vm, (c64_guest_range){{0x2000}, {4096}}, 3))
-        goto fail;
-    for (size_t i = 0; i < count; ++i) {
-        uint8_t bytes[4];
-        c64_store_le32(bytes, words[i]);
-        if (c64_vm_write(e->vm, 0x1000 + i * 4, bytes, 4, nullptr))
-            goto fail;
-    }
-    e->context.pc.value = 0x1000;
-    return e;
+	c64_engine *e = nullptr;
+	c64_guest_profile profile = c64_profile_default();
+	profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	if (c64_engine_create(&profile, &e) != C64_OK)
+		return nullptr;
+	if (c64_vm_map(e->vm, (c64_guest_range){{0x1000}, {4096}}, 7) ||
+		c64_vm_map(e->vm, (c64_guest_range){{0x2000}, {4096}}, 3))
+		goto fail;
+	for (size_t i = 0; i < count; ++i) {
+		uint8_t bytes[4];
+		c64_store_le32(bytes, words[i]);
+		if (c64_vm_write(e->vm, 0x1000 + i * 4, bytes, 4, nullptr))
+			goto fail;
+	}
+	e->context.pc.value = 0x1000;
+	return e;
 fail:
-    c64_engine_destroy(e);
-    return nullptr;
+	c64_engine_destroy(e);
+	return nullptr;
 }
 static c64_report_view at(c64_engine *e, unsigned index) {
-    e->context.pc.value = 0x1000 + 4u * index;
-    return c64_engine_step(e);
+	e->context.pc.value = 0x1000 + 4u * index;
+	return c64_engine_step(e);
 }
 
 static void budgets(void) {
-    c64_test_begin("exact budgets, old LR capture, syscall immediate and persistent process exit");
-    const uint32_t words[] = {0xd63f03c0, 0xd4002461, 0x91000400, 0xd65f03c0};
-    c64_engine *e = machine(words, C64_COUNT(words));
-    C64_REQUIRE(e != nullptr);
-    e->context.x[30] = 0x1008;
-    c64_report_view r = c64_engine_run(e, (c64_budget){true, 0});
-    C64_CHECK(r.kind == C64_EXIT_LIMIT && r.instructions == 0 && r.pc.value == 0x1000 &&
-              e->context.x[30] == 0x1008);
-    r = c64_engine_step(e);
-    C64_CHECK(r.kind == C64_EXIT_BRANCH && r.pc.value == 0x1008 && e->context.x[30] == 0x1004);
-    r = c64_engine_run(e, (c64_budget){true, 2});
-    C64_CHECK(r.kind == C64_EXIT_LIMIT && r.instructions == 2 && r.pc.value == 0x1004 &&
-              e->context.x[0] == 1);
-    r = c64_engine_run(e, (c64_budget){true, 1});
-    C64_CHECK(r.kind == C64_EXIT_SYSCALL && r.instructions == 1 && r.pc.value == 0x1008 &&
-              r.svc_immediate == 0x123);
-    C64_CHECK(r.has_instruction && r.origin_pc.value == 0x1004 && r.encoding == words[1]);
-    c64_engine_process_exit(e, 42);
-    r = c64_engine_run(e, (c64_budget){0});
-    C64_CHECK(r.kind == C64_EXIT_PROCESS && !r.instructions && r.process_status == 42);
-    c64_engine_destroy(e);
+	c64_test_begin("exact budgets, old LR capture, syscall immediate and persistent process exit");
+	const uint32_t words[] = {0xd63f03c0, 0xd4002461, 0x91000400, 0xd65f03c0};
+	c64_engine *e = machine(words, C64_COUNT(words));
+	C64_REQUIRE(e != nullptr);
+	e->context.x[30] = 0x1008;
+	c64_report_view r = c64_engine_run(e, (c64_budget){true, 0});
+	C64_CHECK(r.kind == C64_EXIT_LIMIT && r.instructions == 0 && r.pc.value == 0x1000 &&
+				e->context.x[30] == 0x1008);
+	r = c64_engine_step(e);
+	C64_CHECK(r.kind == C64_EXIT_BRANCH && r.pc.value == 0x1008 && e->context.x[30] == 0x1004);
+	r = c64_engine_run(e, (c64_budget){true, 2});
+	C64_CHECK(r.kind == C64_EXIT_LIMIT && r.instructions == 2 && r.pc.value == 0x1004 &&
+				e->context.x[0] == 1);
+	r = c64_engine_run(e, (c64_budget){true, 1});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && r.instructions == 1 && r.pc.value == 0x1008 &&
+				r.svc_immediate == 0x123);
+	C64_CHECK(r.has_instruction && r.origin_pc.value == 0x1004 && r.encoding == words[1]);
+	c64_engine_process_exit(e, 42);
+	r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_PROCESS && !r.instructions && r.process_status == 42);
+	c64_engine_destroy(e);
 }
 
 static void pair_faults(void) {
-    c64_test_begin("second integer transfer commits first load or store and defers base writeback");
-    const uint32_t words[] = {0x28c10440, 0x28810440, 0x68c10440, 0xacc10440, 0xac810440};
-    c64_engine *e = machine(words, C64_COUNT(words));
-    C64_REQUIRE(e != nullptr);
-    uint8_t bytes[16] = {0};
-    c64_store_le32(bytes, 0x80000001);
-    C64_REQUIRE(c64_vm_write(e->vm, 0x2ffc, bytes, 4, nullptr) == C64_OK);
-    e->context.x[2] = 0x2ffc;
-    e->context.x[0] = 0x8888;
-    e->context.x[1] = 0x9999;
-    c64_report_view r = at(e, 0);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && r.instructions == 0 && r.pc.value == 0x1000 &&
-              r.fault.address.value == 0x3000 && e->context.x[2] == 0x2ffc);
-    C64_CHECK(e->context.x[0] == 0x80000001 && e->context.x[1] == 0x9999);
-    r = at(e, 2);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && e->context.x[0] == UINT64_C(0xffffffff80000001) &&
-              e->context.x[1] == 0x9999 && e->context.x[2] == 0x2ffc);
-    e->context.x[0] = 42;
-    r = at(e, 1);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && e->context.x[2] == 0x2ffc);
-    C64_CHECK(c64_vm_read(e->vm, 0x2ffc, bytes, 4, nullptr) == C64_OK && c64_load_le32(bytes) == 42);
-    c64_test_begin("SIMD pair faults leave all 32 vector bytes and writeback intact");
-    e->context.x[2] = 0x2ff0;
-    e->context.v[0] = (c64_vector128){123, 456};
-    e->context.v[1] = (c64_vector128){789, 345};
-    c64_vector128 saved[2] = {e->context.v[0], e->context.v[1]};
-    r = at(e, 3);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.size.value == 32 &&
-              !memcmp(saved, e->context.v, sizeof(saved)));
-    C64_CHECK(e->context.x[2] == 0x2ff0);
-    uint8_t old[16];
-    C64_REQUIRE(c64_vm_read(e->vm, 0x2ff0, old, 16, nullptr) == C64_OK);
-    r = at(e, 4);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.address.value == 0x3000 && e->context.x[2] == 0x2ff0);
-    C64_CHECK(c64_vm_read(e->vm, 0x2ff0, bytes, 16, nullptr) == C64_OK && !memcmp(bytes, old, 16));
-    c64_engine_destroy(e);
+	c64_test_begin("second integer transfer commits first load or store and defers base writeback");
+	const uint32_t words[] = {0x28c10440, 0x28810440, 0x68c10440, 0xacc10440, 0xac810440};
+	c64_engine *e = machine(words, C64_COUNT(words));
+	C64_REQUIRE(e != nullptr);
+	uint8_t bytes[16] = {0};
+	c64_store_le32(bytes, 0x80000001);
+	C64_REQUIRE(c64_vm_write(e->vm, 0x2ffc, bytes, 4, nullptr) == C64_OK);
+	e->context.x[2] = 0x2ffc;
+	e->context.x[0] = 0x8888;
+	e->context.x[1] = 0x9999;
+	c64_report_view r = at(e, 0);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && r.instructions == 0 && r.pc.value == 0x1000 &&
+				r.fault.address.value == 0x3000 && e->context.x[2] == 0x2ffc);
+	C64_CHECK(e->context.x[0] == 0x80000001 && e->context.x[1] == 0x9999);
+	r = at(e, 2);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && e->context.x[0] == UINT64_C(0xffffffff80000001) &&
+				e->context.x[1] == 0x9999 && e->context.x[2] == 0x2ffc);
+	e->context.x[0] = 42;
+	r = at(e, 1);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && e->context.x[2] == 0x2ffc);
+	C64_CHECK(c64_vm_read(e->vm, 0x2ffc, bytes, 4, nullptr) == C64_OK && c64_load_le32(bytes) == 42);
+	c64_test_begin("SIMD pair faults leave all 32 vector bytes and writeback intact");
+	e->context.x[2] = 0x2ff0;
+	e->context.v[0] = (c64_vector128){123, 456};
+	e->context.v[1] = (c64_vector128){789, 345};
+	c64_vector128 saved[2] = {e->context.v[0], e->context.v[1]};
+	r = at(e, 3);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.size.value == 32 &&
+				!memcmp(saved, e->context.v, sizeof(saved)));
+	C64_CHECK(e->context.x[2] == 0x2ff0);
+	uint8_t old[16];
+	C64_REQUIRE(c64_vm_read(e->vm, 0x2ff0, old, 16, nullptr) == C64_OK);
+	r = at(e, 4);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.address.value == 0x3000 && e->context.x[2] == 0x2ff0);
+	C64_CHECK(c64_vm_read(e->vm, 0x2ff0, bytes, 16, nullptr) == C64_OK && !memcmp(bytes, old, 16));
+	c64_engine_destroy(e);
 }
 
 static void atomics(void) {
-    c64_test_begin(
-        "exclusive monitor survives snapshots and rejects mismatched width, address and epoch");
-    const uint32_t words[] = {0x885f7c20, 0x88027c23, 0xc8027c23, 0xd5033f5f, 0xb9000023, 0xd4000001,
-                              0x885f7fe0, 0x88027fff, 0x88a27c23, 0x88dffc24, 0x889ffc23};
-    c64_engine *e = machine(words, C64_COUNT(words)), *copy = nullptr;
-    C64_REQUIRE(e != nullptr);
-    e->context.x[1] = 0x2000;
-    e->context.x[3] = UINT64_C(0xdeadbeef01020304);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 0 && e->reservation.size == 4);
-    C64_REQUIRE(c64_engine_clone(e, &copy) == C64_OK);
-    C64_CHECK(at(e, 2).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    C64_CHECK(at(copy, 1).kind == C64_EXIT_BLOCK && copy->context.x[2] == 0);
-    uint8_t bytes[8];
-    C64_CHECK(c64_vm_read(copy->vm, 0x2000, bytes, 8, nullptr) == C64_OK &&
-              c64_load_le64(bytes) == 0x01020304);
-    C64_CHECK(c64_vm_read(e->vm, 0x2000, bytes, 8, nullptr) == C64_OK && c64_load_le64(bytes) == 0);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK);
-    e->context.x[1] += 4;
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    e->context.x[1] -= 4;
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 3).kind == C64_EXIT_BLOCK);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 4).kind == C64_EXIT_BLOCK);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK &&
-              c64_vm_write(e->vm, 0x2002, bytes, 1, nullptr) == C64_OK);
-    C64_CHECK(e->context.exclusive_address == 0 && !e->reservation.size);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 5).kind == C64_EXIT_SYSCALL);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
-    e->context.sp = 0x2000;
-    C64_CHECK(at(e, 6).kind == C64_EXIT_BLOCK && at(e, 7).kind == C64_EXIT_BLOCK &&
-              e->context.x[2] == 0);
-    e->context.x[2] = UINT64_C(0xeeeeeeee00000000);
-    C64_CHECK(at(e, 8).kind == C64_EXIT_BLOCK && e->context.x[2] == 0);
-    C64_CHECK(at(e, 9).kind == C64_EXIT_BLOCK && e->context.x[4] == 0x01020304);
-    C64_CHECK(c64_vm_protect(e->vm, (c64_guest_range){{0x2000}, {4096}}, 1) == C64_OK);
-    e->context.x[2] = 99;
-    c64_report_view r = at(e, 8);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.access == C64_ACCESS_WRITE && e->context.x[2] == 99);
-    C64_CHECK(at(e, 10).kind == C64_EXIT_FAULT);
-    e->context.x[1] = 0x2001;
-    C64_CHECK(at(e, 0).fault.kind == C64_FAULT_ALIGNMENT && !e->reservation.size);
-    c64_engine_destroy(e);
-    c64_engine_destroy(copy);
+	c64_test_begin(
+		"exclusive monitor survives snapshots and rejects mismatched width, address and epoch");
+	const uint32_t words[] = {0x885f7c20, 0x88027c23, 0xc8027c23, 0xd5033f5f, 0xb9000023, 0xd4000001,
+								0x885f7fe0, 0x88027fff, 0x88a27c23, 0x88dffc24, 0x889ffc23};
+	c64_engine *e = machine(words, C64_COUNT(words)), *copy = nullptr;
+	C64_REQUIRE(e != nullptr);
+	e->context.x[1] = 0x2000;
+	e->context.x[3] = UINT64_C(0xdeadbeef01020304);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 0 && e->reservation.size == 4);
+	C64_REQUIRE(c64_engine_clone(e, &copy) == C64_OK);
+	C64_CHECK(at(e, 2).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	C64_CHECK(at(copy, 1).kind == C64_EXIT_BLOCK && copy->context.x[2] == 0);
+	uint8_t bytes[8];
+	C64_CHECK(c64_vm_read(copy->vm, 0x2000, bytes, 8, nullptr) == C64_OK &&
+				c64_load_le64(bytes) == 0x01020304);
+	C64_CHECK(c64_vm_read(e->vm, 0x2000, bytes, 8, nullptr) == C64_OK && c64_load_le64(bytes) == 0);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK);
+	e->context.x[1] += 4;
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	e->context.x[1] -= 4;
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 3).kind == C64_EXIT_BLOCK);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 4).kind == C64_EXIT_BLOCK);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK &&
+				c64_vm_write(e->vm, 0x2002, bytes, 1, nullptr) == C64_OK);
+	C64_CHECK(e->context.exclusive_address == 0 && !e->reservation.size);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 5).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK && e->context.x[2] == 1);
+	e->context.sp = 0x2000;
+	C64_CHECK(at(e, 6).kind == C64_EXIT_BLOCK && at(e, 7).kind == C64_EXIT_BLOCK &&
+				e->context.x[2] == 0);
+	e->context.x[2] = UINT64_C(0xeeeeeeee00000000);
+	C64_CHECK(at(e, 8).kind == C64_EXIT_BLOCK && e->context.x[2] == 0);
+	C64_CHECK(at(e, 9).kind == C64_EXIT_BLOCK && e->context.x[4] == 0x01020304);
+	C64_CHECK(c64_vm_protect(e->vm, (c64_guest_range){{0x2000}, {4096}}, 1) == C64_OK);
+	e->context.x[2] = 99;
+	c64_report_view r = at(e, 8);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.access == C64_ACCESS_WRITE && e->context.x[2] == 99);
+	C64_CHECK(at(e, 10).kind == C64_EXIT_FAULT);
+	e->context.x[1] = 0x2001;
+	C64_CHECK(at(e, 0).fault.kind == C64_FAULT_ALIGNMENT && !e->reservation.size);
+	c64_engine_destroy(e);
+	c64_engine_destroy(copy);
 }
 
 static void system_and_cache(void) {
-    c64_test_begin("ZVA profile, system hints, stale executable bytes and feature boundaries");
-    const uint32_t words[] = {0xd53b00e0, 0xd50b7421, 0xd503201f, 0xd503203f, 0xd503205f,
-                              0xd503207f, 0xd503209f, 0x91000400, 0x1e622820, 0};
-    c64_engine *e = machine(words, C64_COUNT(words));
-    C64_REQUIRE(e != nullptr);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 0x10);
-    C64_CHECK(at(e, 1).kind == C64_EXIT_EXCEPTION);
-    C64_CHECK(c64_engine_set_zva(e, 48) == C64_ERR_ARGUMENT && c64_engine_set_zva(e, 64) == C64_OK);
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 4);
-    uint8_t bytes[66];
-    memset(bytes, 0x5a, sizeof(bytes));
-    C64_REQUIRE(c64_vm_write(e->vm, 0x203f, bytes, sizeof(bytes), nullptr) == C64_OK);
-    e->context.x[1] = 0x207f;
-    C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK);
-    C64_REQUIRE(c64_vm_read(e->vm, 0x203f, bytes, sizeof(bytes), nullptr) == C64_OK);
-    C64_CHECK(bytes[0] == 0x5a && bytes[65] == 0x5a);
-    for (unsigned i = 1; i <= 64; ++i)
-        C64_CHECK(bytes[i] == 0);
-    for (unsigned i = 2; i <= 6; ++i)
-        C64_CHECK(at(e, i).kind == C64_EXIT_BLOCK);
-    e->context.x[0] = 1;
-    C64_CHECK(at(e, 7).kind == C64_EXIT_BLOCK && e->context.x[0] == 2);
-    c64_store_le32(bytes, 0x91000800);
-    C64_CHECK(c64_vm_write(e->vm, 0x101c, bytes, 4, nullptr) == C64_OK);
-    C64_CHECK(at(e, 7).kind == C64_EXIT_BLOCK && e->context.x[0] == 4);
-    C64_CHECK(at(e, 9).kind == C64_EXIT_EXCEPTION);
-    e->profile = c64_profile_default();
-    C64_CHECK(at(e, 8).kind == C64_EXIT_UNSUPPORTED);
-    c64_engine_destroy(e);
+	c64_test_begin("ZVA profile, system hints, stale executable bytes and feature boundaries");
+	const uint32_t words[] = {0xd53b00e0, 0xd50b7421, 0xd503201f, 0xd503203f, 0xd503205f,
+								0xd503207f, 0xd503209f, 0x91000400, 0x1e622820, 0};
+	c64_engine *e = machine(words, C64_COUNT(words));
+	C64_REQUIRE(e != nullptr);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 0x10);
+	C64_CHECK(at(e, 1).kind == C64_EXIT_EXCEPTION);
+	C64_CHECK(c64_engine_set_zva(e, 48) == C64_ERR_ARGUMENT && c64_engine_set_zva(e, 64) == C64_OK);
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && e->context.x[0] == 4);
+	uint8_t bytes[66];
+	memset(bytes, 0x5a, sizeof(bytes));
+	C64_REQUIRE(c64_vm_write(e->vm, 0x203f, bytes, sizeof(bytes), nullptr) == C64_OK);
+	e->context.x[1] = 0x207f;
+	C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK);
+	C64_REQUIRE(c64_vm_read(e->vm, 0x203f, bytes, sizeof(bytes), nullptr) == C64_OK);
+	C64_CHECK(bytes[0] == 0x5a && bytes[65] == 0x5a);
+	for (unsigned i = 1; i <= 64; ++i)
+		C64_CHECK(bytes[i] == 0);
+	for (unsigned i = 2; i <= 6; ++i)
+		C64_CHECK(at(e, i).kind == C64_EXIT_BLOCK);
+	e->context.x[0] = 1;
+	C64_CHECK(at(e, 7).kind == C64_EXIT_BLOCK && e->context.x[0] == 2);
+	c64_store_le32(bytes, 0x91000800);
+	C64_CHECK(c64_vm_write(e->vm, 0x101c, bytes, 4, nullptr) == C64_OK);
+	C64_CHECK(at(e, 7).kind == C64_EXIT_BLOCK && e->context.x[0] == 4);
+	C64_CHECK(at(e, 9).kind == C64_EXIT_EXCEPTION);
+	e->profile = c64_profile_default();
+	C64_CHECK(at(e, 8).kind == C64_EXIT_UNSUPPORTED);
+	c64_engine_destroy(e);
 }
 
 static void classifier(void) {
-    c64_test_begin("helper effect contracts and reserved encodings");
-    c64_helper h;
-    C64_REQUIRE(c64_helper_classify(0xc8e1ffe0, &h) && h.id == C64_H_CAS && h.size == 8);
-    C64_CHECK(h.effects.read_gpr == 0x80000003 && h.effects.write_gpr == 2);
-    C64_CHECK((h.effects.read_state & C64_H_MEM) &&
-              (h.effects.write_state & (C64_H_MEM | C64_H_ORDER | C64_H_MONITOR)) ==
-                  (C64_H_MEM | C64_H_ORDER | C64_H_MONITOR));
-    C64_CHECK(c64_helper_verify(&h));
-    h.effects.write_gpr = 0;
-    C64_CHECK(!c64_helper_verify(&h));
-    C64_REQUIRE(c64_helper_classify(0x4cdfa3ff, &h));
-    C64_CHECK(h.effects.write_vec == 0x80000001 && h.effects.write_gpr == 0x80000000 && h.count == 2);
-    C64_REQUIRE(c64_helper_classify(0x4e22cc20, &h));
-    C64_CHECK(h.effects.read_vec == 7 && h.effects.write_vec == 1 &&
-              (h.effects.write_state & C64_H_FPSR));
-    C64_REQUIRE(c64_helper_classify(0x4f005420, &h) && h.id == C64_H_ORR_IMM && h.size == 4);
-    const uint32_t invalid[] = {0x4ee29c20, 0x4e030c20, 0x0f405420, 0x4ef1b820, 0x085f7820,
-                                0x3ce20820, 0xec400420, 0x1ee22820, 0x1e180020, 0x4c417000};
-    for (size_t i = 0; i < C64_COUNT(invalid); ++i)
-        C64_CHECK(!c64_helper_classify(invalid[i], &h));
+	c64_test_begin("helper effect contracts and reserved encodings");
+	c64_helper h;
+	C64_REQUIRE(c64_helper_classify(0xc8e1ffe0, &h) && h.id == C64_H_CAS && h.size == 8);
+	C64_CHECK(h.effects.read_gpr == 0x80000003 && h.effects.write_gpr == 2);
+	C64_CHECK((h.effects.read_state & C64_H_MEM) &&
+				(h.effects.write_state & (C64_H_MEM | C64_H_ORDER | C64_H_MONITOR)) ==
+					(C64_H_MEM | C64_H_ORDER | C64_H_MONITOR));
+	C64_CHECK(c64_helper_verify(&h));
+	h.effects.write_gpr = 0;
+	C64_CHECK(!c64_helper_verify(&h));
+	C64_REQUIRE(c64_helper_classify(0x4cdfa3ff, &h));
+	C64_CHECK(h.effects.write_vec == 0x80000001 && h.effects.write_gpr == 0x80000000 && h.count == 2);
+	C64_REQUIRE(c64_helper_classify(0x4e22cc20, &h));
+	C64_CHECK(h.effects.read_vec == 7 && h.effects.write_vec == 1 &&
+				(h.effects.write_state & C64_H_FPSR));
+	C64_REQUIRE(c64_helper_classify(0x4f005420, &h) && h.id == C64_H_ORR_IMM && h.size == 4);
+	const uint32_t invalid[] = {0x4ee29c20, 0x4e030c20, 0x0f405420, 0x4ef1b820, 0x085f7820,
+								0x3ce20820, 0xec400420, 0x1ee22820, 0x1e180020, 0x4c417000};
+	for (size_t i = 0; i < C64_COUNT(invalid); ++i)
+		C64_CHECK(!c64_helper_classify(invalid[i], &h));
 }
 
 static void snapshots(void) {
-    c64_test_begin("cloned canonical state and cache permissions are independent");
-    const uint32_t words[] = {0xb4000041, 0x54000040, 0x14000002};
-    c64_engine *e = machine(words, C64_COUNT(words)), *clone = nullptr;
-    C64_REQUIRE(e != nullptr);
-    c64_guest_context *c = &e->context;
-    for (unsigned r = 0; r < 31; ++r)
-        c->x[r] = UINT64_C(0xfedc000000000000) + r;
-    for (unsigned r = 0; r < 32; ++r)
-        c->v[r] = (c64_vector128){r + 71, ~(uint64_t)r};
-    c->nzcv = 0x80000000;
-    c->sp = 0x2800;
-    c->fpcr = 0x400000;
-    c->fpsr = 0x91;
-    c->tpidr_el0 = 1234;
-    c->pending_signals = 15;
-    c->fp_mode_epoch = 9;
-    c->invalidation_epoch = 7;
-    C64_REQUIRE(c64_engine_clone(e, &clone) == C64_OK);
-    uint8_t original[C64_CONTEXT_WIRE_SIZE], copy[C64_CONTEXT_WIRE_SIZE];
-    C64_CHECK(c64_context_encode(c, original, sizeof(original)) == C64_OK &&
-              c64_context_encode(&clone->context, copy, sizeof(copy)) == C64_OK &&
-              !memcmp(original, copy, sizeof(copy)));
-    C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 1).kind == C64_EXIT_BLOCK &&
-              at(e, 2).kind == C64_EXIT_BRANCH);
-    clone->context.x[1] = 0;
-    C64_CHECK(at(clone, 0).kind == C64_EXIT_BRANCH && clone->context.pc.value == 0x1008);
-    clone->context.nzcv = 0x40000000;
-    C64_CHECK(at(clone, 1).kind == C64_EXIT_BRANCH);
-    C64_CHECK(c->x[1] != 0 && c->nzcv == 0x80000000);
-    C64_REQUIRE(c64_vm_protect(clone->vm, (c64_guest_range){{0x1000}, {4096}}, 1) == C64_OK);
-    c64_report_view r = at(clone, 2);
-    C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.access == C64_ACCESS_FETCH && !r.has_instruction);
-    C64_CHECK(at(e, 2).kind == C64_EXIT_BRANCH);
-    c64_engine_destroy(clone);
-    c64_engine_destroy(e);
+	c64_test_begin("cloned canonical state and cache permissions are independent");
+	const uint32_t words[] = {0xb4000041, 0x54000040, 0x14000002};
+	c64_engine *e = machine(words, C64_COUNT(words)), *clone = nullptr;
+	C64_REQUIRE(e != nullptr);
+	c64_guest_context *c = &e->context;
+	for (unsigned r = 0; r < 31; ++r)
+		c->x[r] = UINT64_C(0xfedc000000000000) + r;
+	for (unsigned r = 0; r < 32; ++r)
+		c->v[r] = (c64_vector128){r + 71, ~(uint64_t)r};
+	c->nzcv = 0x80000000;
+	c->sp = 0x2800;
+	c->fpcr = 0x400000;
+	c->fpsr = 0x91;
+	c->tpidr_el0 = 1234;
+	c->pending_signals = 15;
+	c->fp_mode_epoch = 9;
+	c->invalidation_epoch = 7;
+	C64_REQUIRE(c64_engine_clone(e, &clone) == C64_OK);
+	uint8_t original[C64_CONTEXT_WIRE_SIZE], copy[C64_CONTEXT_WIRE_SIZE];
+	C64_CHECK(c64_context_encode(c, original, sizeof(original)) == C64_OK &&
+				c64_context_encode(&clone->context, copy, sizeof(copy)) == C64_OK &&
+				!memcmp(original, copy, sizeof(copy)));
+	C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK && at(e, 1).kind == C64_EXIT_BLOCK &&
+				at(e, 2).kind == C64_EXIT_BRANCH);
+	clone->context.x[1] = 0;
+	C64_CHECK(at(clone, 0).kind == C64_EXIT_BRANCH && clone->context.pc.value == 0x1008);
+	clone->context.nzcv = 0x40000000;
+	C64_CHECK(at(clone, 1).kind == C64_EXIT_BRANCH);
+	C64_CHECK(c->x[1] != 0 && c->nzcv == 0x80000000);
+	C64_REQUIRE(c64_vm_protect(clone->vm, (c64_guest_range){{0x1000}, {4096}}, 1) == C64_OK);
+	c64_report_view r = at(clone, 2);
+	C64_CHECK(r.kind == C64_EXIT_FAULT && r.fault.access == C64_ACCESS_FETCH && !r.has_instruction);
+	C64_CHECK(at(e, 2).kind == C64_EXIT_BRANCH);
+	c64_engine_destroy(clone);
+	c64_engine_destroy(e);
 }
 
 static void corpus(void) {
-    c64_test_begin("frozen architectural observation corpus is present");
-    FILE *file = fopen("tests/oracle/corpus.tsv", "r");
-    C64_REQUIRE(file != nullptr);
-    bool covered[C64_HELPER_COUNT] = {false};
-    unsigned q = 0, alias = 0, native = 0, boundaries = 0;
-    int parsed;
-    oracle_case test;
-    while ((parsed = oracle_next(file, nullptr, &test)) > 0) {
-        if (!test.layer)
-            continue;
-        c64_test_begin(test.name);
-        oracle_image image;
-        observation actual;
-        char digest[65];
-        if (!c64_test_check(oracle_initial(&test, &image), "initial state", __FILE__, __LINE__))
-            continue;
-        if (!c64_test_check(oracle_observe(&image, &actual), "fetched execution", __FILE__, __LINE__))
-            continue;
-        C64_CHECK(oracle_digest(&actual, digest) && !strcmp(digest, test.digest));
-        if (c64_native_available()) {
-            observation generated;
-            C64_CHECK(oracle_observe_mode(&image, &generated, C64_ENGINE_JIT, &boundaries) &&
-                      !memcmp(&actual, &generated, sizeof(actual)));
-            ++native;
-        }
-        if (!strncmp(test.name, "q.", 2)) {
-            if (strstr(test.name, ".alias"))
-                ++alias;
-            else
-                ++q;
-        }
-        for (unsigned i = 0; i < test.count; ++i) {
-            c64_helper h;
-            if (c64_helper_classify(test.words[i], &h)) {
-                C64_CHECK(c64_helper_verify(&h));
-                covered[h.id] = true;
-            }
-        }
-    }
-    fclose(file);
-    if (native)
-        printf("RV64 interpreter/JIT comparisons: %u observations, %u instruction boundaries\n", native, boundaries);
-    c64_test_begin("complete helper catalogue and Q lane coverage");
-    C64_CHECK(parsed == 0 && q == 73 && alias == 73);
-    unsigned count = 0;
-    for (unsigned i = 0; i < C64_HELPER_COUNT; ++i) {
-        C64_CHECK(covered[i]);
-        count += covered[i] ? 1u : 0u;
-    }
-    printf("Helper coverage: %u/%u registry entries, %u Q arrangements plus %u overlap cases\n", count,
-           (unsigned)C64_HELPER_COUNT, q, alias);
+	c64_test_begin("frozen architectural observation corpus is present");
+	FILE *file = fopen("tests/oracle/corpus.tsv", "r");
+	C64_REQUIRE(file != nullptr);
+	bool covered[C64_HELPER_COUNT] = {false};
+	unsigned q = 0, alias = 0, native = 0, boundaries = 0;
+	int parsed;
+	oracle_case test;
+	while ((parsed = oracle_next(file, nullptr, &test)) > 0) {
+		if (!test.layer)
+			continue;
+		c64_test_begin(test.name);
+		oracle_image image;
+		observation actual;
+		char digest[65];
+		if (!c64_test_check(oracle_initial(&test, &image), "initial state", __FILE__, __LINE__))
+			continue;
+		if (!c64_test_check(oracle_observe(&image, &actual), "fetched execution", __FILE__, __LINE__))
+			continue;
+		C64_CHECK(oracle_digest(&actual, digest) && !strcmp(digest, test.digest));
+		if (c64_native_available()) {
+			observation generated;
+			C64_CHECK(oracle_observe_mode(&image, &generated, C64_ENGINE_JIT, &boundaries) &&
+						!memcmp(&actual, &generated, sizeof(actual)));
+			++native;
+		}
+		if (!strncmp(test.name, "q.", 2)) {
+			if (strstr(test.name, ".alias"))
+				++alias;
+			else
+				++q;
+		}
+		for (unsigned i = 0; i < test.count; ++i) {
+			c64_helper h;
+			if (c64_helper_classify(test.words[i], &h)) {
+				C64_CHECK(c64_helper_verify(&h));
+				covered[h.id] = true;
+			}
+		}
+	}
+	fclose(file);
+	if (native)
+		printf("RV64 interpreter/JIT comparisons: %u observations, %u instruction boundaries\n", native, boundaries);
+	c64_test_begin("complete helper catalogue and Q lane coverage");
+	C64_CHECK(parsed == 0 && q == 73 && alias == 73);
+	unsigned count = 0;
+	for (unsigned i = 0; i < C64_HELPER_COUNT; ++i) {
+		C64_CHECK(covered[i]);
+		count += covered[i] ? 1u : 0u;
+	}
+	printf("Helper coverage: %u/%u registry entries, %u Q arrangements plus %u overlap cases\n", count,
+			(unsigned)C64_HELPER_COUNT, q, alias);
 }
 
 void c64_test_cpu(void) {
-    budgets();
-    pair_faults();
-    atomics();
-    system_and_cache();
-    classifier();
-    snapshots();
-    corpus();
-    c64_test_begin("guest FP preserves host rounding mode and exceptions");
-    fenv_t env;
-    fegetenv(&env);
-    fesetround(FE_DOWNWARD);
-    feclearexcept(FE_ALL_EXCEPT);
-    feraiseexcept(FE_INEXACT);
-    c64_guest_context c = {0};
-    C64_CHECK(c64_fp_arithmetic(&c, C64_H_FDIV, 8, UINT64_C(0x3ff0000000000000), 0, 0) ==
-              UINT64_C(0x7ff0000000000000));
-    C64_CHECK(c.fpsr == 2 && fegetround() == FE_DOWNWARD && fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
-    fesetenv(&env);
+	budgets();
+	pair_faults();
+	atomics();
+	system_and_cache();
+	classifier();
+	snapshots();
+	corpus();
+	c64_test_begin("guest FP preserves host rounding mode and exceptions");
+	fenv_t env;
+	fegetenv(&env);
+	fesetround(FE_DOWNWARD);
+	feclearexcept(FE_ALL_EXCEPT);
+	feraiseexcept(FE_INEXACT);
+	c64_guest_context c = {0};
+	C64_CHECK(c64_fp_arithmetic(&c, C64_H_FDIV, 8, UINT64_C(0x3ff0000000000000), 0, 0) ==
+				UINT64_C(0x7ff0000000000000));
+	C64_CHECK(c.fpsr == 2 && fegetround() == FE_DOWNWARD && fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
+	fesetenv(&env);
 
-    c64_test_begin("FP across-lanes and pairwise min/max reductions (FMINV/FMAXV/FMINP/FMAXP)");
-    {
-        c64_helper h;
-        C64_CHECK(!c64_helper_classify(0x7eb0d800u, &h)); /* invalid */
-        C64_CHECK(!c64_helper_classify(0x6e70f800u, &h)); /* invalid .2d fmaxv */
-        C64_CHECK(!c64_helper_classify(0x6e30d800u, &h)); /* invalid */
-        C64_CHECK(!c64_helper_classify(0x6e30e800u, &h)); /* invalid */
+	c64_test_begin("FP across-lanes and pairwise min/max reductions (FMINV/FMAXV/FMINP/FMAXP)");
+	{
+		c64_helper h;
+		C64_CHECK(!c64_helper_classify(0x7eb0d800u, &h)); /* invalid */
+		C64_CHECK(!c64_helper_classify(0x6e70f800u, &h)); /* invalid .2d fmaxv */
+		C64_CHECK(!c64_helper_classify(0x6e30d800u, &h)); /* invalid */
+		C64_CHECK(!c64_helper_classify(0x6e30e800u, &h)); /* invalid */
 
-        const uint32_t prog[] = {
-            0x6eb0f8e0u, /* fminv s0, v7.4s */
-            0x6e30f8e1u, /* fmaxv s1, v7.4s */
-            0x6eb0c8e2u, /* fminnmv s2, v7.4s */
-            0x6e30c8e3u, /* fmaxnmv s3, v7.4s */
-            0x7eb0f8e4u, /* fminp s4, v7.2s */
-            0x7e30f8e5u, /* fmaxp s5, v7.2s */
-            0x6ea6f4e6u, /* fminp v6.4s, v7.4s, v6.4s */
-            0x6e26f4e8u, /* fmaxp v8.4s, v7.4s, v6.4s */
-            0xd4000001u, /* svc #0 */
-        };
-        c64_engine *e = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
-        C64_REQUIRE(e);
-        e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-        /* v7.4s = [-2.0f, 3.5f, 1.0f, -0.5f], v6.4s = [4.0f, 2.0f, -5.0f, 0.25f] */
-        e->context.v[7] = (c64_vector128){UINT64_C(0x40600000c0000000), UINT64_C(0xbf0000003f800000)};
-        e->context.v[6] = (c64_vector128){UINT64_C(0x4000000040800000), UINT64_C(0x3e800000c0a00000)};
-        c64_report_view v = c64_engine_run(e, (c64_budget){true, C64_COUNT(prog)});
-        C64_CHECK(v.kind == C64_EXIT_SYSCALL);
-        C64_CHECK(e->context.v[0].lo == 0xc0000000u && e->context.v[0].hi == 0); /* -2.0f */
-        C64_CHECK(e->context.v[1].lo == 0x40600000u && e->context.v[1].hi == 0); /* 3.5f */
-        C64_CHECK(e->context.v[2].lo == 0xc0000000u && e->context.v[2].hi == 0); /* -2.0f */
-        C64_CHECK(e->context.v[3].lo == 0x40600000u && e->context.v[3].hi == 0); /* 3.5f */
-        C64_CHECK(e->context.v[4].lo == 0xc0000000u && e->context.v[4].hi == 0); /* min(-2.0f, 3.5f) */
-        C64_CHECK(e->context.v[5].lo == 0x40600000u && e->context.v[5].hi == 0); /* max(-2.0f, 3.5f) */
-        /* v6 = fminp(v7, v6_orig) = [-2.0f, -0.5f, 2.0f, -5.0f] */
-        C64_CHECK(e->context.v[6].lo == UINT64_C(0xbf000000c0000000));
-        C64_CHECK(e->context.v[6].hi == UINT64_C(0xc0a0000040000000));
-        /* v8 = fmaxp(v7, v6_new) = [3.5f, 1.0f, -0.5f, 2.0f] */
-        C64_CHECK(e->context.v[8].lo == UINT64_C(0x3f80000040600000));
-        C64_CHECK(e->context.v[8].hi == UINT64_C(0x40000000bf000000));
-        c64_engine_destroy(e);
-    }
+		const uint32_t prog[] = {
+			0x6eb0f8e0u, /* fminv s0, v7.4s */
+			0x6e30f8e1u, /* fmaxv s1, v7.4s */
+			0x6eb0c8e2u, /* fminnmv s2, v7.4s */
+			0x6e30c8e3u, /* fmaxnmv s3, v7.4s */
+			0x7eb0f8e4u, /* fminp s4, v7.2s */
+			0x7e30f8e5u, /* fmaxp s5, v7.2s */
+			0x6ea6f4e6u, /* fminp v6.4s, v7.4s, v6.4s */
+			0x6e26f4e8u, /* fmaxp v8.4s, v7.4s, v6.4s */
+			0xd4000001u, /* svc #0 */
+		};
+		c64_engine *e = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+		C64_REQUIRE(e);
+		e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		/* v7.4s = [-2.0f, 3.5f, 1.0f, -0.5f], v6.4s = [4.0f, 2.0f, -5.0f, 0.25f] */
+		e->context.v[7] = (c64_vector128){UINT64_C(0x40600000c0000000), UINT64_C(0xbf0000003f800000)};
+		e->context.v[6] = (c64_vector128){UINT64_C(0x4000000040800000), UINT64_C(0x3e800000c0a00000)};
+		c64_report_view v = c64_engine_run(e, (c64_budget){true, C64_COUNT(prog)});
+		C64_CHECK(v.kind == C64_EXIT_SYSCALL);
+		C64_CHECK(e->context.v[0].lo == 0xc0000000u && e->context.v[0].hi == 0); /* -2.0f */
+		C64_CHECK(e->context.v[1].lo == 0x40600000u && e->context.v[1].hi == 0); /* 3.5f */
+		C64_CHECK(e->context.v[2].lo == 0xc0000000u && e->context.v[2].hi == 0); /* -2.0f */
+		C64_CHECK(e->context.v[3].lo == 0x40600000u && e->context.v[3].hi == 0); /* 3.5f */
+		C64_CHECK(e->context.v[4].lo == 0xc0000000u && e->context.v[4].hi == 0); /* min(-2.0f, 3.5f) */
+		C64_CHECK(e->context.v[5].lo == 0x40600000u && e->context.v[5].hi == 0); /* max(-2.0f, 3.5f) */
+		/* v6 = fminp(v7, v6_orig) = [-2.0f, -0.5f, 2.0f, -5.0f] */
+		C64_CHECK(e->context.v[6].lo == UINT64_C(0xbf000000c0000000));
+		C64_CHECK(e->context.v[6].hi == UINT64_C(0xc0a0000040000000));
+		/* v8 = fmaxp(v7, v6_new) = [3.5f, 1.0f, -0.5f, 2.0f] */
+		C64_CHECK(e->context.v[8].lo == UINT64_C(0x3f80000040600000));
+		C64_CHECK(e->context.v[8].hi == UINT64_C(0x40000000bf000000));
+		c64_engine_destroy(e);
+	}
 }

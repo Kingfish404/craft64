@@ -17,26 +17,26 @@ profiles=$run/profiles
 mkdir "$profiles"
 cc=${CC:-cc}
 flags=(-C "$PWD" --no-print-directory "CC=$cc" "ARCH_FLAGS=$arch_flags"
-       'CFLAGS=-O3 -g -DNDEBUG' "PGO_DIR=$profiles")
+		'CFLAGS=-O3 -g -DNDEBUG' "PGO_DIR=$profiles")
 build_phase() {
-    local phase=$1
-    make "${flags[@]}" "BUILD_DIR=$run/$phase" "PGO=$phase" all unit "$run/$phase/compiler-throughput"
+	local phase=$1
+	make "${flags[@]}" "BUILD_DIR=$run/$phase" "PGO=$phase" all unit "$run/$phase/compiler-throughput"
 }
 build_phase gen
 export CRAFT64_ARTIFACT_CACHE=off
 train() {
-    local dir=$run/$1
-    if [[ -n $expect_vlen ]]; then
-        CRAFT64_EXPECT_VLEN="$expect_vlen" "$dir/unit-tests"
-    else
-        "$dir/unit-tests"
-    fi
-    "$dir/compiler-throughput"
-    python3 -B tools/rv64/train.py "$dir/craft64" "$inputs" "$apps" "$run"
+	local dir=$run/$1
+	if [[ -n $expect_vlen ]]; then
+		CRAFT64_EXPECT_VLEN="$expect_vlen" "$dir/unit-tests"
+	else
+		"$dir/unit-tests"
+	fi
+	"$dir/compiler-throughput"
+	python3 -B tools/rv64/train.py "$dir/craft64" "$inputs" "$apps" "$run"
 }
 train gen
 if "$cc" --version | head -n 1 | grep -qi clang; then
-    "${LLVM_PROFDATA:-llvm-profdata}" merge -output="$profiles/craft64.profdata" "$profiles"/*.profraw
+	"${LLVM_PROFDATA:-llvm-profdata}" merge -output="$profiles/craft64.profdata" "$profiles"/*.profraw
 fi
 build_phase use
 train use

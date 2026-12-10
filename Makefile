@@ -32,8 +32,12 @@ QEMU_LD_PREFIX ?= /usr/riscv64-linux-gnu
 RV64_RUN = $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) $(if $(QEMU_CPU),-cpu $(QEMU_CPU))
 
 C23_STD := $(shell if $(CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1; then echo -std=c23; else echo -std=c2x; fi)
+cc_is_clang := $(findstring clang,$(shell $(CC) --version))
+GCC_STRICT := $(if $(cc_is_clang),,-Wlogical-op -Wduplicated-cond -Wduplicated-branches)
 STRICT := $(C23_STD) -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
-          -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common
+	-Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations \
+	-Wold-style-definition -Wredundant-decls -Wnested-externs -Wundef -Wvla \
+	-Wimplicit-fallthrough -Wformat=2 -Wformat-security $(GCC_STRICT) -fno-common
 CFLAGS ?= -O2 -g
 LTO ?= 0
 RELEASE_LTO := $(if $(filter command line environment,$(origin LTO)),$(LTO),1)
@@ -87,21 +91,21 @@ LINK = $(CC) $(CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(if $(PGO),-Werro
 BASE := src/base/types.c src/base/profile.c src/base/context.c src/base/arena.c src/base/sha256.c src/base/format.c
 DECODER := src/aarch64/decode.c src/aarch64/operands.c
 LIFTER := src/aarch64/lift.c src/aarch64/lift_integer.c src/aarch64/lift_control.c src/aarch64/lift_memory.c
-HELPERS := src/aarch64/helpers.c src/aarch64/system.c src/aarch64/atomic.c src/aarch64/fp.c src/aarch64/neon.c src/aarch64/crypto.c src/aarch64/sve.c
+HELPERS := src/aarch64/helpers.c src/aarch64/system.c src/aarch64/atomic.c src/aarch64/fp.c src/aarch64/neon.c src/aarch64/crypto.c src/aarch64/sve.c $(wildcard src/aarch64/sve/*.c)
 IR := src/ir/builder.c src/ir/verify.c src/ir/fold.c src/ir/upper_bits.c src/ir/cfg.c src/ir/liveness.c src/ir/region.c src/ir/pointer_proof.c
 VM := src/vm/pages.c src/vm/mapping.c src/vm/checked_memory.c src/vm/tlb.c
 CPU := src/cpu/engine.c src/cpu/session.c src/cpu/exits.c src/cpu/interpreter.c
 ARTIFACT := $(addprefix src/artifact/,keys.c validate.c codec.c recovery.c)
 JIT := $(addprefix src/jit/,frontend.c frozen.c chain.c cache.c deopt.c install.c run.c stats.c) \
-       $(addprefix src/jit/rv64/,encode.c model.c select.c integer.c flags.c memory.c regalloc.c capsule.c coalesce.c trampoline.c tail.c scalar.c emit.c metrics.c rvv.c)
+       $(addprefix src/jit/rv64/,encode.c model.c select.c select_plan.c integer.c flags.c memory.c regalloc.c capsule.c coalesce.c trampoline.c tail.c scalar.c emit.c metrics.c rvv.c) $(wildcard src/jit/rv64/rvv/*.c)
 COMPILER := $(wildcard src/compiler/*.c src/ipc/*.c src/executor/*.c) src/host/linux/ipc.c src/host/linux/pidfd.c
 HOST := src/host/linux/hash.c src/host/linux/direct_va.c src/host/linux/executable.c src/host/linux/signals.c src/host/linux/caps.c src/host/linux/entropy.c src/host/portable/host.c
 ELF := src/elf/parse.c src/elf/image.c src/elf/stack.c src/elf/functions.c src/elf/unwind.c
-LINUX := $(wildcard src/linux/*.c)
+LINUX := $(wildcard src/linux/*.c src/linux/desktop/*.c)
 UNIT := tests/unit/ipc.c tests/unit/rvv.c tests/unit/compiler.c tests/unit/chain.c tests/unit/rv64.c tests/unit/artifact.c tests/unit/fault.c tests/unit/main.c tests/unit/base.c tests/unit/decode.c tests/unit/ir.c tests/unit/vm.c tests/unit/cpu.c tests/unit/elf.c tests/unit/linux.c tests/unit/binfmt.c \
         tests/oracle/manifest.c tests/oracle/observe.c
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
-LIBOBJ := $(call objects,$(BASE) $(DECODER) $(IR) $(LIFTER) $(HELPERS) $(VM) $(CPU) $(ARTIFACT) $(JIT) $(COMPILER) $(HOST) $(ELF) $(LINUX) src/loader/warm.c src/loader/thunk.c src/loader/host_thunk.c src/loader/graphics_thunk.c)
+LIBOBJ := $(call objects,$(BASE) $(DECODER) $(IR) $(LIFTER) $(HELPERS) $(VM) $(CPU) $(ARTIFACT) $(JIT) $(COMPILER) $(HOST) $(ELF) $(LINUX) src/loader/warm.c src/loader/thunk.c src/loader/thunk_libc.c src/loader/host_thunk.c src/loader/graphics_thunk.c $(wildcard src/loader/graphics/*.c) src/loader/dl.c)
 CLI_OPTIONS := src/cli/options.c src/cli/paths.c
 CLIOBJ := $(call objects,$(CLI_OPTIONS) src/cli/main.c)
 TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS))

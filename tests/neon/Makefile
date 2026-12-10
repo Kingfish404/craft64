@@ -1,6 +1,7 @@
 OUT ?= ../../build/neon
 QEMU_RISCV64 ?= qemu-riscv64
 QEMU_AARCH64 ?= qemu-aarch64
+STRICT ?= -std=c2x
 FLAGS := -O2 $(STRICT)
 .PHONY: test build steady
 probes := scalar guest native scalar-rv64

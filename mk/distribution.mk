@@ -25,8 +25,9 @@ rv64-release-rva23:
 	    ARCH_FLAGS="$(RVA23_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 static-cli: $(BUILD_DIR)/craft64-static
-$(BUILD_DIR)/craft64-static: $(CLIOBJ) $(LIB)
-	$(LINK) -static -o $@ $^ $(LDLIBS)
+STATIC_DLOBJ := $(call objects,src/loader/dl_static.c)
+$(BUILD_DIR)/craft64-static: $(CLIOBJ) $(STATIC_DLOBJ) $(LIB)
+	$(LINK) -static -o $@ $^ -lm $(THREAD_FLAGS)
 
 bench-inputs: fixtures
 	@$(MAKE) --no-print-directory -C tests/coremark OUT="$(BENCH_DIR)/coremark" \

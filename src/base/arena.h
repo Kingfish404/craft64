@@ -4,11 +4,11 @@
 #include "craft64/types.h"
 
 /* A worker borrows a fixed byte buffer. Reset/rewind invalidate allocations
-   beyond the new cursor. Alignment is relative to the actual buffer address. */
+	beyond the new cursor. Alignment is relative to the actual buffer address. */
 typedef struct {
-    uint8_t *base;
-    size_t capacity;
-    size_t used;
+	uint8_t *base;
+	size_t capacity;
+	size_t used;
 } c64_arena;
 
 [[nodiscard]] c64_status c64_arena_init(c64_arena *arena, void *storage, size_t capacity);

@@ -7,8 +7,8 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work="$repo/build/weixin"
 if (( $# > 1 )); then
-    echo "usage: $0 [output-directory]" >&2
-    exit 2
+	echo "usage: $0 [output-directory]" >&2
+	exit 2
 fi
 export LC_ALL=C
 umask 022

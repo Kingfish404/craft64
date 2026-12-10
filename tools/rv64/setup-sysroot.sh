@@ -12,41 +12,41 @@ SUITE=${RV64_SYSROOT_SUITE:-noble}
 FORCE=0
 
 PACKAGES=(
-    libc6
-    libstdc++6
-    libgcc-s1
-    libatomic1
-    zlib1g
-    libzstd1
-    liblz4-1
-    libbrotli1
-    liblzma5
-    libbz2-1.0
-    libwebp7
-    libxxhash0
-    libssl3t64
-    libpixman-1-0
-    libx11-6
-    libx11-xcb1
-    libxcb1
-    libxext6
-    libxrender1
-    libxfixes3
-    libegl1
-    libgles2
-    libgl1
-    libglx-mesa0
-    libegl-mesa0
-    libgbm1
-    libdrm2
-    libvulkan1
-    mesa-vulkan-drivers
-    libwayland-client0
-    libwayland-egl1
+	libc6
+	libstdc++6
+	libgcc-s1
+	libatomic1
+	zlib1g
+	libzstd1
+	liblz4-1
+	libbrotli1
+	liblzma5
+	libbz2-1.0
+	libwebp7
+	libxxhash0
+	libssl3t64
+	libpixman-1-0
+	libx11-6
+	libx11-xcb1
+	libxcb1
+	libxext6
+	libxrender1
+	libxfixes3
+	libegl1
+	libgles2
+	libgl1
+	libglx-mesa0
+	libegl-mesa0
+	libgbm1
+	libdrm2
+	libvulkan1
+	mesa-vulkan-drivers
+	libwayland-client0
+	libwayland-egl1
 )
 
 usage() {
-    cat <<'EOF'
+	cat <<'EOF'
 Usage: tools/rv64/setup-sysroot.sh [--out DIR] [--mirror URL] [--force]
 
 Creates a rootless Ubuntu 24.04 riscv64 sysroot for qemu-riscv64 -L via curl + dpkg-deb.
@@ -56,28 +56,28 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --out) SYSROOT=${2:?missing --out}; shift 2 ;;
-        --mirror) MIRROR=${2:?missing --mirror}; shift 2 ;;
-        --force) FORCE=1; shift ;;
-        -h|--help) usage; exit 0 ;;
-        *) echo "setup-sysroot.sh: unknown option: $1" >&2; exit 2 ;;
-    esac
+	case "$1" in
+		--out) SYSROOT=${2:?missing --out}; shift 2 ;;
+		--mirror) MIRROR=${2:?missing --mirror}; shift 2 ;;
+		--force) FORCE=1; shift ;;
+		-h|--help) usage; exit 0 ;;
+		*) echo "setup-sysroot.sh: unknown option: $1" >&2; exit 2 ;;
+	esac
 done
 
 if [[ $FORCE == 0 && -f "$SYSROOT/.craft64-sysroot-ready" ]]; then
-    echo "RV64 sysroot already ready at $SYSROOT (use --force to rebuild)"
-    exit 0
+	echo "RV64 sysroot already ready at $SYSROOT (use --force to rebuild)"
+	exit 0
 fi
 
 for tool in curl dpkg-deb python3; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "setup-sysroot.sh: missing required tool: $tool" >&2; exit 1; }
+	command -v "$tool" >/dev/null 2>&1 || { echo "setup-sysroot.sh: missing required tool: $tool" >&2; exit 1; }
 done
 
 stage="${SYSROOT}.tmp.$$"
 work=$(mktemp -d)
 cleanup() {
-    rm -rf -- "$stage" "$work"
+	rm -rf -- "$stage" "$work"
 }
 trap cleanup EXIT
 
@@ -243,7 +243,7 @@ PY
 
 # Ensure classic /lib/ld-linux-riscv64-lp64d.so.1 exists inside the sysroot.
 if [[ ! -e "$stage/lib/ld-linux-riscv64-lp64d.so.1" && -e "$stage/usr/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1" ]]; then
-    ln -sf riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1 "$stage/usr/lib/ld-linux-riscv64-lp64d.so.1"
+	ln -sf riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1 "$stage/usr/lib/ld-linux-riscv64-lp64d.so.1"
 fi
 
 # Generate ld.so.cache inside the sysroot when host ldconfig is unavailable by creating

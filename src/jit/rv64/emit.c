@@ -3,440 +3,440 @@
 #include <string.h>
 
 void rv_put(rv_emitter *e, uint32_t w) {
-    if (e->status != C64_OK)
-        return;
-    if (!w)
-        e->status = C64_ERR_FORMAT;
-    else if (e->art->word_count == C64_CODE_WORDS)
-        e->status = C64_ERR_CAPACITY;
-    else
-        e->art->words[e->art->word_count++] = w;
+	if (e->status != C64_OK)
+		return;
+	if (!w)
+		e->status = C64_ERR_FORMAT;
+	else if (e->art->word_count == C64_CODE_WORDS)
+		e->status = C64_ERR_CAPACITY;
+	else
+		e->art->words[e->art->word_count++] = w;
 }
 uint32_t rv_offset(const rv_emitter *e) {
-    return 4 * e->art->word_count;
+	return 4 * e->art->word_count;
 }
 
 uint32_t rv_edge(rv_emitter *e, uint32_t w) {
-    c64_artifact *a = e->art;
-    if (a->reloc_count == C64_RELOCS) {
-        e->status = C64_ERR_CAPACITY;
-        return UINT32_MAX;
-    }
-    uint32_t index = a->reloc_count++;
-    a->relocs[index] = (c64_reloc){rv_offset(e), UINT32_MAX,
-                                   (w & 127) == RV_BRANCH ? C64_RELOC_BRANCH : C64_RELOC_JAL};
-    rv_put(e, w);
-    return index;
+	c64_artifact *a = e->art;
+	if (a->reloc_count == C64_RELOCS) {
+		e->status = C64_ERR_CAPACITY;
+		return UINT32_MAX;
+	}
+	uint32_t index = a->reloc_count++;
+	a->relocs[index] = (c64_reloc){rv_offset(e), UINT32_MAX,
+									(w & 127) == RV_BRANCH ? C64_RELOC_BRANCH : C64_RELOC_JAL};
+	rv_put(e, w);
+	return index;
 }
 void rv_bind(rv_emitter *e, uint32_t edge, uint32_t offset) {
-    if (e->tramp_count) {
-        for (unsigned k = 0; k < e->tramp_count; ++k)
-            if (e->tramp_from[k] == edge) {
-                edge = e->tramp_to[k];
-                break;
-            }
-    }
-    if (edge < e->art->reloc_count)
-        e->art->relocs[edge].target = offset;
+	if (e->tramp_count) {
+		for (unsigned k = 0; k < e->tramp_count; ++k)
+			if (e->tramp_from[k] == edge) {
+				edge = e->tramp_to[k];
+				break;
+			}
+	}
+	if (edge < e->art->reloc_count)
+		e->art->relocs[edge].target = offset;
 }
 void rv_split_cold(rv_emitter *e) {
-    c64_artifact *a = e->art;
-    if (!e->chain || a->key.exact)
-        return;
-    uint32_t orig_relocs = a->reloc_count;
-    unsigned need = 0;
-    for (uint32_t i = 0; i < orig_relocs; ++i)
-        if (a->relocs[i].kind == C64_RELOC_BRANCH && a->relocs[i].target == UINT32_MAX)
-            ++need;
-    if (need > RV_COLD_TRAMPS || a->reloc_count + need > C64_RELOCS ||
-        a->word_count + need > C64_CODE_WORDS)
-        return;
-    for (uint32_t i = 0; i < orig_relocs; ++i) {
-        if (a->relocs[i].kind != C64_RELOC_BRANCH || a->relocs[i].target != UINT32_MAX)
-            continue;
-        uint32_t tramp = rv_edge(e, rv_j(0, 0));
-        if (tramp == UINT32_MAX)
-            return;
-        a->relocs[i].target = a->relocs[tramp].offset;
-        e->tramp_from[e->tramp_count] = (uint16_t)i;
-        e->tramp_to[e->tramp_count] = (uint16_t)tramp;
-        ++e->tramp_count;
-    }
-    a->cold_offset = rv_offset(e);
+	c64_artifact *a = e->art;
+	if (!e->chain || a->key.exact)
+		return;
+	uint32_t orig_relocs = a->reloc_count;
+	unsigned need = 0;
+	for (uint32_t i = 0; i < orig_relocs; ++i)
+		if (a->relocs[i].kind == C64_RELOC_BRANCH && a->relocs[i].target == UINT32_MAX)
+			++need;
+	if (need > RV_COLD_TRAMPS || a->reloc_count + need > C64_RELOCS ||
+		a->word_count + need > C64_CODE_WORDS)
+		return;
+	for (uint32_t i = 0; i < orig_relocs; ++i) {
+		if (a->relocs[i].kind != C64_RELOC_BRANCH || a->relocs[i].target != UINT32_MAX)
+			continue;
+		uint32_t tramp = rv_edge(e, rv_j(0, 0));
+		if (tramp == UINT32_MAX)
+			return;
+		a->relocs[i].target = a->relocs[tramp].offset;
+		e->tramp_from[e->tramp_count] = (uint16_t)i;
+		e->tramp_to[e->tramp_count] = (uint16_t)tramp;
+		++e->tramp_count;
+	}
+	a->cold_offset = rv_offset(e);
 }
 void rv_checkpoint(rv_emitter *e, c64_deopt point) {
-    if (e->art->deopt_count == C64_DEOPTS)
-        e->status = C64_ERR_CAPACITY;
-    else
-        e->art->deopts[e->art->deopt_count++] = point;
+	if (e->art->deopt_count == C64_DEOPTS)
+		e->status = C64_ERR_CAPACITY;
+	else
+		e->art->deopts[e->art->deopt_count++] = point;
 }
 void rv_leave(rv_emitter *e) {
-    if (e->exit_count == C64_RELOCS)
-        e->status = C64_ERR_CAPACITY;
-    else
-        e->exits[e->exit_count++] = rv_edge(e, rv_j(0, 0));
+	if (e->exit_count == C64_RELOCS)
+		e->status = C64_ERR_CAPACITY;
+	else
+		e->exits[e->exit_count++] = rv_edge(e, rv_j(0, 0));
 }
 
 void rv_addi(rv_emitter *e, unsigned rd, unsigned src, int imm) {
-    rv_put(e, rv_i(RV_IMM, rd, 0, src, imm));
+	rv_put(e, rv_i(RV_IMM, rd, 0, src, imm));
 }
 void rv_move(rv_emitter *e, unsigned rd, unsigned src) {
-    if (rd != src)
-        rv_addi(e, rd, src, 0);
+	if (rd != src)
+		rv_addi(e, rd, src, 0);
 }
 void rv_alu(rv_emitter *e, unsigned rd, unsigned f, unsigned a, unsigned b, unsigned hi) {
-    rv_put(e, rv_r(RV_OP, rd, f, a, b, hi));
+	rv_put(e, rv_r(RV_OP, rd, f, a, b, hi));
 }
 void rv_shift_i(rv_emitter *e, unsigned rd, unsigned src, unsigned n, unsigned mode) {
-    rv_put(e, rv_i(RV_IMM, rd, mode == C64_SHIFT_LSL ? 1u : 5u, src,
-                   (int)n + (mode == C64_SHIFT_ASR ? 1024 : 0)));
+	rv_put(e, rv_i(RV_IMM, rd, mode == C64_SHIFT_LSL ? 1u : 5u, src,
+					(int)n + (mode == C64_SHIFT_ASR ? 1024 : 0)));
 }
 void rv_extend(rv_emitter *e, unsigned rd, unsigned src, unsigned bits, bool sign) {
-    if (!sign && bits == 32 && rv_has(e, C64_ZBA))
-        rv_put(e, rv_scalar(RV_ADD_UW, rd, src, 0));
-    else if (e->word_mask && !sign && bits == 32)
-        rv_alu(e, rd, 7, src, R_A7, 0);
-    else if (rv_has(e, C64_ZBB) && ((sign && bits == 8) || bits == 16))
-        rv_put(e, rv_scalar(bits == 8 ? RV_SEXT_B : sign ? RV_SEXT_H : RV_ZEXT_H, rd, src, 0));
-    else if (!sign && bits <= 11)
-        rv_put(e, rv_i(RV_IMM, rd, 7, src, (int)c64_low_mask(bits)));
-    else if (bits == 64)
-        rv_move(e, rd, src);
-    else if (bits == 32 && sign)
-        rv_put(e, rv_i(RV_IMMW, rd, 0, src, 0));
-    else {
-        rv_shift_i(e, rd, src, 64 - bits, C64_SHIFT_LSL);
-        rv_shift_i(e, rd, rd, 64 - bits, sign ? C64_SHIFT_ASR : C64_SHIFT_LSR);
-    }
+	if (!sign && bits == 32 && rv_has(e, C64_ZBA))
+		rv_put(e, rv_scalar(RV_ADD_UW, rd, src, 0));
+	else if (e->word_mask && !sign && bits == 32)
+		rv_alu(e, rd, 7, src, R_A7, 0);
+	else if (rv_has(e, C64_ZBB) && ((sign && bits == 8) || bits == 16))
+		rv_put(e, rv_scalar(bits == 8 ? RV_SEXT_B : sign ? RV_SEXT_H : RV_ZEXT_H, rd, src, 0));
+	else if (!sign && bits <= 11)
+		rv_put(e, rv_i(RV_IMM, rd, 7, src, (int)c64_low_mask(bits)));
+	else if (bits == 64)
+		rv_move(e, rd, src);
+	else if (bits == 32 && sign)
+		rv_put(e, rv_i(RV_IMMW, rd, 0, src, 0));
+	else {
+		rv_shift_i(e, rd, src, 64 - bits, C64_SHIFT_LSL);
+		rv_shift_i(e, rd, rd, 64 - bits, sign ? C64_SHIFT_ASR : C64_SHIFT_LSR);
+	}
 }
 void rv_li(rv_emitter *e, unsigned rd, uint64_t v) {
-    int low = (int)(v & 4095);
-    if (low >= 2048)
-        low -= 4096;
-    if (v == (uint64_t)(int64_t)low) {
-        rv_addi(e, rd, 0, low);
-        return;
-    }
-    if (e->page_base_live && e->page_base_reg && rd != e->page_base_reg) {
-        int64_t diff = (int64_t)(v - e->page_base_hi);
-        if (diff >= -2048 && diff <= 2047) {
-            rv_addi(e, rd, e->page_base_reg, (int)diff);
-            return;
-        }
-    }
-    uint64_t upper = (v - (uint64_t)(int64_t)low) >> 12;
-    if (v == c64_sign_extend(v, 32)) {
-        rv_put(e, rv_u(RV_LUI, rd, (unsigned)upper & 0xfffff));
-        if (low)
-            rv_put(e, rv_i(RV_IMMW, rd, 0, rd, low));
-    } else if (v <= UINT32_MAX && rv_has(e, C64_ZBA)) {
-        rv_li(e, rd, c64_sign_extend(v, 32));
-        rv_extend(e, rd, rd, 32, false);
-    } else {
-        rv_li(e, rd, c64_sign_extend(upper, 52));
-        rv_shift_i(e, rd, rd, 12, C64_SHIFT_LSL);
-        if (low)
-            rv_addi(e, rd, rd, low);
-    }
+	int low = (int)(v & 4095);
+	if (low >= 2048)
+		low -= 4096;
+	if (v == (uint64_t)(int64_t)low) {
+		rv_addi(e, rd, 0, low);
+		return;
+	}
+	if (e->page_base_live && e->page_base_reg && rd != e->page_base_reg) {
+		int64_t diff = (int64_t)(v - e->page_base_hi);
+		if (diff >= -2048 && diff <= 2047) {
+			rv_addi(e, rd, e->page_base_reg, (int)diff);
+			return;
+		}
+	}
+	uint64_t upper = (v - (uint64_t)(int64_t)low) >> 12;
+	if (v == c64_sign_extend(v, 32)) {
+		rv_put(e, rv_u(RV_LUI, rd, (unsigned)upper & 0xfffff));
+		if (low)
+			rv_put(e, rv_i(RV_IMMW, rd, 0, rd, low));
+	} else if (v <= UINT32_MAX && rv_has(e, C64_ZBA)) {
+		rv_li(e, rd, c64_sign_extend(v, 32));
+		rv_extend(e, rd, rd, 32, false);
+	} else {
+		rv_li(e, rd, c64_sign_extend(upper, 52));
+		rv_shift_i(e, rd, rd, 12, C64_SHIFT_LSL);
+		if (low)
+			rv_addi(e, rd, rd, low);
+	}
 }
 
 static void saved_registers(rv_emitter *e, bool restore) {
-    const unsigned fixed[] = {R_RA, R_FRAME, R_CTX, R_LIMIT};
-    for (unsigned i = 0; i < 4 + e->registers; ++i) {
-        unsigned reg = i < 4 ? fixed[i] : 19 + i - 4;
-        int off = (int)(i * 8);
-        rv_put(e, restore ? rv_i(RV_LOAD, reg, 3, R_SP, off) : rv_s(RV_STORE, 3, R_SP, reg, off));
-    }
+	const unsigned fixed[] = {R_RA, R_FRAME, R_CTX, R_LIMIT};
+	for (unsigned i = 0; i < 4 + e->registers; ++i) {
+		unsigned reg = i < 4 ? fixed[i] : 19 + i - 4;
+		int off = (int)(i * 8);
+		rv_put(e, restore ? rv_i(RV_LOAD, reg, 3, R_SP, off) : rv_s(RV_STORE, 3, R_SP, reg, off));
+	}
 }
 
 /* Type-changing views remain explicit in verified IR. Once selected they
-   share one machine interval whenever the register representation agrees. */
+	share one machine interval whenever the register representation agrees. */
 static void machine_views(c64_ir *u, const c64_upper *upper) {
-    c64_value alias[RV_VALUES + 1];
-    alias[0] = 0;
-    for (uint32_t i = 0; i < u->count; ++i) {
-        c64_ir_op *p = &u->ops[i];
-        p->a = alias[p->a];
-        p->b = alias[p->b];
-        p->c = alias[p->c];
-        if (!p->dst)
-            continue;
-        alias[p->dst] = p->dst;
-        if (p->tag == C64_IR_ADDRESS ||
-            (p->tag == C64_IR_EXTEND && (p->bits == 64 ||
-             (p->bits == 32 && !p->mode && upper[p->a - 1] == C64_UPPER_ZERO))))
-            alias[p->dst] = p->a;
-    }
-    u->term.value = alias[u->term.value];
+	c64_value alias[RV_VALUES + 1];
+	alias[0] = 0;
+	for (uint32_t i = 0; i < u->count; ++i) {
+		c64_ir_op *p = &u->ops[i];
+		p->a = alias[p->a];
+		p->b = alias[p->b];
+		p->c = alias[p->c];
+		if (!p->dst)
+			continue;
+		alias[p->dst] = p->dst;
+		if (p->tag == C64_IR_ADDRESS ||
+			(p->tag == C64_IR_EXTEND && (p->bits == 64 ||
+			(p->bits == 32 && !p->mode && upper[p->a - 1] == C64_UPPER_ZERO))))
+			alias[p->dst] = p->a;
+	}
+	u->term.value = alias[u->term.value];
 }
 
 static bool libc_thunk_writes_mem(uint16_t kind) {
-    switch (kind) {
-    case C64_LIBC_MEMCPY:
-    case C64_LIBC_MEMMOVE:
-    case C64_LIBC_MEMSET:
-    case C64_LIBC_STRCPY:
-    case C64_LIBC_STPCPY:
-    case C64_LIBC_STRNCPY:
-    case C64_LIBC_STRCAT:
-    case C64_LIBC_STRNCAT:
-    case C64_LIBC_MEMCPY_CHK:
-    case C64_LIBC_MEMMOVE_CHK:
-    case C64_LIBC_MEMSET_CHK:
-    case C64_LIBC_STRCPY_CHK:
-    case C64_LIBC_STPCPY_CHK:
-    case C64_LIBC_STRNCPY_CHK:
-    case C64_LIBC_STRCAT_CHK:
-    case C64_LIBC_STRNCAT_CHK:
-    case C64_LIBC_BZERO:
-    case C64_LIBC_WMEMCPY:
-    case C64_LIBC_WMEMMOVE:
-    case C64_LIBC_WMEMSET:
-    case C64_LIBC_SINCOS:
-    case C64_LIBC_SINCOSF:
-    case C64_LIBC_CLOCK_GETTIME:
-    case C64_LIBC_GETTIMEOFDAY:
-    case C64_LIBC_CLOCK_GETRES:
-        return true;
-    default:
-        return kind >= C64_THUNK_HOST_BASE;
-    }
+	switch (kind) {
+	case C64_LIBC_MEMCPY:
+	case C64_LIBC_MEMMOVE:
+	case C64_LIBC_MEMSET:
+	case C64_LIBC_STRCPY:
+	case C64_LIBC_STPCPY:
+	case C64_LIBC_STRNCPY:
+	case C64_LIBC_STRCAT:
+	case C64_LIBC_STRNCAT:
+	case C64_LIBC_MEMCPY_CHK:
+	case C64_LIBC_MEMMOVE_CHK:
+	case C64_LIBC_MEMSET_CHK:
+	case C64_LIBC_STRCPY_CHK:
+	case C64_LIBC_STPCPY_CHK:
+	case C64_LIBC_STRNCPY_CHK:
+	case C64_LIBC_STRCAT_CHK:
+	case C64_LIBC_STRNCAT_CHK:
+	case C64_LIBC_BZERO:
+	case C64_LIBC_WMEMCPY:
+	case C64_LIBC_WMEMMOVE:
+	case C64_LIBC_WMEMSET:
+	case C64_LIBC_SINCOS:
+	case C64_LIBC_SINCOSF:
+	case C64_LIBC_CLOCK_GETTIME:
+	case C64_LIBC_GETTIMEOFDAY:
+	case C64_LIBC_CLOCK_GETRES:
+		return true;
+	default:
+		return kind >= C64_THUNK_HOST_BASE;
+	}
 }
 
 static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
-    bool is_d = kind <= C64_LIBM_SCALBN;
-    unsigned fmt = is_d ? 1u : 0u;
-    unsigned fwidth = is_d ? 3u : 2u;
-    bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
-                  (kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF);
-    bool three_fp = kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF;
-    bool int_arg = kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
-                   kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF;
-    uint32_t miss[4];
-    unsigned nmiss = 0;
-    /* Load fa0 (f10) directly from ctx->v[0]; fall back to guest libm on NaN/Inf. */
-    rv_put(e, rv_i(RV_FLOAD, 10u, fwidth, R_T6, (int)offsetof(c64_guest_context, v)));
-    rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass */
-    rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-    miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    if (two_fp) {
-        rv_put(e, rv_i(RV_FLOAD, 11u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 16)));
-        rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 11u, 0)); /* fclass */
-        rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-        miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    }
-    if (three_fp) {
-        rv_put(e, rv_i(RV_FLOAD, 12u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 32)));
-        rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 12u, 0)); /* fclass */
-        rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-        miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    }
-    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
-    unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
-    for (unsigned i = 0; i < nsave; ++i)
-        rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
-                       (int)(offsetof(c64_native_frame, saved) + i * 8)));
-    if (int_arg)
-        rv_extend(e, R_A0, rv_core[0], 32, true);
-    rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
-    rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, (int)((kind - C64_LIBM_FIRST) * 8)));
-    rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
-    for (unsigned i = 0; i < nsave; ++i)
-        rv_put(e, rv_i(RV_LOAD, save[i], 3, R_FRAME,
-                       (int)(offsetof(c64_native_frame, saved) + i * 8)));
-    rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass result */
-    rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-    miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    if (is_d) {
-        rv_put(e, rv_s(RV_FSTORE, 3, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
-        rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
-    } else {
-        rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)offsetof(c64_guest_context, v)));
-        rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
-        rv_put(e, rv_s(RV_FSTORE, 2, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
-    }
-    if (!rv_no_budget_count(e))
-        rv_addi(e, R_T3, R_T3, -1);
-    rv_move(e, R_A1, rv_core[30]);
-    rv_li(e, R_A2, e->unit->entry.value);
-    rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
-    rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
-    for (unsigned i = 0; i < nmiss; ++i)
-        rv_bind(e, miss[i], rv_offset(e));
+	bool is_d = kind <= C64_LIBM_SCALBN;
+	unsigned fmt = is_d ? 1u : 0u;
+	unsigned fwidth = is_d ? 3u : 2u;
+	bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
+					(kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF);
+	bool three_fp = kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF;
+	bool int_arg = kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
+					kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF;
+	uint32_t miss[4];
+	unsigned nmiss = 0;
+	/* Load fa0 (f10) directly from ctx->v[0]; fall back to guest libm on NaN/Inf. */
+	rv_put(e, rv_i(RV_FLOAD, 10u, fwidth, R_T6, (int)offsetof(c64_guest_context, v)));
+	rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass */
+	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+	miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	if (two_fp) {
+		rv_put(e, rv_i(RV_FLOAD, 11u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 16)));
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 11u, 0)); /* fclass */
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	if (three_fp) {
+		rv_put(e, rv_i(RV_FLOAD, 12u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 32)));
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 12u, 0)); /* fclass */
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
+	unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
+	for (unsigned i = 0; i < nsave; ++i)
+		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
+						(int)(offsetof(c64_native_frame, saved) + i * 8)));
+	if (int_arg)
+		rv_extend(e, R_A0, rv_core[0], 32, true);
+	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
+	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, (int)((kind - C64_LIBM_FIRST) * 8)));
+	rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
+	for (unsigned i = 0; i < nsave; ++i)
+		rv_put(e, rv_i(RV_LOAD, save[i], 3, R_FRAME,
+						(int)(offsetof(c64_native_frame, saved) + i * 8)));
+	rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass result */
+	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+	miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	if (is_d) {
+		rv_put(e, rv_s(RV_FSTORE, 3, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
+		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
+	} else {
+		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)offsetof(c64_guest_context, v)));
+		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
+		rv_put(e, rv_s(RV_FSTORE, 2, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
+	}
+	if (!rv_no_budget_count(e))
+		rv_addi(e, R_T3, R_T3, -1);
+	rv_move(e, R_A1, rv_core[30]);
+	rv_li(e, R_A2, e->unit->entry.value);
+	rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	for (unsigned i = 0; i < nmiss; ++i)
+		rv_bind(e, miss[i], rv_offset(e));
 }
 
 static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
-    if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST) {
-        rv_libm_thunk_prefix(e, kind);
-        return;
-    }
-    bool is_full = kind >= C64_THUNK_HOST_BASE;
-    uint32_t skip = UINT32_MAX;
-    if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
-        kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP || kind == C64_LIBC_STRNCPY ||
-        kind == C64_LIBC_STRNCAT || kind == C64_LIBC_MEMCPY_CHK || kind == C64_LIBC_MEMMOVE_CHK ||
-        kind == C64_LIBC_MEMSET_CHK || kind == C64_LIBC_STRNCPY_CHK ||
-        kind == C64_LIBC_STRNCAT_CHK) {
-        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 32)); /* sltiu t0, x2, 32 */
-        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    } else if (kind == C64_LIBC_BZERO) {
-        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 32)); /* sltiu t0, x1, 32 */
-        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    } else if (kind == C64_LIBC_WMEMCPY || kind == C64_LIBC_WMEMMOVE || kind == C64_LIBC_WMEMSET ||
-               kind == C64_LIBC_WMEMCMP) {
-        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 8)); /* sltiu t0, x2, 8 (32B) */
-        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    } else if (kind == C64_LIBC_STRNCMP || kind == C64_LIBC_STRNCASECMP ||
-               kind == C64_LIBC_MEMCHR || kind == C64_LIBC_MEMRCHR) {
-        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 16)); /* sltiu t0, x2, 16 */
-        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    } else if (kind == C64_LIBC_STRNLEN) {
-        rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 16)); /* sltiu t0, x1, 16 */
-        skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
-    }
-    const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
-    unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
-    for (unsigned i = 0; i < nsave; ++i)
-        rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
-                       (int)(offsetof(c64_native_frame, saved) + i * 8)));
-    if (is_full) {
-        /* Sync all guest core registers and mutation epoch for general/callback host thunks. */
-        for (unsigned g = 0; g < 32; ++g)
-            if (rv_core[g])
-                rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
-        rv_addi(e, R_T0, R_T4, -1);
-        rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, mutation)));
-    } else if (kind == C64_LIBC_MEMMEM || kind == C64_LIBC_MEMCPY_CHK ||
-               kind == C64_LIBC_MEMMOVE_CHK || kind == C64_LIBC_MEMSET_CHK ||
-               kind == C64_LIBC_STRNCPY_CHK || kind == C64_LIBC_STRNCAT_CHK) {
-        rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[3], 3 * 8));
-    }
-    rv_move(e, R_A0, R_FRAME);
-    rv_move(e, R_A1, rv_core[0]);
-    rv_move(e, R_A2, rv_core[1]);
-    rv_move(e, R_A3, rv_core[2]);
-    rv_li(e, R_A4, kind);
-    rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libc_thunk)));
-    rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
-    for (unsigned i = 0; i < nsave; ++i)
-        rv_put(e, rv_i(RV_LOAD, save[i], 3, R_FRAME,
-                       (int)(offsetof(c64_native_frame, saved) + i * 8)));
-    if (is_full) {
-        for (unsigned g = 0; g < 32; ++g)
-            if (rv_core[g])
-                rv_put(e, rv_i(RV_LOAD, rv_core[g], 3, R_T6, (int)g * 8));
-        rv_put(e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
-        rv_addi(e, R_T4, R_T4, 1);
-    }
-    uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
-    if (!is_full)
-        rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
-    if (!rv_no_budget_count(e))
-        rv_addi(e, R_T3, R_T3, -1);
-    if (libc_thunk_writes_mem(kind))
-        rv_addi(e, R_T4, R_T4, 1);
-    rv_move(e, R_A1, rv_core[30]);
-    rv_li(e, R_A2, e->unit->entry.value);
-    rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
-    rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
-    if (skip != UINT32_MAX)
-        rv_bind(e, skip, rv_offset(e));
-    rv_bind(e, miss, rv_offset(e));
+	if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST) {
+		rv_libm_thunk_prefix(e, kind);
+		return;
+	}
+	bool is_full = kind >= C64_THUNK_HOST_BASE;
+	uint32_t skip = UINT32_MAX;
+	if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
+		kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP || kind == C64_LIBC_STRNCPY ||
+		kind == C64_LIBC_STRNCAT || kind == C64_LIBC_MEMCPY_CHK || kind == C64_LIBC_MEMMOVE_CHK ||
+		kind == C64_LIBC_MEMSET_CHK || kind == C64_LIBC_STRNCPY_CHK ||
+		kind == C64_LIBC_STRNCAT_CHK) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 32)); /* sltiu t0, x2, 32 */
+		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else if (kind == C64_LIBC_BZERO) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 32)); /* sltiu t0, x1, 32 */
+		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else if (kind == C64_LIBC_WMEMCPY || kind == C64_LIBC_WMEMMOVE || kind == C64_LIBC_WMEMSET ||
+				kind == C64_LIBC_WMEMCMP) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 8)); /* sltiu t0, x2, 8 (32B) */
+		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else if (kind == C64_LIBC_STRNCMP || kind == C64_LIBC_STRNCASECMP ||
+				kind == C64_LIBC_MEMCHR || kind == C64_LIBC_MEMRCHR) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 16)); /* sltiu t0, x2, 16 */
+		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else if (kind == C64_LIBC_STRNLEN) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 16)); /* sltiu t0, x1, 16 */
+		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
+	unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
+	for (unsigned i = 0; i < nsave; ++i)
+		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
+						(int)(offsetof(c64_native_frame, saved) + i * 8)));
+	if (is_full) {
+		/* Sync all guest core registers and mutation epoch for general/callback host thunks. */
+		for (unsigned g = 0; g < 32; ++g)
+			if (rv_core[g])
+				rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
+		rv_addi(e, R_T0, R_T4, -1);
+		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, mutation)));
+	} else if (kind == C64_LIBC_MEMMEM || kind == C64_LIBC_MEMCPY_CHK ||
+				kind == C64_LIBC_MEMMOVE_CHK || kind == C64_LIBC_MEMSET_CHK ||
+				kind == C64_LIBC_STRNCPY_CHK || kind == C64_LIBC_STRNCAT_CHK) {
+		rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[3], 3 * 8));
+	}
+	rv_move(e, R_A0, R_FRAME);
+	rv_move(e, R_A1, rv_core[0]);
+	rv_move(e, R_A2, rv_core[1]);
+	rv_move(e, R_A3, rv_core[2]);
+	rv_li(e, R_A4, kind);
+	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libc_thunk)));
+	rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
+	for (unsigned i = 0; i < nsave; ++i)
+		rv_put(e, rv_i(RV_LOAD, save[i], 3, R_FRAME,
+						(int)(offsetof(c64_native_frame, saved) + i * 8)));
+	if (is_full) {
+		for (unsigned g = 0; g < 32; ++g)
+			if (rv_core[g])
+				rv_put(e, rv_i(RV_LOAD, rv_core[g], 3, R_T6, (int)g * 8));
+		rv_put(e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
+		rv_addi(e, R_T4, R_T4, 1);
+	}
+	uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
+	if (!is_full)
+		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
+	if (!rv_no_budget_count(e))
+		rv_addi(e, R_T3, R_T3, -1);
+	if (libc_thunk_writes_mem(kind))
+		rv_addi(e, R_T4, R_T4, 1);
+	rv_move(e, R_A1, rv_core[30]);
+	rv_li(e, R_A2, e->unit->entry.value);
+	rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	if (skip != UINT32_MAX)
+		rv_bind(e, skip, rv_offset(e));
+	rv_bind(e, miss, rv_offset(e));
 }
 
 c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
-    if (u && u->count > RV_VALUES)
-        return C64_ERR_CAPACITY;
+	if (u && u->count > RV_VALUES)
+		return C64_ERR_CAPACITY;
 #ifndef NDEBUG
-    if (!a || c64_ir_verify(u) != C64_VERIFY_OK || u->values > RV_VALUES ||
-        u->instructions != a->key.count || u->entry.value != a->key.pc.value)
-        return C64_ERR_FORMAT;
+	if (!a || c64_ir_verify(u) != C64_VERIFY_OK || u->values > RV_VALUES ||
+		u->instructions != a->key.count || u->entry.value != a->key.pc.value)
+		return C64_ERR_FORMAT;
 #else
-    if (!u || !a || u->values > RV_VALUES || u->instructions != a->key.count ||
-        u->entry.value != a->key.pc.value)
-        return C64_ERR_FORMAT;
+	if (!u || !a || u->values > RV_VALUES || u->instructions != a->key.count ||
+		u->entry.value != a->key.pc.value)
+		return C64_ERR_FORMAT;
 #endif
-    for (uint32_t i = 0; i < u->instructions; ++i)
-        if (u->origins[i].word != a->key.source[i])
-            return C64_ERR_FORMAT;
-    a->link_count = a->word_count = a->reloc_count = a->deopt_count = 0;
-    a->deferred_edges = 0;
-    a->cold_offset = 0;
-    a->kills_entry_flags = false;
-    rv_emitter e;
-    memset(&e, 0, offsetof(rv_emitter, instrumentation));
-    e.art = a;
-    e.unit = u;
-    e.chain = (a->key.flags & C64_CHAIN) != 0;
-    if (a->key.exact)
-        memset(e.instrumentation, 0, sizeof(e.instrumentation));
-    memset(e.uses, 0, u->values * sizeof(*e.uses));
-    memset(e.locations, 0, u->values * sizeof(*e.locations));
-    memset(e.omit, 0, u->values * sizeof(*e.omit));
-    memset(e.patterns, 0, u->count * sizeof(*e.patterns));
-    memset(e.sel_fold, 0, u->count * sizeof(*e.sel_fold));
-    memset(e.address_base, 0, u->count * sizeof(*e.address_base));
-    memset(e.displacement, 0, u->count * sizeof(*e.displacement));
-    memset(e.canonical_import, 0, u->values * sizeof(*e.canonical_import));
-    memset(e.low_only, 0, u->values * sizeof(*e.low_only));
-    memset(e.dead_write, 0, u->count * sizeof(*e.dead_write));
-    memset(e.word_store, 0, u->count * sizeof(*e.word_store));
-    memset(e.aligned, 0, u->count * sizeof(*e.aligned));
-    memset(e.signed_load, 0, u->count * sizeof(*e.signed_load));
-    memset(e.dead_flags, 0, u->count * sizeof(*e.dead_flags));
-    memset(e.guarded, 0, u->count * sizeof(*e.guarded));
-    memset(e.checked_val, 0, u->values * sizeof(*e.checked_val));
-    memset(e.side_flag, 0, u->count * sizeof(*e.side_flag));
-    memset(e.ccmp_flag, 0, u->count * sizeof(*e.ccmp_flag));
-    memset(e.fault_zext_end, 0, u->count * sizeof(*e.fault_zext_end));
-    memset(e.dead_const_end, 0, u->count * sizeof(*e.dead_const_end));
-    memset(e.flag_mode, 0, u->count * sizeof(*e.flag_mode));
-    for (unsigned i = 0; i < 32; ++i)
-        a->host[i] = 0;
-    if (e.chain)
-        rv_capsule_plan(&e, u);
-    c64_ir_upper_bits(u, e.upper);
-    c64_ir machine = *u;
-    c64_ir_op ops[RV_VALUES];
-    if (e.chain) {
-        machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
-        machine_views(&machine, e.upper);
-        e.unit = u = &machine;
-    }
-    rv_allocate(&e, u);
-    if (e.status != C64_OK)
-        return e.status;
-    if (e.chain) {
-        if (u->libc_thunk)
-            rv_libc_thunk_prefix(&e, u->libc_thunk);
-        rv_capsule_transfer(&e, true);
-        rv_select(&e, u);
-        if (a->key.exact && e.status == C64_OK)
-            rv_measure(&e);
-        for (uint32_t i = 0; i < a->reloc_count && e.status == C64_OK; ++i) {
-            c64_reloc r = a->relocs[i];
-            int64_t delta = (int64_t)r.target - r.offset;
-            if (r.kind == C64_RELOC_BRANCH && (delta < -4096 || delta > 4094))
-                e.status = C64_ERR_CAPACITY;
-        }
-        return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
-    }
-    rv_addi(&e, R_SP, R_SP, -(int)e.frame_bytes);
-    saved_registers(&e, false);
-    rv_move(&e, R_FRAME, R_A0);
-    rv_move(&e, R_LIMIT, R_A1);
-    rv_put(&e, rv_i(RV_LOAD, R_CTX, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
-    rv_select(&e, u);
-    for (uint32_t i = 0; i < e.exit_count; ++i)
-        rv_bind(&e, e.exits[i], rv_offset(&e));
-    saved_registers(&e, true);
-    rv_addi(&e, R_SP, R_SP, (int)e.frame_bytes);
-    rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
-    return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
+	for (uint32_t i = 0; i < u->instructions; ++i)
+		if (u->origins[i].word != a->key.source[i])
+			return C64_ERR_FORMAT;
+	a->link_count = a->word_count = a->reloc_count = a->deopt_count = 0;
+	a->deferred_edges = 0;
+	a->cold_offset = 0;
+	a->kills_entry_flags = false;
+	rv_emitter e;
+	memset(&e, 0, offsetof(rv_emitter, instrumentation));
+	e.art = a;
+	e.unit = u;
+	e.chain = (a->key.flags & C64_CHAIN) != 0;
+	if (a->key.exact)
+		memset(e.instrumentation, 0, sizeof(e.instrumentation));
+	memset(e.uses, 0, u->values * sizeof(*e.uses));
+	memset(e.locations, 0, u->values * sizeof(*e.locations));
+	memset(e.omit, 0, u->values * sizeof(*e.omit));
+	memset(e.patterns, 0, u->count * sizeof(*e.patterns));
+	memset(e.sel_fold, 0, u->count * sizeof(*e.sel_fold));
+	memset(e.address_base, 0, u->count * sizeof(*e.address_base));
+	memset(e.displacement, 0, u->count * sizeof(*e.displacement));
+	memset(e.canonical_import, 0, u->values * sizeof(*e.canonical_import));
+	memset(e.low_only, 0, u->values * sizeof(*e.low_only));
+	memset(e.dead_write, 0, u->count * sizeof(*e.dead_write));
+	memset(e.word_store, 0, u->count * sizeof(*e.word_store));
+	memset(e.aligned, 0, u->count * sizeof(*e.aligned));
+	memset(e.signed_load, 0, u->count * sizeof(*e.signed_load));
+	memset(e.dead_flags, 0, u->count * sizeof(*e.dead_flags));
+	memset(e.guarded, 0, u->count * sizeof(*e.guarded));
+	memset(e.checked_val, 0, u->values * sizeof(*e.checked_val));
+	memset(e.side_flag, 0, u->count * sizeof(*e.side_flag));
+	memset(e.ccmp_flag, 0, u->count * sizeof(*e.ccmp_flag));
+	memset(e.fault_zext_end, 0, u->count * sizeof(*e.fault_zext_end));
+	memset(e.dead_const_end, 0, u->count * sizeof(*e.dead_const_end));
+	memset(e.flag_mode, 0, u->count * sizeof(*e.flag_mode));
+	for (unsigned i = 0; i < 32; ++i)
+		a->host[i] = 0;
+	if (e.chain)
+		rv_capsule_plan(&e, u);
+	c64_ir_upper_bits(u, e.upper);
+	c64_ir machine = *u;
+	c64_ir_op ops[RV_VALUES];
+	if (e.chain) {
+		machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
+		machine_views(&machine, e.upper);
+		e.unit = u = &machine;
+	}
+	rv_allocate(&e, u);
+	if (e.status != C64_OK)
+		return e.status;
+	if (e.chain) {
+		if (u->libc_thunk)
+			rv_libc_thunk_prefix(&e, u->libc_thunk);
+		rv_capsule_transfer(&e, true);
+		rv_select(&e, u);
+		if (a->key.exact && e.status == C64_OK)
+			rv_measure(&e);
+		for (uint32_t i = 0; i < a->reloc_count && e.status == C64_OK; ++i) {
+			c64_reloc r = a->relocs[i];
+			int64_t delta = (int64_t)r.target - r.offset;
+			if (r.kind == C64_RELOC_BRANCH && (delta < -4096 || delta > 4094))
+				e.status = C64_ERR_CAPACITY;
+		}
+		return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
+	}
+	rv_addi(&e, R_SP, R_SP, -(int)e.frame_bytes);
+	saved_registers(&e, false);
+	rv_move(&e, R_FRAME, R_A0);
+	rv_move(&e, R_LIMIT, R_A1);
+	rv_put(&e, rv_i(RV_LOAD, R_CTX, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
+	rv_select(&e, u);
+	for (uint32_t i = 0; i < e.exit_count; ++i)
+		rv_bind(&e, e.exits[i], rv_offset(&e));
+	saved_registers(&e, true);
+	rv_addi(&e, R_SP, R_SP, (int)e.frame_bytes);
+	rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
 }
 
 c64_status rv_compile(const c64_ir *u, c64_artifact *a) {
-    if (c64_ir_verify(u) != C64_VERIFY_OK)
-        return C64_ERR_FORMAT;
-    return rv_lower(u, a, true);
+	if (c64_ir_verify(u) != C64_VERIFY_OK)
+		return C64_ERR_FORMAT;
+	return rv_lower(u, a, true);
 }

@@ -38,7 +38,8 @@ RV64_HOST=<user@rv64-host> ./tools/rv64/install.sh
 
 ## Coding & Verification Conventions
 
-- **Language & warnings**: Strict C23 (`-std=c23 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2`). Keep zero external runtime dependencies.
+- **Language & warnings**: Strict C23 (`-std=c23 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations -Wold-style-definition -Wredundant-decls -Wnested-externs -Wundef -Wvla -Wimplicit-fallthrough -Wformat=2 -Wformat-security`, plus GCC `-Wlogical-op -Wduplicated-cond -Wduplicated-branches`, zero compiler or linker warnings). Keep zero external runtime dependencies.
+- **Indentation & style**: **Mandatory Tab (`\t`) indentation for all code** (`.c`, `.h`, `.cpp`, `.def`, `.S`, `.sh`, `.py`, `Makefile`; never use spaces for code indentation; see `.editorconfig` and `.clang-format`). Keep single source files modular and under ~1,500 lines.
 - **Safety & concurrency**: Preserve strict W^X publication, signal-safe fault recovery, and `exec_gate` / `vm->lock` / `fd_lock` lock ordering. Any threading or atomic change must pass `sanitize` (ASan+UBSan) and `tsan` (Clang TSan).
 - **RV64 target coverage**: Verify JIT and memory changes across RV64GC, RVA22 (`Zba`/`Zbb`/`Zbs`), RVA23 (`Zba`/`Zbb`/`Zbs`/`Zicond`), and RVV 1.0 (`VLEN=128` and `VLEN=256`) via `rv64-test` and `rv64-desktop-test`.
 - **Documentation & audits**: Keep docs free of dates, private hostnames, usernames, or machine-specific paths. Run `make doc-check` and `./tools/check/names.sh` (`0 findings`) after any doc or source edit.

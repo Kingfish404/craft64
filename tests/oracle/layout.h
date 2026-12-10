@@ -10,14 +10,14 @@
 #define ORACLE_WORDS 32
 enum { OBS_DONE, OBS_ILLEGAL, OBS_UNMAPPED, OBS_PROTECTION, OBS_ALIGNMENT, OBS_BREAKPOINT };
 typedef struct {
-    uint64_t x[31], sp, pc, tls, fault_address;
-    uint32_t nzcv, fpcr, fpsr, stop;
-    uint64_t v[32][2];
-    uint8_t memory[8192];
+	uint64_t x[31], sp, pc, tls, fault_address;
+	uint32_t nzcv, fpcr, fpsr, stop;
+	uint64_t v[32][2];
+	uint8_t memory[8192];
 } observation;
 typedef struct {
-    observation initial;
-    uint32_t words[ORACLE_WORDS], count, zva_bytes;
+	observation initial;
+	uint32_t words[ORACLE_WORDS], count, zva_bytes;
 } oracle_image;
 static_assert(offsetof(observation, v) == 296);
 static_assert(sizeof(observation) == 9000);

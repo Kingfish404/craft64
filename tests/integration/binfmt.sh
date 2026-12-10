@@ -47,15 +47,15 @@ grep -q 'warning: competing AArch64 handler active: qemu-aarch64' "$scratch/stat
 
 # 4. Exercise --argv0 and CRAFT64_ENGINE / CRAFT64_JIT_PRETRANSLATE / CRAFT64_ROOTFS with a tiny static ELF.
 perl -e '
-    my @code = map { hex($_) } qw(d2800540 d2800ba8 d4000001);
-    my $size = 120 + 4 * @code;
-    print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4078, 64, 0, 0, 64, 56, 1, 0, 0, 0);
-    print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x4000, 0x4000, $size, $size, 4096);
-    print pack("V*", @code);
+	my @code = map { hex($_) } qw(d2800540 d2800ba8 d4000001);
+	my $size = 120 + 4 * @code;
+	print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4078, 64, 0, 0, 64, 56, 1, 0, 0, 0);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x4000, 0x4000, $size, $size, 4096);
+	print pack("V*", @code);
 ' > "$scratch/exit42"
 rc=0
 CRAFT64_ENGINE=interp CRAFT64_JIT_PRETRANSLATE=off CRAFT64_ROOTFS=off \
-    "$@" "$cli" --argv0 custom-applet -- "$scratch/exit42" || rc=$?
+	"$@" "$cli" --argv0 custom-applet -- "$scratch/exit42" || rc=$?
 [ "$rc" -eq 42 ]
 
 echo "binfmt integration checks passed"

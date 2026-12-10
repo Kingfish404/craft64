@@ -1,5 +1,5 @@
 /* Minimal versioned libz.so.1 ABI shim for crashpad_handler CLI tests when
-   an AArch64 sysroot provides only toolchain glibc libraries. */
+	an AArch64 sysroot provides only toolchain glibc libraries. */
 int compress(void) { return -1; }
 unsigned long compressBound(unsigned long n) { return n + (n >> 12) + 13; }
 int deflateInit_(void) { return -1; }

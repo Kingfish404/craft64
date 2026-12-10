@@ -1,5 +1,5 @@
 /* Stable scalar ID, opcode, mnemonic, operand form, effects, fixed mask and value.
-   Width and operand-dependent allocation rules are applied after the fixed match. */
+	Width and operand-dependent allocation rules are applied after the fixed match. */
 C64_OPCODE( 1, ADD_IMM,     "add",    ADD_IMM,      0,                                   0x7f800000, 0x11000000)
 C64_OPCODE( 2, ADDS_IMM,    "adds",   ADD_IMM,      C64_EFFECT_WFLAGS,                   0x7f800000, 0x31000000)
 C64_OPCODE( 3, SUB_IMM,     "sub",    ADD_IMM,      0,                                   0x7f800000, 0x51000000)

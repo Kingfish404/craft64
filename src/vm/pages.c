@@ -8,260 +8,260 @@ thread_local bool c64_vm_gate_held;
 #endif
 
 /* Only mapped descriptors participate in alias rings. Futex pins can retain
-   an unlinked descriptor after the guest mapping disappears. */
+	an unlinked descriptor after the guest mapping disappears. */
 void c64_page_unlink(c64_page *p) {
-    if (p->alias_next && p->alias_next != p) {
-        c64_page *prev = p->alias_next;
-        while (prev->alias_next != p)
-            prev = prev->alias_next;
-        prev->alias_next = p->alias_next;
-    }
-    p->alias_next = nullptr;
+	if (p->alias_next && p->alias_next != p) {
+		c64_page *prev = p->alias_next;
+		while (prev->alias_next != p)
+			prev = prev->alias_next;
+		prev->alias_next = p->alias_next;
+	}
+	p->alias_next = nullptr;
 }
 
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page) {
-    uint64_t next = __atomic_add_fetch(&vm->code_epoch, 1, __ATOMIC_ACQ_REL);
-    c64_code_inval *s = &vm->code_inval[next & (C64_CODE_INVAL_SLOTS - 1u)];
-    __atomic_store_n(&s->epoch, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->first, first_page, __ATOMIC_RELAXED);
-    __atomic_store_n(&s->last, last_page, __ATOMIC_RELAXED);
-    __atomic_store_n(&s->epoch, next, __ATOMIC_RELEASE);
+	uint64_t next = __atomic_add_fetch(&vm->code_epoch, 1, __ATOMIC_ACQ_REL);
+	c64_code_inval *s = &vm->code_inval[next & (C64_CODE_INVAL_SLOTS - 1u)];
+	__atomic_store_n(&s->epoch, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->first, first_page, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->last, last_page, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->epoch, next, __ATOMIC_RELEASE);
 }
 
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
-    c64_page *p = page;
-    bool code = false;
-    uint64_t first = UINT64_MAX, last = 0;
-    do {
-        __atomic_store_n(&p->generation, version, __ATOMIC_SEQ_CST);
-        if (vm->direct.generations && c64_in_aperture(p->number))
-            __atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELEASE);
-        if ((p->permissions & C64_PERM_EXEC) &&
-            __atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST)) {
-            code = true;
-            if (p->number < first)
-                first = p->number;
-            if (p->number > last)
-                last = p->number;
-        }
-        p = p->alias_next;
-    } while (p && p != page);
-    if (code)
-        c64_vm_bump_code_epoch(vm, first, last);
+	c64_page *p = page;
+	bool code = false;
+	uint64_t first = UINT64_MAX, last = 0;
+	do {
+		__atomic_store_n(&p->generation, version, __ATOMIC_SEQ_CST);
+		if (vm->direct.generations && c64_in_aperture(p->number))
+			__atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELEASE);
+		if ((p->permissions & C64_PERM_EXEC) &&
+			__atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST)) {
+			code = true;
+			if (p->number < first)
+				first = p->number;
+			if (p->number > last)
+				last = p->number;
+		}
+		p = p->alias_next;
+	} while (p && p != page);
+	if (code)
+		c64_vm_bump_code_epoch(vm, first, last);
 }
 
 alignas(64) const uint8_t c64_zero_page[C64_PAGE_SIZE];
 
 bool c64_page_materialize(c64_vm *vm, c64_page *p) {
-    if (!p->direct_only || p->shared_host || (vm->direct.alias && c64_in_aperture(p->number)))
-        return true;
-    uint8_t *buf = calloc(1, C64_PAGE_SIZE);
-    if (!buf)
-        return false;
-    p->shared_host = buf;
-    p->heap_data = true;
-    p->zero_clean = false;
-    return true;
+	if (!p->direct_only || p->shared_host || (vm->direct.alias && c64_in_aperture(p->number)))
+		return true;
+	uint8_t *buf = calloc(1, C64_PAGE_SIZE);
+	if (!buf)
+		return false;
+	p->shared_host = buf;
+	p->heap_data = true;
+	p->zero_clean = false;
+	return true;
 }
 
 void c64_page_free(c64_page *p) {
-    if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
-        return;
-    if (p->heap_data) {
-        free(p->shared_host);
-    } else {
+	if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
+		return;
+	if (p->heap_data) {
+		free(p->shared_host);
+	} else {
 #ifdef __linux__
-        if (p->shared_host && !p->external_host)
-            munmap(p->shared_host, C64_PAGE_SIZE);
+		if (p->shared_host && !p->external_host)
+			munmap(p->shared_host, C64_PAGE_SIZE);
 #endif
-    }
-    free(p);
+	}
+	free(p);
 }
 
 void c64_reservation_clear(c64_reservation *r) {
-    if (r) {
-        r->size = 0;
-        r->epoch = 0;
-        *r->address = 0;
-    }
+	if (r) {
+		r->size = 0;
+		r->epoch = 0;
+		*r->address = 0;
+	}
 }
 void c64_vm_mutated(c64_vm *vm) {
-    if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
-        __atomic_fetch_add(&vm->mutation, 1, __ATOMIC_RELAXED);
-    else {
-        ++vm->mutation;
-        c64_reservation_clear(vm->monitor);
-    }
+	if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
+		__atomic_fetch_add(&vm->mutation, 1, __ATOMIC_RELAXED);
+	else {
+		++vm->mutation;
+		c64_reservation_clear(vm->monitor);
+	}
 }
 
 size_t c64_page_position(const c64_vm *vm, uint64_t number) {
-    size_t first = 0, end = vm->count;
-    while (first < end) {
-        size_t mid = first + (end - first) / 2;
-        if (vm->pages[mid]->number < number)
-            first = mid + 1;
-        else
-            end = mid;
-    }
-    return first;
+	size_t first = 0, end = vm->count;
+	while (first < end) {
+		size_t mid = first + (end - first) / 2;
+		if (vm->pages[mid]->number < number)
+			first = mid + 1;
+		else
+			end = mid;
+	}
+	return first;
 }
 
 static uint64_t next_vm_id;
 
 c64_status c64_vm_create(uint8_t va_bits, c64_vm **out) {
-    if (!out)
-        return C64_ERR_ARGUMENT;
-    *out = nullptr;
-    if (va_bits < 39 || va_bits > 52)
-        return C64_ERR_ARGUMENT;
-    c64_vm *vm = calloc(1, sizeof(*vm));
-    if (!vm)
-        return C64_ERR_NOMEM;
-    vm->limit = UINT64_C(1) << va_bits;
-    vm->mapping_epoch = vm->mutation = vm->code_epoch = vm->exec_map_epoch = 1;
-    vm->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
-    pthread_rwlock_init(&vm->lock, nullptr);
-    *out = vm;
-    return C64_OK;
+	if (!out)
+		return C64_ERR_ARGUMENT;
+	*out = nullptr;
+	if (va_bits < 39 || va_bits > 52)
+		return C64_ERR_ARGUMENT;
+	c64_vm *vm = calloc(1, sizeof(*vm));
+	if (!vm)
+		return C64_ERR_NOMEM;
+	vm->limit = UINT64_C(1) << va_bits;
+	vm->mapping_epoch = vm->mutation = vm->code_epoch = vm->exec_map_epoch = 1;
+	vm->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
+	pthread_rwlock_init(&vm->lock, nullptr);
+	*out = vm;
+	return C64_OK;
 }
 
 void c64_vm_destroy(c64_vm *vm) {
-    if (!vm)
-        return;
-    c64_direct_close(vm, false);
-    for (size_t i = 0; i < vm->count; ++i)
-        c64_page_free(vm->pages[i]);
-    free(vm->pages);
-    free(vm->libc_thunks);
-    pthread_rwlock_destroy(&vm->lock);
-    free(vm);
+	if (!vm)
+		return;
+	c64_direct_close(vm, false);
+	for (size_t i = 0; i < vm->count; ++i)
+		c64_page_free(vm->pages[i]);
+	free(vm->pages);
+	free(vm->libc_thunks);
+	pthread_rwlock_destroy(&vm->lock);
+	free(vm);
 }
 
 c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
-    if (!out || !source)
-        return C64_ERR_ARGUMENT;
-    *out = nullptr;
-    c64_vm *copy = calloc(1, sizeof(*copy));
-    if (!copy)
-        return C64_ERR_NOMEM;
-    pthread_rwlock_init(&copy->lock, nullptr);
-    copy->limit = source->limit;
-    copy->mapping_epoch = source->mapping_epoch;
-    copy->mutation = source->mutation;
-    copy->code_epoch = source->code_epoch;
-    copy->exec_map_epoch = source->exec_map_epoch;
-    copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
-    if (source->count) {
-        copy->pages = calloc(source->count, sizeof(*copy->pages));
-        if (!copy->pages)
-            goto fail;
-        copy->capacity = source->count;
-    }
-    while (copy->count < source->count) {
-        c64_page *src = source->pages[copy->count];
-        bool zero = src->zero_clean && !source->direct.mapping &&
-                    !(source->direct.alias && c64_in_aperture(src->number));
-        bool slim = zero && src->direct_only;
-        c64_page *p = slim   ? calloc(1, sizeof(*p))
-                      : zero ? calloc(1, C64_PAGE_FULL_SIZE)
-                             : malloc(C64_PAGE_FULL_SIZE);
-        if (!p)
-            goto fail;
-        memcpy(p, src, sizeof(*p));
-        p->refs = 1;
-        p->shared_host = nullptr;
-        p->alias_next = nullptr;
-        p->direct_only = slim;
-        p->heap_data = false;
-        p->private_file = false;
-        p->zero_clean = zero;
-        p->shm_base = 0;
-        p->generation = c64_page_version(source, src);
-        if (!zero)
-            memcpy(p->data, c64_page_data(source, src), C64_PAGE_SIZE);
-        copy->pages[copy->count++] = p;
-    }
-    *out = copy;
-    return C64_OK;
+	if (!out || !source)
+		return C64_ERR_ARGUMENT;
+	*out = nullptr;
+	c64_vm *copy = calloc(1, sizeof(*copy));
+	if (!copy)
+		return C64_ERR_NOMEM;
+	pthread_rwlock_init(&copy->lock, nullptr);
+	copy->limit = source->limit;
+	copy->mapping_epoch = source->mapping_epoch;
+	copy->mutation = source->mutation;
+	copy->code_epoch = source->code_epoch;
+	copy->exec_map_epoch = source->exec_map_epoch;
+	copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
+	if (source->count) {
+		copy->pages = calloc(source->count, sizeof(*copy->pages));
+		if (!copy->pages)
+			goto fail;
+		copy->capacity = source->count;
+	}
+	while (copy->count < source->count) {
+		c64_page *src = source->pages[copy->count];
+		bool zero = src->zero_clean && !source->direct.mapping &&
+					!(source->direct.alias && c64_in_aperture(src->number));
+		bool slim = zero && src->direct_only;
+		c64_page *p = slim   ? calloc(1, sizeof(*p))
+						: zero ? calloc(1, C64_PAGE_FULL_SIZE)
+							: malloc(C64_PAGE_FULL_SIZE);
+		if (!p)
+			goto fail;
+		memcpy(p, src, sizeof(*p));
+		p->refs = 1;
+		p->shared_host = nullptr;
+		p->alias_next = nullptr;
+		p->direct_only = slim;
+		p->heap_data = false;
+		p->private_file = false;
+		p->zero_clean = zero;
+		p->shm_base = 0;
+		p->generation = c64_page_version(source, src);
+		if (!zero)
+			memcpy(p->data, c64_page_data(source, src), C64_PAGE_SIZE);
+		copy->pages[copy->count++] = p;
+	}
+	*out = copy;
+	return C64_OK;
 fail:
-    c64_vm_destroy(copy);
-    return C64_ERR_NOMEM;
+	c64_vm_destroy(copy);
+	return C64_ERR_NOMEM;
 }
 
 uint64_t c64_vm_mapping_epoch(const c64_vm *vm) {
-    return vm->mapping_epoch;
+	return vm->mapping_epoch;
 }
 uint64_t c64_vm_page_generation(c64_vm *vm, uint64_t address) {
-    c64_vm_rdlock(vm);
-    uint64_t num = address / C64_PAGE_SIZE;
-    if (vm->direct.generations && vm->direct.permissions && c64_in_aperture(num) &&
-        vm->direct.permissions[num]) {
-        uint64_t generation = __atomic_load_n(&vm->direct.generations[num], __ATOMIC_ACQUIRE);
-        c64_vm_rdunlock(vm);
-        return generation;
-    }
-    c64_page *p = c64_translate_page(vm, num);
-    uint64_t generation = p ? c64_page_version(vm, p) : 0;
-    c64_vm_rdunlock(vm);
-    return generation;
+	c64_vm_rdlock(vm);
+	uint64_t num = address / C64_PAGE_SIZE;
+	if (vm->direct.generations && vm->direct.permissions && c64_in_aperture(num) &&
+		vm->direct.permissions[num]) {
+		uint64_t generation = __atomic_load_n(&vm->direct.generations[num], __ATOMIC_ACQUIRE);
+		c64_vm_rdunlock(vm);
+		return generation;
+	}
+	c64_page *p = c64_translate_page(vm, num);
+	uint64_t generation = p ? c64_page_version(vm, p) : 0;
+	c64_vm_rdunlock(vm);
+	return generation;
 }
 
 bool c64_vm_mark_translated(c64_vm *vm, uint64_t address) {
-    c64_vm_rdlock(vm);
-    c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
-    bool is_static = false;
-    if (p) {
-        __atomic_store_n(&p->translated, true, __ATOMIC_SEQ_CST);
-        is_static = p->static_code && !(p->permissions & C64_PERM_WRITE);
-    }
-    c64_vm_rdunlock(vm);
-    return is_static;
+	c64_vm_rdlock(vm);
+	c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
+	bool is_static = false;
+	if (p) {
+		__atomic_store_n(&p->translated, true, __ATOMIC_SEQ_CST);
+		is_static = p->static_code && !(p->permissions & C64_PERM_WRITE);
+	}
+	c64_vm_rdunlock(vm);
+	return is_static;
 }
 
 /* Segments are already in address order. Construct each page once, including
-   pages containing the boundary between two disjoint byte ranges. */
+	pages containing the boundary between two disjoint byte ranges. */
 c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file_segment *segments,
-                             size_t count, size_t page_count, c64_vm **out) {
-    if (!out) return C64_ERR_ARGUMENT;
-    *out = nullptr;
-    c64_vm *vm;
-    c64_status st = c64_vm_create(va_bits, &vm);
-    if (st != C64_OK) return st;
-    vm->pages = calloc(page_count, sizeof(*vm->pages));
-    if (!vm->pages) goto nomem;
-    vm->capacity = page_count;
-    for (size_t i = 0; i < count; ++i) {
-        const c64_file_segment *s = &segments[i];
-        uint64_t end = s->address + s->memsz, file_end = s->address + s->filesz;
-        for (uint64_t addr = s->address & ~UINT64_C(4095); addr < end; addr += C64_PAGE_SIZE) {
-            uint64_t number = addr / C64_PAGE_SIZE;
-            c64_page *p = vm->count ? vm->pages[vm->count - 1] : nullptr;
-            if (!p || p->number != number) {
-                if (vm->count >= page_count || number >= vm->limit / C64_PAGE_SIZE) {
-                    c64_vm_destroy(vm);
-                    return C64_ERR_FORMAT;
-                }
-                p = calloc(1, C64_PAGE_FULL_SIZE);
-                if (!p) goto nomem;
-                p->refs = 1;
-                p->number = number;
-                vm->pages[vm->count++] = p;
-            }
-            p->permissions |= s->permissions;
-            uint64_t first = addr < s->address ? s->address : addr;
-            uint64_t last = file_end < addr + C64_PAGE_SIZE ? file_end : addr + C64_PAGE_SIZE;
-            if (first < last)
-                memcpy(p->data + (first - addr), file.data + s->offset + (first - s->address),
-                       (size_t)(last - first));
-        }
-    }
-    for (size_t i = 0; i < vm->count; ++i) {
-        c64_page *p = vm->pages[i];
-        p->static_code = (p->permissions & C64_PERM_EXEC) && !(p->permissions & C64_PERM_WRITE);
-    }
-    *out = vm;
-    return C64_OK;
+							size_t count, size_t page_count, c64_vm **out) {
+	if (!out) return C64_ERR_ARGUMENT;
+	*out = nullptr;
+	c64_vm *vm;
+	c64_status st = c64_vm_create(va_bits, &vm);
+	if (st != C64_OK) return st;
+	vm->pages = calloc(page_count, sizeof(*vm->pages));
+	if (!vm->pages) goto nomem;
+	vm->capacity = page_count;
+	for (size_t i = 0; i < count; ++i) {
+		const c64_file_segment *s = &segments[i];
+		uint64_t end = s->address + s->memsz, file_end = s->address + s->filesz;
+		for (uint64_t addr = s->address & ~UINT64_C(4095); addr < end; addr += C64_PAGE_SIZE) {
+			uint64_t number = addr / C64_PAGE_SIZE;
+			c64_page *p = vm->count ? vm->pages[vm->count - 1] : nullptr;
+			if (!p || p->number != number) {
+				if (vm->count >= page_count || number >= vm->limit / C64_PAGE_SIZE) {
+					c64_vm_destroy(vm);
+					return C64_ERR_FORMAT;
+				}
+				p = calloc(1, C64_PAGE_FULL_SIZE);
+				if (!p) goto nomem;
+				p->refs = 1;
+				p->number = number;
+				vm->pages[vm->count++] = p;
+			}
+			p->permissions |= s->permissions;
+			uint64_t first = addr < s->address ? s->address : addr;
+			uint64_t last = file_end < addr + C64_PAGE_SIZE ? file_end : addr + C64_PAGE_SIZE;
+			if (first < last)
+				memcpy(p->data + (first - addr), file.data + s->offset + (first - s->address),
+						(size_t)(last - first));
+		}
+	}
+	for (size_t i = 0; i < vm->count; ++i) {
+		c64_page *p = vm->pages[i];
+		p->static_code = (p->permissions & C64_PERM_EXEC) && !(p->permissions & C64_PERM_WRITE);
+	}
+	*out = vm;
+	return C64_OK;
 nomem:
-    c64_vm_destroy(vm);
-    return C64_ERR_NOMEM;
+	c64_vm_destroy(vm);
+	return C64_ERR_NOMEM;
 }

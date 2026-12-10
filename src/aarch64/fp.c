@@ -14,793 +14,793 @@ static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && sizeof(double) == 8);
 
 enum { IOC = 1, DZC = 2, OFC = 4, UFC = 8, IXC = 16, IDC = 128, FZ = 1u << 24, DN = 1u << 25 };
 typedef struct {
-    uint64_t sign, exponent, fraction, quiet;
+	uint64_t sign, exponent, fraction, quiet;
 } format;
 static format layout(unsigned size) {
-    if (size == 2)
-        return (format){0x8000, 0x7c00, 0x3ff, 0x200};
-    return size == 4 ? (format){0x80000000, 0x7f800000, 0x7fffff, 0x400000}
-                     : (format){UINT64_C(1) << 63, UINT64_C(0x7ff0000000000000),
-                                UINT64_C(0xfffffffffffff), UINT64_C(1) << 51};
+	if (size == 2)
+		return (format){0x8000, 0x7c00, 0x3ff, 0x200};
+	return size == 4 ? (format){0x80000000, 0x7f800000, 0x7fffff, 0x400000}
+					: (format){UINT64_C(1) << 63, UINT64_C(0x7ff0000000000000),
+								UINT64_C(0xfffffffffffff), UINT64_C(1) << 51};
 }
 static uint64_t pack32(float v) {
-    uint32_t u;
-    memcpy(&u, &v, 4);
-    return u;
+	uint32_t u;
+	memcpy(&u, &v, 4);
+	return u;
 }
 static uint64_t pack64(double v) {
-    uint64_t u;
-    memcpy(&u, &v, 8);
-    return u;
+	uint64_t u;
+	memcpy(&u, &v, 8);
+	return u;
 }
 static float unpack32(uint64_t u) {
-    uint32_t lo = (uint32_t)u;
-    float v;
-    memcpy(&v, &lo, 4);
-    return v;
+	uint32_t lo = (uint32_t)u;
+	float v;
+	memcpy(&v, &lo, 4);
+	return v;
 }
 static double unpack64(uint64_t u) {
-    double v;
-    memcpy(&v, &u, 8);
-    return v;
+	double v;
+	memcpy(&v, &u, 8);
+	return v;
 }
 static double number(uint64_t u, unsigned size) {
-    return size == 4 ? (double)unpack32(u) : unpack64(u);
+	return size == 4 ? (double)unpack32(u) : unpack64(u);
 }
 
 static unsigned guest_round(const c64_guest_context *c) {
-    return (c->fpcr >> 22) & 3;
+	return (c->fpcr >> 22) & 3;
 }
 #if defined(__riscv)
 typedef uint32_t c64_fp_env;
 static void set_round(unsigned mode) {
-    static const uint32_t rv_rm[4] = {0u, 3u, 2u, 1u};
-    uint32_t rm = rv_rm[mode];
-    __asm__ volatile("fsrm %0" : : "r"(rm) : "memory");
+	static const uint32_t rv_rm[4] = {0u, 3u, 2u, 1u};
+	uint32_t rm = rv_rm[mode];
+	__asm__ volatile("fsrm %0" : : "r"(rm) : "memory");
 }
 static void enter_fp(const c64_guest_context *c, c64_fp_env *saved) {
-    static const uint32_t rv_rm[4] = {0u, 3u, 2u, 1u};
-    uint32_t fcsr = rv_rm[guest_round(c)] << 5;
-    uint32_t old;
-    __asm__ volatile("csrrw %0, fcsr, %1" : "=r"(old) : "r"(fcsr) : "memory");
-    *saved = old;
+	static const uint32_t rv_rm[4] = {0u, 3u, 2u, 1u};
+	uint32_t fcsr = rv_rm[guest_round(c)] << 5;
+	uint32_t old;
+	__asm__ volatile("csrrw %0, fcsr, %1" : "=r"(old) : "r"(fcsr) : "memory");
+	*saved = old;
 }
 static void leave_fp(const c64_fp_env *saved) {
-    uint32_t old = *saved;
-    __asm__ volatile("csrw fcsr, %0" : : "r"(old) : "memory");
+	uint32_t old = *saved;
+	__asm__ volatile("csrw fcsr, %0" : : "r"(old) : "memory");
 }
 static uint32_t exceptions(void) {
-    uint32_t flags;
-    __asm__ volatile("frflags %0" : "=r"(flags) : : "memory");
-    return (flags & 16u ? IOC : 0u) | (flags & 8u ? DZC : 0u) |
-           (flags & 4u ? OFC : 0u) | (flags & 2u ? UFC : 0u) |
-           (flags & 1u ? IXC : 0u);
+	uint32_t flags;
+	__asm__ volatile("frflags %0" : "=r"(flags) : : "memory");
+	return (flags & 16u ? IOC : 0u) | (flags & 8u ? DZC : 0u) |
+			(flags & 4u ? OFC : 0u) | (flags & 2u ? UFC : 0u) |
+			(flags & 1u ? IXC : 0u);
 }
 #else
 typedef fenv_t c64_fp_env;
 static void set_round(unsigned mode) {
-    const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
-    fesetround(modes[mode]);
+	const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+	fesetround(modes[mode]);
 }
 static void enter_fp(const c64_guest_context *c, c64_fp_env *saved) {
-    fegetenv(saved);
-    fesetenv(FE_DFL_ENV);
-    set_round(guest_round(c));
+	fegetenv(saved);
+	fesetenv(FE_DFL_ENV);
+	set_round(guest_round(c));
 }
 static void leave_fp(const c64_fp_env *saved) {
-    fesetenv(saved);
+	fesetenv(saved);
 }
 static uint32_t exceptions(void) {
-    int flags = fetestexcept(FE_ALL_EXCEPT);
-    return (flags & FE_INVALID ? IOC : 0u) | (flags & FE_DIVBYZERO ? DZC : 0u) |
-           (flags & FE_OVERFLOW ? OFC : 0u) | (flags & FE_UNDERFLOW ? UFC : 0u) |
-           (flags & FE_INEXACT ? IXC : 0u);
+	int flags = fetestexcept(FE_ALL_EXCEPT);
+	return (flags & FE_INVALID ? IOC : 0u) | (flags & FE_DIVBYZERO ? DZC : 0u) |
+			(flags & FE_OVERFLOW ? OFC : 0u) | (flags & FE_UNDERFLOW ? UFC : 0u) |
+			(flags & FE_INEXACT ? IXC : 0u);
 }
 #endif
 static bool nan_bits(uint64_t v, format f) {
-    return (v & f.exponent) == f.exponent && (v & f.fraction);
+	return (v & f.exponent) == f.exponent && (v & f.fraction);
 }
 static bool snan(uint64_t v, format f) {
-    return nan_bits(v, f) && !(v & f.quiet);
+	return nan_bits(v, f) && !(v & f.quiet);
 }
 static uint64_t quiet_nan(c64_guest_context *c, uint64_t v, format f) {
-    if (snan(v, f))
-        c->fpsr |= IOC;
-    return (c->fpcr & DN) ? f.exponent | f.quiet : v | f.quiet;
+	if (snan(v, f))
+		c->fpsr |= IOC;
+	return (c->fpcr & DN) ? f.exponent | f.quiet : v | f.quiet;
 }
 static uint64_t operand(c64_guest_context *c, uint64_t v, format f) {
-    v &= f.sign | f.exponent | f.fraction;
-    if ((c->fpcr & FZ) && !(v & f.exponent) && (v & f.fraction)) {
-        c->fpsr |= IDC;
-        return v & f.sign;
-    }
-    return v;
+	v &= f.sign | f.exponent | f.fraction;
+	if ((c->fpcr & FZ) && !(v & f.exponent) && (v & f.fraction)) {
+		c->fpsr |= IDC;
+		return v & f.sign;
+	}
+	return v;
 }
 static uint64_t finish(c64_guest_context *c, uint64_t v, format f, uint32_t raised) {
-    if ((c->fpcr & FZ) && !(v & f.exponent) && ((v & f.fraction) || (raised & UFC))) {
-        raised = (raised & ~(uint32_t)IXC) | UFC;
-        v &= f.sign;
-    }
-    c->fpsr |= raised;
-    return v;
+	if ((c->fpcr & FZ) && !(v & f.exponent) && ((v & f.fraction) || (raised & UFC))) {
+		raised = (raised & ~(uint32_t)IXC) | UFC;
+		v &= f.sign;
+	}
+	c->fpsr |= raised;
+	return v;
 }
 
 static uint64_t ordered_key(uint64_t bits, format f) {
-    return (bits & f.sign) ? ~bits & (f.sign | f.exponent | f.fraction) : bits ^ f.sign;
+	return (bits & f.sign) ? ~bits & (f.sign | f.exponent | f.fraction) : bits ^ f.sign;
 }
 
 static uint64_t host_arithmetic(c64_helper_id id, unsigned size, uint64_t n, uint64_t m,
-                                uint64_t addend) {
-    if (size == 4) {
-        float x = unpack32(n), y = unpack32(m), v;
-        switch (id) {
-        case C64_H_FADD: v = x + y; break;
-        case C64_H_FSUB: v = x - y; break;
-        case C64_H_FMUL:
-        case C64_H_FNMUL: v = x * y; break;
-        case C64_H_FDIV: v = x / y; break;
-        case C64_H_FSQRT: v = sqrtf(x); break;
-        default: v = fmaf(x, y, unpack32(addend)); break;
-        }
-        return pack32(v);
-    } else {
-        double x = unpack64(n), y = unpack64(m), v;
-        switch (id) {
-        case C64_H_FADD: v = x + y; break;
-        case C64_H_FSUB: v = x - y; break;
-        case C64_H_FMUL:
-        case C64_H_FNMUL: v = x * y; break;
-        case C64_H_FDIV: v = x / y; break;
-        case C64_H_FSQRT: v = sqrt(x); break;
-        default: v = fma(x, y, unpack64(addend)); break;
-        }
-        return pack64(v);
-    }
+								uint64_t addend) {
+	if (size == 4) {
+		float x = unpack32(n), y = unpack32(m), v;
+		switch (id) {
+		case C64_H_FADD: v = x + y; break;
+		case C64_H_FSUB: v = x - y; break;
+		case C64_H_FMUL:
+		case C64_H_FNMUL: v = x * y; break;
+		case C64_H_FDIV: v = x / y; break;
+		case C64_H_FSQRT: v = sqrtf(x); break;
+		default: v = fmaf(x, y, unpack32(addend)); break;
+		}
+		return pack32(v);
+	} else {
+		double x = unpack64(n), y = unpack64(m), v;
+		switch (id) {
+		case C64_H_FADD: v = x + y; break;
+		case C64_H_FSUB: v = x - y; break;
+		case C64_H_FMUL:
+		case C64_H_FNMUL: v = x * y; break;
+		case C64_H_FDIV: v = x / y; break;
+		case C64_H_FSQRT: v = sqrt(x); break;
+		default: v = fma(x, y, unpack64(addend)); break;
+		}
+		return pack64(v);
+	}
 }
 
 /* All host arithmetic is confined to the saved rounding environment. Select
-   guest NaNs before calling libm, including addend-first fused propagation. */
+	guest NaNs before calling libm, including addend-first fused propagation. */
 uint64_t c64_fp_arithmetic(c64_guest_context *c, c64_helper_id id, unsigned size, uint64_t n,
-                           uint64_t m, uint64_t addend) {
-    format f = layout(size);
-    n = operand(c, n, f);
-    m = id == C64_H_FSQRT ? 0 : operand(c, m, f);
-    bool fused = id == C64_H_FMADD || id == C64_H_FMSUB || id == C64_H_FNMADD || id == C64_H_FNMSUB;
-    addend = fused ? operand(c, addend, f) : 0;
-    if (id == C64_H_FMSUB || id == C64_H_FNMADD)
-        n ^= f.sign;
-    if (id == C64_H_FNMSUB || id == C64_H_FNMADD)
-        addend ^= f.sign;
-    bool minimum = id == C64_H_FMIN || id == C64_H_FMINNM;
-    bool numeric = id == C64_H_FMAXNM || id == C64_H_FMINNM;
-    if (numeric && !snan(n, f) && !snan(m, f) && nan_bits(n, f) != nan_bits(m, f))
-        return nan_bits(n, f) ? m : n;
-    if (fused && nan_bits(addend, f) && !snan(addend, f) &&
-        (((n & ~f.sign) == f.exponent && !(m & ~f.sign)) ||
-         ((m & ~f.sign) == f.exponent && !(n & ~f.sign)))) {
-        c->fpsr |= IOC;
-        return f.exponent | f.quiet;
-    }
-    uint64_t args[3] = {addend, n, m};
-    for (unsigned pass = 0; pass < 2; ++pass)
-        for (unsigned i = fused ? 0u : 1u; i < 3; ++i)
-            if (pass ? nan_bits(args[i], f) : snan(args[i], f)) {
-                uint64_t v = quiet_nan(c, args[i], f);
-                return id == C64_H_FNMUL ? v ^ f.sign : v;
-            }
-    if (minimum || numeric || id == C64_H_FMAX) {
-        bool less = ordered_key(n, f) < ordered_key(m, f);
-        return (minimum ? less : !less) ? n : m;
-    }
-    c64_fp_env saved;
-    enter_fp(c, &saved);
+							uint64_t m, uint64_t addend) {
+	format f = layout(size);
+	n = operand(c, n, f);
+	m = id == C64_H_FSQRT ? 0 : operand(c, m, f);
+	bool fused = id == C64_H_FMADD || id == C64_H_FMSUB || id == C64_H_FNMADD || id == C64_H_FNMSUB;
+	addend = fused ? operand(c, addend, f) : 0;
+	if (id == C64_H_FMSUB || id == C64_H_FNMADD)
+		n ^= f.sign;
+	if (id == C64_H_FNMSUB || id == C64_H_FNMADD)
+		addend ^= f.sign;
+	bool minimum = id == C64_H_FMIN || id == C64_H_FMINNM;
+	bool numeric = id == C64_H_FMAXNM || id == C64_H_FMINNM;
+	if (numeric && !snan(n, f) && !snan(m, f) && nan_bits(n, f) != nan_bits(m, f))
+		return nan_bits(n, f) ? m : n;
+	if (fused && nan_bits(addend, f) && !snan(addend, f) &&
+		(((n & ~f.sign) == f.exponent && !(m & ~f.sign)) ||
+		((m & ~f.sign) == f.exponent && !(n & ~f.sign)))) {
+		c->fpsr |= IOC;
+		return f.exponent | f.quiet;
+	}
+	uint64_t args[3] = {addend, n, m};
+	for (unsigned pass = 0; pass < 2; ++pass)
+		for (unsigned i = fused ? 0u : 1u; i < 3; ++i)
+			if (pass ? nan_bits(args[i], f) : snan(args[i], f)) {
+				uint64_t v = quiet_nan(c, args[i], f);
+				return id == C64_H_FNMUL ? v ^ f.sign : v;
+			}
+	if (minimum || numeric || id == C64_H_FMAX) {
+		bool less = ordered_key(n, f) < ordered_key(m, f);
+		return (minimum ? less : !less) ? n : m;
+	}
+	c64_fp_env saved;
+	enter_fp(c, &saved);
 #if defined(__riscv)
-    __asm__ volatile("" : "+r"(n), "+r"(m), "+r"(addend) : : "memory");
+	__asm__ volatile("" : "+r"(n), "+r"(m), "+r"(addend) : : "memory");
 #endif
-    uint64_t result = host_arithmetic(id, size, n, m, addend);
+	uint64_t result = host_arithmetic(id, size, n, m, addend);
 #if defined(__riscv)
-    __asm__ volatile("" : "+r"(result) : : "memory");
+	__asm__ volatile("" : "+r"(result) : : "memory");
 #endif
-    uint32_t raised = exceptions();
-    uint64_t smallest_normal = f.fraction + 1;
-    if ((raised & IXC) && (result & ~f.sign) == smallest_normal) {
-        /* Detect tininess before rounding, including hosts which only signal
-           it after rounding. A second directed rounding distinguishes an
-           exact value just below the boundary from one just above it. */
-        set_round(3);
-        volatile uint64_t probe = n;
-        uint64_t toward_zero = host_arithmetic(id, size, probe, m, addend);
-        if ((toward_zero & ~f.sign) < smallest_normal) {
-            raised |= UFC;
-            if (c->fpcr & FZ)
-                result &= f.sign;
-        }
-    }
-    leave_fp(&saved);
-    if (nan_bits(result, f))
-        result = f.exponent | f.quiet;
-    if (id == C64_H_FNMUL)
-        result ^= f.sign;
-    return finish(c, result, f, raised);
+	uint32_t raised = exceptions();
+	uint64_t smallest_normal = f.fraction + 1;
+	if ((raised & IXC) && (result & ~f.sign) == smallest_normal) {
+		/* Detect tininess before rounding, including hosts which only signal
+			it after rounding. A second directed rounding distinguishes an
+			exact value just below the boundary from one just above it. */
+		set_round(3);
+		volatile uint64_t probe = n;
+		uint64_t toward_zero = host_arithmetic(id, size, probe, m, addend);
+		if ((toward_zero & ~f.sign) < smallest_normal) {
+			raised |= UFC;
+			if (c->fpcr & FZ)
+				result &= f.sign;
+		}
+	}
+	leave_fp(&saved);
+	if (nan_bits(result, f))
+		result = f.exponent | f.quiet;
+	if (id == C64_H_FNMUL)
+		result ^= f.sign;
+	return finish(c, result, f, raised);
 }
 
 static unsigned fraction_bits(unsigned size) {
-    return size == 8 ? 52u : size == 4 ? 23u : 10u;
+	return size == 8 ? 52u : size == 4 ? 23u : 10u;
 }
 
 /* Round an exact significand once, including shifts exceeding its storage. */
 static uint64_t round_significand(uint64_t value, int discard, unsigned mode, bool neg, bool *inexact) {
-    if (discard <= 0)
-        return value << (unsigned)(-discard);
-    unsigned shift = (unsigned)discard;
-    uint64_t whole = shift < 64 ? value >> shift : 0;
-    uint64_t rem = shift < 64 ? value & c64_low_mask(shift) : value;
-    *inexact = rem != 0;
-    bool up = mode == 1 ? !neg : mode == 2 && neg;
-    if (!mode && shift <= 64) {
-        uint64_t half = UINT64_C(1) << (shift - 1);
-        up = rem > half || (rem == half && (whole & 1));
-    }
-    return whole + (uint64_t)(*inexact && up);
+	if (discard <= 0)
+		return value << (unsigned)(-discard);
+	unsigned shift = (unsigned)discard;
+	uint64_t whole = shift < 64 ? value >> shift : 0;
+	uint64_t rem = shift < 64 ? value & c64_low_mask(shift) : value;
+	*inexact = rem != 0;
+	bool up = mode == 1 ? !neg : mode == 2 && neg;
+	if (!mode && shift <= 64) {
+		uint64_t half = UINT64_C(1) << (shift - 1);
+		up = rem > half || (rem == half && (whole & 1));
+	}
+	return whole + (uint64_t)(*inexact && up);
 }
 
 uint64_t c64_fp_precision(c64_guest_context *c, unsigned size, unsigned dest, uint64_t bits) {
-    format from = layout(size), to = layout(dest);
-    unsigned src_frac = fraction_bits(size), dst_frac = fraction_bits(dest);
-    int src_bias = (int)(from.exponent >> (src_frac + 1)),
-        dst_bias = (int)(to.exponent >> (dst_frac + 1));
-    bool alt = (c->fpcr & (1u << 26)) != 0;
-    bits = size == 2 ? (uint16_t)bits : operand(c, bits, from);
-    bool negative = (bits & from.sign) != 0;
-    uint64_t sign = negative ? to.sign : 0, fraction = bits & from.fraction;
-    uint64_t exp = (bits & from.exponent) >> src_frac;
-    if ((bits & from.exponent) == from.exponent && !(size == 2 && alt)) {
-        if (dest == 2 && alt) {
-            c->fpsr |= IOC;
-            return sign | (fraction ? 0 : 0x7fffu);
-        }
-        if (!fraction)
-            return sign | to.exponent;
-        if (snan(bits, from))
-            c->fpsr |= IOC;
-        if (c->fpcr & DN)
-            return to.exponent | to.quiet;
-        uint64_t payload =
-            src_frac > dst_frac ? fraction >> (src_frac - dst_frac) : fraction << (dst_frac - src_frac);
-        return sign | to.exponent | to.quiet | payload;
-    }
-    if (!exp && !fraction)
-        return sign;
-    int exponent = exp ? (int)exp - src_bias : 1 - src_bias;
-    uint64_t hidden = UINT64_C(1) << src_frac;
-    if (exp)
-        fraction |= hidden;
-    while (fraction < hidden) {
-        fraction <<= 1;
-        --exponent;
-    }
-    int minimum = 1 - dst_bias;
-    bool tiny = exponent < minimum;
-    if (tiny && dest != 2 && (c->fpcr & FZ)) {
-        c->fpsr |= UFC;
-        return sign;
-    }
-    int discard = (int)src_frac - (int)dst_frac + (tiny ? minimum - exponent : 0);
-    bool inexact = false;
-    unsigned mode = guest_round(c);
-    uint64_t mantissa = round_significand(fraction, discard, mode, negative, &inexact);
-    if (tiny) {
-        if (inexact)
-            c->fpsr |= UFC | IXC;
-        return sign | mantissa;
-    }
-    if (mantissa == (UINT64_C(2) << dst_frac)) {
-        mantissa >>= 1;
-        ++exponent;
-    }
-    if (exponent > dst_bias + (dest == 2 && alt ? 1 : 0)) {
-        if (dest == 2 && alt) {
-            c->fpsr |= IOC;
-            return sign | 0x7fff;
-        }
-        c->fpsr |= OFC | IXC;
-        bool infinity = !mode || (mode == 1 && !negative) || (mode == 2 && negative);
-        return sign | (infinity ? to.exponent : to.exponent - 1);
-    }
-    if (inexact)
-        c->fpsr |= IXC;
-    return sign | ((uint64_t)(exponent + dst_bias) << dst_frac) | (mantissa & to.fraction);
+	format from = layout(size), to = layout(dest);
+	unsigned src_frac = fraction_bits(size), dst_frac = fraction_bits(dest);
+	int src_bias = (int)(from.exponent >> (src_frac + 1)),
+		dst_bias = (int)(to.exponent >> (dst_frac + 1));
+	bool alt = (c->fpcr & (1u << 26)) != 0;
+	bits = size == 2 ? (uint16_t)bits : operand(c, bits, from);
+	bool negative = (bits & from.sign) != 0;
+	uint64_t sign = negative ? to.sign : 0, fraction = bits & from.fraction;
+	uint64_t exp = (bits & from.exponent) >> src_frac;
+	if ((bits & from.exponent) == from.exponent && !(size == 2 && alt)) {
+		if (dest == 2 && alt) {
+			c->fpsr |= IOC;
+			return sign | (fraction ? 0 : 0x7fffu);
+		}
+		if (!fraction)
+			return sign | to.exponent;
+		if (snan(bits, from))
+			c->fpsr |= IOC;
+		if (c->fpcr & DN)
+			return to.exponent | to.quiet;
+		uint64_t payload =
+			src_frac > dst_frac ? fraction >> (src_frac - dst_frac) : fraction << (dst_frac - src_frac);
+		return sign | to.exponent | to.quiet | payload;
+	}
+	if (!exp && !fraction)
+		return sign;
+	int exponent = exp ? (int)exp - src_bias : 1 - src_bias;
+	uint64_t hidden = UINT64_C(1) << src_frac;
+	if (exp)
+		fraction |= hidden;
+	while (fraction < hidden) {
+		fraction <<= 1;
+		--exponent;
+	}
+	int minimum = 1 - dst_bias;
+	bool tiny = exponent < minimum;
+	if (tiny && dest != 2 && (c->fpcr & FZ)) {
+		c->fpsr |= UFC;
+		return sign;
+	}
+	int discard = (int)src_frac - (int)dst_frac + (tiny ? minimum - exponent : 0);
+	bool inexact = false;
+	unsigned mode = guest_round(c);
+	uint64_t mantissa = round_significand(fraction, discard, mode, negative, &inexact);
+	if (tiny) {
+		if (inexact)
+			c->fpsr |= UFC | IXC;
+		return sign | mantissa;
+	}
+	if (mantissa == (UINT64_C(2) << dst_frac)) {
+		mantissa >>= 1;
+		++exponent;
+	}
+	if (exponent > dst_bias + (dest == 2 && alt ? 1 : 0)) {
+		if (dest == 2 && alt) {
+			c->fpsr |= IOC;
+			return sign | 0x7fff;
+		}
+		c->fpsr |= OFC | IXC;
+		bool infinity = !mode || (mode == 1 && !negative) || (mode == 2 && negative);
+		return sign | (infinity ? to.exponent : to.exponent - 1);
+	}
+	if (inexact)
+		c->fpsr |= IXC;
+	return sign | ((uint64_t)(exponent + dst_bias) << dst_frac) | (mantissa & to.fraction);
 }
 
 static uint64_t from_int(c64_guest_context *c, const c64_helper *h, uint64_t value, unsigned width,
-                         bool unsign) {
-    uint64_t mask = c64_low_mask(width);
-    value &= mask;
-    bool negative = !unsign && (value & (UINT64_C(1) << (width - 1)));
-    uint64_t magnitude = negative ? -value & mask : value;
-    if (!magnitude)
-        return 0;
-    /* A 32/64-bit integer scaled by 2^-shift (0..64) is always normal
-       in binary32 and binary64. Only significand rounding can raise IXC. */
-    unsigned top = 63u - (unsigned)__builtin_clzll(magnitude);
-    unsigned bits = fraction_bits(h->size);
-    bool inexact = false;
-    uint64_t mantissa = round_significand(magnitude, (int)top - (int)bits,
-                                          guest_round(c), negative, &inexact);
-    if (inexact)
-        c->fpsr |= IXC;
-    unsigned bias = h->size == 4 ? 127u : 1023u;
-    format f = layout(h->size);
-    /* Adding the hidden bit also carries a rounded power of two into the exponent. */
-    uint64_t exponent = top + bias - h->shift - 1u;
-    return (negative ? f.sign : 0) | ((exponent << bits) + mantissa);
+						bool unsign) {
+	uint64_t mask = c64_low_mask(width);
+	value &= mask;
+	bool negative = !unsign && (value & (UINT64_C(1) << (width - 1)));
+	uint64_t magnitude = negative ? -value & mask : value;
+	if (!magnitude)
+		return 0;
+	/* A 32/64-bit integer scaled by 2^-shift (0..64) is always normal
+		in binary32 and binary64. Only significand rounding can raise IXC. */
+	unsigned top = 63u - (unsigned)__builtin_clzll(magnitude);
+	unsigned bits = fraction_bits(h->size);
+	bool inexact = false;
+	uint64_t mantissa = round_significand(magnitude, (int)top - (int)bits,
+											guest_round(c), negative, &inexact);
+	if (inexact)
+		c->fpsr |= IXC;
+	unsigned bias = h->size == 4 ? 127u : 1023u;
+	format f = layout(h->size);
+	/* Adding the hidden bit also carries a rounded power of two into the exponent. */
+	uint64_t exponent = top + bias - h->shift - 1u;
+	return (negative ? f.sign : 0) | ((exponent << bits) + mantissa);
 }
 
 static double round_value(double x, unsigned mode) {
-    if (mode == 4)
-        return round(x);
-    set_round(mode);
-    return nearbyint(x);
+	if (mode == 4)
+		return round(x);
+	set_round(mode);
+	return nearbyint(x);
 }
 
 static uint64_t to_int(c64_guest_context *c, const c64_helper *h, uint64_t bits, unsigned width,
-                       unsigned mode, bool unsign) {
-    format f = layout(h->size);
-    bits = operand(c, bits, f);
-    if (nan_bits(bits, f)) {
-        c->fpsr |= IOC;
-        return 0;
-    }
-    c64_fp_env saved;
-    enter_fp(c, &saved);
-    double raw = number(bits, h->size);
-    double value = h->shift ? ldexp(raw, h->shift) : raw;
-    double rounded = round_value(value, mode);
-    double limit = width == 32 ? (unsign ? 4294967296.0 : 2147483648.0)
-                               : (unsign ? 18446744073709551616.0 : 9223372036854775808.0);
-    uint64_t mask = c64_low_mask(width), result;
-    if (rounded >= limit) {
-        c->fpsr |= IOC;
-        result = unsign ? mask : mask >> 1;
-    } else if (rounded < (unsign ? 0.0 : -limit)) {
-        c->fpsr |= IOC;
-        result = unsign ? 0 : (mask >> 1) + 1;
-    } else {
-        if (rounded != value)
-            c->fpsr |= IXC;
-        result = rounded < 0 ? -(uint64_t)(-rounded) : (uint64_t)rounded;
-    }
-    leave_fp(&saved);
-    return result & mask;
+						unsigned mode, bool unsign) {
+	format f = layout(h->size);
+	bits = operand(c, bits, f);
+	if (nan_bits(bits, f)) {
+		c->fpsr |= IOC;
+		return 0;
+	}
+	c64_fp_env saved;
+	enter_fp(c, &saved);
+	double raw = number(bits, h->size);
+	double value = h->shift ? ldexp(raw, h->shift) : raw;
+	double rounded = round_value(value, mode);
+	double limit = width == 32 ? (unsign ? 4294967296.0 : 2147483648.0)
+								: (unsign ? 18446744073709551616.0 : 9223372036854775808.0);
+	uint64_t mask = c64_low_mask(width), result;
+	if (rounded >= limit) {
+		c->fpsr |= IOC;
+		result = unsign ? mask : mask >> 1;
+	} else if (rounded < (unsign ? 0.0 : -limit)) {
+		c->fpsr |= IOC;
+		result = unsign ? 0 : (mask >> 1) + 1;
+	} else {
+		if (rounded != value)
+			c->fpsr |= IXC;
+		result = rounded < 0 ? -(uint64_t)(-rounded) : (uint64_t)rounded;
+	}
+	leave_fp(&saved);
+	return result & mask;
 }
 
 uint64_t c64_fp_lane_convert(c64_guest_context *c, const c64_helper *h, uint64_t a,
-                             bool to_integer, bool unsign) {
-    unsigned mode = h->id == C64_H_VFCVTA
-                        ? 4u
-                        : (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU)
-                              ? (((h->word >> 11) & 2u) | ((h->word >> 23) & 1u))
-                              : 3u;
-    return to_integer ? to_int(c, h, a, h->size * 8u, mode, unsign)
-                      : from_int(c, h, a, h->size * 8u, unsign);
+							bool to_integer, bool unsign) {
+	unsigned mode = h->id == C64_H_VFCVTA
+						? 4u
+						: (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU)
+								? (((h->word >> 11) & 2u) | ((h->word >> 23) & 1u))
+								: 3u;
+	return to_integer ? to_int(c, h, a, h->size * 8u, mode, unsign)
+						: from_int(c, h, a, h->size * 8u, unsign);
 }
 
 uint64_t c64_fp_int_convert(c64_guest_context *c, unsigned fp_size, unsigned int_size,
-                            bool to_integer, bool unsign, uint64_t a) {
-    c64_helper tmp = {.size = (uint8_t)fp_size, .shift = 0};
-    return to_integer ? to_int(c, &tmp, a, int_size * 8u, 3u, unsign)
-                      : from_int(c, &tmp, a, int_size * 8u, unsign);
+							bool to_integer, bool unsign, uint64_t a) {
+	c64_helper tmp = {.size = (uint8_t)fp_size, .shift = 0};
+	return to_integer ? to_int(c, &tmp, a, int_size * 8u, 3u, unsign)
+						: from_int(c, &tmp, a, int_size * 8u, unsign);
 }
 
 uint64_t c64_fp_round(c64_guest_context *c, c64_helper_id id, unsigned size, uint64_t bits) {
-    format f = layout(size);
-    bits = operand(c, bits, f);
-    bool bounded = id >= C64_H_FRINT32Z && id <= C64_H_FRINT64X;
-    unsigned bound = (id == C64_H_FRINT32Z || id == C64_H_FRINT32X) ? 32u : 64u;
-    if (!bounded && nan_bits(bits, f))
-        return quiet_nan(c, bits, f);
-    unsigned mode = guest_round(c);
-    if (id >= C64_H_FRINTN && id <= C64_H_FRINTA)
-        mode = (unsigned)id - C64_H_FRINTN;
-    if (id == C64_H_FRINT32Z || id == C64_H_FRINT64Z)
-        mode = 3;
-    c64_fp_env saved;
-    enter_fp(c, &saved);
-    double value = number(bits, size), rounded = round_value(value, mode);
-    double limit = bound == 32 ? 2147483648.0 : 9223372036854775808.0;
-    if (bounded && !(rounded >= -limit && rounded < limit)) {
-        c->fpsr |= IOC;
-        rounded = -limit;
-    } else if ((bounded || id == C64_H_FRINTX) && value != rounded)
-        c->fpsr |= IXC;
-    uint64_t result = size == 4 ? pack32((float)rounded) : pack64(rounded);
-    leave_fp(&saved);
-    return result;
+	format f = layout(size);
+	bits = operand(c, bits, f);
+	bool bounded = id >= C64_H_FRINT32Z && id <= C64_H_FRINT64X;
+	unsigned bound = (id == C64_H_FRINT32Z || id == C64_H_FRINT32X) ? 32u : 64u;
+	if (!bounded && nan_bits(bits, f))
+		return quiet_nan(c, bits, f);
+	unsigned mode = guest_round(c);
+	if (id >= C64_H_FRINTN && id <= C64_H_FRINTA)
+		mode = (unsigned)id - C64_H_FRINTN;
+	if (id == C64_H_FRINT32Z || id == C64_H_FRINT64Z)
+		mode = 3;
+	c64_fp_env saved;
+	enter_fp(c, &saved);
+	double value = number(bits, size), rounded = round_value(value, mode);
+	double limit = bound == 32 ? 2147483648.0 : 9223372036854775808.0;
+	if (bounded && !(rounded >= -limit && rounded < limit)) {
+		c->fpsr |= IOC;
+		rounded = -limit;
+	} else if ((bounded || id == C64_H_FRINTX) && value != rounded)
+		c->fpsr |= IXC;
+	uint64_t result = size == 4 ? pack32((float)rounded) : pack64(rounded);
+	leave_fp(&saved);
+	return result;
 }
 
 uint64_t c64_fp_recip(c64_guest_context *c, unsigned size, uint64_t bits, bool rsqrt) {
-    format f = layout(size);
-    bits = operand(c, bits, f);
-    if (nan_bits(bits, f))
-        return quiet_nan(c, bits, f);
-    uint64_t sign = bits & f.sign;
-    uint64_t mag = bits & ~f.sign;
-    if (!mag) {
-        c->fpsr |= DZC;
-        return sign | f.exponent;
-    }
-    if (rsqrt && sign) {
-        c->fpsr |= IOC;
-        return f.exponent | f.quiet;
-    }
-    if (mag == f.exponent)
-        return sign;
-    double v = fabs(number(bits, size));
-    int exp = 0;
-    double m = frexp(v, &exp) * 2.0; /* [1.0, 2.0) */
-    int e = exp - 1;
-    double est_val;
-    if (!rsqrt) {
-        unsigned scaled = 256u + (unsigned)((m - 1.0) * 256.0);
-        if (scaled > 511u)
-            scaled = 511u;
-        unsigned a = scaled * 2u + 1u;
-        unsigned b = (1u << 19) / a;
-        unsigned est = (b + 1u) >> 1;
-        est_val = ldexp((double)est / 256.0, -e - 1);
-    } else {
-        bool odd = (e & 1) != 0;
-        unsigned k = (unsigned)((m - 1.0) * 128.0);
-        if (k > 127u)
-            k = 127u;
-        unsigned a = odd ? (514u + 4u * k) : (257u + 2u * k);
-        uint64_t q = (UINT64_C(1) << 28) / a;
-        unsigned b = (unsigned)sqrt((double)q);
-        while ((uint64_t)(b + 1u) * (b + 1u) * a < (UINT64_C(1) << 28))
-            ++b;
-        while ((uint64_t)b * b * a >= (UINT64_C(1) << 28))
-            --b;
-        unsigned est = (b + 1u) >> 1;
-        int out_e = -((e >= 0 ? e : e - 1) / 2) - 1;
-        est_val = ldexp((double)est / 256.0, out_e);
-    }
-    c64_fp_env saved;
-    enter_fp(c, &saved);
-    uint64_t res = size == 4 ? pack32((float)est_val) : pack64(est_val);
-    leave_fp(&saved);
-    return sign | (res & ~f.sign);
+	format f = layout(size);
+	bits = operand(c, bits, f);
+	if (nan_bits(bits, f))
+		return quiet_nan(c, bits, f);
+	uint64_t sign = bits & f.sign;
+	uint64_t mag = bits & ~f.sign;
+	if (!mag) {
+		c->fpsr |= DZC;
+		return sign | f.exponent;
+	}
+	if (rsqrt && sign) {
+		c->fpsr |= IOC;
+		return f.exponent | f.quiet;
+	}
+	if (mag == f.exponent)
+		return sign;
+	double v = fabs(number(bits, size));
+	int exp = 0;
+	double m = frexp(v, &exp) * 2.0; /* [1.0, 2.0) */
+	int e = exp - 1;
+	double est_val;
+	if (!rsqrt) {
+		unsigned scaled = 256u + (unsigned)((m - 1.0) * 256.0);
+		if (scaled > 511u)
+			scaled = 511u;
+		unsigned a = scaled * 2u + 1u;
+		unsigned b = (1u << 19) / a;
+		unsigned est = (b + 1u) >> 1;
+		est_val = ldexp((double)est / 256.0, -e - 1);
+	} else {
+		bool odd = (e & 1) != 0;
+		unsigned k = (unsigned)((m - 1.0) * 128.0);
+		if (k > 127u)
+			k = 127u;
+		unsigned a = odd ? (514u + 4u * k) : (257u + 2u * k);
+		uint64_t q = (UINT64_C(1) << 28) / a;
+		unsigned b = (unsigned)sqrt((double)q);
+		while ((uint64_t)(b + 1u) * (b + 1u) * a < (UINT64_C(1) << 28))
+			++b;
+		while ((uint64_t)b * b * a >= (UINT64_C(1) << 28))
+			--b;
+		unsigned est = (b + 1u) >> 1;
+		int out_e = -((e >= 0 ? e : e - 1) / 2) - 1;
+		est_val = ldexp((double)est / 256.0, out_e);
+	}
+	c64_fp_env saved;
+	enter_fp(c, &saved);
+	uint64_t res = size == 4 ? pack32((float)est_val) : pack64(est_val);
+	leave_fp(&saved);
+	return sign | (res & ~f.sign);
 }
 
 uint64_t c64_fp_recip_step(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b, bool rsqrt) {
-    format f = layout(size);
-    a = operand(c, a, f);
-    b = operand(c, b, f);
-    if (nan_bits(a, f))
-        return quiet_nan(c, a, f);
-    if (nan_bits(b, f))
-        return quiet_nan(c, b, f);
-    uint64_t ma = a & ~f.sign, mb = b & ~f.sign;
-    if ((!ma && mb == f.exponent) || (!mb && ma == f.exponent)) {
-        double k = rsqrt ? 1.5 : 2.0;
-        return size == 4 ? pack32((float)k) : pack64(k);
-    }
-    c64_fp_env saved;
-    enter_fp(c, &saved);
-    uint64_t res;
-    if (size == 4) {
-        volatile float fa = (float)number(a, 4), fb = (float)number(b, 4);
-        float r = rsqrt ? fmaf(-fa, fb, 3.0f) * 0.5f : fmaf(-fa, fb, 2.0f);
-        res = pack32(r);
-    } else {
-        volatile double da = number(a, 8), db = number(b, 8);
-        double r = rsqrt ? fma(-da, db, 3.0) * 0.5 : fma(-da, db, 2.0);
-        res = pack64(r);
-    }
+	format f = layout(size);
+	a = operand(c, a, f);
+	b = operand(c, b, f);
+	if (nan_bits(a, f))
+		return quiet_nan(c, a, f);
+	if (nan_bits(b, f))
+		return quiet_nan(c, b, f);
+	uint64_t ma = a & ~f.sign, mb = b & ~f.sign;
+	if ((!ma && mb == f.exponent) || (!mb && ma == f.exponent)) {
+		double k = rsqrt ? 1.5 : 2.0;
+		return size == 4 ? pack32((float)k) : pack64(k);
+	}
+	c64_fp_env saved;
+	enter_fp(c, &saved);
+	uint64_t res;
+	if (size == 4) {
+		volatile float fa = (float)number(a, 4), fb = (float)number(b, 4);
+		float r = rsqrt ? fmaf(-fa, fb, 3.0f) * 0.5f : fmaf(-fa, fb, 2.0f);
+		res = pack32(r);
+	} else {
+		volatile double da = number(a, 8), db = number(b, 8);
+		double r = rsqrt ? fma(-da, db, 3.0) * 0.5 : fma(-da, db, 2.0);
+		res = pack64(r);
+	}
 #if defined(__riscv)
-    __asm__ volatile("" : "+r"(res) : : "memory");
+	__asm__ volatile("" : "+r"(res) : : "memory");
 #endif
-    uint32_t raised = exceptions();
-    leave_fp(&saved);
-    if (nan_bits(res, f))
-        res = f.exponent | f.quiet;
-    return finish(c, res, f, raised);
+	uint32_t raised = exceptions();
+	leave_fp(&saved);
+	if (nan_bits(res, f))
+		res = f.exponent | f.quiet;
+	return finish(c, res, f, raised);
 }
 
 uint32_t c64_fp_compare(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b, bool signaling) {
-    format f = layout(size);
-    a = operand(c, a, f);
-    b = operand(c, b, f);
-    if (nan_bits(a, f) || nan_bits(b, f)) {
-        if (snan(a, f) || snan(b, f) || signaling)
-            c->fpsr |= IOC;
-        return 0x30000000;
-    }
-    /* Ordered integer keys also work when the caller flushes host subnormals. */
-    if ((a & ~f.sign) == 0 && (b & ~f.sign) == 0)
-        return 0x60000000;
-    uint64_t x = ordered_key(a, f), y = ordered_key(b, f);
-    return x == y ? 0x60000000 : x < y ? 0x80000000 : 0x20000000;
+	format f = layout(size);
+	a = operand(c, a, f);
+	b = operand(c, b, f);
+	if (nan_bits(a, f) || nan_bits(b, f)) {
+		if (snan(a, f) || snan(b, f) || signaling)
+			c->fpsr |= IOC;
+		return 0x30000000;
+	}
+	/* Ordered integer keys also work when the caller flushes host subnormals. */
+	if ((a & ~f.sign) == 0 && (b & ~f.sign) == 0)
+		return 0x60000000;
+	uint64_t x = ordered_key(a, f), y = ordered_key(b, f);
+	return x == y ? 0x60000000 : x < y ? 0x80000000 : 0x20000000;
 }
 
 static uint32_t bf16_to_f32_fz(uint16_t x) {
-    if ((x & 0x7f80u) == 0)
-        return (uint32_t)(x & 0x8000u) << 16;
-    return (uint32_t)x << 16;
+	if ((x & 0x7f80u) == 0)
+		return (uint32_t)(x & 0x8000u) << 16;
+	return (uint32_t)x << 16;
 }
 
 static uint32_t f32_bf_canonical(uint32_t u) {
-    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0)
-        return 0x7fc00000u;
-    if ((u & 0x7f800000u) == 0)
-        return u & 0x80000000u;
-    return u;
+	if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0)
+		return 0x7fc00000u;
+	if ((u & 0x7f800000u) == 0)
+		return u & 0x80000000u;
+	return u;
 }
 
 uint16_t c64_bf16_convert(c64_guest_context *c, uint32_t f32) {
-    if ((f32 & 0x7f800000u) == 0x7f800000u) {
-        if (f32 & 0x007fffffu) {
-            if (!(f32 & 0x00400000u))
-                c->fpsr |= IOC;
-            return (c->fpcr & DN) ? 0x7fc0u : (uint16_t)((f32 >> 16) | 0x0040u);
-        }
-        return (uint16_t)(f32 >> 16);
-    }
-    if ((f32 & 0x7f800000u) == 0) {
-        if (!(f32 & 0x007fffffu))
-            return (uint16_t)((f32 >> 16) & 0x8000u);
-        if (c->fpcr & FZ) {
-            c->fpsr |= IDC;
-            return (uint16_t)((f32 >> 16) & 0x8000u);
-        }
-        uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
-        uint32_t rounded = (f32 + bias) >> 16;
-        if (f32 & 0xffffu) {
-            c->fpsr |= IXC;
-            if ((rounded & 0x7f80u) == 0)
-                c->fpsr |= UFC;
-        }
-        return (uint16_t)rounded;
-    }
-    uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
-    uint32_t rounded = (f32 + bias) >> 16;
-    if (f32 & 0xffffu)
-        c->fpsr |= IXC;
-    if ((rounded & 0x7f80u) == 0x7f80u)
-        c->fpsr |= OFC | IXC;
-    return (uint16_t)rounded;
+	if ((f32 & 0x7f800000u) == 0x7f800000u) {
+		if (f32 & 0x007fffffu) {
+			if (!(f32 & 0x00400000u))
+				c->fpsr |= IOC;
+			return (c->fpcr & DN) ? 0x7fc0u : (uint16_t)((f32 >> 16) | 0x0040u);
+		}
+		return (uint16_t)(f32 >> 16);
+	}
+	if ((f32 & 0x7f800000u) == 0) {
+		if (!(f32 & 0x007fffffu))
+			return (uint16_t)((f32 >> 16) & 0x8000u);
+		if (c->fpcr & FZ) {
+			c->fpsr |= IDC;
+			return (uint16_t)((f32 >> 16) & 0x8000u);
+		}
+		uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
+		uint32_t rounded = (f32 + bias) >> 16;
+		if (f32 & 0xffffu) {
+			c->fpsr |= IXC;
+			if ((rounded & 0x7f80u) == 0)
+				c->fpsr |= UFC;
+		}
+		return (uint16_t)rounded;
+	}
+	uint32_t bias = 0x7fffu + ((f32 >> 16) & 1u);
+	uint32_t rounded = (f32 + bias) >> 16;
+	if (f32 & 0xffffu)
+		c->fpsr |= IXC;
+	if ((rounded & 0x7f80u) == 0x7f80u)
+		c->fpsr |= OFC | IXC;
+	return (uint16_t)rounded;
 }
 
 uint32_t c64_bf16_mla(uint32_t acc, uint16_t a, uint16_t b) {
-    c64_guest_context def = {.fpcr = 0};
-    c64_fp_env saved;
-    enter_fp(&def, &saved);
-    float fa = unpack32(bf16_to_f32_fz(a));
-    float fb = unpack32(bf16_to_f32_fz(b));
-    float fc = unpack32(f32_bf_canonical(acc));
-    float r = fmaf(fa, fb, fc);
-    leave_fp(&saved);
-    return f32_bf_canonical((uint32_t)pack32(r));
+	c64_guest_context def = {.fpcr = 0};
+	c64_fp_env saved;
+	enter_fp(&def, &saved);
+	float fa = unpack32(bf16_to_f32_fz(a));
+	float fb = unpack32(bf16_to_f32_fz(b));
+	float fc = unpack32(f32_bf_canonical(acc));
+	float r = fmaf(fa, fb, fc);
+	leave_fp(&saved);
+	return f32_bf_canonical((uint32_t)pack32(r));
 }
 
 static uint32_t bf_add_rto(uint32_t ua, uint32_t ub) {
-    ua = f32_bf_canonical(ua);
-    ub = f32_bf_canonical(ub);
-    bool a_nan = (ua & 0x7f800000u) == 0x7f800000u && (ua & 0x007fffffu) != 0;
-    bool b_nan = (ub & 0x7f800000u) == 0x7f800000u && (ub & 0x007fffffu) != 0;
-    if (a_nan || b_nan)
-        return 0x7fc00000u;
-    bool a_inf = (ua & 0x7fffffffu) == 0x7f800000u;
-    bool b_inf = (ub & 0x7fffffffu) == 0x7f800000u;
-    if (a_inf || b_inf) {
-        if (a_inf && b_inf && ((ua ^ ub) & 0x80000000u))
-            return 0x7fc00000u;
-        return a_inf ? ua : ub;
-    }
-    bool a_zero = (ua & 0x7fffffffu) == 0;
-    bool b_zero = (ub & 0x7fffffffu) == 0;
-    if (a_zero && b_zero)
-        return ua & ub & 0x80000000u;
-    if (a_zero)
-        return ub;
-    if (b_zero)
-        return ua;
-    uint32_t sa = ua >> 31, sb = ub >> 31;
-    int ea = (int)((ua >> 23) & 0xffu), eb = (int)((ub >> 23) & 0xffu);
-    uint64_t ma = (uint64_t)((ua & 0x7fffffu) | 0x800000u) << 3;
-    uint64_t mb = (uint64_t)((ub & 0x7fffffu) | 0x800000u) << 3;
-    if (eb > ea || (eb == ea && mb > ma)) {
-        uint32_t ts = sa; sa = sb; sb = ts;
-        int te = ea; ea = eb; eb = te;
-        uint64_t tm = ma; ma = mb; mb = tm;
-    }
-    int diff = ea - eb;
-    if (diff >= 28)
-        mb = 1u;
-    else if (diff > 0) {
-        uint64_t lost = mb & c64_low_mask((unsigned)diff);
-        mb = (mb >> (unsigned)diff) | (lost ? 1u : 0u);
-    }
-    uint64_t m;
-    if (sa == sb) {
-        m = ma + mb;
-        if (m >= (UINT64_C(1) << 27)) {
-            uint64_t st = m & 1u;
-            m = (m >> 1) | st;
-            ++ea;
-        }
-    } else {
-        m = ma - mb;
-        if (m == 0u)
-            return 0u;
-        while (m < (UINT64_C(1) << 26)) {
-            m <<= 1;
-            --ea;
-        }
-    }
-    if (ea <= 0)
-        return sa << 31;
-    if (ea >= 255)
-        return (sa << 31) | 0x7f800000u;
-    uint32_t sig = (uint32_t)(m >> 3);
-    if ((m & 7u) != 0u)
-        sig |= 1u;
-    return (sa << 31) | ((uint32_t)ea << 23) | (sig & 0x7fffffu);
+	ua = f32_bf_canonical(ua);
+	ub = f32_bf_canonical(ub);
+	bool a_nan = (ua & 0x7f800000u) == 0x7f800000u && (ua & 0x007fffffu) != 0;
+	bool b_nan = (ub & 0x7f800000u) == 0x7f800000u && (ub & 0x007fffffu) != 0;
+	if (a_nan || b_nan)
+		return 0x7fc00000u;
+	bool a_inf = (ua & 0x7fffffffu) == 0x7f800000u;
+	bool b_inf = (ub & 0x7fffffffu) == 0x7f800000u;
+	if (a_inf || b_inf) {
+		if (a_inf && b_inf && ((ua ^ ub) & 0x80000000u))
+			return 0x7fc00000u;
+		return a_inf ? ua : ub;
+	}
+	bool a_zero = (ua & 0x7fffffffu) == 0;
+	bool b_zero = (ub & 0x7fffffffu) == 0;
+	if (a_zero && b_zero)
+		return ua & ub & 0x80000000u;
+	if (a_zero)
+		return ub;
+	if (b_zero)
+		return ua;
+	uint32_t sa = ua >> 31, sb = ub >> 31;
+	int ea = (int)((ua >> 23) & 0xffu), eb = (int)((ub >> 23) & 0xffu);
+	uint64_t ma = (uint64_t)((ua & 0x7fffffu) | 0x800000u) << 3;
+	uint64_t mb = (uint64_t)((ub & 0x7fffffu) | 0x800000u) << 3;
+	if (eb > ea || (eb == ea && mb > ma)) {
+		uint32_t ts = sa; sa = sb; sb = ts;
+		int te = ea; ea = eb; eb = te;
+		uint64_t tm = ma; ma = mb; mb = tm;
+	}
+	int diff = ea - eb;
+	if (diff >= 28)
+		mb = 1u;
+	else if (diff > 0) {
+		uint64_t lost = mb & c64_low_mask((unsigned)diff);
+		mb = (mb >> (unsigned)diff) | (lost ? 1u : 0u);
+	}
+	uint64_t m;
+	if (sa == sb) {
+		m = ma + mb;
+		if (m >= (UINT64_C(1) << 27)) {
+			uint64_t st = m & 1u;
+			m = (m >> 1) | st;
+			++ea;
+		}
+	} else {
+		m = ma - mb;
+		if (m == 0u)
+			return 0u;
+		while (m < (UINT64_C(1) << 26)) {
+			m <<= 1;
+			--ea;
+		}
+	}
+	if (ea <= 0)
+		return sa << 31;
+	if (ea >= 255)
+		return (sa << 31) | 0x7f800000u;
+	uint32_t sig = (uint32_t)(m >> 3);
+	if ((m & 7u) != 0u)
+		sig |= 1u;
+	return (sa << 31) | ((uint32_t)ea << 23) | (sig & 0x7fffffu);
 }
 
 uint32_t c64_bf16_dot(uint32_t acc, const uint16_t *a, const uint16_t *b, unsigned count) {
-    c64_guest_context def = {.fpcr = 0};
-    c64_fp_env saved;
-    enter_fp(&def, &saved);
-    uint32_t p[4] = {0};
-    for (unsigned k = 0; k < count; ++k) {
-        float fa = unpack32(bf16_to_f32_fz(a[k]));
-        float fb = unpack32(bf16_to_f32_fz(b[k]));
-        p[k] = f32_bf_canonical((uint32_t)pack32(fa * fb));
-    }
-    leave_fp(&saved);
-    uint32_t psum = bf_add_rto(p[0], p[1]);
-    if (count == 4u)
-        psum = bf_add_rto(psum, bf_add_rto(p[2], p[3]));
-    return bf_add_rto(acc, psum);
+	c64_guest_context def = {.fpcr = 0};
+	c64_fp_env saved;
+	enter_fp(&def, &saved);
+	uint32_t p[4] = {0};
+	for (unsigned k = 0; k < count; ++k) {
+		float fa = unpack32(bf16_to_f32_fz(a[k]));
+		float fb = unpack32(bf16_to_f32_fz(b[k]));
+		p[k] = f32_bf_canonical((uint32_t)pack32(fa * fb));
+	}
+	leave_fp(&saved);
+	uint32_t psum = bf_add_rto(p[0], p[1]);
+	if (count == 4u)
+		psum = bf_add_rto(psum, bf_add_rto(p[2], p[3]));
+	return bf_add_rto(acc, psum);
 }
 
 c64_exit_kind c64_fp(c64_engine *e, const c64_helper *h, c64_fault *fault) {
-    c64_guest_context *c = &e->context;
-    if (h->id == C64_H_VLDR_LITERAL) {
-        uint8_t data[16] = {0};
-        c64_status st = c64_vm_read(e->vm, c->pc.value + h->offset, data, h->size, fault);
-        if (st != C64_OK)
-            return c64_memory_exit(st);
-        uint64_t lo = h->size == 4 ? c64_load_le32(data) : c64_load_le64(data);
-        uint64_t hi = h->size == 16 ? c64_load_le64(data + 8) : 0;
-        c->v[h->rd] = (c64_vector128){.lo = lo, .hi = hi};
-        return C64_EXIT_BLOCK;
-    }
-    if (h->id == C64_H_FJCVTZS) {
-        uint64_t bits = operand(c, c->v[h->rn].lo, layout(8));
-        uint64_t sign = bits >> 63;
-        unsigned exp_raw = (unsigned)((bits >> 52) & 0x7ffu);
-        uint64_t frac = bits & ((UINT64_C(1) << 52) - 1u);
-        uint32_t wd = 0;
-        bool z_flag = false;
-        if (exp_raw == 0x7ffu) {
-            c->fpsr |= IOC;
-        } else if (exp_raw == 0 && frac == 0) {
-            z_flag = (sign == 0);
-        } else {
-            int exp;
-            uint64_t m;
-            if (exp_raw == 0) {
-                exp = -1022;
-                m = frac;
-            } else {
-                exp = (int)exp_raw - 1023;
-                m = (UINT64_C(1) << 52) | frac;
-            }
-            if (exp < 0) {
-                c->fpsr |= IXC;
-            } else if (exp >= 84) {
-                c->fpsr |= IOC;
-            } else if (exp <= 52) {
-                unsigned shift = (unsigned)(52 - exp);
-                uint64_t mag = m >> shift;
-                bool lost = shift > 0 && (m & ((UINT64_C(1) << shift) - 1u)) != 0;
-                int64_t sv = sign ? -(int64_t)mag : (int64_t)mag;
-                wd = (uint32_t)sv;
-                if (sv < INT32_MIN || sv > INT32_MAX)
-                    c->fpsr |= IOC;
-                else if (lost)
-                    c->fpsr |= IXC;
-                else
-                    z_flag = true;
-            } else {
-                unsigned lshift = (unsigned)(exp - 52);
-                uint32_t mag32 = (uint32_t)(m << lshift);
-                wd = sign ? (uint32_t)(0u - mag32) : mag32;
-                c->fpsr |= IOC;
-            }
-        }
-        c64_set_gpr(c, h->rd, wd);
-        c->nzcv = z_flag ? 0x40000000u : 0u;
-        return C64_EXIT_BLOCK;
-    }
-    uint64_t a = c->v[h->rn].lo, b = c->v[h->rm].lo, result;
-    format f = layout(h->size);
-    a &= f.sign | f.exponent | f.fraction;
-    switch (h->id) {
-    case C64_H_S_TO_W:
-    case C64_H_D_TO_X: c64_set_gpr(c, h->rd, a); return C64_EXIT_BLOCK;
-    case C64_H_HIGH_TO_X: c64_set_gpr(c, h->rd, c->v[h->rn].hi); return C64_EXIT_BLOCK;
-    case C64_H_X_TO_HIGH: c->v[h->rd].hi = c64_gpr(c, h->rn); return C64_EXIT_BLOCK;
-    case C64_H_W_TO_S: result = (uint32_t)c64_gpr(c, h->rn); break;
-    case C64_H_X_TO_D: result = c64_gpr(c, h->rn); break;
-    case C64_H_FMOV: result = a; break;
-    case C64_H_FABS: result = a & ~f.sign; break;
-    case C64_H_FABD: result = c64_fp_arithmetic(c, C64_H_FSUB, h->size, a, b, 0) & ~f.sign; break;
-    case C64_H_FNEG: result = a ^ f.sign; break;
-    case C64_H_FIMM: {
-        unsigned imm = (h->word >> 13) & 255;
-        unsigned exp = (imm & 64) ? (h->size == 4 ? 124u : 1020u) : (h->size == 4 ? 128u : 1024u);
-        unsigned fraction = h->size == 4 ? 23u : 52u;
-        result = ((imm & 128) ? f.sign : 0) | ((uint64_t)(exp + ((imm >> 4) & 3)) << fraction) |
-                 ((uint64_t)(imm & 15) << (fraction - 4));
-        break;
-    }
-    case C64_H_FCSEL:
-        result = c64_condition_holds((c64_condition)((h->word >> 12) & 15), c->nzcv)
-                     ? a
-                     : b & (f.sign | f.exponent | f.fraction);
-        break;
-    case C64_H_FCCMP:
-        if (!c64_condition_holds((c64_condition)((h->word >> 12) & 15), c->nzcv)) {
-            c->nzcv = (h->word & 15) << 28;
-            return C64_EXIT_BLOCK;
-        }
-        [[fallthrough]];
-    case C64_H_FCMP:
-    case C64_H_FCMP_ZERO:
-        c->nzcv = c64_fp_compare(c, h->size, a, h->id == C64_H_FCMP_ZERO ? 0 : b, (h->word & 16u) != 0);
-        return C64_EXIT_BLOCK;
-    case C64_H_SCVTF:
-    case C64_H_UCVTF:
-    case C64_H_FIX_SCVTF:
-    case C64_H_FIX_UCVTF:
-        result =
-            from_int(c, h, c64_gpr(c, h->rn), h->word >> 31 ? 64u : 32u, (h->word & (1u << 16)) != 0);
-        break;
-    case C64_H_FCVT_TO_S:
-    case C64_H_FCVT_S_H: result = c64_fp_precision(c, h->size, 4, a); break;
-    case C64_H_FCVT_TO_D:
-    case C64_H_FCVT_D_H: result = c64_fp_precision(c, h->size, 8, a); break;
-    case C64_H_FCVT_H_S:
-    case C64_H_FCVT_H_D: result = c64_fp_precision(c, h->size, 2, a); break;
-    case C64_H_BFCVT: result = c64_bf16_convert(c, (uint32_t)a); break;
-    case C64_H_LANE_SCVTF:
-    case C64_H_LANE_UCVTF:
-    case C64_H_LANE_FIXED_SCVTF:
-    case C64_H_LANE_FIXED_UCVTF:
-        result = from_int(c, h, a, h->size * 8u, (h->word & (1u << 29)) != 0);
-        break;
-    default:
-        if ((h->id >= C64_H_FCVTNS && h->id <= C64_H_FCVTAU) || h->id == C64_H_FIX_FCVTZS ||
-            h->id == C64_H_FIX_FCVTZU) {
-            unsigned mode = (h->word & (1u << 18)) ? 4u : (h->word >> 19) & 3;
-            c64_set_gpr(c, h->rd,
-                        to_int(c, h, a, h->word >> 31 ? 64u : 32u, mode, (h->word & (1u << 16)) != 0));
-            return C64_EXIT_BLOCK;
-        }
-        if ((h->id >= C64_H_LANE_FCVTNS && h->id <= C64_H_LANE_FCVTAU) ||
-            h->id == C64_H_LANE_FIXED_FCVTZS || h->id == C64_H_LANE_FIXED_FCVTZU) {
-            unsigned mode = h->shift ? 3u : ((unsigned)h->id - C64_H_LANE_FCVTNS) / 2;
-            result = to_int(c, h, a, h->size * 8u, mode, (h->word & (1u << 29)) != 0);
-            break;
-        }
-        if (h->id >= C64_H_FRINTN && h->id <= C64_H_FRINT64X)
-            result = c64_fp_round(c, h->id, h->size, a);
-        else
-            result = c64_fp_arithmetic(c, h->id, h->size, a, b, c->v[h->ra].lo);
-        break;
-    }
-    c->v[h->rd] = (c64_vector128){.lo = result};
-    return C64_EXIT_BLOCK;
+	c64_guest_context *c = &e->context;
+	if (h->id == C64_H_VLDR_LITERAL) {
+		uint8_t data[16] = {0};
+		c64_status st = c64_vm_read(e->vm, c->pc.value + h->offset, data, h->size, fault);
+		if (st != C64_OK)
+			return c64_memory_exit(st);
+		uint64_t lo = h->size == 4 ? c64_load_le32(data) : c64_load_le64(data);
+		uint64_t hi = h->size == 16 ? c64_load_le64(data + 8) : 0;
+		c->v[h->rd] = (c64_vector128){.lo = lo, .hi = hi};
+		return C64_EXIT_BLOCK;
+	}
+	if (h->id == C64_H_FJCVTZS) {
+		uint64_t bits = operand(c, c->v[h->rn].lo, layout(8));
+		uint64_t sign = bits >> 63;
+		unsigned exp_raw = (unsigned)((bits >> 52) & 0x7ffu);
+		uint64_t frac = bits & ((UINT64_C(1) << 52) - 1u);
+		uint32_t wd = 0;
+		bool z_flag = false;
+		if (exp_raw == 0x7ffu) {
+			c->fpsr |= IOC;
+		} else if (exp_raw == 0 && frac == 0) {
+			z_flag = (sign == 0);
+		} else {
+			int exp;
+			uint64_t m;
+			if (exp_raw == 0) {
+				exp = -1022;
+				m = frac;
+			} else {
+				exp = (int)exp_raw - 1023;
+				m = (UINT64_C(1) << 52) | frac;
+			}
+			if (exp < 0) {
+				c->fpsr |= IXC;
+			} else if (exp >= 84) {
+				c->fpsr |= IOC;
+			} else if (exp <= 52) {
+				unsigned shift = (unsigned)(52 - exp);
+				uint64_t mag = m >> shift;
+				bool lost = shift > 0 && (m & ((UINT64_C(1) << shift) - 1u)) != 0;
+				int64_t sv = sign ? -(int64_t)mag : (int64_t)mag;
+				wd = (uint32_t)sv;
+				if (sv < INT32_MIN || sv > INT32_MAX)
+					c->fpsr |= IOC;
+				else if (lost)
+					c->fpsr |= IXC;
+				else
+					z_flag = true;
+			} else {
+				unsigned lshift = (unsigned)(exp - 52);
+				uint32_t mag32 = (uint32_t)(m << lshift);
+				wd = sign ? (uint32_t)(0u - mag32) : mag32;
+				c->fpsr |= IOC;
+			}
+		}
+		c64_set_gpr(c, h->rd, wd);
+		c->nzcv = z_flag ? 0x40000000u : 0u;
+		return C64_EXIT_BLOCK;
+	}
+	uint64_t a = c->v[h->rn].lo, b = c->v[h->rm].lo, result;
+	format f = layout(h->size);
+	a &= f.sign | f.exponent | f.fraction;
+	switch (h->id) {
+	case C64_H_S_TO_W:
+	case C64_H_D_TO_X: c64_set_gpr(c, h->rd, a); return C64_EXIT_BLOCK;
+	case C64_H_HIGH_TO_X: c64_set_gpr(c, h->rd, c->v[h->rn].hi); return C64_EXIT_BLOCK;
+	case C64_H_X_TO_HIGH: c->v[h->rd].hi = c64_gpr(c, h->rn); return C64_EXIT_BLOCK;
+	case C64_H_W_TO_S: result = (uint32_t)c64_gpr(c, h->rn); break;
+	case C64_H_X_TO_D: result = c64_gpr(c, h->rn); break;
+	case C64_H_FMOV: result = a; break;
+	case C64_H_FABS: result = a & ~f.sign; break;
+	case C64_H_FABD: result = c64_fp_arithmetic(c, C64_H_FSUB, h->size, a, b, 0) & ~f.sign; break;
+	case C64_H_FNEG: result = a ^ f.sign; break;
+	case C64_H_FIMM: {
+		unsigned imm = (h->word >> 13) & 255;
+		unsigned exp = (imm & 64) ? (h->size == 4 ? 124u : 1020u) : (h->size == 4 ? 128u : 1024u);
+		unsigned fraction = h->size == 4 ? 23u : 52u;
+		result = ((imm & 128) ? f.sign : 0) | ((uint64_t)(exp + ((imm >> 4) & 3)) << fraction) |
+				((uint64_t)(imm & 15) << (fraction - 4));
+		break;
+	}
+	case C64_H_FCSEL:
+		result = c64_condition_holds((c64_condition)((h->word >> 12) & 15), c->nzcv)
+					? a
+					: b & (f.sign | f.exponent | f.fraction);
+		break;
+	case C64_H_FCCMP:
+		if (!c64_condition_holds((c64_condition)((h->word >> 12) & 15), c->nzcv)) {
+			c->nzcv = (h->word & 15) << 28;
+			return C64_EXIT_BLOCK;
+		}
+		[[fallthrough]];
+	case C64_H_FCMP:
+	case C64_H_FCMP_ZERO:
+		c->nzcv = c64_fp_compare(c, h->size, a, h->id == C64_H_FCMP_ZERO ? 0 : b, (h->word & 16u) != 0);
+		return C64_EXIT_BLOCK;
+	case C64_H_SCVTF:
+	case C64_H_UCVTF:
+	case C64_H_FIX_SCVTF:
+	case C64_H_FIX_UCVTF:
+		result =
+			from_int(c, h, c64_gpr(c, h->rn), h->word >> 31 ? 64u : 32u, (h->word & (1u << 16)) != 0);
+		break;
+	case C64_H_FCVT_TO_S:
+	case C64_H_FCVT_S_H: result = c64_fp_precision(c, h->size, 4, a); break;
+	case C64_H_FCVT_TO_D:
+	case C64_H_FCVT_D_H: result = c64_fp_precision(c, h->size, 8, a); break;
+	case C64_H_FCVT_H_S:
+	case C64_H_FCVT_H_D: result = c64_fp_precision(c, h->size, 2, a); break;
+	case C64_H_BFCVT: result = c64_bf16_convert(c, (uint32_t)a); break;
+	case C64_H_LANE_SCVTF:
+	case C64_H_LANE_UCVTF:
+	case C64_H_LANE_FIXED_SCVTF:
+	case C64_H_LANE_FIXED_UCVTF:
+		result = from_int(c, h, a, h->size * 8u, (h->word & (1u << 29)) != 0);
+		break;
+	default:
+		if ((h->id >= C64_H_FCVTNS && h->id <= C64_H_FCVTAU) || h->id == C64_H_FIX_FCVTZS ||
+			h->id == C64_H_FIX_FCVTZU) {
+			unsigned mode = (h->word & (1u << 18)) ? 4u : (h->word >> 19) & 3;
+			c64_set_gpr(c, h->rd,
+						to_int(c, h, a, h->word >> 31 ? 64u : 32u, mode, (h->word & (1u << 16)) != 0));
+			return C64_EXIT_BLOCK;
+		}
+		if ((h->id >= C64_H_LANE_FCVTNS && h->id <= C64_H_LANE_FCVTAU) ||
+			h->id == C64_H_LANE_FIXED_FCVTZS || h->id == C64_H_LANE_FIXED_FCVTZU) {
+			unsigned mode = h->shift ? 3u : ((unsigned)h->id - C64_H_LANE_FCVTNS) / 2;
+			result = to_int(c, h, a, h->size * 8u, mode, (h->word & (1u << 29)) != 0);
+			break;
+		}
+		if (h->id >= C64_H_FRINTN && h->id <= C64_H_FRINT64X)
+			result = c64_fp_round(c, h->id, h->size, a);
+		else
+			result = c64_fp_arithmetic(c, h->id, h->size, a, b, c->v[h->ra].lo);
+		break;
+	}
+	c->v[h->rd] = (c64_vector128){.lo = result};
+	return C64_EXIT_BLOCK;
 }

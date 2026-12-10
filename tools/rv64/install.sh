@@ -7,21 +7,21 @@ cd "$(dirname "$0")/../.."
 
 RV64_HOST=${RV64_HOST:-}
 if [[ -z $RV64_HOST ]]; then
-    echo "Usage: RV64_HOST=<user@rv64-host> $0" >&2
-    exit 1
+	echo "Usage: RV64_HOST=<user@rv64-host> $0" >&2
+	exit 1
 fi
 RV64_REMOTE_DIR=${RV64_REMOTE_DIR:-${K3_REMOTE_DIR:-'~/craft64-install-src'}}
 RV64_PREFIX=${RV64_PREFIX:-${K3_PREFIX:-'~/.local'}}
 RV64_CROSS=${RV64_CROSS:-${K3_CROSS:-1}}
 RV64_CROSS_CC=${RV64_CROSS_CC:-${K3_CROSS_CC:-}}
 if [[ -z $RV64_CROSS_CC ]]; then
-    for cand in riscv64-linux-gnu-gcc-16 riscv64-linux-gnu-gcc-15 riscv64-linux-gnu-gcc-14 riscv64-linux-gnu-gcc; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            RV64_CROSS_CC=$cand
-            break
-        fi
-    done
-    RV64_CROSS_CC=${RV64_CROSS_CC:-riscv64-linux-gnu-gcc}
+	for cand in riscv64-linux-gnu-gcc-16 riscv64-linux-gnu-gcc-15 riscv64-linux-gnu-gcc-14 riscv64-linux-gnu-gcc; do
+		if command -v "$cand" >/dev/null 2>&1; then
+			RV64_CROSS_CC=$cand
+			break
+		fi
+	done
+	RV64_CROSS_CC=${RV64_CROSS_CC:-riscv64-linux-gnu-gcc}
 fi
 RV64_CROSS_AR=${RV64_CROSS_AR:-${K3_CROSS_AR:-$(command -v riscv64-linux-gnu-gcc-ar >/dev/null 2>&1 && echo riscv64-linux-gnu-gcc-ar || echo riscv64-linux-gnu-ar)}}
 RV64_CC=${RV64_CC:-${K3_CC:-}}
@@ -33,47 +33,47 @@ RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
 
 # Resolve the target ISA flags from the remote host when not explicitly overridden.
 if [[ -z $RV64_CFLAGS ]]; then
-    if [[ $RV64_PROFILE == auto ]]; then
-        remote_isa=$(ssh -- "$RV64_HOST" "awk -F: '/^isa[[:space:]]*:/ {gsub(/[[:space:]]/, \"\", \$2); print tolower(\$2); exit}' /proc/cpuinfo" 2>/dev/null || true)
-        resolved_profile=$(RV64_PROFILE=auto tools/rv64/detect-isa.sh --profile --isa "$remote_isa")
-        RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
-    else
-        resolved_profile=$(RV64_PROFILE="$RV64_PROFILE" tools/rv64/detect-isa.sh --profile)
-        RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
-    fi
+	if [[ $RV64_PROFILE == auto ]]; then
+		remote_isa=$(ssh -- "$RV64_HOST" "awk -F: '/^isa[[:space:]]*:/ {gsub(/[[:space:]]/, \"\", \$2); print tolower(\$2); exit}' /proc/cpuinfo" 2>/dev/null || true)
+		resolved_profile=$(RV64_PROFILE=auto tools/rv64/detect-isa.sh --profile --isa "$remote_isa")
+		RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
+	else
+		resolved_profile=$(RV64_PROFILE="$RV64_PROFILE" tools/rv64/detect-isa.sh --profile)
+		RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
+	fi
 else
-    resolved_profile=${RV64_PROFILE}
-    if [[ $resolved_profile == auto ]]; then
-        resolved_profile=custom
-    fi
+	resolved_profile=${RV64_PROFILE}
+	if [[ $resolved_profile == auto ]]; then
+		resolved_profile=custom
+	fi
 fi
 printf 'Target %s: profile=%s flags="%s"\n' "$RV64_HOST" "$resolved_profile" "$RV64_CFLAGS"
 
 # Send configuration as quoted Bash assignments. Resolve ~ in the remote account.
 remote() {
-    {
-        printf 'set -euo pipefail\n'
-        local key
-        for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY RV64_EXPECT_VLEN; do
-            printf '%s=%q\n' "$key" "${!key}"
-        done
-        cat
-    } | ssh -- "$RV64_HOST" bash -s
+	{
+		printf 'set -euo pipefail\n'
+		local key
+		for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY RV64_EXPECT_VLEN; do
+			printf '%s=%q\n' "$key" "${!key}"
+		done
+		cat
+	} | ssh -- "$RV64_HOST" bash -s
 }
 
 if [[ $RV64_CROSS == 1 ]] && command -v "$RV64_CROSS_CC" >/dev/null; then
-    out="build/rv64-cross-${resolved_profile}"
-    flags=("BUILD_DIR=$out" "CC=$RV64_CROSS_CC" "AR=$RV64_CROSS_AR"
-           'CFLAGS=-O3 -g -DNDEBUG' "ARCH_FLAGS=$RV64_CFLAGS" "LTO=$RV64_LTO")
-    targets=(all)
-    if [[ $RV64_VERIFY == 1 ]]; then targets+=(unit); fi
-    make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
-    bins=("$out/craft64" "$out/craft64-compiler-worker")
-    if [[ $RV64_VERIFY == 1 ]]; then bins+=("$out/unit-tests"); fi
-    remote_tmp=$(ssh -- "$RV64_HOST" mktemp -d /tmp/craft64-install.XXXXXXXX)
-    scp -q "${bins[@]}" "$RV64_HOST:$remote_tmp/"
-    if [[ $RV64_VERIFY == 1 ]]; then
-        remote_dir=$(remote <<<'dir=${RV64_REMOTE_DIR/#\~/$HOME}; mkdir -p -- "$dir/tests"; printf "%s\n" "$dir"')
+	out="build/rv64-cross-${resolved_profile}"
+	flags=("BUILD_DIR=$out" "CC=$RV64_CROSS_CC" "AR=$RV64_CROSS_AR"
+			'CFLAGS=-O3 -g -DNDEBUG' "ARCH_FLAGS=$RV64_CFLAGS" "LTO=$RV64_LTO")
+	targets=(all)
+	if [[ $RV64_VERIFY == 1 ]]; then targets+=(unit); fi
+	make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
+	bins=("$out/craft64" "$out/craft64-compiler-worker")
+	if [[ $RV64_VERIFY == 1 ]]; then bins+=("$out/unit-tests"); fi
+	remote_tmp=$(ssh -- "$RV64_HOST" mktemp -d /tmp/craft64-install.XXXXXXXX)
+	scp -q "${bins[@]}" "$RV64_HOST:$remote_tmp/"
+	if [[ $RV64_VERIFY == 1 ]]; then
+		remote_dir=$(remote <<<'dir=${RV64_REMOTE_DIR/#\~/$HOME}; mkdir -p -- "$dir/tests"; printf "%s\n" "$dir"')
         if ssh -- "$RV64_HOST" 'command -v rsync >/dev/null'; then
             rsync -a -s --exclude='*.o' --exclude='*.d' tests/ "$RV64_HOST:$remote_dir/tests/"
         else

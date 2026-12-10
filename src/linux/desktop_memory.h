@@ -9,7 +9,7 @@ bool c64_sparse_room(c64_process *p);
 void c64_sparse_edit(c64_process *p, uint64_t start, uint64_t end, bool insert);
 void c64_sparse_set(c64_process *p, uint64_t start, uint64_t end, uint8_t perm);
 bool c64_sparse_set_shared_file(c64_process *p, uint64_t start, uint64_t end, uint8_t perm,
-                                int host_fd, uint64_t file_offset);
+								int host_fd, uint64_t file_offset);
 void c64_sparse_destroy(c64_process *p);
 bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, bool *prot_fault);
 bool c64_sparse_materialize_range(c64_process *p, uint64_t addr, size_t size, c64_access access);

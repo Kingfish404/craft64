@@ -17,45 +17,45 @@ shared_rootfs="$stage/rootfs"
 tools/cross/rootfs.sh "$AARCH64_ROOTFS/usr/aarch64-linux-gnu" "$shared_rootfs"
 
 build_deb() {
-    local pkgname=$1
-    local obj=$2
-    local desc_tier=$3
-    local extra_control=$4
-    local root="$stage/$pkgname"
-    local debfile="${pkgname}_${version}_riscv64.deb"
+	local pkgname=$1
+	local obj=$2
+	local desc_tier=$3
+	local extra_control=$4
+	local root="$stage/$pkgname"
+	local debfile="${pkgname}_${version}_riscv64.deb"
 
-    install -d \
-        "$root/DEBIAN" \
-        "$root/usr/bin" \
-        "$root/usr/lib/riscv64-linux-gnu/pkgconfig" \
-        "$root/usr/include/craft64" \
-        "$root/usr/lib/binfmt.d" \
-        "$root/usr/share/binfmts" \
-        "$root/usr/share/craft64" \
-        "$root/usr/share/doc/$pkgname"
+	install -d \
+		"$root/DEBIAN" \
+		"$root/usr/bin" \
+		"$root/usr/lib/riscv64-linux-gnu/pkgconfig" \
+		"$root/usr/include/craft64" \
+		"$root/usr/lib/binfmt.d" \
+		"$root/usr/share/binfmts" \
+		"$root/usr/share/craft64" \
+		"$root/usr/share/doc/$pkgname"
 
-    install -m755 "$obj/craft64" "$root/usr/bin/craft64"
-    install -m755 "$obj/craft64-static" "$root/usr/bin/craft64-static"
-    install -m755 "$obj/craft64-compiler-worker" "$root/usr/bin/craft64-compiler-worker"
-    install -m755 tools/binfmt/craft64-binfmt "$root/usr/bin/craft64-binfmt"
-    install -m644 "$obj/libcraft64.a" "$root/usr/lib/riscv64-linux-gnu/libcraft64.a"
-    install -m644 include/craft64/*.h "$root/usr/include/craft64/"
-    sed -e 's|@PREFIX@|/usr|g' \
-        -e 's|@LIBDIR@|/usr/lib/riscv64-linux-gnu|g' \
-        -e 's|@INCLUDEDIR@|/usr/include|g' \
-        -e "s|@VERSION@|$version|g" \
-        packaging/craft64.pc.in > "$root/usr/lib/riscv64-linux-gnu/pkgconfig/craft64.pc"
-    chmod 644 "$root/usr/lib/riscv64-linux-gnu/pkgconfig/craft64.pc"
+	install -m755 "$obj/craft64" "$root/usr/bin/craft64"
+	install -m755 "$obj/craft64-static" "$root/usr/bin/craft64-static"
+	install -m755 "$obj/craft64-compiler-worker" "$root/usr/bin/craft64-compiler-worker"
+	install -m755 tools/binfmt/craft64-binfmt "$root/usr/bin/craft64-binfmt"
+	install -m644 "$obj/libcraft64.a" "$root/usr/lib/riscv64-linux-gnu/libcraft64.a"
+	install -m644 include/craft64/*.h "$root/usr/include/craft64/"
+	sed -e 's|@PREFIX@|/usr|g' \
+		-e 's|@LIBDIR@|/usr/lib/riscv64-linux-gnu|g' \
+		-e 's|@INCLUDEDIR@|/usr/include|g' \
+		-e "s|@VERSION@|$version|g" \
+		packaging/craft64.pc.in > "$root/usr/lib/riscv64-linux-gnu/pkgconfig/craft64.pc"
+	chmod 644 "$root/usr/lib/riscv64-linux-gnu/pkgconfig/craft64.pc"
 
-    install -m644 packaging/binfmt/craft64-aarch64.conf "$root/usr/lib/binfmt.d/craft64-aarch64.conf"
-    install -m644 packaging/binfmt/craft64-aarch64.binfmt "$root/usr/share/binfmts/craft64-aarch64"
-    cp -a "$shared_rootfs" "$root/usr/share/craft64/rootfs"
-    install -m644 LICENSE "$root/usr/share/doc/$pkgname/copyright"
+	install -m644 packaging/binfmt/craft64-aarch64.conf "$root/usr/lib/binfmt.d/craft64-aarch64.conf"
+	install -m644 packaging/binfmt/craft64-aarch64.binfmt "$root/usr/share/binfmts/craft64-aarch64"
+	cp -a "$shared_rootfs" "$root/usr/share/craft64/rootfs"
+	install -m644 LICENSE "$root/usr/share/doc/$pkgname/copyright"
 
-    local installed_kb
-    installed_kb=$(du -sk "$root/usr" | awk '{print $1}')
+	local installed_kb
+	installed_kb=$(du -sk "$root/usr" | awk '{print $1}')
 
-    cat > "$root/DEBIAN/control" <<EOF
+	cat > "$root/DEBIAN/control" <<EOF
 Package: $pkgname
 Version: $version
 Section: devel
@@ -66,12 +66,12 @@ Installed-Size: $installed_kb
 Depends: libc6 (>= 2.34)
 Recommends: systemd | binfmt-support
 ${extra_control}Description: AArch64 Linux userspace compatibility runtime for RV64 Linux ($desc_tier)
- craft64 executes little-endian AArch64 Linux user programs on RV64 Linux using
- a C23 JIT with optional RVA23 scalar and RVV 1.0 vector tiers, parallel AOT
- compilation, and transparent Linux binfmt_misc registration.
+	craft64 executes little-endian AArch64 Linux user programs on RV64 Linux using
+	a C23 JIT with optional RVA23 scalar and RVV 1.0 vector tiers, parallel AOT
+	compilation, and transparent Linux binfmt_misc registration.
 EOF
 
-    cat > "$root/DEBIAN/postinst" <<'EOF'
+	cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
@@ -82,9 +82,9 @@ if [ "$1" = "configure" ]; then
     fi
 fi
 EOF
-    chmod 755 "$root/DEBIAN/postinst"
+	chmod 755 "$root/DEBIAN/postinst"
 
-    cat > "$root/DEBIAN/prerm" <<'EOF'
+	cat > "$root/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
@@ -97,22 +97,22 @@ if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
     fi
 fi
 EOF
-    chmod 755 "$root/DEBIAN/prerm"
+	chmod 755 "$root/DEBIAN/prerm"
 
-    find "$root" -depth -exec touch -h -d "@$epoch" {} +
-    dpkg-deb --root-owner-group --uniform-compression -Zgzip --build "$root" "$stage/$debfile" >/dev/null
-    "$repo/tools/check/names.sh" --archive "$stage/$debfile"
-    (cd "$stage" && sha256sum "$debfile" > "$debfile.sha256")
+	find "$root" -depth -exec touch -h -d "@$epoch" {} +
+	dpkg-deb --root-owner-group --uniform-compression -Zgzip --build "$root" "$stage/$debfile" >/dev/null
+	"$repo/tools/check/names.sh" --archive "$stage/$debfile"
+	(cd "$stage" && sha256sum "$debfile" > "$debfile.sha256")
 }
 
 build_deb "craft64" "$build/release-rv64gc" "RV64GC universal baseline" ""
 build_deb "craft64-rva22" "$build/release-rva22" "RVA22 scalar + runtime RVV 1.0 tier" \
-    "Provides: craft64
+	"Provides: craft64
 Conflicts: craft64, craft64-rva23
 Replaces: craft64, craft64-rva23
 "
 build_deb "craft64-rva23" "$build/release-rva23" "RVA23 scalar + runtime RVV 1.0 tier" \
-    "Provides: craft64
+	"Provides: craft64
 Conflicts: craft64, craft64-rva22
 Replaces: craft64, craft64-rva22
 "

@@ -3,20 +3,20 @@ set -eu
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if [ "$1" = --unit ]; then
-    testbin=$2
-    shift 2
-    "$@" "$testbin" --cache-probe "$work"
-    test "$(find "$work" -name '*.c64pack' | wc -l)" -eq 1
-    echo "Cache concurrency: 16 writers, 320 validated publications, 4096-byte pruning budget"
-    exit 0
+	testbin=$2
+	shift 2
+	"$@" "$testbin" --cache-probe "$work"
+	test "$(find "$work" -name '*.c64pack' | wc -l)" -eq 1
+	echo "Cache concurrency: 16 writers, 320 validated publications, 4096-byte pruning budget"
+	exit 0
 fi
 cli=$1 guest=$2
 shift 2
 cache="$work/cache"
 export CRAFT64_ARTIFACT_CACHE="$cache"
 run() {
-    "$@" "$cli" --engine jit --jit-pretranslate off --loader-timing -- "$guest" >"$work/out" 2>"$work/stats"
-    test "$(cat "$work/out")" = hello
+	"$@" "$cli" --engine jit --jit-pretranslate off --loader-timing -- "$guest" >"$work/out" 2>"$work/stats"
+	test "$(cat "$work/out")" = hello
 }
 run "$@"
 grep 'pack_writes=[1-9]' "$work/stats"

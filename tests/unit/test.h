@@ -27,7 +27,7 @@ void c64_test_linux(void);
 void c64_test_binfmt(void);
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum);
 void c64_test_phdr(uint8_t *ph, uint32_t type, uint32_t flags, uint64_t offset,
-                   uint64_t addr, uint64_t filesz, uint64_t memsz, uint64_t align);
+					uint64_t addr, uint64_t filesz, uint64_t memsz, uint64_t align);
 int c64_dump_registry(void);
 int c64_dump_evidence(void);
 

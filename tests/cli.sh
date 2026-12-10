@@ -8,21 +8,21 @@ trap 'rm -rf -- "$scratch"' EXIT
 unset CRAFT64_COMPILER_FD
 count=0
 run() {
-    want=$1
-    shift
-    actual=0
-    "$@" >"$scratch/out" 2>"$scratch/err" || actual=$?
-    if [ "$actual" -ne "$want" ]; then
-        cat "$scratch/err" >&2
-        echo "CLI exit $actual, expected $want" >&2
-        exit 1
-    fi
-    count=$((count + 1))
+	want=$1
+	shift
+	actual=0
+	"$@" >"$scratch/out" 2>"$scratch/err" || actual=$?
+	if [ "$actual" -ne "$want" ]; then
+		cat "$scratch/err" >&2
+		echo "CLI exit $actual, expected $want" >&2
+		exit 1
+	fi
+	count=$((count + 1))
 }
 run 0 "$@" "$cli" --help
 for flag in --rootfs --max-instructions --engine --jit-pretranslate --jit-stats --compiler \
-            --compiler-workers --compiler-worker --executor --artifact-cache --loader-repeat --loader-timing; do
-    grep -q -- "$flag" "$scratch/out"
+			--compiler-workers --compiler-worker --executor --artifact-cache --loader-repeat --loader-timing; do
+	grep -q -- "$flag" "$scratch/out"
 done
 test ! -s "$scratch/err"
 run 0 "$@" "$cli" --version
@@ -36,47 +36,47 @@ run 2 "$@" "$cli" --compiler-worker worker guest
 run 2 "$@" "$cli" --max-instructions 18446744073709551616 guest
 run 2 "$@" "$cli" --craft64-internal-executor-control-fd 0 guest
 run 125 "$@" "$cli" --craft64-internal-executor-control-fd 0 \
-    --craft64-internal-executor-generation 1 --executor process guest
+	--craft64-internal-executor-generation 1 --executor process guest
 grep -q 'error=launch option=--executor' "$scratch/err"
 # Emit tiny static ELFs without a cross toolchain for the native-only check.
 guest() {
-    perl -e '
-        use strict;
-        use warnings;
-        my @code = map { hex($_) } @ARGV;
-        my $size = 120 + 4 * @code;
-        print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4078, 64, 0, 0, 64, 56, 1, 0, 0, 0);
-        print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x4000, 0x4000, $size, $size, 4096);
-        print pack("V*", @code);
-    ' "$@"
+	perl -e '
+		use strict;
+		use warnings;
+		my @code = map { hex($_) } @ARGV;
+		my $size = 120 + 4 * @code;
+		print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4078, 64, 0, 0, 64, 56, 1, 0, 0, 0);
+		print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x4000, 0x4000, $size, $size, 4096);
+		print pack("V*", @code);
+	' "$@"
 }
 guest d2800540 d2800ba8 d4000001 >"$scratch/exit"
 guest 00000000 >"$scratch/illegal"
 guest f9400000 >"$scratch/fault"
 guest d61f0000 >"$scratch/fetch"
 for engine in auto interp; do
-    run 42 "$@" "$cli" --engine "$engine" -- "$scratch/exit" --engine jit --help
-    test ! -s "$scratch/err" && test ! -s "$scratch/out"
-    run 124 "$@" "$cli" --engine "$engine" --max-instructions 0 "$scratch/exit"
-    printf 'craft64: error=instruction_limit pc=0x4078 instructions=0\n' | cmp - "$scratch/err"
+	run 42 "$@" "$cli" --engine "$engine" -- "$scratch/exit" --engine jit --help
+	test ! -s "$scratch/err" && test ! -s "$scratch/out"
+	run 124 "$@" "$cli" --engine "$engine" --max-instructions 0 "$scratch/exit"
+	printf 'craft64: error=instruction_limit pc=0x4078 instructions=0\n' | cmp - "$scratch/err"
 done
 run 42 "$@" "$cli" --max-instructions 3 --loader-repeat 2 "$scratch/exit"
 run 124 "$@" "$cli" --max-instructions 2 "$scratch/exit"
 # ELF e_machine is 243 for the RV64 runner, including under user-mode QEMU.
 if [ "$(od -An -tu1 -j18 -N2 "$cli" | xargs)" = "243 0" ]; then
-    native_blocks=1
-    for pre in off entry; do
-        run 42 "$@" "$cli" --engine jit --jit-pretranslate "$pre" --jit-stats "$scratch/exit"
-        grep -q 'jit_stats compiled_blocks=1 ' "$scratch/err"
-        grep -q 'codegen_abi_id=7$' "$scratch/err"
-        grep -q 'native_instructions=3 fallbacks=0 ' "$scratch/err"
-        if [ "$pre" = entry ]; then seeded=1; else seeded=0; fi
-        grep -q "pretranslated_blocks=$seeded " "$scratch/err"
-    done
+	native_blocks=1
+	for pre in off entry; do
+		run 42 "$@" "$cli" --engine jit --jit-pretranslate "$pre" --jit-stats "$scratch/exit"
+		grep -q 'jit_stats compiled_blocks=1 ' "$scratch/err"
+		grep -q 'codegen_abi_id=7$' "$scratch/err"
+		grep -q 'native_instructions=3 fallbacks=0 ' "$scratch/err"
+		if [ "$pre" = entry ]; then seeded=1; else seeded=0; fi
+		grep -q "pretranslated_blocks=$seeded " "$scratch/err"
+	done
 else
-    native_blocks=0
-    run 125 "$@" "$cli" --engine jit -- --program --help
-    printf 'craft64: error=engine_unavailable engine=jit requires=rv64gc-linux\n' | cmp - "$scratch/err"
+	native_blocks=0
+	run 125 "$@" "$cli" --engine jit -- --program --help
+	printf 'craft64: error=engine_unavailable engine=jit requires=rv64gc-linux\n' | cmp - "$scratch/err"
 fi
 test ! -s "$scratch/out"
 run 42 "$@" "$cli" --engine auto --jit-pretranslate off --jit-stats "$scratch/exit"
@@ -100,6 +100,6 @@ run 42 env CRAFT64_SYSCALL_TRACE=1 "$@" "$cli" "$scratch/exit"
 grep -q 'syscall=93 svc=0 x0=0x2a .* result=0' "$scratch/err"
 test ! -s "$scratch/out"
 run 126 env XDG_RUNTIME_DIR="$scratch" CRAFT64_ARTIFACT_CACHE="$scratch/from-env" \
-    "$@" "$cli" --artifact-cache off guest --engine bad
+	"$@" "$cli" --artifact-cache off guest --engine bad
 test ! -e "$scratch/craft64-cache" && test ! -e "$scratch/from-env"
 echo "CLI: $count tests passed"

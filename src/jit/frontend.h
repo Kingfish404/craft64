@@ -4,116 +4,116 @@
 #include "jit/rv64/rv64.h"
 
 enum {
-    C64_JIT_BATCH = 1,
-    C64_THREAD_JIT_BATCH = 1,
-    C64_CACHE_INIT_SETS = 512,
-    C64_CACHE_SETS = 16384,
-    C64_CACHE_WAYS = 8,
-    C64_THREAD_CACHE_SETS = 1024,
-    C64_THREAD_CACHE_WAYS = 8,
-    C64_ARENA_LIMIT = 1024,
-    C64_THREAD_ARENA_LIMIT = 32
+	C64_JIT_BATCH = 1,
+	C64_THREAD_JIT_BATCH = 1,
+	C64_CACHE_INIT_SETS = 512,
+	C64_CACHE_SETS = 16384,
+	C64_CACHE_WAYS = 8,
+	C64_THREAD_CACHE_SETS = 1024,
+	C64_THREAD_CACHE_WAYS = 8,
+	C64_ARENA_LIMIT = 1024,
+	C64_THREAD_ARENA_LIMIT = 32
 };
 typedef struct {
-    c64_block_key key;
-    c64_guest_profile profile;
-    uint16_t libc_thunk;
-    bool unguarded;
-    bool static_code;
+	c64_block_key key;
+	c64_guest_profile profile;
+	uint16_t libc_thunk;
+	bool unguarded;
+	bool static_code;
 } c64_frozen;
 typedef struct {
-    c64_guest_pc pc;
-    uint64_t mapping_epoch, generation;
-    uint64_t source_hash;
-    uint32_t count, flags;
+	c64_guest_pc pc;
+	uint64_t mapping_epoch, generation;
+	uint64_t source_hash;
+	uint32_t count, flags;
 } c64_block_meta;
 static inline uint64_t c64_source_hash_words(const uint32_t *words, uint32_t count) {
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (uint32_t i = 0; i < count; ++i) {
-        h ^= words[i];
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
+	uint64_t h = UINT64_C(14695981039346656037);
+	for (uint32_t i = 0; i < count; ++i) {
+		h ^= words[i];
+		h *= UINT64_C(1099511628211);
+	}
+	return h;
 }
 static inline c64_block_meta c64_block_meta_from_key(const c64_block_key *k) {
-    return (c64_block_meta){
-        .pc = k->pc,
-        .mapping_epoch = k->mapping_epoch,
-        .generation = k->generation,
-        .source_hash = c64_source_hash_words(k->source, k->count),
-        .count = k->count,
-        .flags = k->flags,
-    };
+	return (c64_block_meta){
+		.pc = k->pc,
+		.mapping_epoch = k->mapping_epoch,
+		.generation = k->generation,
+		.source_hash = c64_source_hash_words(k->source, k->count),
+		.count = k->count,
+		.flags = k->flags,
+	};
 }
 typedef struct {
-    c64_block_meta key;
-    c64_executable rx;
-    c64_fault_map faults;
-    uint64_t incoming_epoch;
-    uint8_t guard_fails;
-    bool negative, helper, kills_flags, unguarded, published;
+	c64_block_meta key;
+	c64_executable rx;
+	c64_fault_map faults;
+	uint64_t incoming_epoch;
+	uint8_t guard_fails;
+	bool negative, helper, kills_flags, unguarded, published;
 } c64_jit_block;
 typedef struct c64_bound_link {
-    uint64_t count;
-    void *entry;
-    uint64_t pc;
-    void *fixed_entry, *miss;
-    bool needs_flags_kill, patched, is_pic;
-    int16_t admit_delta;
-    uint32_t orig_word;
-    uint32_t *jump, *rw_jump;
-    struct c64_bound_link *next, **previous;
+	uint64_t count;
+	void *entry;
+	uint64_t pc;
+	void *fixed_entry, *miss;
+	bool needs_flags_kill, patched, is_pic;
+	int16_t admit_delta;
+	uint32_t orig_word;
+	uint32_t *jump, *rw_jump;
+	struct c64_bound_link *next, **previous;
 } c64_bound_link;
 static_assert(offsetof(c64_bound_link, entry) == 8 && offsetof(c64_bound_link, pc) == 16);
 typedef struct {
-    uintptr_t start, limit;
-    uint64_t low_min_page, low_max_page;
-    uint64_t hi_min_page, hi_max_page;
-    uint64_t page_bloom[16];
-    c64_jit_block **blocks;
-    size_t count, capacity;
+	uintptr_t start, limit;
+	uint64_t low_min_page, low_max_page;
+	uint64_t hi_min_page, hi_max_page;
+	uint64_t page_bloom[16];
+	c64_jit_block **blocks;
+	size_t count, capacity;
 } c64_host_bucket;
 typedef struct c64_rx_slab c64_rx_slab;
 typedef struct c64_rx_arena c64_rx_arena;
 typedef struct c64_jit {
-    c64_digest profile, image;
-    bool exact;
-    unsigned isa, flags;
-    c64_va_mode va_mode;
-    uint64_t mapping_epoch, code_epoch, exec_map_epoch, rebind_epoch, incoming_epoch;
-    c64_hi_tlb_entry *hi_tlb;
-    uint64_t hi_tlb_mapping_epoch, hi_tlb_code_epoch;
-    uint64_t last_ivau_page;
-    void (*ic_ivau)(c64_native_frame *, uint64_t);
-    uint64_t (*cntvct)(c64_native_frame *);
-    c64_engine *engine;
-    c64_executable trampoline;
-    size_t exit_offset, ras_offset, slow_offset;
-    c64_chain_entry *table;
-    uint64_t table_pages[8];
-    c64_jit_block prefix;
-    unsigned set_count, max_sets, way_count;
-    c64_host_bucket *buckets;
-    size_t bucket_count, bucket_cap;
-    size_t host_count;
-    c64_bound_link **incoming;
-    c64_bound_link *pic_head;
-    c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
-    unsigned arena_count, arena_limit;
-    uint32_t gc_epoch;
-    c64_rx_slab *building;
-    struct c64_backend *backend;
-    bool batching, open_budget, async_irq, desktop, no_guard, icache_dirty, has_suspended,
-        borrowed_trampoline, use_memo, use_shm, neg_overflow, is_worker;
-    unsigned batch_cap, unguards, negative_count;
-    uint32_t neg_slots[64];
-    bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
-    int perf_fd;
-    c64_rx_slab *profiled_slabs;
-    c64_jit_stats stats;
-    uint8_t *set_next;
-    uint8_t *set_ref;
-    c64_jit_block *blocks;
+	c64_digest profile, image;
+	bool exact;
+	unsigned isa, flags;
+	c64_va_mode va_mode;
+	uint64_t mapping_epoch, code_epoch, exec_map_epoch, rebind_epoch, incoming_epoch;
+	c64_hi_tlb_entry *hi_tlb;
+	uint64_t hi_tlb_mapping_epoch, hi_tlb_code_epoch;
+	uint64_t last_ivau_page;
+	void (*ic_ivau)(c64_native_frame *, uint64_t);
+	uint64_t (*cntvct)(c64_native_frame *);
+	c64_engine *engine;
+	c64_executable trampoline;
+	size_t exit_offset, ras_offset, slow_offset;
+	c64_chain_entry *table;
+	uint64_t table_pages[8];
+	c64_jit_block prefix;
+	unsigned set_count, max_sets, way_count;
+	c64_host_bucket *buckets;
+	size_t bucket_count, bucket_cap;
+	size_t host_count;
+	c64_bound_link **incoming;
+	c64_bound_link *pic_head;
+	c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
+	unsigned arena_count, arena_limit;
+	uint32_t gc_epoch;
+	c64_rx_slab *building;
+	struct c64_backend *backend;
+	bool batching, open_budget, async_irq, desktop, no_guard, icache_dirty, has_suspended,
+		borrowed_trampoline, use_memo, use_shm, neg_overflow, is_worker;
+	unsigned batch_cap, unguards, negative_count;
+	uint32_t neg_slots[64];
+	bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
+	int perf_fd;
+	c64_rx_slab *profiled_slabs;
+	c64_jit_stats stats;
+	uint8_t *set_next;
+	uint8_t *set_ref;
+	c64_jit_block *blocks;
 } c64_jit;
 
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);
@@ -134,7 +134,7 @@ c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc);
 c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *block, unsigned count, c64_jit_block **out);
 c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count);
 c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_compiled,
-                             c64_executable *out);
+							c64_executable *out);
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target);
 uintptr_t c64_slab_base(const c64_rx_slab *slab);
 bool c64_slab_is_single(const c64_rx_slab *slab);
@@ -148,7 +148,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm);
 bool c64_signals_enable(void);
 void c64_signal_frame(c64_native_frame *f);
 /* Called from a SIGURG handler on the interrupted thread. Shortens the native
-   budget so generated code returns to the dispatcher within one block. */
+	budget so generated code returns to the dispatcher within one block. */
 void c64_signal_interrupt(void *ucontext);
 c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_digest *image);
 c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent);
@@ -157,31 +157,31 @@ void c64_jit_rebind_exec(c64_engine *e, c64_jit *j);
 void c64_jit_destroy(c64_jit *jit);
 void c64_jit_destroy_detached(c64_jit *jit);
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile,
-                         unsigned flags, c64_decoded *d, c64_helper *helper);
+						unsigned flags, c64_decoded *d, c64_helper *helper);
 bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, c64_decoded *d);
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *request);
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
-                                   c64_cfg_node *node);
+									c64_cfg_node *node);
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *request);
 c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc successors[2],
-                         unsigned *count, bool seal);
+						unsigned *count, bool seal);
 c64_status c64_jit_compile(const c64_frozen *request, c64_artifact *out, c64_guest_pc successors[2],
-                           unsigned *count);
+							unsigned *count);
 c64_status c64_jit_install(c64_engine *e, const c64_frozen *request, const c64_artifact *a,
-                           c64_jit_block *block);
+							c64_jit_block *block);
 c64_status c64_install_cached(c64_engine *e, const c64_frozen *r, const c64_artifact *a, c64_jit_block *b);
 c64_status c64_install_result(c64_engine *e, const c64_frozen *r, const c64_artifact *a,
-                              c64_jit_block *block, bool local);
+								c64_jit_block *block, bool local);
 c64_status c64_jit_compile_local(c64_engine *e, const c64_frozen *request, c64_artifact *a,
-                                 c64_jit_block *block);
+								c64_jit_block *block);
 c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_block **out);
 void c64_jit_unguard(c64_engine *e, uint64_t pc);
 c64_status c64_jit_seed(c64_engine *e);
 c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget);
 void c64_jit_project(c64_guest_context *ctx, const c64_fault_map *map, const c64_fault_state *point,
-                     const uint64_t host[static 32]);
+					const uint64_t host[static 32]);
 c64_report_view c64_jit_recover(c64_engine *e, const c64_jit_block *block, const c64_native_frame *f,
-                                uint64_t result);
+								uint64_t result);
 void c64_jit_metrics(c64_jit_stats *stats, const c64_artifact *a);
 void c64_profile_block(c64_jit *j, const c64_jit_block *block);
 void c64_profile_close(c64_jit *j);

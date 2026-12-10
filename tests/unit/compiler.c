@@ -15,423 +15,423 @@
 #include <string.h>
 
 typedef struct {
-    pthread_mutex_t lock;
-    pthread_cond_t ready;
-    bool release;
-    unsigned entered;
+	pthread_mutex_t lock;
+	pthread_cond_t ready;
+	bool release;
+	unsigned entered;
 } gate;
 static c64_status gated(void *opaque, const c64_frozen *r, c64_artifact *a) {
-    gate *g = opaque;
-    pthread_mutex_lock(&g->lock);
-    ++g->entered;
-    pthread_cond_broadcast(&g->ready);
-    while (!g->release)
-        pthread_cond_wait(&g->ready, &g->lock);
-    pthread_mutex_unlock(&g->lock);
-    return c64_compile_local(r, a);
+	gate *g = opaque;
+	pthread_mutex_lock(&g->lock);
+	++g->entered;
+	pthread_cond_broadcast(&g->ready);
+	while (!g->release)
+		pthread_cond_wait(&g->ready, &g->lock);
+	pthread_mutex_unlock(&g->lock);
+	return c64_compile_local(r, a);
 }
 static void await_count(gate *g, unsigned n) {
-    pthread_mutex_lock(&g->lock);
-    while (g->entered < n)
-        pthread_cond_wait(&g->ready, &g->lock);
-    pthread_mutex_unlock(&g->lock);
+	pthread_mutex_lock(&g->lock);
+	while (g->entered < n)
+		pthread_cond_wait(&g->ready, &g->lock);
+	pthread_mutex_unlock(&g->lock);
 }
 static c64_frozen example(void) {
-    c64_frozen r = {.profile = c64_profile_default(),
-                    .key = {.pc = {0x40000},
-                            .abi = C64_NATIVE_ABI,
-                            .mapping_epoch = 23,
-                            .generation = 11,
-                            .count = 2,
-                            .source = {0x91000400, 0xd4000001}}};
-    if (c64_profile_identity(&r.profile, &r.key.profile) != C64_OK)
-        abort();
-    return r;
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {0x40000},
+							.abi = C64_NATIVE_ABI,
+							.mapping_epoch = 23,
+							.generation = 11,
+							.count = 2,
+							.source = {0x91000400, 0xd4000001}}};
+	if (c64_profile_identity(&r.profile, &r.key.profile) != C64_OK)
+		abort();
+	return r;
 }
 static void scheduler(void) {
-    c64_test_begin("priority promotion, reserved demand worker, cancellation, rejoin and bounded tickets");
-    gate g = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
-    c64_run_config cfg = c64_run_config_default();
-    cfg.compiler_workers = 2;
-    c64_pool *p;
-    C64_REQUIRE(c64_pool_create(&cfg, gated, &g, &p) == C64_OK);
-    c64_frozen r = example();
-    c64_ticket *first, *low, *urgent, *joined;
-    const c64_artifact *a;
-    C64_REQUIRE(c64_submit(p, &r, C64_P3, &first) == C64_OK);
-    await_count(&g, 1);
-    C64_CHECK(c64_ticket_wait(first, 0, &a) == C64_ERR_TIMEOUT);
-    c64_ticket_cancel(first);
-    C64_CHECK(c64_ticket_wait(first, -1, &a) == C64_ERR_CANCELLED);
-    C64_REQUIRE(c64_submit(p, &r, C64_P1, &joined) == C64_OK);
-    r.key.pc.value += 8;
-    C64_REQUIRE(c64_submit(p, &r, C64_P3, &low) == C64_OK);
-    C64_CHECK(c64_ticket_wait(low, 2, &a) == C64_ERR_TIMEOUT);
-    C64_REQUIRE(c64_submit(p, &r, C64_P0, &urgent) == C64_OK);
-    await_count(&g, 2);
-    c64_test_begin("4096 distinct in-flight keys and 16384 total ticket handles");
-    c64_ticket **held = calloc(C64_COMPILER_TICKETS, sizeof(*held));
-    C64_REQUIRE(held);
-    unsigned n = 0;
-    for (; n < C64_COMPILER_KEYS - 2; ++n) {
-        r.key.pc.value += 8;
-        C64_REQUIRE(c64_submit(p, &r, C64_P2, &held[n]) == C64_OK);
-    }
-    r.key.pc.value += 8;
-    c64_ticket *extra;
-    C64_CHECK(c64_submit(p, &r, C64_P0, &extra) == C64_ERR_CAPACITY);
-    r.key.pc.value -= 8;
-    for (; n < C64_COMPILER_TICKETS - 4; ++n)
-        C64_REQUIRE(c64_submit(p, &r, C64_P3, &held[n]) == C64_OK);
-    C64_CHECK(c64_submit(p, &r, C64_P0, &extra) == C64_ERR_CAPACITY);
-    while (n)
-        c64_ticket_release(held[--n]);
-    free(held);
-    pthread_mutex_lock(&g.lock);
-    g.release = true;
-    pthread_cond_broadcast(&g.ready);
-    pthread_mutex_unlock(&g.lock);
-    C64_CHECK(c64_ticket_wait(urgent, -1, &a) == C64_OK);
-    const c64_artifact *b;
-    C64_CHECK(c64_ticket_wait(low, -1, &b) == C64_OK && a == b);
-    C64_CHECK(c64_ticket_wait(joined, -1, &a) == C64_OK);
-    c64_pool_close(p);
-    C64_CHECK(c64_ticket_wait(urgent, 0, &b) == C64_OK && g.entered == 2);
-    c64_ticket_release(first);
-    c64_ticket_release(joined);
-    c64_ticket_release(low);
-    c64_ticket_release(urgent);
-    pthread_cond_destroy(&g.ready);
-    pthread_mutex_destroy(&g.lock);
+	c64_test_begin("priority promotion, reserved demand worker, cancellation, rejoin and bounded tickets");
+	gate g = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+	c64_run_config cfg = c64_run_config_default();
+	cfg.compiler_workers = 2;
+	c64_pool *p;
+	C64_REQUIRE(c64_pool_create(&cfg, gated, &g, &p) == C64_OK);
+	c64_frozen r = example();
+	c64_ticket *first, *low, *urgent, *joined;
+	const c64_artifact *a;
+	C64_REQUIRE(c64_submit(p, &r, C64_P3, &first) == C64_OK);
+	await_count(&g, 1);
+	C64_CHECK(c64_ticket_wait(first, 0, &a) == C64_ERR_TIMEOUT);
+	c64_ticket_cancel(first);
+	C64_CHECK(c64_ticket_wait(first, -1, &a) == C64_ERR_CANCELLED);
+	C64_REQUIRE(c64_submit(p, &r, C64_P1, &joined) == C64_OK);
+	r.key.pc.value += 8;
+	C64_REQUIRE(c64_submit(p, &r, C64_P3, &low) == C64_OK);
+	C64_CHECK(c64_ticket_wait(low, 2, &a) == C64_ERR_TIMEOUT);
+	C64_REQUIRE(c64_submit(p, &r, C64_P0, &urgent) == C64_OK);
+	await_count(&g, 2);
+	c64_test_begin("4096 distinct in-flight keys and 16384 total ticket handles");
+	c64_ticket **held = calloc(C64_COMPILER_TICKETS, sizeof(*held));
+	C64_REQUIRE(held);
+	unsigned n = 0;
+	for (; n < C64_COMPILER_KEYS - 2; ++n) {
+		r.key.pc.value += 8;
+		C64_REQUIRE(c64_submit(p, &r, C64_P2, &held[n]) == C64_OK);
+	}
+	r.key.pc.value += 8;
+	c64_ticket *extra;
+	C64_CHECK(c64_submit(p, &r, C64_P0, &extra) == C64_ERR_CAPACITY);
+	r.key.pc.value -= 8;
+	for (; n < C64_COMPILER_TICKETS - 4; ++n)
+		C64_REQUIRE(c64_submit(p, &r, C64_P3, &held[n]) == C64_OK);
+	C64_CHECK(c64_submit(p, &r, C64_P0, &extra) == C64_ERR_CAPACITY);
+	while (n)
+		c64_ticket_release(held[--n]);
+	free(held);
+	pthread_mutex_lock(&g.lock);
+	g.release = true;
+	pthread_cond_broadcast(&g.ready);
+	pthread_mutex_unlock(&g.lock);
+	C64_CHECK(c64_ticket_wait(urgent, -1, &a) == C64_OK);
+	const c64_artifact *b;
+	C64_CHECK(c64_ticket_wait(low, -1, &b) == C64_OK && a == b);
+	C64_CHECK(c64_ticket_wait(joined, -1, &a) == C64_OK);
+	c64_pool_close(p);
+	C64_CHECK(c64_ticket_wait(urgent, 0, &b) == C64_OK && g.entered == 2);
+	c64_ticket_release(first);
+	c64_ticket_release(joined);
+	c64_ticket_release(low);
+	c64_ticket_release(urgent);
+	pthread_cond_destroy(&g.ready);
+	pthread_mutex_destroy(&g.lock);
 }
 static void stale(void) {
-    c64_test_begin("completion after mapping change is rejected before RX publication");
-    uint32_t words[] = {0x91000400, 0xd4000001};
-    c64_engine *e = c64_test_chain_program(0x40000, words, 2);
-    C64_REQUIRE(e);
-    c64_run_config cfg = c64_run_config_default();
-    cfg.compiler_workers = 2;
-    cfg.engine = C64_ENGINE_JIT;
-    cfg.pretranslate = C64_PRETRANSLATE_OFF;
-    C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
-    c64_frozen r;
-    C64_REQUIRE(c64_jit_freeze(e, e->context.pc, &r) == C64_OK);
-    c64_ticket *t;
-    C64_REQUIRE(c64_submit(e->jit->backend->pool, &r, C64_P0, &t) == C64_OK);
-    C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{0x70000}, {4096}}, 3) == C64_OK);
-    const c64_artifact *a;
-    c64_jit_block block = {0};
-    C64_REQUIRE(c64_ticket_wait(t, -1, &a) == C64_OK);
-    C64_CHECK(c64_jit_install(e, &r, a, &block) == C64_ERR_FORMAT && !block.rx.base);
-    const char *worker = getenv("CRAFT64_STALE_WORKER");
-    if (worker) {
-        c64_worker w = {.path = worker, .fd = -1};
-        c64_artifact received;
-        C64_REQUIRE(c64_worker_compile(&w, &r, &received) == C64_OK);
-        c64_worker_close(&w);
-        C64_CHECK(!memcmp(a->digest.bytes, received.digest.bytes, 32));
-        C64_CHECK(c64_jit_install(e, &r, &received, &block) == C64_ERR_FORMAT && !block.rx.base);
-        char path[] = "/tmp/craft64-lease-XXXXXX";
-        C64_REQUIRE(mkdtemp(path));
-        cfg.cache_directory = path;
-        cfg.cache_mode = C64_CACHE_DIRECTORY;
-        c64_storage disk;
-        c64_storage_open(&disk, &cfg);
-        C64_REQUIRE(c64_pack_put(&disk, &r.key, a));
-        c64_storage_close(&disk);
-        c64_storage_open(&disk, &cfg);
-        C64_REQUIRE(c64_pack_get(&disk, &r, &received));
-        C64_CHECK(c64_install_cached(e, &r, &received, &block) == C64_ERR_FORMAT && !block.rx.base);
-        c64_digest id;
-        char name[80];
-        C64_REQUIRE(c64_pack_id(&r.key, &id));
-        c64_digest_hex(&id, name);
-        strcpy(name + 64, ".c64pack");
-        C64_CHECK(!unlinkat(disk.dir, name, 0) && !unlinkat(disk.dir, ".c64-key-v1", 0));
-        c64_storage_close(&disk);
-        C64_CHECK(!rmdir(path));
-    }
-    c64_ticket_release(t);
-    c64_engine_destroy(e);
+	c64_test_begin("completion after mapping change is rejected before RX publication");
+	uint32_t words[] = {0x91000400, 0xd4000001};
+	c64_engine *e = c64_test_chain_program(0x40000, words, 2);
+	C64_REQUIRE(e);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.compiler_workers = 2;
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	c64_frozen r;
+	C64_REQUIRE(c64_jit_freeze(e, e->context.pc, &r) == C64_OK);
+	c64_ticket *t;
+	C64_REQUIRE(c64_submit(e->jit->backend->pool, &r, C64_P0, &t) == C64_OK);
+	C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{0x70000}, {4096}}, 3) == C64_OK);
+	const c64_artifact *a;
+	c64_jit_block block = {0};
+	C64_REQUIRE(c64_ticket_wait(t, -1, &a) == C64_OK);
+	C64_CHECK(c64_jit_install(e, &r, a, &block) == C64_ERR_FORMAT && !block.rx.base);
+	const char *worker = getenv("CRAFT64_STALE_WORKER");
+	if (worker) {
+		c64_worker w = {.path = worker, .fd = -1};
+		c64_artifact received;
+		C64_REQUIRE(c64_worker_compile(&w, &r, &received) == C64_OK);
+		c64_worker_close(&w);
+		C64_CHECK(!memcmp(a->digest.bytes, received.digest.bytes, 32));
+		C64_CHECK(c64_jit_install(e, &r, &received, &block) == C64_ERR_FORMAT && !block.rx.base);
+		char path[] = "/tmp/craft64-lease-XXXXXX";
+		C64_REQUIRE(mkdtemp(path));
+		cfg.cache_directory = path;
+		cfg.cache_mode = C64_CACHE_DIRECTORY;
+		c64_storage disk;
+		c64_storage_open(&disk, &cfg);
+		C64_REQUIRE(c64_pack_put(&disk, &r.key, a));
+		c64_storage_close(&disk);
+		c64_storage_open(&disk, &cfg);
+		C64_REQUIRE(c64_pack_get(&disk, &r, &received));
+		C64_CHECK(c64_install_cached(e, &r, &received, &block) == C64_ERR_FORMAT && !block.rx.base);
+		c64_digest id;
+		char name[80];
+		C64_REQUIRE(c64_pack_id(&r.key, &id));
+		c64_digest_hex(&id, name);
+		strcpy(name + 64, ".c64pack");
+		C64_CHECK(!unlinkat(disk.dir, name, 0) && !unlinkat(disk.dir, ".c64-key-v1", 0));
+		c64_storage_close(&disk);
+		C64_CHECK(!rmdir(path));
+	}
+	c64_ticket_release(t);
+	c64_engine_destroy(e);
 }
 typedef struct {
-    c64_pool *pool;
-    unsigned seed;
-    bool ok;
+	c64_pool *pool;
+	unsigned seed;
+	bool ok;
 } client;
 static void *client_work(void *opaque) {
-    client *c = opaque;
-    c64_frozen r = example();
-    c->ok = true;
-    for (unsigned i = 0; i < 32 && c->ok; ++i) {
-        r.key.pc.value = 0x40000 + 8 * ((i + c->seed) % 4);
-        c64_ticket *t, *other;
-        c64_priority priority = (c64_priority)((i + c->seed) % 4);
-        if (c64_submit(c->pool, &r, priority, &t) != C64_OK) {
-            c->ok = false;
-            break;
-        }
-        c64_ticket_cancel(t);
-        c->ok = c64_submit(c->pool, &r, C64_P0, &other) == C64_OK;
-        if (c->ok) {
-            const c64_artifact *a;
-            c->ok = c64_ticket_wait(other, 10000, &a) == C64_OK && a->key.pc.value == r.key.pc.value;
-            c64_ticket_release(other);
-        }
-        c64_ticket_release(t);
-    }
-    return nullptr;
+	client *c = opaque;
+	c64_frozen r = example();
+	c->ok = true;
+	for (unsigned i = 0; i < 32 && c->ok; ++i) {
+		r.key.pc.value = 0x40000 + 8 * ((i + c->seed) % 4);
+		c64_ticket *t, *other;
+		c64_priority priority = (c64_priority)((i + c->seed) % 4);
+		if (c64_submit(c->pool, &r, priority, &t) != C64_OK) {
+			c->ok = false;
+			break;
+		}
+		c64_ticket_cancel(t);
+		c->ok = c64_submit(c->pool, &r, C64_P0, &other) == C64_OK;
+		if (c->ok) {
+			const c64_artifact *a;
+			c->ok = c64_ticket_wait(other, 10000, &a) == C64_OK && a->key.pc.value == r.key.pc.value;
+			c64_ticket_release(other);
+		}
+		c64_ticket_release(t);
+	}
+	return nullptr;
 }
 static void concurrent(void) {
-    c64_test_begin("eight concurrent submitting, cancelling and rejoining clients");
-    c64_run_config cfg = c64_run_config_default();
-    cfg.compiler_workers = 4;
-    c64_pool *pool;
-    C64_REQUIRE(c64_pool_open(&cfg, &pool) == C64_OK);
-    client clients[8];
-    pthread_t threads[8];
-    for (unsigned i = 0; i < 8; ++i) {
-        clients[i] = (client){pool, i, false};
-        C64_REQUIRE(!pthread_create(&threads[i], nullptr, client_work, &clients[i]));
-    }
-    for (unsigned i = 0; i < 8; ++i) {
-        C64_REQUIRE(!pthread_join(threads[i], nullptr));
-        C64_CHECK(clients[i].ok);
-    }
-    c64_pool_close(pool);
+	c64_test_begin("eight concurrent submitting, cancelling and rejoining clients");
+	c64_run_config cfg = c64_run_config_default();
+	cfg.compiler_workers = 4;
+	c64_pool *pool;
+	C64_REQUIRE(c64_pool_open(&cfg, &pool) == C64_OK);
+	client clients[8];
+	pthread_t threads[8];
+	for (unsigned i = 0; i < 8; ++i) {
+		clients[i] = (client){pool, i, false};
+		C64_REQUIRE(!pthread_create(&threads[i], nullptr, client_work, &clients[i]));
+	}
+	for (unsigned i = 0; i < 8; ++i) {
+		C64_REQUIRE(!pthread_join(threads[i], nullptr));
+		C64_CHECK(clients[i].ok);
+	}
+	c64_pool_close(pool);
 }
 typedef struct {
-    const c64_frozen *base_r;
-    const c64_artifact *base_a;
-    unsigned tid;
-    bool ok;
+	const c64_frozen *base_r;
+	const c64_artifact *base_a;
+	unsigned tid;
+	bool ok;
 } shm_worker_arg;
 
 static void *shm_stress_worker(void *opaque) {
-    shm_worker_arg *w = opaque;
-    w->ok = true;
-    for (unsigned i = 0; i < 64u; ++i) {
-        c64_frozen req = *w->base_r;
-        c64_artifact art = *w->base_a;
-        uint64_t pc = 0x40000000u + (uint64_t)((i + w->tid * 16u) & 63u) * 4u;
-        req.key.pc.value = pc;
-        art.key.pc.value = pc;
-        if (!c64_shm_put(&req.key, &art)) {
-            w->ok = false;
-            return nullptr;
-        }
-        c64_frozen lookup = req;
-        c64_artifact got = {0};
-        if (!c64_shm_get(&lookup, &got) || got.word_count != art.word_count ||
-            memcmp(got.words, art.words, (size_t)art.word_count * sizeof(got.words[0])) != 0) {
-            w->ok = false;
-            return nullptr;
-        }
-    }
-    return nullptr;
+	shm_worker_arg *w = opaque;
+	w->ok = true;
+	for (unsigned i = 0; i < 64u; ++i) {
+		c64_frozen req = *w->base_r;
+		c64_artifact art = *w->base_a;
+		uint64_t pc = 0x40000000u + (uint64_t)((i + w->tid * 16u) & 63u) * 4u;
+		req.key.pc.value = pc;
+		art.key.pc.value = pc;
+		if (!c64_shm_put(&req.key, &art)) {
+			w->ok = false;
+			return nullptr;
+		}
+		c64_frozen lookup = req;
+		c64_artifact got = {0};
+		if (!c64_shm_get(&lookup, &got) || got.word_count != art.word_count ||
+			memcmp(got.words, art.words, (size_t)art.word_count * sizeof(got.words[0])) != 0) {
+			w->ok = false;
+			return nullptr;
+		}
+	}
+	return nullptr;
 }
 
 static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a) {
-    char shm_dir[] = "/tmp/craft64-shm-test-XXXXXX";
-    if (!mkdtemp(shm_dir))
-        return;
-    (void)chmod(shm_dir, 0700);
-    c64_test_begin("shared shm cache round-trip, cross-process sharing, and concurrent access");
-    C64_REQUIRE(c64_shm_open_dir(shm_dir, UINT64_C(8) << 20));
-    C64_CHECK(c64_shm_active());
+	char shm_dir[] = "/tmp/craft64-shm-test-XXXXXX";
+	if (!mkdtemp(shm_dir))
+		return;
+	(void)chmod(shm_dir, 0700);
+	c64_test_begin("shared shm cache round-trip, cross-process sharing, and concurrent access");
+	C64_REQUIRE(c64_shm_open_dir(shm_dir, UINT64_C(8) << 20));
+	C64_CHECK(c64_shm_active());
 
-    c64_frozen r1 = *base_r;
-    c64_artifact a1 = *base_a;
-    r1.key.pc.value = 0x40001000u;
-    a1.key.pc.value = 0x40001000u;
-    C64_CHECK(!c64_shm_exists(&r1.key));
-    C64_REQUIRE(c64_shm_put(&r1.key, &a1));
-    C64_CHECK(c64_shm_exists(&r1.key));
-    c64_frozen q1 = r1;
-    c64_artifact g1 = {0};
-    C64_REQUIRE(c64_shm_get(&q1, &g1));
-    C64_CHECK(g1.word_count == a1.word_count &&
-              g1.reloc_count == a1.reloc_count &&
-              g1.deopt_count == a1.deopt_count &&
-              g1.link_count == a1.link_count &&
-              memcmp(g1.words, a1.words, (size_t)a1.word_count * sizeof(g1.words[0])) == 0 &&
-              memcmp(g1.relocs, a1.relocs, (size_t)a1.reloc_count * sizeof(g1.relocs[0])) == 0 &&
-              memcmp(g1.deopts, a1.deopts, (size_t)a1.deopt_count * sizeof(g1.deopts[0])) == 0 &&
-              memcmp(g1.links, a1.links, (size_t)a1.link_count * sizeof(g1.links[0])) == 0);
+	c64_frozen r1 = *base_r;
+	c64_artifact a1 = *base_a;
+	r1.key.pc.value = 0x40001000u;
+	a1.key.pc.value = 0x40001000u;
+	C64_CHECK(!c64_shm_exists(&r1.key));
+	C64_REQUIRE(c64_shm_put(&r1.key, &a1));
+	C64_CHECK(c64_shm_exists(&r1.key));
+	c64_frozen q1 = r1;
+	c64_artifact g1 = {0};
+	C64_REQUIRE(c64_shm_get(&q1, &g1));
+	C64_CHECK(g1.word_count == a1.word_count &&
+				g1.reloc_count == a1.reloc_count &&
+				g1.deopt_count == a1.deopt_count &&
+				g1.link_count == a1.link_count &&
+				memcmp(g1.words, a1.words, (size_t)a1.word_count * sizeof(g1.words[0])) == 0 &&
+				memcmp(g1.relocs, a1.relocs, (size_t)a1.reloc_count * sizeof(g1.relocs[0])) == 0 &&
+				memcmp(g1.deopts, a1.deopts, (size_t)a1.deopt_count * sizeof(g1.deopts[0])) == 0 &&
+				memcmp(g1.links, a1.links, (size_t)a1.link_count * sizeof(g1.links[0])) == 0);
 
-    /* Cross-process sharing: child reads parent entry and publishes a new entry. */
-    c64_frozen r2 = *base_r;
-    c64_artifact a2 = *base_a;
-    r2.key.pc.value = 0x40002000u;
-    a2.key.pc.value = 0x40002000u;
-    pid_t pid = fork();
-    C64_REQUIRE(pid >= 0);
-    if (pid == 0) {
-        c64_shm_close();
-        int rc = 1;
-        if (c64_shm_open_dir(shm_dir, UINT64_C(8) << 20)) {
-            c64_frozen cq = r1;
-            c64_artifact cg = {0};
-            if (c64_shm_get(&cq, &cg) && cg.word_count == a1.word_count &&
-                c64_shm_put(&r2.key, &a2))
-                rc = 0;
-            c64_shm_close();
-        }
-        _exit(rc);
-    }
-    int status = 0;
-    C64_REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    c64_frozen q2 = r2;
-    c64_artifact g2 = {0};
-    C64_REQUIRE(c64_shm_get(&q2, &g2));
-    C64_CHECK(g2.word_count == a2.word_count &&
-              memcmp(g2.words, a2.words, (size_t)a2.word_count * sizeof(g2.words[0])) == 0);
+	/* Cross-process sharing: child reads parent entry and publishes a new entry. */
+	c64_frozen r2 = *base_r;
+	c64_artifact a2 = *base_a;
+	r2.key.pc.value = 0x40002000u;
+	a2.key.pc.value = 0x40002000u;
+	pid_t pid = fork();
+	C64_REQUIRE(pid >= 0);
+	if (pid == 0) {
+		c64_shm_close();
+		int rc = 1;
+		if (c64_shm_open_dir(shm_dir, UINT64_C(8) << 20)) {
+			c64_frozen cq = r1;
+			c64_artifact cg = {0};
+			if (c64_shm_get(&cq, &cg) && cg.word_count == a1.word_count &&
+				c64_shm_put(&r2.key, &a2))
+				rc = 0;
+			c64_shm_close();
+		}
+		_exit(rc);
+	}
+	int status = 0;
+	C64_REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	c64_frozen q2 = r2;
+	c64_artifact g2 = {0};
+	C64_REQUIRE(c64_shm_get(&q2, &g2));
+	C64_CHECK(g2.word_count == a2.word_count &&
+				memcmp(g2.words, a2.words, (size_t)a2.word_count * sizeof(g2.words[0])) == 0);
 
-    /* Multi-threaded lock-free stress (validated under TSan). */
-    pthread_t th[4];
-    shm_worker_arg args[4];
-    for (unsigned i = 0; i < 4u; ++i) {
-        args[i] = (shm_worker_arg){base_r, base_a, i, false};
-        C64_REQUIRE(pthread_create(&th[i], nullptr, shm_stress_worker, &args[i]) == 0);
-    }
-    for (unsigned i = 0; i < 4u; ++i) {
-        pthread_join(th[i], nullptr);
-        C64_CHECK(args[i].ok);
-    }
-    c64_shm_close();
-    C64_CHECK(!c64_shm_active());
-    /* Clean up temporary test directory. */
-    DIR *d = opendir(shm_dir);
-    if (d) {
-        int dfd = dirfd(d);
-        struct dirent *ent;
-        while ((ent = readdir(d))) {
-            if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
-                (void)unlinkat(dfd, ent->d_name, 0);
-        }
-        closedir(d);
-    }
-    (void)rmdir(shm_dir);
+	/* Multi-threaded lock-free stress (validated under TSan). */
+	pthread_t th[4];
+	shm_worker_arg args[4];
+	for (unsigned i = 0; i < 4u; ++i) {
+		args[i] = (shm_worker_arg){base_r, base_a, i, false};
+		C64_REQUIRE(pthread_create(&th[i], nullptr, shm_stress_worker, &args[i]) == 0);
+	}
+	for (unsigned i = 0; i < 4u; ++i) {
+		pthread_join(th[i], nullptr);
+		C64_CHECK(args[i].ok);
+	}
+	c64_shm_close();
+	C64_CHECK(!c64_shm_active());
+	/* Clean up temporary test directory. */
+	DIR *d = opendir(shm_dir);
+	if (d) {
+		int dfd = dirfd(d);
+		struct dirent *ent;
+		while ((ent = readdir(d))) {
+			if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+				(void)unlinkat(dfd, ent->d_name, 0);
+		}
+		closedir(d);
+	}
+	(void)rmdir(shm_dir);
 }
 
 void c64_test_compiler(void) {
-    scheduler();
-    concurrent();
-    if (c64_native_available())
-        stale();
+	scheduler();
+	concurrent();
+	if (c64_native_available())
+		stale();
 }
 
 void c64_test_worker(const char *path, const char *wrapper, const char *self) {
-    c64_test_begin("sealed worker artifacts match local compilation before and after worker replacement");
-    c64_frozen r = example();
-    c64_artifact local, result;
-    c64_worker w = {.fd = -1, .path = path};
-    C64_REQUIRE(c64_compile_local(&r, &local) == C64_OK);
-    C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
-    C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
-    C64_REQUIRE(kill(w.pid, SIGKILL) == 0);
-    C64_CHECK(c64_worker_compile(&w, &r, &result) != C64_OK && w.fd < 0 && !w.pid);
-    C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
-    C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
-    c64_worker_close(&w);
-    c64_test_begin("stopped worker is timed out, reaped and replaced");
-    w.path = wrapper;
-    C64_CHECK(c64_worker_compile(&w, &r, &result) != C64_OK && w.fd < 0 && !w.pid);
-    C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
-    C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
-    c64_worker_close(&w);
-    c64_test_begin("clean-exec supervisor handshake binds generation and child process");
-    char *args[] = {(char *)self, "--boot-probe", nullptr};
-    int status = -1;
-    C64_CHECK(c64_supervise(self, args, 42, &status) && status == 23);
-    C64_CHECK(!c64_supervise(self, args, 43, &status));
+	c64_test_begin("sealed worker artifacts match local compilation before and after worker replacement");
+	c64_frozen r = example();
+	c64_artifact local, result;
+	c64_worker w = {.fd = -1, .path = path};
+	C64_REQUIRE(c64_compile_local(&r, &local) == C64_OK);
+	C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
+	C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
+	C64_REQUIRE(kill(w.pid, SIGKILL) == 0);
+	C64_CHECK(c64_worker_compile(&w, &r, &result) != C64_OK && w.fd < 0 && !w.pid);
+	C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
+	C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
+	c64_worker_close(&w);
+	c64_test_begin("stopped worker is timed out, reaped and replaced");
+	w.path = wrapper;
+	C64_CHECK(c64_worker_compile(&w, &r, &result) != C64_OK && w.fd < 0 && !w.pid);
+	C64_REQUIRE(c64_worker_compile(&w, &r, &result) == C64_OK);
+	C64_CHECK(!memcmp(local.digest.bytes, result.digest.bytes, 32));
+	c64_worker_close(&w);
+	c64_test_begin("clean-exec supervisor handshake binds generation and child process");
+	char *args[] = {(char *)self, "--boot-probe", nullptr};
+	int status = -1;
+	C64_CHECK(c64_supervise(self, args, 42, &status) && status == 23);
+	C64_CHECK(!c64_supervise(self, args, 43, &status));
 }
 typedef struct {
-    const char *path;
-    unsigned index;
-    bool ok;
+	const char *path;
+	unsigned index;
+	bool ok;
 } writer;
 static void *cache_writer(void *opaque) {
-    writer *w = opaque;
-    c64_run_config cfg = c64_run_config_default();
-    cfg.cache_mode = C64_CACHE_DIRECTORY;
-    cfg.cache_directory = w->path;
-    cfg.cache_bytes = 256 * 1024;
-    c64_storage disk;
-    c64_storage_open(&disk, &cfg);
-    c64_frozen r = example();
-    w->ok = disk.dir >= 0;
-    for (unsigned i = 0; w->ok && i < 20; ++i) {
-        r.key.pc.value = 0x40000 + 8 * ((i + w->index) % 12);
-        c64_artifact a, copy;
-        w->ok = c64_compile_local(&r, &a) == C64_OK && c64_pack_put(&disk, &r.key, &a) &&
-                c64_pack_get(&disk, &r, &copy) && !memcmp(a.digest.bytes, copy.digest.bytes, 32);
-    }
-    c64_storage_close(&disk);
-    return nullptr;
+	writer *w = opaque;
+	c64_run_config cfg = c64_run_config_default();
+	cfg.cache_mode = C64_CACHE_DIRECTORY;
+	cfg.cache_directory = w->path;
+	cfg.cache_bytes = 256 * 1024;
+	c64_storage disk;
+	c64_storage_open(&disk, &cfg);
+	c64_frozen r = example();
+	w->ok = disk.dir >= 0;
+	for (unsigned i = 0; w->ok && i < 20; ++i) {
+		r.key.pc.value = 0x40000 + 8 * ((i + w->index) % 12);
+		c64_artifact a, copy;
+		w->ok = c64_compile_local(&r, &a) == C64_OK && c64_pack_put(&disk, &r.key, &a) &&
+				c64_pack_get(&disk, &r, &copy) && !memcmp(a.digest.bytes, copy.digest.bytes, 32);
+	}
+	c64_storage_close(&disk);
+	return nullptr;
 }
 void c64_test_cache_directory(const char *directory) {
-    c64_test_begin("concurrent publication, immutable readers and private cache key initialization");
-    pthread_t threads[16];
-    writer writers[16];
-    for (unsigned i = 0; i < 16; ++i) {
-        writers[i] = (writer){directory, i, false};
-        C64_REQUIRE(!pthread_create(&threads[i], nullptr, cache_writer, &writers[i]));
-    }
-    for (unsigned i = 0; i < 16; ++i) {
-        C64_REQUIRE(!pthread_join(threads[i], nullptr));
-        C64_CHECK(writers[i].ok);
-    }
-    c64_test_begin("source validation, cross-image rebinding, malformed and versioned packs");
-    c64_frozen r = example();
-    c64_run_config cfg = c64_run_config_default();
-    cfg.cache_mode = C64_CACHE_DIRECTORY;
-    cfg.cache_directory = directory;
-    c64_storage disk;
-    c64_storage_open(&disk, &cfg);
-    c64_artifact a, copy;
-    C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_pack_get(&disk, &r, &copy));
-    r.key.image.bytes[0] = 22;
-    ++r.key.mapping_epoch;
-    C64_CHECK(c64_pack_get(&disk, &r, &copy) && copy.key.image.bytes[0] == 22 &&
-              copy.key.mapping_epoch == 24);
-    ++r.key.source[0];
-    C64_CHECK(!c64_pack_get(&disk, &r, &copy));
-    --r.key.source[0];
-    c64_test_begin("signed prefix records preserve the requested suffix and executed instruction count");
-    c64_frozen full = r, prefix = r;
-    full.key.flags |= C64_DEAD_NEXT;
-    prefix.key.count = 1;
-    c64_artifact shortened;
-    C64_REQUIRE(c64_compile_local(&prefix, &shortened) == C64_OK);
-    C64_REQUIRE(c64_pack_put(&disk, &full.key, &shortened));
-    c64_frozen changed = full;
-    ++changed.key.source[1];
-    C64_CHECK(!c64_pack_get(&disk, &changed, &copy) && changed.key.count == 2);
-    C64_REQUIRE(c64_pack_get(&disk, &full, &copy));
-    C64_CHECK(full.key.count == 1 && full.key.flags == prefix.key.flags &&
-              !memcmp(shortened.digest.bytes, copy.digest.bytes, 32));
-    c64_digest id;
-    C64_REQUIRE(c64_pack_id(&r.key, &id));
-    char name[80];
-    c64_digest_hex(&id, name);
-    strcpy(name + 64, ".c64pack");
-    unsigned offsets[] = {8, 16, 48, 120};
-    for (unsigned i = 0; i < C64_COUNT(offsets); ++i) {
-        int fd = openat(disk.dir, name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-        uint8_t byte;
-        C64_REQUIRE(fd >= 0 && pread(fd, &byte, 1, offsets[i]) == 1);
-        byte ^= 0x80;
-        C64_REQUIRE(pwrite(fd, &byte, 1, offsets[i]) == 1);
-        close(fd);
-        C64_CHECK(!c64_pack_get(&disk, &r, &copy));
-        C64_REQUIRE(c64_pack_put(&disk, &r.key, &a) && c64_pack_get(&disk, &r, &copy));
-    }
-    c64_storage_close(&disk);
-    c64_test_begin("shrinking allocation budget prunes oldest owned files on open");
-    cfg.cache_bytes = 4096;
-    c64_storage_open(&disk, &cfg);
-    C64_CHECK(disk.dir >= 0 && disk.used <= 4096 && c64_pack_get(&disk, &r, &copy));
-    c64_storage_close(&disk);
-    test_shm_cache(&r, &a);
+	c64_test_begin("concurrent publication, immutable readers and private cache key initialization");
+	pthread_t threads[16];
+	writer writers[16];
+	for (unsigned i = 0; i < 16; ++i) {
+		writers[i] = (writer){directory, i, false};
+		C64_REQUIRE(!pthread_create(&threads[i], nullptr, cache_writer, &writers[i]));
+	}
+	for (unsigned i = 0; i < 16; ++i) {
+		C64_REQUIRE(!pthread_join(threads[i], nullptr));
+		C64_CHECK(writers[i].ok);
+	}
+	c64_test_begin("source validation, cross-image rebinding, malformed and versioned packs");
+	c64_frozen r = example();
+	c64_run_config cfg = c64_run_config_default();
+	cfg.cache_mode = C64_CACHE_DIRECTORY;
+	cfg.cache_directory = directory;
+	c64_storage disk;
+	c64_storage_open(&disk, &cfg);
+	c64_artifact a, copy;
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_pack_get(&disk, &r, &copy));
+	r.key.image.bytes[0] = 22;
+	++r.key.mapping_epoch;
+	C64_CHECK(c64_pack_get(&disk, &r, &copy) && copy.key.image.bytes[0] == 22 &&
+				copy.key.mapping_epoch == 24);
+	++r.key.source[0];
+	C64_CHECK(!c64_pack_get(&disk, &r, &copy));
+	--r.key.source[0];
+	c64_test_begin("signed prefix records preserve the requested suffix and executed instruction count");
+	c64_frozen full = r, prefix = r;
+	full.key.flags |= C64_DEAD_NEXT;
+	prefix.key.count = 1;
+	c64_artifact shortened;
+	C64_REQUIRE(c64_compile_local(&prefix, &shortened) == C64_OK);
+	C64_REQUIRE(c64_pack_put(&disk, &full.key, &shortened));
+	c64_frozen changed = full;
+	++changed.key.source[1];
+	C64_CHECK(!c64_pack_get(&disk, &changed, &copy) && changed.key.count == 2);
+	C64_REQUIRE(c64_pack_get(&disk, &full, &copy));
+	C64_CHECK(full.key.count == 1 && full.key.flags == prefix.key.flags &&
+				!memcmp(shortened.digest.bytes, copy.digest.bytes, 32));
+	c64_digest id;
+	C64_REQUIRE(c64_pack_id(&r.key, &id));
+	char name[80];
+	c64_digest_hex(&id, name);
+	strcpy(name + 64, ".c64pack");
+	unsigned offsets[] = {8, 16, 48, 120};
+	for (unsigned i = 0; i < C64_COUNT(offsets); ++i) {
+		int fd = openat(disk.dir, name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+		uint8_t byte;
+		C64_REQUIRE(fd >= 0 && pread(fd, &byte, 1, offsets[i]) == 1);
+		byte ^= 0x80;
+		C64_REQUIRE(pwrite(fd, &byte, 1, offsets[i]) == 1);
+		close(fd);
+		C64_CHECK(!c64_pack_get(&disk, &r, &copy));
+		C64_REQUIRE(c64_pack_put(&disk, &r.key, &a) && c64_pack_get(&disk, &r, &copy));
+	}
+	c64_storage_close(&disk);
+	c64_test_begin("shrinking allocation budget prunes oldest owned files on open");
+	cfg.cache_bytes = 4096;
+	c64_storage_open(&disk, &cfg);
+	C64_CHECK(disk.dir >= 0 && disk.used <= 4096 && c64_pack_get(&disk, &r, &copy));
+	c64_storage_close(&disk);
+	test_shm_cache(&r, &a);
 }
