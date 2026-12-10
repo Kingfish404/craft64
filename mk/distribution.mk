@@ -62,7 +62,7 @@ release-bundle: package deb
 	    src="craft64-$$version-src.tar.gz"; \
 	    tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
 	        --transform="s|^|craft64-$$version/|" -cf - \
-	        Makefile .github README.md LICENSE include mk packaging src tests tools docs | \
+	        Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs | \
 	        gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
 	    ./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
 	    (cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \

@@ -13,8 +13,23 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  host:
+  hygiene:
+    name: Static hygiene
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run fast static hygiene, naming, corpus, script, YAML and contract checks
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y python3-yaml
+          fi
+          ./tools/check/hygiene.sh
+
+  host:
+    name: Host C23, sanitizers and install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CC: clang-18
     steps:
@@ -48,7 +63,9 @@ jobs:
       - run: make compiler-throughput && ./tools/check/names.sh
 
   rv64-simulated:
+    name: RV64 simulated (GC, RVA22, RVA23, RVV)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CC: clang-18
       AARCH64_CC: clang-18 --target=aarch64-linux-gnu
@@ -61,13 +78,16 @@ jobs:
         run: |
           make -j4 desktop-test
           make -j4 rv64-desktop-test
-      - name: Verify pthread and IPC concurrency suites on RV64GC and RVA23+RVV
+      - name: Verify pthread and IPC concurrency suites on RV64GC, RVA22+RVV and RVA23+RVV
         run: |
           make -j4 concurrency-test
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,v=true,vext_spec=v1.0,vlen=256"
           make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256"
 
   cross-workloads:
+    name: Cross workloads (apps, games, benchmarks)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CC: clang-18
       AARCH64_CC: clang-18 --target=aarch64-linux-gnu
@@ -80,7 +100,9 @@ jobs:
       - run: make -j4 coremark-test && make -j4 embench-test && make -j4 neon-test
 
   release-package-smoke:
+    name: Release packages, benchmarks and docs
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CC: clang-18
       AARCH64_CC: clang-18 --target=aarch64-linux-gnu
@@ -137,3 +159,34 @@ jobs:
             build/package/*.deb*
             build/package/SHA256SUMS
             build/bench/results/*.json
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: ${{ always() }}
+    needs: [hygiene, host, rv64-simulated, cross-workloads, release-package-smoke]
+    env:
+      RES_HYGIENE: ${{ needs.hygiene.result }}
+      RES_HOST: ${{ needs.host.result }}
+      RES_RV64: ${{ needs.rv64-simulated.result }}
+      RES_WORKLOADS: ${{ needs.cross-workloads.result }}
+      RES_PACKAGE: ${{ needs.release-package-smoke.result }}
+    steps:
+      - name: Enforce all required CI gates passed
+        run: |
+          failed=0
+          for pair in \
+            "hygiene:$RES_HYGIENE" \
+            "host:$RES_HOST" \
+            "rv64-simulated:$RES_RV64" \
+            "cross-workloads:$RES_WORKLOADS" \
+            "release-package-smoke:$RES_PACKAGE"; do
+            job=${pair%%:*}
+            res=${pair#*:}
+            printf '%-24s %s\n' "$job" "$res"
+            if [ "$res" != "success" ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"

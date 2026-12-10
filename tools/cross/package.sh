@@ -17,7 +17,7 @@ install tools/bench/*.sh tools/bench/measure.py "$common/tools/bench"
 install -m644 include/craft64/*.h "$common/include/craft64/"
 install -m644 packaging/binfmt/craft64-aarch64.conf "$common/share/binfmt.d/"
 install -m644 packaging/binfmt/craft64-aarch64.binfmt "$common/share/binfmts/craft64-aarch64"
-cp -R Makefile .github README.md LICENSE include mk packaging src tests tools docs "$common/source/craft64/"
+cp -R Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs "$common/source/craft64/"
 tools/cross/rootfs.sh "$AARCH64_ROOTFS/usr/aarch64-linux-gnu" "$common/rootfs"
 for soname in ld-linux-riscv64-lp64d.so.1 libc.so.6 libm.so.6; do
     install "$RV64_SYSROOT/lib/$soname" "$common/host/lib/"

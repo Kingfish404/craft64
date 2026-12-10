@@ -1,0 +1,39 @@
+name: Feature / Support Request
+description: Propose a new AArch64 ISA feature, RV64 optimization, syscall/desktop capability, or app runbook.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - AArch64 / ARMv9 ISA extension
+        - RV64 SoC / ISA tier optimization
+        - Linux syscall / --desktop / GPU acceleration
+        - Desktop application runbook (app/)
+        - Build, packaging, binfmt_misc, or CI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Use Case
+      description: Describe the workload, guest binary, or RV64 platform that needs this capability.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Outline the expected behavior, ABI/contract impact, and how it can be tested in CI.
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: References & Hardware Notes
+      description: Relevant ISA specs, upstream links, or target RV64 hardware details (optional).
+    validations:
+      required: false

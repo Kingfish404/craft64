@@ -1,0 +1,122 @@
+name: PR Lint
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-lint:
+    name: PR Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate Conventional Commits PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          pattern = re.compile(
+              r"^(feat|fix|perf|refactor|docs|test|ci|build|chore|revert)"
+              r"(\([a-z0-9._/-]+\))?!?: \S.*$"
+          )
+          if not pattern.match(title):
+              print(
+                  f"Invalid PR title: {title!r}\n"
+                  "Expected Conventional Commits format: <type>[(scope)]: <summary>\n"
+                  "Allowed types: feat, fix, perf, refactor, docs, test, ci, build, chore, revert\n"
+                  "Examples:\n"
+                  "  feat(jit): enable RVA22 Zbs bit-test lowering\n"
+                  "  fix(artifact): allow dead-side flag mask during validation\n"
+                  "  docs: add RV64 benchmark summary",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if len(title) > 100:
+              print(f"PR title is too long ({len(title)} > 100 chars): {title!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f"PR title valid: {title}")
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Enforce single-commit, rebase-only linear history
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          git fetch --no-tags origin "${BASE_SHA}" >/dev/null 2>&1 || true
+
+          if [ "${PR_COMMITS}" != "1" ]; then
+            printf 'PR must contain exactly 1 commit (found %s).\n' "${PR_COMMITS}" >&2
+            printf 'Squash your commits into a single commit and rebase onto main (do not merge).\n' >&2
+            exit 1
+          fi
+
+          count=$(git rev-list --count "${BASE_SHA}..${HEAD_SHA}")
+          if [ "${count}" != "1" ]; then
+            printf 'Expected exactly 1 commit in %s..%s (found %s).\n' "${BASE_SHA}" "${HEAD_SHA}" "${count}" >&2
+            printf 'Run "git rebase -i origin/main" to squash into one commit and force-push.\n' >&2
+            exit 1
+          fi
+
+          merges=$(git rev-list --merges "${BASE_SHA}..${HEAD_SHA}")
+          if [ -n "${merges}" ]; then
+            printf 'Merge commits are not allowed in pull requests:\n%s\n' "${merges}" >&2
+            printf 'Use "git rebase origin/main" instead of "git merge".\n' >&2
+            exit 1
+          fi
+
+          parents=$(git rev-list --parents -n 1 "${HEAD_SHA}" | awk '{print NF - 1}')
+          if [ "${parents}" != "1" ]; then
+            printf 'PR commit %s must have exactly 1 parent (found %s).\n' "${HEAD_SHA}" "${parents}" >&2
+            exit 1
+          fi
+
+          subject=$(git log -1 --format=%s "${HEAD_SHA}")
+          COMMIT_SUBJECT="${subject}" python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          subject = os.environ.get("COMMIT_SUBJECT", "").strip()
+          pattern = re.compile(
+              r"^(feat|fix|perf|refactor|docs|test|ci|build|chore|revert)"
+              r"(\([a-z0-9._/-]+\))?!?: \S.*$"
+          )
+          if not pattern.match(subject):
+              print(
+                  f"Invalid commit subject: {subject!r}\n"
+                  "The PR's single commit must follow Conventional Commits: <type>[(scope)]: <summary>",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if len(subject) > 100:
+              print(f"Commit subject is too long ({len(subject)} > 100 chars): {subject!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Single-commit linear history valid: {subject}")
+          PY
+
+      - name: Reject tracked build outputs and local scratch directories
+        run: |
+          bad=$(git ls-files -- 'build/' 'docs.agent/' '*.pyc' '**/__pycache__/**')
+          if [ -n "$bad" ]; then
+            printf 'Tracked generated or local-scratch files detected:\n%s\n' "$bad" >&2
+            exit 1
+          fi
+          echo "Tracked file hygiene passed"

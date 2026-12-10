@@ -27,6 +27,7 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -35,6 +36,12 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
+      - name: Run static hygiene and version parity checks
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y python3-yaml
+          fi
+          ./tools/check/hygiene.sh
       - id: meta
         run: |
           version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
@@ -66,6 +73,7 @@ jobs:
   verify-host:
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CC: clang-18
     steps:
@@ -81,6 +89,7 @@ jobs:
   build-release:
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       CC: clang-18
       AARCH64_CC: clang-18 --target=aarch64-linux-gnu
@@ -94,10 +103,14 @@ jobs:
       - run: |
           make -j4 desktop-test && make -j4 rv64-desktop-test
           make -j4 concurrency-test
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,v=true,vext_spec=v1.0,vlen=256"
           make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256"
       - run: make -j4 app-test && make -j4 game-test
       - run: make -j4 coremark-test && make -j4 embench-test && make -j4 neon-test
-      - run: make -j4 release-bundle && make -j4 package-test && make -j4 doc-check && ./tools/check/names.sh
+      - run: |
+          make -j4 release-bundle
+          (cd build/package && sha256sum --strict -c SHA256SUMS)
+          make -j4 package-test && make -j4 doc-check && ./tools/check/names.sh
       - uses: actions/upload-artifact@v4
         with:
           name: craft64-release-${{ needs.prepare.outputs.tag }}
@@ -112,6 +125,7 @@ jobs:
   publish:
     needs: [prepare, verify-host, build-release]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write

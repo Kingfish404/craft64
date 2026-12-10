@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a correctness bug, crash, fault, or compatibility issue in CRaft64.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **CRaft64**. Please avoid pasting private hostnames, tokens, or sensitive credentials. For security vulnerabilities, use [GitHub Security Advisories](https://github.com/Kingfish404/craft64/security/advisories/new).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - AArch64 / ARMv9 ISA decoding & helpers
+        - IR / RV64 / RVV 1.0 JIT & block cache
+        - VM / Direct-VA / fault recovery
+        - Linux syscalls / --desktop / threading / IPC
+        - Host library or GPU thunks (EGL/GLES3/Vulkan/virpipe)
+        - Compiler worker / artifact cache / AOT
+        - ELF loader / binfmt_misc / packaging
+        - Desktop application runbook (app/)
+        - Build / CI / documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: host_tier
+    attributes:
+      label: Host Architecture / ISA Tier
+      options:
+        - Native RV64 — RV64GC (e.g. C920, JH7110)
+        - Native RV64 — RVA22 (e.g. K1, P550)
+        - Native RV64 — RVA23 (e.g. K3)
+        - QEMU user-mode RV64 (qemu-riscv64)
+        - x86-64 Linux development host (interpreter)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `craft64 --version`, `uname -a`, compiler version, and `/proc/cpuinfo` ISA line (if on RV64).
+      placeholder: |
+        craft64 version:
+        OS / Kernel:
+        Host CPU / ISA:
+        Engine & flags (--engine jit / interp / --desktop / --rootfs):
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal command, AArch64 fixture, or application steps to reproduce the issue.
+      placeholder: |
+        1. Build or obtain guest binary ...
+        2. Run craft64 ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include error messages, failing PC/instruction, exit code, or sanitizer/backtrace output.
+    validations:
+      required: true

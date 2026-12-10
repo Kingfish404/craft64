@@ -90,10 +90,11 @@ See [Architecture](docs/architecture.md) for module ownership, W^X publication, 
 | [Desktop application runbooks](app/README.md) | Step-by-step setup for Steam, WPS Office, EasyEDA Pro, WeChat, Feishu, and DingTalk |
 | [Architecture](docs/architecture.md) · [Documentation index](docs/README.md) | Internal pipeline, C library API, ABI/IPC/fault specs, capability ledgers |
 | [Linux `binfmt_misc`](docs/binfmt.md) · [Benchmarks](docs/testing/benchmarks.md) | Transparent `POCF` execution, 5-engine benchmark tables, hardware PMU profiles |
+| [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) | Coding & safety invariants, commit/PR workflow, CI gates, vulnerability disclosure |
 
 ## Security and License
 
-CRaft64 is a compatibility runtime, not a security sandbox—untrusted guests must run inside an OS isolation boundary ([Memory and faults](docs/specs/memory-faults.md)). Licensed under the [MIT License](LICENSE).
+CRaft64 is a compatibility runtime, not a security sandbox—untrusted guests must run inside an OS isolation boundary ([Memory and faults](docs/specs/memory-faults.md) · [Security policy](SECURITY.md)). Licensed under the [MIT License](LICENSE).
 
 ## Citation
 
