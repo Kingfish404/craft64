@@ -244,6 +244,16 @@ static struct rv_pattern minmax(const c64_ir *u, const c64_ir_op *p) {
 			break;
 		bool min = p->condition == C64_LT || p->condition == C64_LE || p->condition == C64_CC ||
 					p->condition == C64_LS;
+		if (u->vector_prefix) {
+			for (uint32_t o = f->origin + 1; o < p->origin; ++o) {
+				if (u->origins[o].opcode == C64_OP_SIMD) {
+					c64_helper h;
+					if (!c64_helper_classify(u->origins[o].word, &h) ||
+						(h.effects.write_state & C64_H_NZCV))
+						return (struct rv_pattern){0};
+				}
+			}
+		}
 		return pattern(sign ? (min != reverse ? RV_MIN : RV_MAX) : (min != reverse ? RV_MINU : RV_MAXU),
 						p->a, p->b, 0);
 	}
@@ -270,7 +280,7 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
 		b->tag == C64_IR_SUB && constant(definition(u, b->a), 0))
 		return pattern(width == 32 ? RV_ROLW : RV_ROL, a->dst, b->b, 0);
 	if (rv_has(e, C64_ZBB) && p->tag == C64_IR_UNARY && p->mode == C64_CLZ && a->tag == C64_IR_UNARY &&
-		a->mode == C64_REVERSE_BITS)
+		a->mode == C64_REVERSE_BITS && a->type == p->type)
 		return pattern(width == 32 ? RV_CTZW : RV_CTZ, a->a, 0, 0);
 	if (rv_has(e, C64_ZBS) && p->tag == C64_IR_BITFIELD && p->mode == C64_FIELD_UNSIGNED &&
 		p->bits == p->imm)
@@ -290,7 +300,8 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
 		const c64_ir_op *v = side ? a : b;
 		c64_value other = side ? p->b : p->a;
 		if (rv_has(e, C64_ZBA) && p->tag == C64_IR_ADD) {
-			if (v->tag == C64_IR_LSL && v->imm >= 1 && v->imm <= 3) {
+			if (v->tag == C64_IR_LSL && v->imm >= 1 && v->imm <= 3 &&
+				(p->type == C64_I32 || v->type == C64_I64)) {
 				const c64_ir_op *idx = definition(u, v->a);
 				if (p->type == C64_I64 && v->type == C64_I64 && idx->tag == C64_IR_EXTEND &&
 					!idx->mode && idx->bits == 32)
@@ -334,11 +345,13 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
 				const c64_ir_op *src = definition(u, other);
 				if (src->tag == C64_IR_LSR)
 					return pattern(RV_BEXTI, src->a, 0, (unsigned)src->imm);
-				if (src->tag == C64_IR_SHIFT && src->mode == C64_SHIFT_LSR && width == 64)
+				if (src->tag == C64_IR_SHIFT && src->type == C64_I64 &&
+					src->mode == C64_SHIFT_LSR && width == 64)
 					return pattern(RV_BEXT, src->a, src->b, 0);
 			}
-			if (width == 64 && arg->tag == C64_IR_SHIFT && arg->mode == C64_SHIFT_LSL &&
-				constant(definition(u, arg->a), 1) && invert == (p->tag == C64_IR_AND))
+			if (width == 64 && arg->tag == C64_IR_SHIFT && arg->type == C64_I64 &&
+				arg->mode == C64_SHIFT_LSL && constant(definition(u, arg->a), 1) &&
+				invert == (p->tag == C64_IR_AND))
 				return pattern(invert                ? RV_BCLR
 								: p->tag == C64_IR_OR ? RV_BSET
 													: RV_BINV,

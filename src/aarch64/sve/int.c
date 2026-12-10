@@ -178,11 +178,9 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 			case 9: r = a > b ? a : b; break;
 			case 10: r = sa < sb ? a : b; break;
 			case 11: r = a < b ? a : b; break;
-			case 12: {
-				int64_t d = sa > sb ? sa - sb : sb - sa;
-				r = (uint64_t)d;
+			case 12:
+				r = sa > sb ? (uint64_t)sa - (uint64_t)sb : (uint64_t)sb - (uint64_t)sa;
 				break;
-			}
 			case 13: r = a > b ? a - b : b - a; break;
 			case 16: r = a * b; break;
 			case 18: r = sve_mulh(a, b, bits, false); break;

@@ -1,6 +1,6 @@
 # Release benchmarks
 
-The root `bench` target builds the optimized RVA23 release and records four JSON datasets under `build/bench/results/`. The default source-tree run uses a single allowed CPU, one compiler worker and QEMU RV64 with VLEN 256. The packaged benchmark scripts and the cross-translator suite runner execute directly on RV64 Linux. Record the runner, ISA, binary identity and measurement interval when quoting a result. [Measurement code](../../tools/bench/measure.py) · [Suite launcher](../../tools/bench/record.sh) · [5-engine suite runner](../../tools/bench/rv64-suite.sh) · [Reference testbed logs](rv64-kit.md)
+The root `bench` target builds the optimized RVA23 release and records four JSON datasets under `build/bench/results/`. The default source-tree run uses a single allowed CPU, one compiler worker and QEMU RV64 with VLEN 256. The packaged benchmark scripts and the cross-translator suite runner execute directly on RV64 Linux. Record the runner, ISA, binary identity and measurement interval when quoting a result. [Measurement code](../../tests/bench/measure.py) · [Suite launcher](../../tests/bench/record.sh) · [5-engine suite runner](../../tests/bench/rv64-suite.sh) · [Reference testbed logs](rv64-kit.md)
 
 | Suite / File | Samples and validation |
 | --- | --- |
@@ -21,7 +21,7 @@ CoreMark uses seed/list/matrix/state CRCs `e9f5/e714/1fd7/8e3a`. A 50,000-iterat
 
 Use `BENCH_CPU`, `BENCH_WORKERS`, `COREMARK_RUNS`, `COREMARK_ITERATIONS`, `EMBENCH_RUNS`, `NEON_RUNS` and `STARTUP_RUNS` to control samples. `COREMARK_AARCH64_BIN` selects a guest binary. `COREMARK_TRANSLATED_ITERATIONS` overrides the general iteration count and `COREMARK_LIMIT` sets a guest instruction ceiling. Set `EMBENCH_GSF` when building the workload binaries. `RESULTS_DIR` selects the JSON destination. `BENCH_TIMEOUT` is the maximum time for a single invocation in seconds. The default suite measures production execution with disk caching disabled except in the startup series. The correctness gates use separate exact-counter runs.
 
-The generic `ab.sh` entry accepts a guest and optional arguments. `BASELINE_BIN` and `CANDIDATE_BIN` select two executables. Their respective `_ARGS` and `_LABEL` variables describe their launch options and labels. The script pins a CPU, warms both, alternates run order over six pairs by default and verifies complete stdout. [Paired runner](../../tools/bench/ab.sh) · [Freestanding suite](../../tools/bench/scalar-pairs.py)
+The generic `ab.sh` entry accepts a guest and optional arguments. `BASELINE_BIN` and `CANDIDATE_BIN` select two executables. Their respective `_ARGS` and `_LABEL` variables describe their launch options and labels. The script pins a CPU, warms both, alternates run order over six pairs by default and verifies complete stdout. [Paired runner](../../tests/bench/ab.sh) · [Freestanding suite](../../tests/bench/scalar-pairs.py)
 
 ## Compilation
 
@@ -34,7 +34,7 @@ On the reference SpacemiT K3 testbed (RVA23 LTO build, all digests matched `3b6d
 
 ## Native RV64 performance
 
-Measured across two RV64 Linux boards with the identical 5-engine harness (`./tools/bench/rv64-suite.sh`):
+Measured across two RV64 Linux boards with the identical 5-engine harness (`./tests/bench/rv64-suite.sh`):
 
 - **SpacemiT K3 (`X100`)**: 8× X100 cores at 2.4 GHz (CPUs 0–7), RVA23 + RVV 1.0 `VLEN=256`, native GCC 15 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.18.3`.
 - **SpacemiT K1 (`X60`)**: 8× X60 cores at 1.6 GHz (CPUs 0–7), RVA22 + Zicond + RVV 1.0 `VLEN=256`, native GCC 13 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.6`.
@@ -49,7 +49,7 @@ Cross-translator comparison targets on each RV64 testbed:
 - **felix86**: `felix86 26.12` (release), executing the identical x86-64 ELFs against the same Ubuntu 24.04 x86-64 rootfs.
 - **Native RV64 / RVV**: native RV64/RVV ELFs compiled from the identical sources.
 
-Re-run the cross-translator suite on any RV64 board after an optimization pass with `./tools/bench/rv64-suite.sh --host <user@rv64-host> --suites coremark,neon,mt,ipc,sysperf` (add `,embench` for the 19-workload Embench sweep; pass `--single-cpu` / `--multi-cpus` to override automatic CPU pinning). [Hardware details and qualification](rv64-kit.md) · [Application inputs and hashes](../ecosystem.md)
+Re-run the cross-translator suite on any RV64 board after an optimization pass with `./tests/bench/rv64-suite.sh --host <user@rv64-host> --suites coremark,neon,mt,ipc,sysperf` (add `,embench` for the 19-workload Embench sweep; pass `--single-cpu` / `--multi-cpus` to override automatic CPU pinning). [Hardware details and qualification](rv64-kit.md) · [Application inputs and hashes](../ecosystem.md)
 
 ### Multi-board summary (SpacemiT K3 & K1, PGO+LTO)
 

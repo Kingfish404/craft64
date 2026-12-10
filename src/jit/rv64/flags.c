@@ -115,7 +115,12 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 		return;
 	}
 	if ((!fp->mode || !fp->c) && cond <= C64_NE) {
-		unsigned v = rv_input(e, fp->c ? fp->c : fp->a, R_A3);
+		c64_value val = fp->c ? fp->c : fp->a;
+		unsigned v = rv_input(e, val, R_A3);
+		if (fp->type == C64_I32 && v && !rv_is_zero32(e, val) && !rv_is_sign32(e, val)) {
+			rv_extend(e, R_A3, v, 32, true);
+			v = R_A3;
+		}
 		if (cond == C64_EQ)
 			rv_put(e, rv_i(RV_IMM, out, 3, v, 1)); /* seqz */
 		else
@@ -125,7 +130,7 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 	const c64_ir_op *rb = fp->b ? &e->unit->ops[e->unit->definitions[fp->b - 1]] : nullptr;
 	if (cond <= C64_NE) {
 		unsigned l = rv_input(e, fp->a, R_A3);
-		if (fp->type == C64_I32 && l && rv_is_sign32(e, fp->a)) {
+		if (fp->type == C64_I32 && l && !rv_is_zero32(e, fp->a)) {
 			rv_extend(e, R_A3, l, 32, false);
 			l = R_A3;
 		}
@@ -152,7 +157,7 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 				rv_alu(e, out, 3, 0, out, 0);
 		} else {
 			unsigned r = rv_input(e, fp->b, R_A4);
-			if (fp->type == C64_I32 && r && rv_is_sign32(e, fp->b)) {
+			if (fp->type == C64_I32 && r && !rv_is_zero32(e, fp->b)) {
 				rv_extend(e, R_A4, r, 32, false);
 				r = R_A4;
 			}
@@ -193,7 +198,7 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 					if (sign && !rv_is_sign32(e, fp->a)) {
 						rv_extend(e, R_A3, l, 32, true);
 						l = R_A3;
-					} else if (!sign && rv_is_sign32(e, fp->a)) {
+					} else if (!sign && !rv_is_zero32(e, fp->a)) {
 						rv_extend(e, R_A3, l, 32, false);
 						l = R_A3;
 					}
@@ -229,11 +234,11 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 				r = R_A4;
 			}
 		} else {
-			if (l && rv_is_sign32(e, fp->a)) {
+			if (l && !rv_is_zero32(e, fp->a)) {
 				rv_extend(e, R_A3, l, 32, false);
 				l = R_A3;
 			}
-			if (r && rv_is_sign32(e, fp->b)) {
+			if (r && !rv_is_zero32(e, fp->b)) {
 				rv_extend(e, R_A4, r, 32, false);
 				r = R_A4;
 			}
@@ -296,14 +301,16 @@ void rv_defer_flags(rv_emitter *e, const c64_ir_op *p) {
 	unsigned b = rv_input(e, p->b, R_T1);
 	bool word = p->type == C64_I32;
 	if (word && p->mode && (p->tag == C64_IR_FLAGS || p->tag == C64_IR_COND_FLAGS)) {
-		/* A canonical W operand is itself the descriptor for a W compare. */
-		if (rv_is_sign32(e, p->a)) {
-			rv_extend(e, R_T0, a, 32, false);
-			a = R_T0;
+		/* A canonical W operand is itself the descriptor for a W compare.
+			Extend into a3/a4 so t0/t1 retain their original loaded values for
+			a following compare_branch(..., load=false). */
+		if (a && !rv_is_zero32(e, p->a)) {
+			rv_extend(e, R_A3, a, 32, false);
+			a = R_A3;
 		}
-		if (p->b && rv_is_sign32(e, p->b)) {
-			rv_extend(e, R_T1, b, 32, false);
-			b = R_T1;
+		if (p->b && b && !rv_is_zero32(e, p->b)) {
+			rv_extend(e, R_A4, b, 32, false);
+			b = R_A4;
 		}
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, a, offsetof(c64_native_frame, flag_kind)));
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, b, offsetof(c64_native_frame, flag_right)));

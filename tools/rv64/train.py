@@ -11,7 +11,7 @@ import tempfile
 
 repo = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(repo / "tests/apps"))
-sys.path.insert(0, str(repo / "tools/bench"))
+sys.path.insert(0, str(repo / "tests/bench"))
 from workloads import cases, stage_inputs, stdout_digests
 from measure import coremark_fields
 

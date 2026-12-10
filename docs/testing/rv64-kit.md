@@ -1,6 +1,11 @@
 # Offline RV64 releases and native qualification
 
-The `package` target creates three ISA-tiered offline kits — `craft64-<version>-rv64gc.tar.gz`, `craft64-<version>-rva22.tar.gz`, and `craft64-<version>-rva23.tar.gz` — each with an adjacent `.sha256` file, and the `deb` target builds matching `craft64`, `craft64-rva22`, and `craft64-rva23` Debian packages. Every tier omits `v` from host C codegen so auto-vectorization cannot emit unaligned vector loads on strict-alignment RVV cores, while the JIT probes `Zba`/`Zbb`/`Zbs`/`Zicond` and RVV 1.0 dynamically at runtime.
+CRaft64 separates **end-user runtime releases** from **developer qualification and benchmark kits**:
+
+- **End-user releases (`package`, `deb`, `release-bundle`)** create three slim ISA-tiered runtime archives — `craft64-<version>-rv64gc.tar.gz`, `craft64-<version>-rva22.tar.gz`, and `craft64-<version>-rva23.tar.gz` — plus matching `craft64`, `craft64-rva22`, and `craft64-rva23` Debian packages. They contain only the runtime executables, static SDK library/headers, minimal LP64D/AArch64 runtime libraries, and `binfmt_misc` integration (**no tests, fixtures, benchmarks, or source trees**).
+- **Developer qualification kits (`dev-kit`, `devkit-test`)** create `craft64-<version>-devkit-<tier>.tar.gz` archives bundling the runtime plus test fixtures, NEON probes, CoreMark, Embench, benchmark scripts, and source trees for offline board bring-up and regression qualification.
+
+Every tier omits `v` from host C codegen so auto-vectorization cannot emit unaligned vector loads on strict-alignment RVV cores, while the JIT probes `Zba`/`Zbb`/`Zbs`/`Zicond` and RVV 1.0 dynamically at runtime.
 
 | ISA tier | Host C `-march` / `-mabi` | Representative RV64 silicon | Notes |
 | --- | --- | --- | --- |
@@ -8,33 +13,31 @@ The `package` target creates three ISA-tiered offline kits — `craft64-<version
 | `rva22` | `-march=rv64gc_zba_zbb_zbs -mabi=lp64d` | SpacemiT K1 (X60, RVV 1.0 `VLEN=256`), SiFive P550 (scalar RVA22) | Enables RVA22 scalar bitmanip in the C runtime; safe on both vector (K1) and scalar-only (P550) RVA22 cores |
 | `rva23` | `-march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d` | SpacemiT K3 (X100, RVV 1.0 `VLEN=256`) and RVA23 cores | Adds conditional-zero (`Zicond`) in the C runtime alongside runtime RVV 1.0 JIT emission |
 
-The independently compiled `neon/native` probe requires RVV 1.0 and runs on vector-capable hosts.
+| Extracted path | End-user release (`package`) | Developer kit (`dev-kit`) |
+| --- | --- | --- |
+| `bin/`, `lib/`, `include/craft64/` | Dynamic/static launchers, compiler worker, `craft64-binfmt`, `libcraft64.a`, headers | Same |
+| `host/lib/` and `rootfs/` | LP64D loader/libc/libm and clean AArch64 runtime libraries | Same (plus fixture probe file) |
+| `share/binfmt.d/`, `share/binfmts/`, `notices/` | `binfmt_misc` configs and runtime license notices | Same (plus CoreMark/Embench notices) |
+| `fixtures/`, `bench/`, `neon/`, `tests/`, `source/` | **Omitted** | Thirteen guest ELFs, CoreMark, 19 Embench pairs, NEON probes, smoke/bench runners, source trees |
+| `SHA256SUMS`, `BUILD-INFO`, `SYSROOT-PACKAGES` | File hashes, runtime version/ISA/ABI metadata, sysroot versions | Same (plus `SOURCES.tsv`) |
 
-| Extracted path | Contents |
-| --- | --- |
-| `bin/` and `lib/` | Dynamic launcher, static launcher, process compiler worker, static C library and CLI objects for relinking |
-| `host/lib/` | LP64D dynamic linker, libc and libm used by the RV64 executables |
-| `rootfs/` | AArch64 interpreter, libc, libm, libgcc_s, libstdc++, libpthread, libdl, a scratch directory and the fixture file probe |
-| `fixtures/` | Thirteen guest ELFs (including ARMv9-A) and their inventory |
-| `bench/` and `neon/` | CoreMark and 19 Embench programs for both architectures, shared workload list, guest NEON, RV64 scalar and RVV probes, checked outputs |
-| `source/` and `notices/` | Project source and manual, hosted workload sources and ports, copyrights and license texts |
-| `SHA256SUMS`, `BUILD-INFO`, `SOURCES.tsv`, `SYSROOT-PACKAGES` | File hashes, runtime version, ISA, ABI, build flags, source identity, toolchain versions, workload snapshot dates, archive digests and library provenance |
-
-Check the outer checksum alongside the download, extract to a new directory, then run the packaged targets from that directory. The following commands verify its contents and run a dynamic guest using the bundled rootfs. They work identically on RV64GC, RVA22, and RVA23 boards with the matching archive.
+Check the outer checksum alongside the download, extract to a new directory, then verify and stage-install from that directory. They work identically on RV64GC, RVA22, and RVA23 boards with the matching archive.
 
 <!-- run: kit -->
 ```sh
 make verify
-make run GUEST=fixtures/hello-stdio
+craft64 --version
+make install DESTDIR="$TMPDIR/kit-stage" PREFIX=/usr
+make uninstall DESTDIR="$TMPDIR/kit-stage" PREFIX=/usr
 ```
 
-The package `smoke` target checks fixture output and exit codes, the static CLI, actual process-worker compilation, a cold and fresh AOT run with the process executor, kernel bytes, all 19 native and translated Embench self-checks and validated CoreMark on both architectures. On RVV 1.0 hosts (or when `RV64_EXPECT_RVV=1` is set), smoke additionally checks nonzero RVV issue counts and the native RVV probe. Shell, Make and coreutils suffice. The optional benchmark commands use Python 3. [Packaged Makefile](../../tools/rv64/Makefile) · [Smoke implementation](../../tools/rv64/smoke.sh) · [ISA detector](../../tools/rv64/detect-isa.sh)
+The developer `devkit` `smoke` target checks fixture output and exit codes, the static CLI, actual process-worker compilation, a cold and fresh AOT run with the process executor, kernel bytes, all 19 native and translated Embench self-checks and validated CoreMark on both architectures. On RVV 1.0 hosts (or when `RV64_EXPECT_RVV=1` is set), smoke additionally checks nonzero RVV issue counts and the native RVV probe. Shell, Make and coreutils suffice. The optional benchmark commands use Python 3. [End-user Makefile](../../tools/rv64/Makefile) · [Developer kit Makefile](../../tests/integration/devkit.mk) · [Smoke implementation](../../tests/integration/rv64-smoke.sh) · [ISA detector](../../tools/rv64/detect-isa.sh)
 
-The host `package-test` target verifies the archive checksums, unpacks each tier into a temporary directory, recomputes the complete member inventory, checks dynamic dependencies against the packaged LP64D prefix and runs that same smoke target under QEMU (`rv64gc`, `rva22`, and `rva23`). It uses a fresh HOME, TMPDIR and cache. A disposable manifest-member edit must fail verification after smoke. [Archive builder](../../tools/cross/package.sh) · [Package integration test](../../tests/integration/package.sh)
+The host `package-test` target verifies the end-user `.tar.gz` and `.deb` checksums, unpacks each tier into a temporary directory, asserts that no developer tests/benchmarks/fixtures leaked into the archive, recomputes the complete member inventory, checks dynamic dependencies against the packaged LP64D prefix, executes a dynamic AArch64 binary under QEMU, verifies staged `install`/`uninstall`, and confirms manifest-corruption detection. The separate `devkit-test` target validates the developer `devkit` archives with the full `smoke` suite. [Archive builder](../../tools/cross/package.sh) · [Package integration test](../../tests/integration/package.sh)
 
 ## User installation and concurrency benchmarks
 
-The `rv64-install` target deploys a cross-compiled or board-built release to any remote RV64 Linux host (`RV64_HOST=<user@rv64-host>`) over SSH. By default (`RV64_PROFILE=auto`), the installer probes `/proc/cpuinfo` on the target board via [detect-isa.sh](../../tools/rv64/detect-isa.sh) and automatically selects `rv64gc` (e.g. C920), `rva22` (e.g. K1 or P550), or `rva23` (e.g. K3) so the same command runs safely across boards without manual flag tuning. The default remote source directory is `~/craft64-install-src`. Choose an empty directory for the first sync because later syncs remove obsolete source files. The installer builds with GCC and LTO, runs the native unit suite, and atomically installs the launcher and compiler worker under `~/.local/bin`. Set `RV64_HOST`, `RV64_PROFILE`, `RV64_CFLAGS`, `RV64_REMOTE_DIR`, `RV64_PREFIX`, or `RV64_EXPECT_VLEN` to override those settings. Compiler and verification settings are in the [installer](../../tools/rv64/install.sh).
+The `rv64-install` target deploys a cross-compiled or board-built release to any remote RV64 Linux host (`RV64_HOST=<user@rv64-host>`) over SSH. By default (`RV64_PROFILE=auto`, `RV64_VERIFY=0`), the installer probes `/proc/cpuinfo` on the target board via [detect-isa.sh](../../tools/rv64/detect-isa.sh), selects `rv64gc`, `rva22`, or `rva23`, builds with GCC and LTO, and atomically installs only the runtime launcher and compiler worker under `~/.local/bin` without syncing `tests/`. Developers who also want to build and execute the native unit suite on the board can pass `RV64_VERIFY=1`. Set `RV64_HOST`, `RV64_PROFILE`, `RV64_CFLAGS`, `RV64_REMOTE_DIR`, `RV64_PREFIX`, `RV64_VERIFY`, or `RV64_EXPECT_VLEN` to override those settings. [Installer](../../tools/rv64/install.sh)
 
 The `concurrency-test` target runs the fast pthread and IPC comparisons on the development host. The IPC self-exec smoke tests use the host's AArch64 and RV64 QEMU binfmt handlers. For full measurements, build the default targets in [tests/mt](../../tests/mt/Makefile) and [tests/ipc](../../tests/ipc/Makefile) on the development host. Copy the `*-aarch64` and `*-rv64` binaries to the corresponding `build/bench/mt/` and `build/bench/ipc/` directories in the synced RV64 tree.
 

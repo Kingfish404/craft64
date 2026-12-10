@@ -204,8 +204,8 @@ rv64-desktop-test: cross-build
 	    $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256
 
 check: run-tests
-	@./tools/check/corpus.sh
-	@./tools/check/wire.sh $(TEST)
+	@./tests/oracle/check-corpus.sh
+	@./tests/integration/wire.sh $(TEST)
 	@./tools/check/names.sh
 
 sanitize:
@@ -273,6 +273,7 @@ coremark-test embench-test: cross-build fixtures
 .PHONY: neon-test compiler-throughput
 include mk/neon-test.mk
 include mk/compiler-throughput.mk
+include mk/formal-fuzz.mk
 
 include mk/distribution.mk
 
@@ -281,6 +282,9 @@ help:
 	@printf '%s\n' \
 	  'all / release [LTO=1]    Build the library, launcher and compiler worker' \
 	  'check / sanitize / tsan Host unit, CLI, transport and concurrency checks' \
+	  'formal                  Run dual-solver SMT (Z3+cvc5) proofs and C impl checks' \
+	  'fuzz-smoke              Run ASan+UBSan libFuzzer smoke across 4 harnesses' \
+	  'rv64-fuzz-bin / rv64-fuzz-smoke  Build/run native RV64+RVV differential fuzzer' \
 	  'oracle                  Assemble and replay the AArch64 observation corpus' \
 	  'cross-build / rv64-test Build RV64GC and execute GC, scalar and vector suites' \
 	  'cross-test              Check ELF fixtures, transports, disk cache and AOT' \

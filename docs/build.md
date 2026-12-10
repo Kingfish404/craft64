@@ -30,8 +30,9 @@ Run these GNU Make targets in the repository root.
 | `bench` | Build the RVA23 release, compile workloads and write four standalone JSON files. |
 | `install`, `uninstall` | Build optimized release artifacts (`-O3 -DNDEBUG`, `LTO=1`, unless overridden) and stage or install binaries, static library, public headers, `craft64.pc` and `binfmt.d` drop-in using `DESTDIR` and `PREFIX`. |
 | `install-binfmt`, `uninstall-binfmt` | Register or remove the Linux `binfmt_misc` handler and optional `/etc/binfmt.d/craft64-aarch64.conf` (root). |
-| `package`, `deb`, `release-bundle` | Build LTO-optimized (`-O3 -DNDEBUG`, `LTO=1`) offline `.tar.gz` kits (`rv64gc`, `rva22`, `rva23`), reproducible `riscv64` `.deb` packages, source archive and unified `SHA256SUMS`. |
-| `package-test` | Re-extract and smoke-test all three offline kits, verify staged `install`/`uninstall` and validate all three `.deb` packages. |
+| `package`, `deb`, `release-bundle` | Build LTO-optimized (`-O3 -DNDEBUG`, `LTO=1`) end-user runtime `.tar.gz` archives (`rv64gc`, `rva22`, `rva23`, without tests/benchmarks), reproducible `riscv64` `.deb` packages, source archive and unified `SHA256SUMS`. |
+| `dev-kit`, `devkit-test` | Build and smoke-test separate developer offline qualification/benchmark kits (`craft64-<version>-devkit-<tier>.tar.gz`) containing fixtures, NEON probes, CoreMark, Embench, and source trees. |
+| `package-test` | Re-extract and verify all three end-user `.tar.gz` archives (asserting zero leaked test/bench files, staged `install`/`uninstall`, and dynamic guest execution) and all three `.deb` packages. |
 | `doc-check` | Validate manual links and fragments, the instruction ledger, option spellings, and shell examples on their designated host, RV64 or extracted package. |
 | `clean` | Remove the selected build root. The external upstream source cache can be reused on the next build. |
 

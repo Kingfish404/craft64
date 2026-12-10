@@ -8,21 +8,21 @@ RVA23_RELEASE := $(abspath $(BUILD_ROOT)/release-rva23)
 RELEASE_FLAGS := -O3 -DNDEBUG
 RELEASE_AR := $(if $(filter 1,$(RELEASE_LTO)),$(RV64_LTO_AR),$(RV64_AR))
 
-.PHONY: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs bench package deb deb-test release-bundle package-test static-cli
+.PHONY: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs bench package dev-kit deb deb-test release-bundle package-test devkit-test static-cli
 rv64-release-gc:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(GC_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RV64_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
+		CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+		ARCH_FLAGS="$(RV64_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 rv64-release-rva22:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA22_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RVA22_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
+		CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+		ARCH_FLAGS="$(RVA22_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 rv64-release-rva23:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(RVA23_RELEASE)" \
-	    CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
-	    ARCH_FLAGS="$(RVA23_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
+		CC="$(RV64_CC)" AR="$(RELEASE_AR)" CFLAGS="$(RELEASE_FLAGS)" \
+		ARCH_FLAGS="$(RVA23_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 static-cli: $(BUILD_DIR)/craft64-static
 STATIC_DLOBJ := $(call objects,src/loader/dl_static.c)
@@ -31,51 +31,69 @@ $(BUILD_DIR)/craft64-static: $(CLIOBJ) $(STATIC_DLOBJ) $(LIB)
 
 bench-inputs: fixtures
 	@$(MAKE) --no-print-directory -C tests/coremark OUT="$(BENCH_DIR)/coremark" \
-	    AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CC="$(RV64_CC)" build native
+		AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CC="$(RV64_CC)" build native
 	@$(MAKE) --no-print-directory -C tests/embench OUT="$(BENCH_DIR)/embench" \
-	    AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CC="$(RV64_CC)" build native
+		AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CC="$(RV64_CC)" build native
 	@$(MAKE) --no-print-directory -C tests/neon OUT="$(abspath $(BUILD_ROOT)/neon)" \
-	    CC="$(CC)" RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_CC)" STRICT="$(STRICT)" build
+		CC="$(CC)" RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_CC)" STRICT="$(STRICT)" build
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar" > "$(abspath $(BUILD_ROOT)/neon)/expected"
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar-long" > "$(abspath $(BUILD_ROOT)/neon)/expected-long"
 
 bench: rv64-release-rva23 bench-inputs
 	@env CRAFT64_BIN="$(RVA23_RELEASE)/craft64" QEMU_RISCV64="$(QEMU_RISCV64)" \
-	    BENCH_CPU_MODEL="$(QEMU_VECTOR_CPU),vlen=256" QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" \
-	    RESULTS_DIR="$(RESULTS_DIR)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" \
-	    BENCH_RV64_CC="$(RV64_CC)" BENCH_AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
-	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" EMBENCH_GSF="$(EMBENCH_GSF)" \
-	    BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" tools/bench/record.sh
+		BENCH_CPU_MODEL="$(QEMU_VECTOR_CPU),vlen=256" QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" \
+		RESULTS_DIR="$(RESULTS_DIR)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" \
+		BENCH_RV64_CC="$(RV64_CC)" BENCH_AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
+		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" EMBENCH_GSF="$(EMBENCH_GSF)" \
+		BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" tests/bench/record.sh
 
-package: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs
-	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
-	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
-	    RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
-	    RVA22_CFLAGS="$(RVA22_CFLAGS)" RVA23_CFLAGS="$(RVA23_CFLAGS)" \
-	    RELEASE_FLAGS="$(RELEASE_FLAGS)" EMBENCH_GSF="$(EMBENCH_GSF)" \
-	    tools/cross/package.sh
+# End-user runtime tarballs (no tests, fixtures, benchmarks or source trees).
+package: rv64-release-gc rv64-release-rva22 rv64-release-rva23
+	@PACKAGE_KIND=release BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
+		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
+		RV64_CC="$(RV64_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
+		RVA22_CFLAGS="$(RVA22_CFLAGS)" RVA23_CFLAGS="$(RVA23_CFLAGS)" \
+		RELEASE_FLAGS="$(RELEASE_FLAGS)" \
+		tools/cross/package.sh
 
-deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23 fixtures
+# Developer offline qualification and benchmark kits (separate from end-user releases).
+dev-kit: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs
+	@PACKAGE_KIND=devkit BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
+		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
+		RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
+		RVA22_CFLAGS="$(RVA22_CFLAGS)" RVA23_CFLAGS="$(RVA23_CFLAGS)" \
+		RELEASE_FLAGS="$(RELEASE_FLAGS)" EMBENCH_GSF="$(EMBENCH_GSF)" \
+		tools/cross/package.sh --devkit
+
+# End-user Debian/Ubuntu packages (no tests, fixtures or benchmarks).
+deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
-	    AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" tools/cross/deb.sh
+		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" tools/cross/deb.sh
 
 release-bundle: package deb
 	@set -eu; version=$$(awk '/^#define C64_VERSION / {gsub(/"/,"",$$3); print $$3}' include/craft64/types.h); \
-	    src="craft64-$$version-src.tar.gz"; \
-	    tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
-	        --transform="s|^|craft64-$$version/|" -cf - \
-	        Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs | \
-	        gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
-	    ./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
-	    (cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \
-	     sha256sum craft64-"$$version"-rv64gc.tar.gz craft64-"$$version"-rva22.tar.gz \
-	               craft64-"$$version"-rva23.tar.gz "$$src" \
-	               craft64_"$$version"_riscv64.deb craft64-rva22_"$$version"_riscv64.deb \
-	               craft64-rva23_"$$version"_riscv64.deb > SHA256SUMS); \
-	    echo "Release bundle ready in $(PACKAGE_DIR) (version $$version)"
+		src="craft64-$$version-src.tar.gz"; \
+		tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
+			--transform="s|^|craft64-$$version/|" -cf - \
+			Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs | \
+			gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
+		./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
+		(cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \
+		 sha256sum craft64-"$$version"-rv64gc.tar.gz craft64-"$$version"-rva22.tar.gz \
+		           craft64-"$$version"-rva23.tar.gz "$$src" \
+		           craft64_"$$version"_riscv64.deb craft64-rva22_"$$version"_riscv64.deb \
+		           craft64-rva23_"$$version"_riscv64.deb > SHA256SUMS); \
+		echo "Release bundle ready in $(PACKAGE_DIR) (version $$version)"
 
-package-test: package deb
+package-test: package deb fixtures
 	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" \
-	    RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
-	    RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
-	    tests/integration/package.sh "$(PACKAGE_DIR)"
+		RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
+		RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
+		GUEST_FIXTURE="$(abspath $(BUILD_ROOT)/cross/aarch64-linux/hello-stdio)" \
+		tests/integration/package.sh "$(PACKAGE_DIR)"
+
+devkit-test: dev-kit
+	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" \
+		RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
+		RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
+		tests/integration/package.sh --devkit "$(PACKAGE_DIR)"

@@ -110,7 +110,7 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
       - name: Build benchmark results, offline kits, Debian packages and verify docs
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)

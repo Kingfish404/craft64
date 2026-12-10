@@ -28,7 +28,8 @@ RV64_CC=${RV64_CC:-${K3_CC:-}}
 RV64_PROFILE=${RV64_PROFILE:-auto}
 RV64_CFLAGS=${RV64_CFLAGS:-${K3_CFLAGS:-}}
 RV64_LTO=${RV64_LTO:-${K3_LTO:-1}}
-RV64_VERIFY=${RV64_VERIFY:-${K3_VERIFY:-1}}
+# Default to runtime-only install (no tests synced/run). Pass RV64_VERIFY=1 for developer verification.
+RV64_VERIFY=${RV64_VERIFY:-${K3_VERIFY:-0}}
 RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
 
 # Resolve the target ISA flags from the remote host when not explicitly overridden.
@@ -122,12 +123,17 @@ pwd -P
 REMOTE
 )
 
+extra_excludes=()
+if [[ $RV64_VERIFY != 1 ]]; then
+	extra_excludes+=(--exclude=tests/ --exclude=docs/)
+fi
 if ssh -- "$RV64_HOST" 'command -v rsync >/dev/null'; then
-    rsync -a -s --delete --exclude=/.craft64-install-source --exclude=.git \
-        --exclude=build/ --exclude='*.o' --exclude='*.a' ./ "$RV64_HOST:$RV64_REMOTE_DIR/"
+	rsync -a -s --delete --exclude=/.craft64-install-source --exclude=.git \
+		--exclude=build/ --exclude='*.o' --exclude='*.a' "${extra_excludes[@]}" \
+		./ "$RV64_HOST:$RV64_REMOTE_DIR/"
 else
-    tar --exclude=.git --exclude=build --exclude='*.o' --exclude='*.a' -cf - . |
-        ssh -- "$RV64_HOST" "tar -xf - -C $(printf '%q' "$RV64_REMOTE_DIR")"
+	tar --exclude=.git --exclude=build --exclude='*.o' --exclude='*.a' "${extra_excludes[@]}" \
+		-cf - . | ssh -- "$RV64_HOST" "tar -xf - -C $(printf '%q' "$RV64_REMOTE_DIR")"
 fi
 
 remote <<'REMOTE'

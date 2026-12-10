@@ -177,7 +177,7 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 		rv_put(e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
 		rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
 		rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
-	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET) &&
+	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
 				e->art->link_count + (call ? 2u : 1u) <= C64_LINKS) {
 		/* Monomorphic inline cache (PIC) for indirect BR/BLR: 5-instruction L1D
 			fast path with cold chain-table lookup and cell refill on miss. */
@@ -309,7 +309,7 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 			if (ret.count) {
 				bind_misses(e, &ret);
 				rv_count(e, offsetof(c64_native_frame, chain_misses));
-				if (!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET)) {
+				if (!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ)) {
 					rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
 					rv_li(e, R_A2, 0);
 				}
@@ -381,11 +381,17 @@ static unsigned compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition co
 						!e->omit[p->c - 1];
 	if (cond == C64_MI || cond == C64_PL ||
 		((!p->mode || !p->c || live_result) && cond <= C64_NE)) {
-		*left = rv_input(e, p->c ? p->c : p->a, R_T0);
+		c64_value val = p->c ? p->c : p->a;
+		*left = rv_input(e, val, R_T0);
 		*right = 0;
-		if (cond <= C64_NE)
+		if (cond <= C64_NE) {
+			if (p->type == C64_I32 && *left && !rv_is_zero32(e, val) && !rv_is_sign32(e, val)) {
+				rv_extend(e, R_T0, *left, 32, true);
+				*left = R_T0;
+			}
 			return cond == C64_EQ ? 0u : 1u;
-		if (p->type == C64_I32 && !rv_is_sign32(e, p->c ? p->c : p->a)) {
+		}
+		if (p->type == C64_I32 && !rv_is_sign32(e, val)) {
 			rv_extend(e, R_T0, *left, 32, true);
 			*left = R_T0;
 		}
@@ -394,7 +400,9 @@ static unsigned compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition co
 	bool sign = cond >= C64_GE;
 	bool a_sign = p->type == C64_I32 && rv_is_sign32(e, p->a);
 	bool b_sign = p->type == C64_I32 && rv_is_sign32(e, p->b);
-	bool sign32 = (sign || (p->mode && (a_sign || b_sign))) && p->type == C64_I32;
+	bool a_dirty = p->type == C64_I32 && !rv_is_zero32(e, p->a);
+	bool b_dirty = p->type == C64_I32 && p->b && !rv_is_zero32(e, p->b);
+	bool sign32 = (sign || (p->mode && (a_dirty || b_dirty))) && p->type == C64_I32;
 	unsigned a = compare_input(e, p->a, R_T0, load, sign32);
 	bool b_neg_const = !p->mode && sign;
 	unsigned b;
@@ -783,7 +791,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 		}
 		if (op == C64_OP_RET) {
 			rv_capsule_transfer(e, false);
-			if (e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET)) {
+			if (e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ)) {
 				rv_li(e, R_A2, u->entry.value);
 				rv_li(e, R_A0, C64_EXIT_BRANCH | (uint64_t)u->instructions << 8);
 			}
@@ -821,7 +829,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 											cc->condition, true, &v1, &r1);
 				to_fb = rv_edge(e, rv_b(f1 ^ 1u, v1, r1, 0));
 			}
-			bool killed = c64_ir_flags_killed_mem(u, !e->art->key.exact);
+			bool killed = c64_ir_flags_killed(u);
 			if (killed && u->vector_prefix) {
 				for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
 					if (u->origins[o].opcode == C64_OP_SIMD) {
@@ -896,7 +904,8 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_extend(e, r, r, 32, false);
 				zext &= zext - 1;
 			}
-			if (defer_after_loop && !rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN))
+			if (defer_after_loop &&
+				(!rv_has(e, C64_OPEN_BUDGET) || !rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN)))
 				rv_defer_flags(e, &u->ops[e->flag_op]);
 			edge(e, taken ? C64_EXIT_BLOCK : C64_EXIT_BRANCH, true,
 				taken ? t->next.value : t->target.value, false);

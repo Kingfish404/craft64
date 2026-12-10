@@ -42,7 +42,8 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	c64_guest_pc pc = r->key.pc;
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and
 		reused afterward so plan_diamonds sees their definition before the branch. */
-	if (unit.trace && !r->key.exact && (r->key.flags & C64_OPEN_BUDGET) && r->key.count >= 4) {
+	if (unit.trace && !r->key.exact && (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) &&
+		r->key.count >= 4) {
 		c64_guest_pc pcs[C64_BLOCK_INSNS];
 		c64_guest_pc scan_pc = r->key.pc;
 		uint64_t scan_lr = 0;
@@ -127,7 +128,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 			/* If-convert short forward conditional skip over 1..4 pure ALU ops
 				(e.g. aha-mont64 modular reduction) into branchless Zicond SELECTs. */
 			bool if_converted = false;
-			if (!r->key.exact && (r->key.flags & C64_OPEN_BUDGET) &&
+			if (!r->key.exact && (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) &&
 				(r->key.flags & C64_ZICOND) && term.tag == C64_CONDITIONAL &&
 				term.condition < C64_AL && term.target.value > pc.value + 4) {
 				bool after_ccmp = false;

@@ -98,8 +98,8 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 	}
 	case C64_H_BC_COND: {
 		if (c64_condition_holds((c64_condition)(h->word & 15u), c->nzcv)) {
-			int64_t disp = (int64_t)c64_sign_extend((h->word >> 5) & 0x7ffffu, 19) << 2;
-			c->pc.value += (uint64_t)disp;
+			uint64_t disp = (uint64_t)c64_sign_extend((h->word >> 5) & 0x7ffffu, 19) << 2;
+			c->pc.value += disp;
 			return C64_EXIT_BRANCH;
 		}
 		break;

@@ -1,6 +1,11 @@
 #!/bin/sh
 # Stage resolved runtime objects under both toolchain and guest loader paths.
 set -eu
+release=0
+if [ "${1:-}" = "--release" ]; then
+	release=1
+	shift
+fi
 sysroot=$(realpath -e "${1:?AArch64 sysroot required}")
 dest=${2:?destination required}
 probe=$(dirname "$0")/../../tests/fixtures/rootfs/probe.txt
@@ -54,5 +59,7 @@ for soname in ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libgcc_s.so.1 libstdc++.
 		trap - EXIT
 	fi
 done
-stage "$probe" "$dest/probe.txt" 644
+if [ "$release" -eq 0 ]; then
+	stage "$probe" "$dest/probe.txt" 644
+fi
 mkdir -p "$dest/tmp"

@@ -14,8 +14,8 @@ Instructions for AI coding and operations agents working in **CRaft64** (an AArc
   - `loader/` — ELF loader, AOT warm-up, host-library thunks (`libc`/`libm`/`vDSO`/`libz`/`libzstd`/`libcrypto`/`libpixman`/`libEGL`/`libGLESv2`).
   - `compiler/` & `artifact/` — Local/worker compilation, translation memo, disk artifact cache.
   - `host/linux/` — Executable arena allocator, Direct-VA `memfd`, signals, `pidfd`/IPC.
-- `tests/` — Unit tests, AArch64 oracle corpus, CLI/binfmt/desktop/concurrency/app/game/benchmark harnesses.
-- `tools/` — Build, cross-packaging, RV64 installer/benchmark runners, and desktop helpers (`tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
+- `tests/` — Unit tests, AArch64 oracle corpus, formal SMT/C checks (`formal/`), libFuzzer & RV64 differential/MT fuzzers (`fuzz/`), CLI/integration/desktop/concurrency/app/game/benchmark harnesses (`bench/`, `integration/`).
+- `tools/` — Build, cross-packaging, RV64 installer/QEMU helpers, static hygiene/doc/name checks (`check/`), and desktop helpers (`tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
 - `docs/` — Architecture, ABI/IPC/memory specs, build guides, and RV64 benchmark reports.
 - `app/` — Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`, `obsidian.md`, `qq.md`).
 

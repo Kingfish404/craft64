@@ -18,10 +18,13 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 			has_side = true;
 			break;
 		}
+	uint32_t first_simd_origin = u->instructions;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
 		if (u->origins[i].opcode != C64_OP_SIMD || !c64_helper_classify(u->origins[i].word, &h))
 			continue;
+		if (first_simd_origin == u->instructions)
+			first_simd_origin = i;
 		uint32_t rw = h.effects.read_gpr | h.effects.write_gpr;
 		read_before_write |= rw; /* Conservative when SIMD/atomics are present. */
 		writes |= h.effects.write_gpr;
@@ -35,8 +38,15 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 	}
 	uint32_t seen_write = 0;
 	bool past_side = false;
+	bool past_simd = false;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		const c64_ir_op *p = &u->ops[i];
+		if (!past_simd && p->origin >= first_simd_origin) {
+			/* Before a SIMD/atomic helper that may fault or guard-exit via rv_vector_cold,
+				any register not yet unconditionally written must hold its entry value. */
+			read_before_write |= ~seen_write;
+			past_simd = true;
+		}
 		if (p->tag == C64_IR_IMPORT || p->tag == C64_IR_WRITE) {
 			++score[p->reg];
 			if (!past_side)
@@ -60,7 +70,7 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 	}
 	bool loop = (u->term.tag == C64_DIRECT || u->term.tag == C64_CONDITIONAL ||
 				u->term.tag == C64_COMPARE_ZERO) &&
-				u->term.target.value == u->entry.value;
+				(u->term.target.value == u->entry.value || u->term.next.value == u->entry.value);
 	unsigned extra = 0;
 	unsigned max_extra = rv_skip_budget(e) ? 2u : 1u;
 	for (;;) {
@@ -111,7 +121,9 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 		e->local_mask |= UINT32_C(1) << best;
 	}
 	e->dirty = e->local_mask & writes;
-	e->local_load_mask = e->local_mask & read_before_write;
+	/* Self-loop entry guards may exit on iteration 2+ via rv_capsule_transfer(false);
+		load dirty non-core registers once before the loop so iteration-1 exits stay exact. */
+	e->local_load_mask = (e->local_mask & read_before_write) | (loop ? e->dirty : 0u);
 	e->word_mask = !rv_has(e, C64_ZBA) && (rv_skip_budget(e) ? extra < 2 : extra < 1);
 }
 

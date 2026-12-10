@@ -575,11 +575,13 @@ static void vec_deopt(rv_emitter *e, struct rv_vec_cold *vc, const c64_helper *h
 	}
 	uint32_t idx = e->art->deopt_count++;
 	++e->faults;
+	bool is_ldst = h->id == C64_H_LDST2 || h->id == C64_H_LDST3 || h->id == C64_H_LDST4;
+	uint8_t acc_size = (uint8_t)(is_ldst ? (unsigned)h->size * h->count : (unsigned)h->size);
 	e->art->deopts[idx] = (c64_deopt){.offset = rv_offset(e),
 										.instruction = i,
 										.element = k,
 										.access = h->load ? C64_ACCESS_READ : C64_ACCESS_WRITE,
-										.size = h->size,
+										.size = acc_size,
 										.reason = C64_DEOPT_MEMORY,
 										.frontier = k ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION,
 										.resume = C64_RESUME_GUEST_FAULT};
@@ -662,8 +664,10 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			}
 		} else if (is_ldst || h->size == 16) {
 			if (h->load) {
-				unsigned limit = is_ldst ? h->count : h->count - 1u;
-				for (unsigned k = 0; k < limit; ++k) {
+				/* RVV unit-stride and segment loads may partially overwrite vd
+					before trapping on a page-crossing fault. Flush all targets
+					first and exclude them from cold dirty-vector writeback. */
+				for (unsigned k = 0; k < h->count; ++k) {
 					unsigned q = c64_transfer_register(h, k);
 					rv_v_flush_one(e, q);
 					rv_v_flush_scalar_one(e, q);

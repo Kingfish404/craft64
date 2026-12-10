@@ -129,8 +129,9 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	j->perf_dump = run->perf_dump && run->perf_map;
 	j->perf_fd = -1;
 	bool want_open = image && !run->budget.present;
+	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	j->desktop = run->desktop;
-	j->async_irq = want_open && !j->exact && j->desktop;
+	j->async_irq = want_open && !j->exact && threaded;
 	j->open_budget = want_open && !j->async_irq;
 	j->use_memo = true;
 	j->va_mode = run->va_mode;
@@ -317,7 +318,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 
 	for (;;) {
 		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-		bool async_irq = open_budget && !exact && (threaded || j->desktop);
+		bool async_irq = open_budget && !exact && (threaded || j->keep_async_irq);
 		bool real_open = open_budget && !async_irq;
 		j->open_budget = real_open;
 		j->async_irq = async_irq;

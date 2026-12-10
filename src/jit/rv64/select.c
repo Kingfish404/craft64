@@ -360,7 +360,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		rv_plan_diamonds(e, u);
 		unsigned guards = rv_entry_guards(e, u, exits);
 		bool kills_flags = !u->libc_thunk && (!guards || !e->art->key.exact) &&
-							c64_ir_flags_killed_mem(u, !e->art->key.exact);
+							c64_ir_flags_killed(u);
 		if (kills_flags && u->vector_prefix) {
 			uint32_t first_flag = u->instructions;
 			for (uint32_t i = 0; i < u->count; ++i)
@@ -501,30 +501,45 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->page_base_live = false;
 		rv_chain_tail(e, u);
 		rv_bind_diamonds(e);
-		uint32_t guard_cold = UINT32_MAX;
+		uint32_t guard_p1 = UINT32_MAX, guard_p2 = UINT32_MAX;
 		if (guards) {
-			uint32_t tramp = rv_offset(e);
-			for (unsigned i = 0; i < guards; ++i)
-				rv_bind(e, exits[i], tramp);
-			guard_cold = rv_edge(e, rv_j(0, 0));
+			unsigned p1 = e->pass1_guards <= guards ? e->pass1_guards : guards;
+			if (p1) {
+				uint32_t tramp1 = rv_offset(e);
+				for (unsigned i = 0; i < p1; ++i)
+					rv_bind(e, exits[i], tramp1);
+				guard_p1 = rv_edge(e, rv_j(0, 0));
+			}
+			if (p1 < guards) {
+				uint32_t tramp2 = rv_offset(e);
+				for (unsigned i = p1; i < guards; ++i)
+					rv_bind(e, exits[i], tramp2);
+				guard_p2 = rv_edge(e, rv_j(0, 0));
+			}
 		}
 		rv_side_stubs(e);
 		rv_split_cold(e);
-		if (guards) {
-			rv_bind(e, guard_cold, rv_offset(e));
-			if (e->defer_mutation)
-				rv_addi(e, R_T4, R_T4, 1);
-			rv_vector_cold_state(e, e->loop_q_pin, 0, 0, e->loop_defers_fflags);
-			rv_loop_flag_reconstruct(e, 0);
-			uint32_t restore = e->displaced;
-			while (restore) {
-				unsigned g = (unsigned)__builtin_ctz(restore);
-				rv_put(e, rv_i(RV_LOAD, rv_core[g], 3, rv_ctx(e), (int)g * 8));
-				restore &= restore - 1;
-			}
-			if (!rv_has(e, C64_ZBA) && !e->word_mask) {
-				rv_addi(e, R_A7, 0, -1);
-				rv_shift_i(e, R_A7, R_A7, 32, C64_SHIFT_LSR);
+		if (guard_p1 != UINT32_MAX || guard_p2 != UINT32_MAX) {
+			if (guard_p2 != UINT32_MAX) {
+				/* Pass-2 self-loop guards run after e->loop (iteration 2+); flush
+					loop-deferred state and non-core capsule registers before exiting. */
+				rv_bind(e, guard_p2, rv_offset(e));
+				if (e->defer_mutation)
+					rv_addi(e, R_T4, R_T4, 1);
+				rv_vector_cold_state(e, e->loop_q_pin, 0, 0, e->loop_defers_fflags);
+				rv_loop_flag_reconstruct(e, 0);
+				rv_fault_zext(e, 0);
+				rv_capsule_transfer(e, false);
+				if (guard_p1 != UINT32_MAX) {
+					uint32_t to_ret = rv_edge(e, rv_j(0, 0));
+					rv_bind(e, guard_p1, rv_offset(e));
+					rv_capsule_exit(e, 0);
+					rv_bind(e, to_ret, rv_offset(e));
+				}
+			} else {
+				/* Pass-1 entry guards run strictly before iteration 1 retires any insn. */
+				rv_bind(e, guard_p1, rv_offset(e));
+				rv_capsule_exit(e, 0);
 			}
 			rv_li(e, R_A2, u->entry.value);
 			rv_move(e, R_A1, R_A2);

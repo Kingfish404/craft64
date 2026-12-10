@@ -120,7 +120,7 @@ c64_exit_kind c64_sve_dispatch_sve2(c64_engine *e, c64_helper *h, uint32_t w, bo
 			else {
 				int64_t sa = (int64_t)c64_sign_extend(a, bits);
 				int64_t sb = (int64_t)c64_sign_extend(b, bits);
-				diff = (uint64_t)(sa > sb ? sa - sb : sb - sa);
+				diff = sa > sb ? (uint64_t)sa - (uint64_t)sb : (uint64_t)sb - (uint64_t)sa;
 			}
 			z_put(&res, i, esz, z_lane(vd, i, esz) + diff);
 		}
@@ -382,11 +382,19 @@ c64_exit_kind c64_sve_dispatch_sve2(c64_engine *e, c64_helper *h, uint32_t w, bo
 				}
 				r = d + shifted;
 			} else if (is_left) { /* SLI */
-				uint64_t mask = sh >= sbits ? 0u : (c64_low_mask(sbits) << sh);
-				r = (d & ~mask) | ((a << sh) & mask);
+				if (sh >= sbits)
+					r = d;
+				else {
+					uint64_t mask = c64_low_mask(sbits) << sh;
+					r = (d & ~mask) | ((a << sh) & mask);
+				}
 			} else { /* SRI */
-				uint64_t mask = sh >= sbits ? 0u : c64_low_mask(sbits - sh);
-				r = (d & ~mask) | ((a >> sh) & mask);
+				if (sh >= sbits)
+					r = d;
+				else {
+					uint64_t mask = c64_low_mask(sbits - sh);
+					r = (d & ~mask) | ((a >> sh) & mask);
+				}
 			}
 			z_put(&res, i, ssz, r);
 		}

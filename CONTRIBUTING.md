@@ -61,7 +61,7 @@ When modifying tracked interfaces or tests, update their corresponding ledgers i
 | Linux syscall dispatch (`src/linux/syscall.c`) | `docs/testing/contracts.tsv`, `docs/specs/linux-abi.md` |
 | Tracked unit tests referenced in `contracts.tsv` | Refresh the corresponding `test_source_sha256` column in `docs/testing/contracts.tsv` |
 | CLI options (`src/cli/options.c`) | `docs/cli.md` (checked for exact parity with `--help`) |
-| Artifact keys / record wire format | `src/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tools/check/wire.sh` |
+| Artifact keys / record wire format | `src/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tests/integration/wire.sh` |
 | Version bump (`C64_VERSION` in `include/craft64/types.h`) | `CITATION.cff` (`version` field) |
 
 ### 5. Documentation & Desktop Runbooks

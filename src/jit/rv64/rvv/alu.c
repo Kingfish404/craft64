@@ -331,7 +331,7 @@ static void permute_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) 
 			rv_v_op(e, 23, VV, idx, 0, m == 0 ? v0_copy : m);
 		else if (m == 0)
 			idx = v0_copy;
-		unsigned out = (d == 0 || h->id == C64_H_TBL) ? rv_v_scratch(e, &reserved) : d;
+		unsigned out = rv_v_scratch(e, &reserved);
 		unsigned tmp = rv_v_scratch(e, &reserved);
 		if (h->id == C64_H_TBX) {
 			unsigned d_src = d == 0 ? v0_copy : d;

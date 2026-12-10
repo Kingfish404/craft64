@@ -2,21 +2,19 @@
 PACKAGE_ROOT ?= $(CURDIR)
 CRAFT64_BIN ?= $(PACKAGE_ROOT)/bin/craft64
 CRAFT64_INSTRUCTION_LIMIT_ARG = $(if $(CRAFT64_INSTRUCTION_LIMIT),--max-instructions $(CRAFT64_INSTRUCTION_LIMIT))
-GUEST ?= $(PACKAGE_ROOT)/fixtures/hello
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 DATADIR ?= $(PREFIX)/share/craft64
 BINFMTDIR ?= $(if $(filter /usr,$(PREFIX)),/usr/lib/binfmt.d,$(PREFIX)/lib/binfmt.d)
-.PHONY: help verify smoke run bench coremark embench neon startup install uninstall install-binfmt uninstall-binfmt
+.PHONY: help verify run install uninstall install-binfmt uninstall-binfmt
 help:
-	@echo 'verify  smoke  run [GUEST=... GUEST_ARGS=...]  install [PREFIX=...]  install-binfmt  uninstall-binfmt  bench  coremark  embench  neon  startup'
+	@echo 'verify  run GUEST=/path/to/aarch64-bin [GUEST_ARGS=...]  install [PREFIX=...]  uninstall [PREFIX=...]  install-binfmt  uninstall-binfmt'
 verify:
 	@cd "$(PACKAGE_ROOT)" && sha256sum --strict --quiet -c SHA256SUMS
-smoke: verify
-	@PACKAGE_ROOT="$(PACKAGE_ROOT)" CRAFT64_INSTRUCTION_LIMIT="$(CRAFT64_INSTRUCTION_LIMIT)" "$(PACKAGE_ROOT)/tools/rv64/smoke.sh"
 run:
+	@if [ -z "$(GUEST)" ]; then echo 'Set GUEST=/path/to/aarch64-binary' >&2; exit 2; fi
 	@"$(CRAFT64_BIN)" $(CRAFT64_ARGS) $(CRAFT64_INSTRUCTION_LIMIT_ARG) --rootfs "$(PACKAGE_ROOT)/rootfs" -- "$(GUEST)" $(GUEST_ARGS)
 install:
 	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(BINFMTDIR)"
@@ -35,5 +33,3 @@ install-binfmt:
 	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" register --interpreter "$(BINDIR)/craft64" --flags POCF --systemd
 uninstall-binfmt:
 	@"$(PACKAGE_ROOT)/bin/craft64-binfmt" unregister --systemd
-bench coremark embench neon startup:
-	@BUILD_ROOT="$(PACKAGE_ROOT)" CRAFT64_BIN="$(CRAFT64_BIN)" "$(PACKAGE_ROOT)/tools/bench/$(if $(filter bench,$@),record,$@).sh"

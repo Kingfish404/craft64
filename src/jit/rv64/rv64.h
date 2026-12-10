@@ -280,7 +280,7 @@ typedef struct {
 	} edge_path[C64_LINKS];
 	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
 	c64_status status;
-	unsigned registers, spills, frame_bytes, alignment, generation_reg;
+	unsigned registers, spills, frame_bytes, alignment, generation_reg, pass1_guards;
 	uint32_t aligned_bases;
 	uint32_t exit_count, faults, pred_flag_op;
 	c64_value a0_val;
@@ -447,6 +447,24 @@ static inline bool rv_is_sign32(const rv_emitter *e, c64_value v) {
 		(d->tag == C64_IR_ADD || d->tag == C64_IR_SUB || d->tag == C64_IR_MUL ||
 		d->tag == C64_IR_LSL || d->tag == C64_IR_ASR ||
 		(d->tag == C64_IR_ROR && rv_has(e, C64_ZBB))))
+		return true;
+	return false;
+}
+static inline bool rv_is_zero32(const rv_emitter *e, c64_value v) {
+	if (!v)
+		return true;
+	if (rv_is_sign32(e, v))
+		return false;
+	if (!e->low_only[v - 1])
+		return e->upper[v - 1] == C64_UPPER_ZERO;
+	uint32_t def = e->unit->definitions[v - 1];
+	const c64_ir_op *d = &e->unit->ops[def];
+	if (d->tag == C64_IR_CONST && d->imm <= UINT32_MAX)
+		return true;
+	if (d->tag == C64_IR_LOAD && d->size <= 4 && !e->signed_load[def])
+		return true;
+	if (d->tag == C64_IR_IMPORT && d->type == C64_I32 &&
+		(!e->art->host[d->reg] || e->canonical_import[v - 1]))
 		return true;
 	return false;
 }

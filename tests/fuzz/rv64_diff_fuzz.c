@@ -1,0 +1,883 @@
+#include "aarch64/helpers.h"
+#include "artifact/artifact.h"
+#include "base/endian.h"
+#include "cpu/session.h"
+#include "craft64/engine.h"
+#include "elf/elf.h"
+#include "fuzz_gen.h"
+#include "jit/frontend.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+	(void)sig;
+	g_stop = 1;
+}
+
+/* Global lock-free statistics and coverage bitmaps. */
+static _Atomic uint64_t g_execs = 0;
+static _Atomic uint64_t g_jit_execs = 0;
+static _Atomic uint64_t g_cfg_execs = 0;
+static _Atomic uint64_t g_mt_execs = 0;
+static _Atomic uint64_t g_elf_execs = 0;
+static _Atomic uint64_t g_art_execs = 0;
+static _Atomic uint64_t g_mismatches = 0;
+static _Atomic uint64_t g_saved_crashes = 0;
+static _Atomic uint64_t g_scalar_cov[2] = {0, 0};
+static _Atomic uint64_t g_helper_cov[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static _Atomic uint64_t g_exit_cov = 0;
+static _Atomic uint64_t g_seen_hashes[FUZZ_MAX_CRASHES];
+
+static pthread_mutex_t g_crash_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_workdir[512] = "./fuzz-work";
+static fuzz_mode g_mode = MODE_MIXED;
+static unsigned g_threads = 2;
+static uint64_t g_duration_sec = 0;
+static uint64_t g_report_sec = 10;
+static uint64_t g_base_seed = 0;
+static time_t g_start_time = 0;
+
+static void cov_mark_scalar(unsigned op) {
+	if (op < 128u)
+		atomic_fetch_or_explicit(&g_scalar_cov[op >> 6], UINT64_C(1) << (op & 63u),
+			memory_order_relaxed);
+}
+
+static void cov_mark_helper(unsigned id) {
+	if (id < 512u)
+		atomic_fetch_or_explicit(&g_helper_cov[id >> 6], UINT64_C(1) << (id & 63u),
+			memory_order_relaxed);
+}
+
+static void cov_mark_exit(unsigned k) {
+	if (k < 64u)
+		atomic_fetch_or_explicit(&g_exit_cov, UINT64_C(1) << k, memory_order_relaxed);
+}
+
+static unsigned popcount64(uint64_t x) {
+	return (unsigned)__builtin_popcountll(x);
+}
+
+static unsigned count_scalar_cov(void) {
+	return popcount64(atomic_load_explicit(&g_scalar_cov[0], memory_order_relaxed)) +
+		popcount64(atomic_load_explicit(&g_scalar_cov[1], memory_order_relaxed));
+}
+
+static unsigned count_helper_cov(void) {
+	unsigned total = 0;
+	for (unsigned i = 0; i < 8; ++i)
+		total += popcount64(atomic_load_explicit(&g_helper_cov[i], memory_order_relaxed));
+	return total;
+}
+
+static unsigned count_exit_cov(void) {
+	return popcount64(atomic_load_explicit(&g_exit_cov, memory_order_relaxed));
+}
+
+static void init_guest_state(c64_engine *eng, const fuzz_case *fc,
+							uint8_t data_init[FUZZ_DATA_SIZE]) {
+	rng_t r = {fc->state_seed};
+	c64_guest_context *ctx = c64_engine_context(eng);
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->pc.value = FUZZ_CODE_ADDR;
+	ctx->sp = FUZZ_DATA_ADDR + 0x1800u;
+	ctx->nzcv = (rng_u32(&r) & 0xfu) << 28;
+	ctx->tpidr_el0 = rng_next(&r);
+	ctx->fpcr = 0;
+	ctx->fpsr = 0;
+
+	static const uint64_t edges[] = {
+		0, 1, UINT64_MAX, UINT64_C(0x7fffffff), UINT64_C(0x80000000),
+		UINT64_C(0xffffffff), UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000),
+	};
+	for (unsigned i = 0; i < 31u; ++i) {
+		if ((i & 3u) == 0 && i <= 20u) {
+			/* Valid data pointer (aligned or occasionally unaligned/edge). */
+			uint64_t off = (rng_u32(&r) & 7u) == 0 ? (rng_u32(&r) & 0x1ff0u)
+												: (rng_u32(&r) & 0x1e00u);
+			if ((rng_u32(&r) & 31u) == 0)
+				ctx->x[i] = UINT64_C(0xdead0000) + off; /* Occasional faulting pointer */
+			else
+				ctx->x[i] = FUZZ_DATA_ADDR + off;
+		} else if ((rng_u32(&r) & 3u) == 0) {
+			ctx->x[i] = edges[rng_range(&r, 8u)];
+		} else {
+			ctx->x[i] = rng_next(&r);
+		}
+	}
+	static const uint64_t fp_edges[] = {
+		UINT64_C(0x0000000000000000), UINT64_C(0x8000000000000000),
+		UINT64_C(0x3ff0000000000000), UINT64_C(0xbff0000000000000),
+		UINT64_C(0x4029000000000000), UINT64_C(0x7ff0000000000000),
+		UINT64_C(0x7ff8000000000000), UINT64_C(0x3f800000bf800000),
+	};
+	for (unsigned i = 0; i < 32u; ++i) {
+		if ((rng_u32(&r) & 3u) == 0) {
+			ctx->v[i].lo = fp_edges[rng_range(&r, 8u)];
+			ctx->v[i].hi = fp_edges[rng_range(&r, 8u)];
+		} else {
+			ctx->v[i].lo = rng_next(&r);
+			ctx->v[i].hi = rng_next(&r);
+		}
+	}
+	for (unsigned i = 0; i < FUZZ_DATA_SIZE; i += 8u) {
+		uint64_t v = rng_next(&r);
+		c64_store_le64(data_init + i, v);
+	}
+}
+
+static bool setup_engine(c64_engine **out, c64_engine_mode emode, c64_va_mode vmode) {
+	c64_guest_profile prof = c64_profile_default();
+	prof.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	if (c64_engine_create(&prof, out) != C64_OK)
+		return false;
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = emode;
+	cfg.va_mode = vmode;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.compiler = C64_COMPILER_LOCAL;
+	cfg.executor = C64_EXECUTOR_LOCAL;
+	if (c64_engine_configure(*out, &cfg) != C64_OK) {
+		c64_engine_destroy(*out);
+		*out = NULL;
+		return false;
+	}
+	c64_vm *vm = c64_engine_memory(*out);
+	c64_guest_range cr = {{FUZZ_CODE_ADDR}, {C64_PAGE_SIZE}};
+	c64_guest_range dr = {{FUZZ_DATA_ADDR}, {FUZZ_DATA_SIZE}};
+	if (c64_vm_map(vm, cr, C64_PERM_READ | C64_PERM_EXEC) != C64_OK ||
+		c64_vm_map(vm, dr, C64_PERM_READ | C64_PERM_WRITE) != C64_OK) {
+		c64_engine_destroy(*out);
+		*out = NULL;
+		return false;
+	}
+	return true;
+}
+
+static bool load_case_into(c64_engine *eng, const fuzz_case *fc,
+							const uint8_t data_init[FUZZ_DATA_SIZE]) {
+	c64_vm *vm = c64_engine_memory(eng);
+	c64_guest_range cr = {{FUZZ_CODE_ADDR}, {C64_PAGE_SIZE}};
+	c64_fault fault = {0};
+	if (c64_vm_protect(vm, cr, C64_PERM_READ | C64_PERM_WRITE) != C64_OK)
+		return false;
+	uint8_t code_buf[C64_PAGE_SIZE];
+	memset(code_buf, 0, sizeof(code_buf));
+	for (uint32_t i = 0; i < fc->ninsns; ++i)
+		c64_store_le32(code_buf + i * 4u, fc->insns[i]);
+	if (c64_vm_write(vm, FUZZ_CODE_ADDR, code_buf, sizeof(code_buf), &fault) != C64_OK)
+		return false;
+	if (c64_vm_protect(vm, cr, C64_PERM_READ | C64_PERM_EXEC) != C64_OK)
+		return false;
+	if (c64_vm_write(vm, FUZZ_DATA_ADDR, data_init, FUZZ_DATA_SIZE, &fault) != C64_OK)
+		return false;
+	return true;
+}
+
+static void record_coverage(const fuzz_case *fc, c64_exit_kind exit_k) {
+	c64_guest_profile prof = c64_profile_default();
+	prof.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	for (uint32_t i = 0; i < fc->ninsns; ++i) {
+		c64_decoded d = {0};
+		if (c64_decode((c64_guest_pc){FUZZ_CODE_ADDR + i * 4u}, fc->insns[i], &prof, &d) ==
+			C64_DECODED && d.info)
+			cov_mark_scalar((unsigned)d.info->opcode);
+		c64_helper h = {0};
+		if (c64_helper_classify(fc->insns[i], &h))
+			cov_mark_helper((unsigned)h.id);
+	}
+	cov_mark_exit((unsigned)exit_k);
+}
+
+static bool save_mismatch(const fuzz_case *fc, const char *reason, const c64_report_view *ref_r,
+							const c64_report_view *jit_r, const c64_guest_context *ref_c,
+							const c64_guest_context *jit_c) {
+	uint64_t h = UINT64_C(14695981039346656037);
+	for (const char *p = reason; *p; ++p)
+		h = (h ^ (uint8_t)*p) * UINT64_C(1099511628211);
+	h = (h ^ (uint64_t)ref_r->kind ^ ((uint64_t)jit_r->kind << 8)) * UINT64_C(1099511628211);
+	if (fc->ninsns > 0)
+		h = (h ^ (fc->insns[0] >> 20)) * UINT64_C(1099511628211);
+
+	pthread_mutex_lock(&g_crash_lock);
+	uint64_t saved = atomic_load_explicit(&g_saved_crashes, memory_order_relaxed);
+	bool dup = false;
+	for (uint64_t i = 0; i < saved && i < FUZZ_MAX_CRASHES; ++i) {
+		if (atomic_load_explicit(&g_seen_hashes[i], memory_order_relaxed) == h) {
+			dup = true;
+			break;
+		}
+	}
+	if (!dup && saved < FUZZ_MAX_CRASHES) {
+		atomic_store_explicit(&g_seen_hashes[saved], h, memory_order_relaxed);
+		atomic_store_explicit(&g_saved_crashes, saved + 1, memory_order_relaxed);
+		char dir[600], p_bin[680], p_txt[680];
+		snprintf(dir, sizeof(dir), "%s/crashes", g_workdir);
+		(void)mkdir(g_workdir, 0755);
+		(void)mkdir(dir, 0755);
+		snprintf(p_bin, sizeof(p_bin), "%s/mismatch-%016" PRIx64 ".repro", dir, h);
+		snprintf(p_txt, sizeof(p_txt), "%s/mismatch-%016" PRIx64 ".txt", dir, h);
+		FILE *fb = fopen(p_bin, "wb");
+		if (fb) {
+			(void)fwrite(fc, sizeof(*fc), 1, fb);
+			fclose(fb);
+		}
+		FILE *ft = fopen(p_txt, "w");
+		if (ft) {
+			fprintf(ft, "reason: %s\nva_mode: %u\nseed: 0x%016" PRIx64 "\n", reason, fc->va_mode,
+				fc->state_seed);
+			fprintf(ft, "ref: exit=%d pc=0x%" PRIx64 " insns=%" PRIu64 " fault=(%d,%d,0x%" PRIx64 ")\n",
+				(int)ref_r->kind, ref_r->pc.value, ref_r->instructions, (int)ref_r->fault.kind,
+				(int)ref_r->fault.access, ref_r->fault.address.value);
+			fprintf(ft, "jit: exit=%d pc=0x%" PRIx64 " insns=%" PRIu64 " fault=(%d,%d,0x%" PRIx64 ")\n",
+				(int)jit_r->kind, jit_r->pc.value, jit_r->instructions, (int)jit_r->fault.kind,
+				(int)jit_r->fault.access, jit_r->fault.address.value);
+			fprintf(ft, "nzcv: ref=0x%08x jit=0x%08x  sp: ref=0x%" PRIx64 " jit=0x%" PRIx64 "\n",
+				ref_c->nzcv, jit_c->nzcv, ref_c->sp, jit_c->sp);
+			fprintf(ft, "fpcr: ref=0x%08x jit=0x%08x  fpsr: ref=0x%08x jit=0x%08x\n",
+				ref_c->fpcr, jit_c->fpcr, ref_c->fpsr, jit_c->fpsr);
+			for (unsigned i = 0; i < 31u; ++i) {
+				if (ref_c->x[i] != jit_c->x[i])
+					fprintf(ft, "x%-2u: ref=0x%016" PRIx64 " jit=0x%016" PRIx64 "\n", i,
+						ref_c->x[i], jit_c->x[i]);
+			}
+			for (unsigned i = 0; i < 32u; ++i) {
+				if (ref_c->v[i].lo != jit_c->v[i].lo || ref_c->v[i].hi != jit_c->v[i].hi)
+					fprintf(ft, "v%-2u: ref=%016" PRIx64 ":%016" PRIx64 " jit=%016" PRIx64 ":%016" PRIx64 "\n",
+						i, ref_c->v[i].hi, ref_c->v[i].lo, jit_c->v[i].hi, jit_c->v[i].lo);
+			}
+			fprintf(ft, "insns (%u):\n", fc->ninsns);
+			for (uint32_t i = 0; i < fc->ninsns; ++i)
+				fprintf(ft, "  [%02u] 0x%08x\n", i, fc->insns[i]);
+			fclose(ft);
+		}
+		fprintf(stderr, "[MISMATCH] %s (saved %s)\n", reason, p_txt);
+	}
+	pthread_mutex_unlock(&g_crash_lock);
+	return true;
+}
+
+static bool compare_results(const c64_report_view *rr, const c64_report_view *jr,
+							const c64_guest_context *rc, const c64_guest_context *jc,
+							char reason[128]) {
+	reason[0] = '\0';
+	if (rr->kind != jr->kind)
+		snprintf(reason, 128, "exit_kind ref=%d jit=%d", (int)rr->kind, (int)jr->kind);
+	else if (rr->pc.value != jr->pc.value)
+		snprintf(reason, 128, "pc ref=0x%" PRIx64 " jit=0x%" PRIx64, rr->pc.value, jr->pc.value);
+	else if (rr->kind == C64_EXIT_FAULT &&
+			(rr->fault.kind != jr->fault.kind || rr->fault.access != jr->fault.access ||
+			rr->fault.address.value != jr->fault.address.value))
+		snprintf(reason, 128, "fault ref=(%d,%d,0x%" PRIx64 ") jit=(%d,%d,0x%" PRIx64 ")",
+			(int)rr->fault.kind, (int)rr->fault.access, rr->fault.address.value,
+			(int)jr->fault.kind, (int)jr->fault.access, jr->fault.address.value);
+	else if (rc->sp != jc->sp)
+		snprintf(reason, 128, "sp mismatch");
+	else if (rc->nzcv != jc->nzcv)
+		snprintf(reason, 128, "nzcv ref=0x%08x jit=0x%08x", rc->nzcv, jc->nzcv);
+	else if (rc->tpidr_el0 != jc->tpidr_el0)
+		snprintf(reason, 128, "tpidr_el0 mismatch");
+	else if (rc->fpcr != jc->fpcr)
+		snprintf(reason, 128, "fpcr ref=0x%08x jit=0x%08x", rc->fpcr, jc->fpcr);
+	else {
+		for (unsigned i = 0; i < 31u && !reason[0]; ++i) {
+			if (rc->x[i] != jc->x[i])
+				snprintf(reason, 128, "x%u mismatch", i);
+		}
+		for (unsigned i = 0; i < 32u && !reason[0]; ++i) {
+			if (rc->v[i].lo != jc->v[i].lo || rc->v[i].hi != jc->v[i].hi)
+				snprintf(reason, 128, "v%u mismatch", i);
+		}
+	}
+	return reason[0] == '\0';
+}
+
+static bool diff_one(c64_engine *ref, c64_engine *jit, const fuzz_case *fc, bool verbose) {
+	uint8_t data_init[FUZZ_DATA_SIZE];
+	init_guest_state(ref, fc, data_init);
+	memset(ref->sve_p, 0, sizeof(ref->sve_p));
+	ref->sve_ffr = 0;
+	ref->dit = false;
+	*c64_engine_context(jit) = *c64_engine_context(ref);
+	memset(jit->sve_p, 0, sizeof(jit->sve_p));
+	jit->sve_ffr = 0;
+	jit->dit = false;
+
+	if (!load_case_into(ref, fc, data_init) || !load_case_into(jit, fc, data_init))
+		return true;
+
+	c64_budget b = {.present = true, .instructions = FUZZ_BUDGET};
+	c64_report_view rr = c64_engine_run(ref, b);
+	c64_report_view jr = c64_engine_run(jit, b);
+
+	record_coverage(fc, rr.kind);
+	if (c64_native_available())
+		atomic_fetch_add_explicit(&g_jit_execs, 1, memory_order_relaxed);
+
+	const c64_guest_context *rc = c64_engine_context(ref);
+	const c64_guest_context *jc = c64_engine_context(jit);
+
+	char reason[128] = {0};
+	if (compare_results(&rr, &jr, rc, jc, reason)) {
+		uint8_t rmem[FUZZ_DATA_SIZE], jmem[FUZZ_DATA_SIZE];
+		c64_fault f1 = {0}, f2 = {0};
+		if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR, rmem, sizeof(rmem), &f1) == C64_OK &&
+			c64_vm_read(c64_engine_memory(jit), FUZZ_DATA_ADDR, jmem, sizeof(jmem), &f2) == C64_OK) {
+			if (memcmp(rmem, jmem, sizeof(rmem)) != 0)
+				snprintf(reason, sizeof(reason), "guest_memory mismatch");
+		}
+	}
+
+	if (reason[0]) {
+		atomic_fetch_add_explicit(&g_mismatches, 1, memory_order_relaxed);
+		if (verbose)
+			fprintf(stderr, "REPRO MISMATCH: %s\n", reason);
+		else
+			(void)save_mismatch(fc, reason, &rr, &jr, rc, jc);
+		return false;
+	}
+	return true;
+}
+
+typedef struct {
+	c64_engine *eng;
+	pthread_barrier_t *gate;
+	c64_budget budget;
+	c64_report_view rep;
+} mt_guest_arg;
+
+static void *mt_guest_runner(void *arg) {
+	mt_guest_arg *a = (mt_guest_arg *)arg;
+	(void)pthread_barrier_wait(a->gate);
+	a->rep = c64_engine_run(a->eng, a->budget);
+	return NULL;
+}
+
+static void fuzz_mt_shared_jit(rng_t *r) {
+	/* Multi-threaded shared-VM + shared-JIT differential & atomic concurrency test:
+		spawns 2..4 concurrent guest threads via c64_engine_create_thread_with_jit
+		synchronized at a start barrier to stress concurrent JIT compilation,
+		superblock chaining, Direct-VA thread safety, and shared atomic counters. */
+	static const uint32_t va_modes[] = {C64_VA_AUTO, C64_VA_BIASED, C64_VA_PORTABLE};
+	c64_va_mode vmode = (c64_va_mode)va_modes[rng_range(r, 3u)];
+	unsigned nt = 2u + rng_range(r, 3u); /* 2, 3, or 4 guest threads */
+	bool atomic_mode = (rng_u32(r) & 1u) != 0;
+
+	c64_engine *parent = NULL;
+	if (!setup_engine(&parent, C64_ENGINE_JIT, vmode))
+		return;
+	__atomic_store_n(&parent->vm->threaded, true, __ATOMIC_RELEASE);
+
+	fuzz_case fc;
+	memset(&fc, 0, sizeof(fc));
+	fc.magic = FUZZ_REPRO_MAGIC;
+	fc.va_mode = (uint32_t)vmode;
+	fc.state_seed = rng_next(r);
+
+	uint8_t data_init[FUZZ_DATA_SIZE];
+	memset(data_init, 0, sizeof(data_init));
+	uint32_t iters = 16u;
+	uint64_t init_counter = rng_u32(r) & 0xffffu;
+	uint32_t atomic_kind = rng_range(r, 4u);
+
+	if (atomic_mode) {
+		/* Sub-mode B: all threads hammer shared counter at [X0] with LSE or LL/SC atomics. */
+		c64_store_le64(data_init, init_counter);
+		unsigned idx = 0;
+		fc.insns[idx++] = 0xd2800007u | (iters << 5); /* MOV X7, #iters */
+		fc.insns[idx++] = 0xd2800021u; /* MOV X1, #1 */
+		unsigned loop = idx;
+		if (atomic_kind == 0) {
+			fc.insns[idx++] = 0xf8e1001fu; /* LDADDAL X1, XZR, [X0] */
+		} else if (atomic_kind == 1) {
+			fc.insns[idx++] = 0xb8e1001fu; /* LDADDAL W1, WZR, [X0] */
+		} else if (atomic_kind == 2) {
+			/* CASAL 64-bit retry loop */
+			unsigned cas_retry = idx;
+			fc.insns[idx++] = 0xf9400002u; /* LDR X2, [X0] */
+			fc.insns[idx++] = 0xaa0203e4u; /* MOV X4, X2 */
+			fc.insns[idx++] = 0x91000443u; /* ADD X3, X2, #1 */
+			fc.insns[idx++] = 0xc8e2fc03u; /* CASAL X2, X3, [X0] */
+			fc.insns[idx++] = 0xeb04005fu; /* CMP X2, X4 */
+			int32_t crel = (int32_t)cas_retry - (int32_t)idx;
+			fc.insns[idx++] = 0x54000001u | (((uint32_t)crel & 0x7ffffu) << 5); /* B.NE cas_retry */
+		} else {
+			/* LDAXR + ADD + STLXR 64-bit retry loop */
+			unsigned ll_retry = idx;
+			fc.insns[idx++] = 0xc85ffc02u; /* LDAXR X2, [X0] */
+			fc.insns[idx++] = 0x91000442u; /* ADD X2, X2, #1 */
+			fc.insns[idx++] = 0xc803fc02u; /* STLXR W3, X2, [X0] */
+			int32_t lrel = (int32_t)ll_retry - (int32_t)idx;
+			fc.insns[idx++] = 0x35000003u | (((uint32_t)lrel & 0x7ffffu) << 5); /* CBNZ W3, ll_retry */
+		}
+		fc.insns[idx++] = 0xf10004e7u; /* SUBS X7, X7, #1 */
+		int32_t rel = (int32_t)loop - (int32_t)idx;
+		fc.insns[idx++] = 0x54000001u | (((uint32_t)rel & 0x7ffffu) << 5); /* B.NE loop */
+		fc.insns[idx++] = UINT32_C(0xd4200000); /* BRK #0 */
+		fc.ninsns = idx;
+	} else {
+		/* Sub-mode A: disjoint-slice parallel differential on shared hot multi-block code.
+			Only ALU + Vector + local [SP, #imm] loads/stores so slices cannot overlap. */
+		unsigned idx = 0;
+		uint32_t cnt = 2u + rng_range(r, 4u);
+		fc.insns[idx++] = 0xd2800007u | (cnt << 5); /* MOV X7, #cnt */
+		unsigned loop = idx;
+		for (unsigned b = 0; b < 6u; ++b) {
+			uint32_t pick = rng_range(r, 10u);
+			uint32_t w;
+			if (pick < 4u)
+				w = gen_scalar_alu(r);
+			else if (pick < 8u) {
+				/* Keep vector ops register-only so threads cannot touch sibling slices. */
+				w = gen_vector_fp(r);
+				c64_helper vh = {0};
+				if (c64_helper_classify(w, &vh) &&
+					(vh.count || (vh.effects.read_state & C64_H_MEM) ||
+					(vh.effects.write_state & C64_H_MEM)))
+					w = gen_scalar_alu(r);
+			} else {
+				/* Bounded [SP, #imm] 64-bit load/store within thread's private 2 KiB slice. */
+				uint32_t load = rng_u32(r) & 1u;
+				uint32_t rt = pick_gpr_no_sp(r);
+				w = 0xf90003e0u | (load << 22) | ((rng_u32(r) & 0x1fu) << 10) | rt;
+			}
+			/* Keep X7 (loop counter) and SP intact. */
+			if ((w & 31u) == 7u || (w & 31u) == 31u)
+				w = (w & ~31u) | 6u;
+			fc.insns[idx++] = w;
+		}
+		fc.insns[idx++] = 0xf10004e7u; /* SUBS X7, X7, #1 */
+		int32_t rel = (int32_t)loop - (int32_t)idx;
+		fc.insns[idx++] = 0x54000001u | (((uint32_t)rel & 0x7ffffu) << 5); /* B.NE loop */
+		fc.insns[idx++] = UINT32_C(0xd4200000); /* BRK #0 */
+		fc.ninsns = idx;
+		for (unsigned i = 0; i < FUZZ_DATA_SIZE; i += 8u)
+			c64_store_le64(data_init + i, rng_next(r));
+	}
+
+	if (!load_case_into(parent, &fc, data_init)) {
+		c64_engine_destroy(parent);
+		return;
+	}
+
+	c64_engine *threads[4] = {0};
+	c64_guest_context init_ctxs[4];
+	threads[0] = parent;
+	bool ok_create = true;
+	for (unsigned t = 1; t < nt; ++t) {
+		if (c64_engine_create_thread_with_jit(parent, NULL, &threads[t]) != C64_OK) {
+			ok_create = false;
+			break;
+		}
+	}
+	if (!ok_create) {
+		for (unsigned t = 1; t < nt; ++t)
+			if (threads[t])
+				c64_engine_destroy(threads[t]);
+		c64_engine_destroy(parent);
+		return;
+	}
+
+	for (unsigned t = 0; t < nt; ++t) {
+		c64_guest_context *ctx = c64_engine_context(threads[t]);
+		memset(ctx, 0, sizeof(*ctx));
+		ctx->pc.value = FUZZ_CODE_ADDR;
+		ctx->sp = FUZZ_DATA_ADDR + t * 0x800u + 0x200u;
+		ctx->nzcv = (rng_u32(r) & 0xfu) << 28;
+		ctx->tpidr_el0 = rng_next(r);
+		if (atomic_mode) {
+			ctx->x[0] = FUZZ_DATA_ADDR;
+		} else {
+			for (unsigned g = 0; g < 31u; ++g)
+				ctx->x[g] = ((g & 3u) == 0 && g <= 20u)
+								? (FUZZ_DATA_ADDR + t * 0x800u + 0x100u)
+								: rng_next(r);
+			for (unsigned v = 0; v < 32u; ++v) {
+				ctx->v[v].lo = rng_next(r);
+				ctx->v[v].hi = rng_next(r);
+			}
+		}
+		init_ctxs[t] = *ctx;
+	}
+
+	pthread_barrier_t gate;
+	pthread_barrier_init(&gate, NULL, nt);
+	pthread_t tids[4];
+	mt_guest_arg args[4];
+	c64_budget bud = {.present = true, .instructions = atomic_mode ? 4096u : FUZZ_BUDGET};
+	for (unsigned t = 0; t < nt; ++t) {
+		args[t] = (mt_guest_arg){.eng = threads[t], .gate = &gate, .budget = bud};
+		if (pthread_create(&tids[t], NULL, mt_guest_runner, &args[t]) != 0) {
+			/* Unlikely; clean up cleanly if pthread_create fails. */
+			for (unsigned j = 0; j < t; ++j)
+				pthread_join(tids[j], NULL);
+			pthread_barrier_destroy(&gate);
+			for (unsigned j = 1; j < nt; ++j)
+				c64_engine_destroy(threads[j]);
+			c64_engine_destroy(parent);
+			return;
+		}
+	}
+	for (unsigned t = 0; t < nt; ++t)
+		pthread_join(tids[t], NULL);
+	pthread_barrier_destroy(&gate);
+
+	if (atomic_mode) {
+		uint8_t out_mem[8] = {0};
+		c64_fault flt = {0};
+		bool all_brk = true;
+		for (unsigned t = 0; t < nt; ++t)
+			if (args[t].rep.kind != C64_EXIT_BREAKPOINT)
+				all_brk = false;
+		if (all_brk &&
+			c64_vm_read(c64_engine_memory(parent), FUZZ_DATA_ADDR, out_mem, 8, &flt) == C64_OK) {
+			uint64_t got = c64_load_le64(out_mem);
+			uint64_t exp = (atomic_kind == 1)
+								? ((init_counter + (uint64_t)nt * iters) & UINT32_MAX)
+								: (init_counter + (uint64_t)nt * iters);
+			uint64_t cmp_got = (atomic_kind == 1) ? (got & UINT32_MAX) : got;
+			if (cmp_got != exp) {
+				char reason[128];
+				snprintf(reason, sizeof(reason),
+					"mt_atomic(kind=%u,nt=%u) got=%" PRIu64 " exp=%" PRIu64,
+					atomic_kind, nt, cmp_got, exp);
+				atomic_fetch_add_explicit(&g_mismatches, 1, memory_order_relaxed);
+				(void)save_mismatch(&fc, reason, &args[0].rep, &args[0].rep,
+					&init_ctxs[0], c64_engine_context(threads[0]));
+			}
+		}
+	} else {
+		/* Verify each thread's final registers + private 2 KiB slice against reference interpreter. */
+		c64_engine *ref = NULL;
+		if (setup_engine(&ref, C64_ENGINE_INTERP, C64_VA_PORTABLE)) {
+			uint8_t jmem[FUZZ_DATA_SIZE];
+			c64_fault f1 = {0}, f2 = {0};
+			bool have_jmem = c64_vm_read(c64_engine_memory(parent), FUZZ_DATA_ADDR, jmem,
+								sizeof(jmem), &f1) == C64_OK;
+			for (unsigned t = 0; t < nt; ++t) {
+				if (!load_case_into(ref, &fc, data_init))
+					break;
+				*c64_engine_context(ref) = init_ctxs[t];
+				c64_report_view rr = c64_engine_run(ref, bud);
+				char reason[128] = {0};
+				if (compare_results(&rr, &args[t].rep, c64_engine_context(ref),
+						c64_engine_context(threads[t]), reason) && have_jmem) {
+					uint8_t rslice[0x800u];
+					if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR + t * 0x800u,
+							rslice, sizeof(rslice), &f2) == C64_OK &&
+						memcmp(rslice, jmem + t * 0x800u, sizeof(rslice)) != 0)
+						snprintf(reason, sizeof(reason), "mt_slice(t=%u) memory mismatch", t);
+				}
+				if (reason[0]) {
+					char full[128];
+					snprintf(full, sizeof(full), "mt(t=%u/%u): %.96s", t, nt, reason);
+					atomic_fetch_add_explicit(&g_mismatches, 1, memory_order_relaxed);
+					(void)save_mismatch(&fc, full, &rr, &args[t].rep,
+						c64_engine_context(ref), c64_engine_context(threads[t]));
+					break;
+				}
+			}
+			c64_engine_destroy(ref);
+		}
+	}
+
+	record_coverage(&fc, args[0].rep.kind);
+	atomic_fetch_add_explicit(&g_mt_execs, 1, memory_order_relaxed);
+	if (c64_native_available())
+		atomic_fetch_add_explicit(&g_jit_execs, 1, memory_order_relaxed);
+
+	/* Destroy all child thread engines before parent (which owns VM + shared JIT backend). */
+	for (unsigned t = 1; t < nt; ++t)
+		c64_engine_destroy(threads[t]);
+	c64_engine_destroy(parent);
+}
+
+static void fuzz_elf_and_artifact(rng_t *r) {
+	/* 1. Mutated ELF64 header fuzzing */
+	uint8_t buf[512];
+	for (size_t i = 0; i < sizeof(buf); i += 8u)
+		c64_store_le64(buf + i, rng_next(r));
+	buf[0] = 0x7f;
+	buf[1] = 'E';
+	buf[2] = 'L';
+	buf[3] = 'F';
+	buf[4] = 2; /* ELF64 */
+	buf[5] = 1; /* Little-endian */
+	buf[6] = 1; /* Version */
+	buf[18] = 183; /* EM_AARCH64 */
+	buf[19] = 0;
+	c64_elf elf = {0};
+	if (c64_elf_parse((c64_byte_span){buf, sizeof(buf)}, C64_PIE_BASE, &elf) == C64_OK) {
+		c64_functions funcs = {0};
+		c64_elf_functions(&elf, &funcs);
+		c64_elf_destroy(&elf);
+	}
+	atomic_fetch_add_explicit(&g_elf_execs, 1, memory_order_relaxed);
+
+	/* 2. Mutated wire artifact decode + validate fuzzing */
+	c64_artifact art;
+	if (c64_artifact_decode((c64_byte_span){buf, sizeof(buf)}, &art) == C64_OK)
+		(void)c64_artifact_validate(&art);
+	atomic_fetch_add_explicit(&g_art_execs, 1, memory_order_relaxed);
+}
+
+static void *worker_main(void *arg) {
+	unsigned tid = (unsigned)(uintptr_t)arg;
+	rng_t r = {g_base_seed ^ ((uint64_t)(tid + 1u) * UINT64_C(0x9e3779b97f4a7c15))};
+	c64_engine *ref = NULL;
+	c64_engine *jit_direct = NULL, *jit_port = NULL;
+	c64_va_mode direct_mode = (tid & 1u) ? C64_VA_BIASED : C64_VA_AUTO;
+	uint64_t local_iters = 0;
+
+	while (!g_stop) {
+		if (g_mode == MODE_ELF) {
+			fuzz_elf_and_artifact(&r);
+			atomic_fetch_add_explicit(&g_execs, 1, memory_order_relaxed);
+			continue;
+		}
+		if (g_mode == MODE_MT) {
+			fuzz_mt_shared_jit(&r);
+			atomic_fetch_add_explicit(&g_execs, 1, memory_order_relaxed);
+			continue;
+		}
+		if (!ref || (local_iters % FUZZ_RESET_INTERVAL) == 0) {
+			if (ref)
+				c64_engine_destroy(ref);
+			if (jit_direct)
+				c64_engine_destroy(jit_direct);
+			if (jit_port)
+				c64_engine_destroy(jit_port);
+			ref = jit_direct = jit_port = NULL;
+			/* Keep at most one 32 GiB Direct-VA aperture per worker thread so
+				multi-threaded campaigns stay comfortably inside RV64 Sv39 VA space,
+				alternating C64_VA_AUTO and C64_VA_BIASED across reset epochs. */
+			direct_mode = (direct_mode == C64_VA_AUTO) ? C64_VA_BIASED : C64_VA_AUTO;
+			if (!setup_engine(&ref, C64_ENGINE_INTERP, C64_VA_PORTABLE) ||
+				!setup_engine(&jit_port, C64_ENGINE_JIT, C64_VA_PORTABLE))
+				break;
+			if (!setup_engine(&jit_direct, C64_ENGINE_JIT, direct_mode))
+				jit_direct = NULL;
+		}
+		fuzz_case fc;
+		generate_case(&r, g_mode, &fc);
+		if (g_mode == MODE_CFG)
+			atomic_fetch_add_explicit(&g_cfg_execs, 1, memory_order_relaxed);
+		c64_engine *jit;
+		if (fc.va_mode == C64_VA_PORTABLE || !jit_direct) {
+			fc.va_mode = C64_VA_PORTABLE;
+			jit = jit_port;
+		} else {
+			fc.va_mode = (uint32_t)direct_mode;
+			jit = jit_direct;
+		}
+		(void)diff_one(ref, jit, &fc, false);
+		if ((local_iters & 63u) == 0)
+			fuzz_elf_and_artifact(&r);
+		if (g_mode == MODE_MIXED && (local_iters & 255u) == 128u)
+			fuzz_mt_shared_jit(&r);
+		++local_iters;
+		atomic_fetch_add_explicit(&g_execs, 1, memory_order_relaxed);
+	}
+
+	if (ref)
+		c64_engine_destroy(ref);
+	if (jit_direct)
+		c64_engine_destroy(jit_direct);
+	if (jit_port)
+		c64_engine_destroy(jit_port);
+	return NULL;
+}
+
+static const char *mode_name(fuzz_mode m) {
+	switch (m) {
+	case MODE_SCALAR: return "scalar";
+	case MODE_VECTOR: return "vector";
+	case MODE_MEM: return "mem";
+	case MODE_ELF: return "elf";
+	case MODE_CFG: return "cfg";
+	case MODE_MT: return "mt";
+	default: return "mixed";
+	}
+}
+
+static void write_status(void) {
+	time_t now = time(NULL);
+	double elapsed = (double)(now - g_start_time);
+	if (elapsed < 1.0)
+		elapsed = 1.0;
+	uint64_t execs = atomic_load_explicit(&g_execs, memory_order_relaxed);
+	uint64_t jits = atomic_load_explicit(&g_jit_execs, memory_order_relaxed);
+	uint64_t cfgs = atomic_load_explicit(&g_cfg_execs, memory_order_relaxed);
+	uint64_t mts = atomic_load_explicit(&g_mt_execs, memory_order_relaxed);
+	uint64_t elfs = atomic_load_explicit(&g_elf_execs, memory_order_relaxed);
+	uint64_t arts = atomic_load_explicit(&g_art_execs, memory_order_relaxed);
+	uint64_t mism = atomic_load_explicit(&g_mismatches, memory_order_relaxed);
+	uint64_t saved = atomic_load_explicit(&g_saved_crashes, memory_order_relaxed);
+	unsigned scov = count_scalar_cov();
+	unsigned hcov = count_helper_cov();
+	unsigned ecov = count_exit_cov();
+	double eps = (double)execs / elapsed;
+
+	(void)mkdir(g_workdir, 0755);
+	char tmp[600], dst[600];
+	snprintf(tmp, sizeof(tmp), "%s/status.json.tmp", g_workdir);
+	snprintf(dst, sizeof(dst), "%s/status.json", g_workdir);
+	FILE *f = fopen(tmp, "w");
+	if (f) {
+		fprintf(f,
+			"{\n"
+			"  \"pid\": %ld,\n"
+			"  \"mode\": \"%s\",\n"
+			"  \"native_jit\": %s,\n"
+			"  \"threads\": %u,\n"
+			"  \"uptime_sec\": %" PRIu64 ",\n"
+			"  \"execs\": %" PRIu64 ",\n"
+			"  \"execs_per_sec\": %.1f,\n"
+			"  \"jit_execs\": %" PRIu64 ",\n"
+			"  \"cfg_execs\": %" PRIu64 ",\n"
+			"  \"mt_execs\": %" PRIu64 ",\n"
+			"  \"elf_execs\": %" PRIu64 ",\n"
+			"  \"artifact_execs\": %" PRIu64 ",\n"
+			"  \"mismatches\": %" PRIu64 ",\n"
+			"  \"saved_crashes\": %" PRIu64 ",\n"
+			"  \"scalar_opcodes_covered\": %u,\n"
+			"  \"helper_forms_covered\": %u,\n"
+			"  \"exit_kinds_covered\": %u,\n"
+			"  \"updated_epoch\": %ld\n"
+			"}\n",
+			(long)getpid(), mode_name(g_mode), c64_native_available() ? "true" : "false",
+			g_threads, (uint64_t)(now - g_start_time), execs, eps, jits, cfgs, mts, elfs, arts,
+			mism, saved, scov, hcov, ecov, (long)now);
+		fclose(f);
+		(void)rename(tmp, dst);
+	}
+	printf("[fuzz] uptime=%" PRIu64 "s mode=%s jit=%s execs=%" PRIu64 " (%.1f/s) "
+		"mt=%" PRIu64 " cov(scalar=%u/73 helper=%u/%u exit=%u) mismatches=%" PRIu64 " saved=%" PRIu64 "\n",
+		(uint64_t)(now - g_start_time), mode_name(g_mode), c64_native_available() ? "on" : "off",
+		execs, eps, mts, scov, hcov, (unsigned)C64_HELPER_COUNT, ecov, mism, saved);
+	fflush(stdout);
+}
+
+static int run_repro(const char *path) {
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		fprintf(stderr, "cannot open repro %s: %s\n", path, strerror(errno));
+		return 2;
+	}
+	fuzz_case fc;
+	if (fread(&fc, sizeof(fc), 1, f) != 1 || fc.magic != FUZZ_REPRO_MAGIC ||
+		fc.ninsns == 0 || fc.ninsns > FUZZ_MAX_INSNS) {
+		fclose(f);
+		fprintf(stderr, "invalid repro file: %s\n", path);
+		return 2;
+	}
+	fclose(f);
+	c64_engine *ref = NULL, *jit = NULL;
+	if (!setup_engine(&ref, C64_ENGINE_INTERP, C64_VA_PORTABLE) ||
+		!setup_engine(&jit, C64_ENGINE_JIT, (c64_va_mode)fc.va_mode)) {
+		fprintf(stderr, "engine setup failed\n");
+		return 2;
+	}
+	bool ok = diff_one(ref, jit, &fc, true);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+	printf("repro %s: %s\n", path, ok ? "PASS (no mismatch)" : "FAIL (mismatch reproduced)");
+	return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+	const char *repro_path = NULL;
+	for (int i = 1; i < argc; ++i) {
+		if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
+			g_threads = (unsigned)strtoul(argv[++i], NULL, 10);
+		else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
+			snprintf(g_workdir, sizeof(g_workdir), "%s", argv[++i]);
+		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
+			g_base_seed = strtoull(argv[++i], NULL, 0);
+		else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+			const char *m = argv[++i];
+			if (strcmp(m, "scalar") == 0)
+				g_mode = MODE_SCALAR;
+			else if (strcmp(m, "vector") == 0)
+				g_mode = MODE_VECTOR;
+			else if (strcmp(m, "mem") == 0)
+				g_mode = MODE_MEM;
+			else if (strcmp(m, "elf") == 0)
+				g_mode = MODE_ELF;
+			else if (strcmp(m, "cfg") == 0)
+				g_mode = MODE_CFG;
+			else if (strcmp(m, "mt") == 0)
+				g_mode = MODE_MT;
+			else
+				g_mode = MODE_MIXED;
+		} else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc)
+			g_duration_sec = strtoull(argv[++i], NULL, 10);
+		else if (strcmp(argv[i], "--report-sec") == 0 && i + 1 < argc)
+			g_report_sec = strtoull(argv[++i], NULL, 10);
+		else if (strcmp(argv[i], "--repro") == 0 && i + 1 < argc)
+			repro_path = argv[++i];
+		else {
+			fprintf(stderr,
+				"Usage: %s [-t threads] [-d workdir] [-s seed] "
+				"[-m mixed|scalar|vector|mem|cfg|mt|elf] [--seconds N] [--report-sec N] [--repro file]\n",
+				argv[0]);
+			return 2;
+		}
+	}
+	if (repro_path)
+		return run_repro(repro_path);
+	if (g_threads == 0)
+		g_threads = 1;
+	if (g_threads > 16)
+		g_threads = 16;
+	if (g_report_sec == 0)
+		g_report_sec = 5;
+	if (g_base_seed == 0)
+		g_base_seed = ((uint64_t)time(NULL) << 20) ^ ((uint64_t)getpid() * UINT64_C(0x9e3779b9));
+
+	struct sigaction sa = {.sa_handler = on_signal};
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+
+	g_start_time = time(NULL);
+	pthread_t tids[16];
+	for (unsigned t = 0; t < g_threads; ++t) {
+		if (pthread_create(&tids[t], NULL, worker_main, (void *)(uintptr_t)t) != 0) {
+			fprintf(stderr, "pthread_create failed\n");
+			return 1;
+		}
+	}
+
+	uint64_t next_report = g_report_sec;
+	while (!g_stop) {
+		sleep(1);
+		uint64_t up = (uint64_t)(time(NULL) - g_start_time);
+		if (up >= next_report) {
+			write_status();
+			next_report = up + g_report_sec;
+		}
+		if (g_duration_sec > 0 && up >= g_duration_sec) {
+			g_stop = 1;
+			break;
+		}
+	}
+
+	for (unsigned t = 0; t < g_threads; ++t)
+		pthread_join(tids[t], NULL);
+	write_status();
+	return atomic_load_explicit(&g_mismatches, memory_order_relaxed) == 0 ? 0 : 1;
+}

@@ -98,7 +98,7 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
       - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 cross-test
       - run: |
           make -j4 desktop-test && make -j4 rv64-desktop-test
@@ -165,9 +165,9 @@ jobs:
           - \`craft64_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RV64GC universal baseline systems (e.g. XuanTie C920, StarFive JH7110; JIT still probes Zba/Zbb/Zbs/Zicond and RVV 1.0 dynamically)
           - \`craft64-rva22_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA22 silicon with runtime RVV 1.0 (e.g. SpacemiT K1, SiFive P550)
           - \`craft64-rva23_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA23 silicon with runtime RVV 1.0 (e.g. SpacemiT K3)
-          - \`craft64-${VERSION}-rv64gc.tar.gz\` — Self-contained offline RV64GC kit with verification smoke suite and \`make install\` / \`make install-binfmt\`
-          - \`craft64-${VERSION}-rva22.tar.gz\` — Self-contained offline RVA22 kit
-          - \`craft64-${VERSION}-rva23.tar.gz\` — Self-contained offline RVA23 kit
+          - \`craft64-${VERSION}-rv64gc.tar.gz\` — Self-contained RV64GC runtime release archive with \`make install\` / \`make install-binfmt\`
+          - \`craft64-${VERSION}-rva22.tar.gz\` — Self-contained RVA22 runtime release archive
+          - \`craft64-${VERSION}-rva23.tar.gz\` — Self-contained RVA23 runtime release archive
           - \`craft64-${VERSION}-src.tar.gz\` — Reproducible source archive
           - \`SHA256SUMS\` — Consolidated SHA-256 checksums
 

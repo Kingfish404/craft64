@@ -58,13 +58,14 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
 	rv_bind(&e, open_fast, rv_offset(&e));
 	rv_bind(&e, prod, rv_offset(&e));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-	/* Cold RAS/chain-table miss: in open-budget non-exact mode RET omits a0/a2 on
-		the hot path, so synthesize a valid C64_EXIT_BRANCH token before exit. */
+	/* Cold RAS/chain-table miss: in open-budget or async-IRQ non-exact mode RET
+		omits a0/a2 on the hot path, so synthesize a valid C64_EXIT_BRANCH token. */
 	uint32_t ras_miss = rv_offset(&e);
 	rv_bind(&e, m0, ras_miss);
 	rv_bind(&e, m1, ras_miss);
 	rv_bind(&e, m2, ras_miss);
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
+	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_T0, 3));
 	uint32_t keep_exact = rv_edge(&e, rv_b(1, R_T0, 0, 0));
 	rv_li(&e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
 	rv_li(&e, R_A2, 0);

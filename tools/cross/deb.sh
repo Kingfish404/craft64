@@ -12,9 +12,10 @@ epoch=${SOURCE_DATE_EPOCH:-0}
 stage=$(mktemp -d "$out/.debstage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-# Prepare shared AArch64 rootfs once for both .deb tiers.
+# Prepare shared AArch64 runtime rootfs once for all .deb tiers (release mode: no test fixtures).
 shared_rootfs="$stage/rootfs"
-tools/cross/rootfs.sh "$AARCH64_ROOTFS/usr/aarch64-linux-gnu" "$shared_rootfs"
+rootfs_src=${AARCH64_SYSROOT:-${AARCH64_ROOTFS:?}/usr/aarch64-linux-gnu}
+tools/cross/rootfs.sh --release "$rootfs_src" "$shared_rootfs"
 
 build_deb() {
 	local pkgname=$1

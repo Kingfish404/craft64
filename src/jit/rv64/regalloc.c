@@ -179,11 +179,11 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 				addr = &u->ops[u->definitions[addr->a - 1]];
 			} else if (addr->tag == C64_IR_ADDRESS) {
 				addr = &u->ops[u->definitions[addr->a - 1]];
-			} else if (addr->tag == C64_IR_ADD && addr->b &&
+			} else if (addr->tag == C64_IR_ADD && addr->type == C64_I64 && addr->b &&
 						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
 				off += u->ops[u->definitions[addr->b - 1]].imm;
 				addr = &u->ops[u->definitions[addr->a - 1]];
-			} else if (addr->tag == C64_IR_SUB && addr->b &&
+			} else if (addr->tag == C64_IR_SUB && addr->type == C64_I64 && addr->b &&
 						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
 				off -= u->ops[u->definitions[addr->b - 1]].imm;
 				addr = &u->ops[u->definitions[addr->a - 1]];
@@ -540,7 +540,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 									u->entry.value == u->term.next.value);
 						bool fb_taken = c64_condition_holds(u->term.condition,
 															(uint32_t)cc->fallback << 28);
-						if (!self || (rv_has(e, C64_OPEN_BUDGET) && !fb_taken)) {
+						if (!self || (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !fb_taken)) {
 							e->fused = true;
 							e->flag_op = k;
 							e->term_ccmp = true;
@@ -569,6 +569,45 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 	}
 	if (u->term.value)
 		++e->uses[u->term.value - 1];
+	for (uint32_t found = 0; e->chain && found < u->count; ++found) {
+		if (e->flag_mode[found] != 2)
+			continue;
+		const c64_ir_op *fp = &u->ops[found];
+		bool has_fault = false;
+		uint32_t kill_orig = u->instructions;
+		for (uint32_t j = found + 1; j < u->count; ++j) {
+			c64_ir_tag tag = u->ops[j].tag;
+			if (tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS || tag == C64_IR_COND_FLAGS) {
+				kill_orig = u->ops[j].origin;
+				break;
+			}
+			if (tag == C64_IR_LOAD || tag == C64_IR_STORE || tag == C64_IR_SIDE_EXIT) {
+				has_fault = true;
+				break;
+			}
+		}
+		if (!has_fault && u->vector_prefix) {
+			for (uint32_t o = fp->origin + 1; o < kill_orig; ++o) {
+				if (u->origins[o].opcode == C64_OP_SIMD) {
+					c64_helper h;
+					if (!c64_helper_classify(u->origins[o].word, &h) || h.count ||
+						h.id == C64_H_ISB ||
+						(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+						(h.effects.write_state & C64_H_MEM)) {
+						has_fault = true;
+						break;
+					}
+					if (h.effects.write_state & C64_H_NZCV)
+						break;
+				}
+			}
+		}
+		if (has_fault) {
+			++e->uses[fp->a - 1];
+			if (fp->b)
+				++e->uses[fp->b - 1];
+		}
+	}
 	for (uint32_t i = u->count; i--;) {
 		const c64_ir_op *p = &u->ops[i];
 		if (p->dst && !e->uses[p->dst - 1] && p->tag != C64_IR_LOAD) {
@@ -658,8 +697,9 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 		/* Omit single-use single-bit AND masks feeding TBZ/TBNZ branches so
 			tail.c can lower them directly to 1-2 insn bit-test branches. */
 		if (u->term.tag == C64_COMPARE_ZERO && u->term.value && e->uses[u->term.value - 1] == 1) {
-			const c64_ir_op *d = &u->ops[u->definitions[u->term.value - 1]];
-			if (d->tag == C64_IR_AND && d->b) {
+			uint32_t def = u->definitions[u->term.value - 1];
+			const c64_ir_op *d = &u->ops[def];
+			if (d->tag == C64_IR_AND && d->b && !e->patterns[def].valid && !e->omit[d->a - 1]) {
 				const c64_ir_op *kb = &u->ops[u->definitions[d->b - 1]];
 				if (kb->tag == C64_IR_CONST && kb->imm && !(kb->imm & (kb->imm - 1)))
 					e->omit[u->term.value - 1] = true;
@@ -668,8 +708,9 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 		for (uint32_t i = 0; i < u->count; ++i) {
 			const c64_ir_op *p = &u->ops[i];
 			if (p->tag == C64_IR_SIDE_EXIT && p->mode && p->a && e->uses[p->a - 1] == 1) {
-				const c64_ir_op *d = &u->ops[u->definitions[p->a - 1]];
-				if (d->tag == C64_IR_AND && d->b) {
+				uint32_t def = u->definitions[p->a - 1];
+				const c64_ir_op *d = &u->ops[def];
+				if (d->tag == C64_IR_AND && d->b && !e->patterns[def].valid && !e->omit[d->a - 1]) {
 					const c64_ir_op *kb = &u->ops[u->definitions[d->b - 1]];
 					if (kb->tag == C64_IR_CONST && kb->imm && !(kb->imm & (kb->imm - 1)))
 						e->omit[p->a - 1] = true;
@@ -757,7 +798,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 				if (rv_has(e, C64_OPEN_BUDGET) &&
 					(u->entry.value == u->term.target.value || u->entry.value == u->term.next.value)) {
 					bool taken = u->entry.value == u->term.target.value;
-					bool killed = c64_ir_flags_killed_mem(u, !e->art->key.exact);
+					bool killed = c64_ir_flags_killed(u);
 					if (killed && u->vector_prefix)
 						for (uint32_t o = 0; o < p->origin; ++o)
 							if (u->origins[o].opcode == C64_OP_SIMD) {
@@ -793,12 +834,40 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 				continue;
 			const c64_ir_op *fp = &u->ops[found];
 			uint32_t last_mem = found;
+			uint32_t kill_orig = u->instructions;
 			for (uint32_t j = found + 1; j < u->count; ++j) {
 				c64_ir_tag tag = u->ops[j].tag;
-				if (tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS || tag == C64_IR_COND_FLAGS)
+				if (tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS || tag == C64_IR_COND_FLAGS) {
+					kill_orig = u->ops[j].origin;
 					break;
+				}
 				if (tag == C64_IR_LOAD || tag == C64_IR_STORE || tag == C64_IR_SIDE_EXIT)
 					last_mem = j;
+			}
+			if (u->vector_prefix) {
+				for (uint32_t o = fp->origin + 1; o < kill_orig; ++o) {
+					if (u->origins[o].opcode == C64_OP_SIMD) {
+						c64_helper h;
+						if (!c64_helper_classify(u->origins[o].word, &h)) {
+							last_mem = u->count;
+							break;
+						}
+						if (h.count || h.id == C64_H_ISB ||
+							(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM)) {
+							uint32_t mop = u->count;
+							for (uint32_t j = found + 1; j < u->count; ++j)
+								if (u->ops[j].origin >= o) {
+									mop = j;
+									break;
+								}
+							if (mop > last_mem)
+								last_mem = mop;
+						}
+						if (h.effects.write_state & C64_H_NZCV)
+							break;
+					}
+				}
 			}
 			if (last_mem > found) {
 				if (e->last[fp->a - 1] < last_mem)

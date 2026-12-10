@@ -269,8 +269,10 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 	}
 	for (unsigned pass = 0; pass < (self ? 2u : 1u); ++pass) {
-		if (pass)
+		if (pass) {
+			e->pass1_guards = count;
 			e->loop = rv_offset(e);
+		}
 		uint32_t check = !self ? pointers
 								: (pointers & (pass ? (written & ~loop_proven)
 													: (~written | loop_proven)));
@@ -302,8 +304,10 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 	}
-	if (!self)
+	if (!self) {
+		e->pass1_guards = count;
 		e->loop = rv_offset(e);
+	}
 	e->checked_gpr |= pointers & ~written & ~vec_writes;
 	return count;
 }
@@ -627,7 +631,8 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 	memset(e->diamond_join, 0, u->instructions * sizeof(e->diamond_join[0]));
 	for (uint32_t i = 0; i < u->instructions; ++i)
 		e->diamond_checked[i] = ~UINT32_C(0);
-	if (!e->chain || e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET) || u->vector_prefix)
+	if (!e->chain || e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) ||
+		u->vector_prefix)
 		return;
 	for (uint32_t op = 0; op < u->count; ++op) {
 		const c64_ir_op *p = &u->ops[op];

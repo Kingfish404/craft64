@@ -742,40 +742,40 @@ D1	fp.lane.scvtf.s.32	0	5f20e420	-	LANE_FIXED_SCVTF	helper	-	-	10dfc4a94248d47f7
 D1	fp.lane.ucvtf.s	0	7e21d820	-	LANE_UCVTF	RVV eligible / GC helper	-	-	530401216f807a08d936feaf4bf7e0cb97048b4f495f6145beb996a8639e731a
 D1	fp.lane.ucvtf.s.1	0	7f3fe420	-	LANE_FIXED_UCVTF	helper	-	-	ce5f363f4919c693bdbe93e43c27eaceee62ab559e93a9e0bab3aaeab99a546d
 D1	fp.lane.ucvtf.s.32	0	7f20e420	-	LANE_FIXED_UCVTF	helper	-	-	10dfc4a94248d47f77e0a3d1d8061f839ce8dcb1c877cce2697cbcde9a4b5b26
-D1	fp.lane.fcvtns.s	0	5e21a820	-	LANE_FCVTNS	helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
-D1	fp.lane.fcvtnu.s	0	7e21a820	-	LANE_FCVTNU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
-D1	fp.lane.fcvtps.s	0	5ea1a820	-	LANE_FCVTPS	helper	-	-	e47b2229f942485ab823dc7cb86ba02216e579d03a9b9dfeb189a8f023c8a6f7
-D1	fp.lane.fcvtpu.s	0	7ea1a820	-	LANE_FCVTPU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
-D1	fp.lane.fcvtms.s	0	5e21b820	-	LANE_FCVTMS	helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
-D1	fp.lane.fcvtmu.s	0	7e21b820	-	LANE_FCVTMU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
-D1	fp.lane.fcvtzs.s	0	5ea1b820	-	LANE_FCVTZS	helper	-	-	e47b2229f942485ab823dc7cb86ba02216e579d03a9b9dfeb189a8f023c8a6f7
+D1	fp.lane.fcvtns.s	0	5e21a820	-	LANE_FCVTNS	RVV eligible / GC helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
+D1	fp.lane.fcvtnu.s	0	7e21a820	-	LANE_FCVTNU	RVV eligible / GC helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
+D1	fp.lane.fcvtps.s	0	5ea1a820	-	LANE_FCVTPS	RVV eligible / GC helper	-	-	e47b2229f942485ab823dc7cb86ba02216e579d03a9b9dfeb189a8f023c8a6f7
+D1	fp.lane.fcvtpu.s	0	7ea1a820	-	LANE_FCVTPU	RVV eligible / GC helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
+D1	fp.lane.fcvtms.s	0	5e21b820	-	LANE_FCVTMS	RVV eligible / GC helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
+D1	fp.lane.fcvtmu.s	0	7e21b820	-	LANE_FCVTMU	RVV eligible / GC helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
+D1	fp.lane.fcvtzs.s	0	5ea1b820	-	LANE_FCVTZS	RVV eligible / GC helper	-	-	e47b2229f942485ab823dc7cb86ba02216e579d03a9b9dfeb189a8f023c8a6f7
 D1	fp.lane.fcvtzs.s.1	0	5f3ffc20	-	LANE_FIXED_FCVTZS	helper	-	-	ba64f6923f38f77059980acc4423e5c5a2e04dc3985a4f09e174ce0b977cf2f9
 D1	fp.lane.fcvtzs.s.32	0	5f20fc20	-	LANE_FIXED_FCVTZS	helper	-	-	82c353fa018597f0bf0ad519ff8f412e44701d45d9446b0c85dc59704b30558a
-D1	fp.lane.fcvtzu.s	0	7ea1b820	-	LANE_FCVTZU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
+D1	fp.lane.fcvtzu.s	0	7ea1b820	-	LANE_FCVTZU	RVV eligible / GC helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
 D1	fp.lane.fcvtzu.s.1	0	7f3ffc20	-	LANE_FIXED_FCVTZU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
 D1	fp.lane.fcvtzu.s.32	0	7f20fc20	-	LANE_FIXED_FCVTZU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
-D1	fp.lane.fcvtas.s	0	5e21c820	-	LANE_FCVTAS	helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
-D1	fp.lane.fcvtau.s	0	7e21c820	-	LANE_FCVTAU	helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
+D1	fp.lane.fcvtas.s	0	5e21c820	-	LANE_FCVTAS	RVV eligible / GC helper	-	-	db4cc2796b904904b0bfaec83d7503cea8ed3acb1cc0dab2b3098ae08b5b932c
+D1	fp.lane.fcvtau.s	0	7e21c820	-	LANE_FCVTAU	RVV eligible / GC helper	-	-	13fd670457be995ee8f3e2597aee6348b68b8ef0ec191f5cce27983557760fc4
 D1	fp.lane.scvtf.d	0	5e61d820	-	LANE_SCVTF	RVV eligible / GC helper	-	-	98ca46956de06204d35817b7a8a79efedf570c8892757d9d5d6a4a626e5f5d8a
 D1	fp.lane.scvtf.d.1	0	5f7fe420	-	LANE_FIXED_SCVTF	helper	-	-	6ed4db08c194bac129fb117d120c497a2f27a08a541912c28d414d6c4666dd3a
 D1	fp.lane.scvtf.d.64	0	5f40e420	-	LANE_FIXED_SCVTF	helper	-	-	c6bfe89ea85391993c0dec1507d356529cb7e32bf78a779ee969f791d0a02e2c
 D1	fp.lane.ucvtf.d	0	7e61d820	-	LANE_UCVTF	RVV eligible / GC helper	-	-	98ca46956de06204d35817b7a8a79efedf570c8892757d9d5d6a4a626e5f5d8a
 D1	fp.lane.ucvtf.d.1	0	7f7fe420	-	LANE_FIXED_UCVTF	helper	-	-	6ed4db08c194bac129fb117d120c497a2f27a08a541912c28d414d6c4666dd3a
 D1	fp.lane.ucvtf.d.64	0	7f40e420	-	LANE_FIXED_UCVTF	helper	-	-	c6bfe89ea85391993c0dec1507d356529cb7e32bf78a779ee969f791d0a02e2c
-D1	fp.lane.fcvtns.d	0	5e61a820	-	LANE_FCVTNS	helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
-D1	fp.lane.fcvtnu.d	0	7e61a820	-	LANE_FCVTNU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
-D1	fp.lane.fcvtps.d	0	5ee1a820	-	LANE_FCVTPS	helper	-	-	848c04a93e8c5d616880d6d9a44e1561fd4618927c06d7aa2592a0d3bcda3493
-D1	fp.lane.fcvtpu.d	0	7ee1a820	-	LANE_FCVTPU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
-D1	fp.lane.fcvtms.d	0	5e61b820	-	LANE_FCVTMS	helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
-D1	fp.lane.fcvtmu.d	0	7e61b820	-	LANE_FCVTMU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
-D1	fp.lane.fcvtzs.d	0	5ee1b820	-	LANE_FCVTZS	helper	-	-	848c04a93e8c5d616880d6d9a44e1561fd4618927c06d7aa2592a0d3bcda3493
+D1	fp.lane.fcvtns.d	0	5e61a820	-	LANE_FCVTNS	RVV eligible / GC helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
+D1	fp.lane.fcvtnu.d	0	7e61a820	-	LANE_FCVTNU	RVV eligible / GC helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
+D1	fp.lane.fcvtps.d	0	5ee1a820	-	LANE_FCVTPS	RVV eligible / GC helper	-	-	848c04a93e8c5d616880d6d9a44e1561fd4618927c06d7aa2592a0d3bcda3493
+D1	fp.lane.fcvtpu.d	0	7ee1a820	-	LANE_FCVTPU	RVV eligible / GC helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
+D1	fp.lane.fcvtms.d	0	5e61b820	-	LANE_FCVTMS	RVV eligible / GC helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
+D1	fp.lane.fcvtmu.d	0	7e61b820	-	LANE_FCVTMU	RVV eligible / GC helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
+D1	fp.lane.fcvtzs.d	0	5ee1b820	-	LANE_FCVTZS	RVV eligible / GC helper	-	-	848c04a93e8c5d616880d6d9a44e1561fd4618927c06d7aa2592a0d3bcda3493
 D1	fp.lane.fcvtzs.d.1	0	5f7ffc20	-	LANE_FIXED_FCVTZS	helper	-	-	7d42ed7ed629233fa1f0f64ff70fee842418e99b5cc555d64655dae29433397d
 D1	fp.lane.fcvtzs.d.64	0	5f40fc20	-	LANE_FIXED_FCVTZS	helper	-	-	173cd3f350353aae96ddd75fd3b49817369591dfb3315e06add95de1f4758d3a
-D1	fp.lane.fcvtzu.d	0	7ee1b820	-	LANE_FCVTZU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
+D1	fp.lane.fcvtzu.d	0	7ee1b820	-	LANE_FCVTZU	RVV eligible / GC helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
 D1	fp.lane.fcvtzu.d.1	0	7f7ffc20	-	LANE_FIXED_FCVTZU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
 D1	fp.lane.fcvtzu.d.64	0	7f40fc20	-	LANE_FIXED_FCVTZU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
-D1	fp.lane.fcvtas.d	0	5e61c820	-	LANE_FCVTAS	helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
-D1	fp.lane.fcvtau.d	0	7e61c820	-	LANE_FCVTAU	helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
+D1	fp.lane.fcvtas.d	0	5e61c820	-	LANE_FCVTAS	RVV eligible / GC helper	-	-	4aecd6d4b98845a6f70f3b8cf39b29506af0b4be16d7c4614f38c1ff5100129b
+D1	fp.lane.fcvtau.d	0	7e61c820	-	LANE_FCVTAU	RVV eligible / GC helper	-	-	e1ac633bbfd7a90da0f98d2d1eb394f184453de1533fdb24dc6c88e5132f5fdf
 D1	edge.condition-fallthrough	0	54000061	23	-	scalar IR		6	521847b4a251c2e2790d24021da41b01c9e1206f26c6adcdaf774d68e37e1dfc
 D1	edge.compare-fallthrough	0	b40000a0	21	-	scalar IR	2	5	b2c2df414115ff4ebfa4225660f6a3874fe5f99864c786d10cda3afa9ad95283
 D1	edge.tbz-fallthrough	0	36f80060	40	-	scalar IR	2,1,7	5	8b25f70d7597d8057b430a7fc2e26c2bf9bdf6e8d698100d7fa1ab904f66e8bf

@@ -21,7 +21,7 @@ for arg in "$@"; do
 done
 
 ./tools/check/names.sh
-./tools/check/corpus.sh
+./tests/oracle/check-corpus.sh
 
 # Verify RV64 ISA profile auto-detection across representative silicon tiers.
 check_isa() {

@@ -97,7 +97,7 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 			for (unsigned j = 0; j <= step; ++j)
 				if (seen[j].value == ctgt)
 					return false;
-			bool short_fwd = (r->key.flags & C64_OPEN_BUDGET) && ctgt > cur.value &&
+			bool short_fwd = (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) && ctgt > cur.value &&
 							ctgt - cur.value <= 64;
 			unsigned cur_sides = side_exits + leaf_sides;
 			unsigned ext_cap = 6u;
@@ -173,8 +173,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 				n->has_wflags = true;
 			if (!observed && (d.info->opcode == C64_OP_SIMD ||
 								((fx & C64_EFFECT_FLOW) && d.info->opcode != C64_OP_B) ||
-								(fx & (C64_EFFECT_RFLAGS |
-									(k->exact ? (C64_EFFECT_READ | C64_EFFECT_WRITE) : 0u))))) {
+								(fx & (C64_EFFECT_RFLAGS | C64_EFFECT_READ | C64_EFFECT_WRITE)))) {
 				n->reads_flags = true;
 				observed = true;
 			}
@@ -197,7 +196,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 						break;
 					}
 			}
-			bool short_fwd = (k->flags & C64_OPEN_BUDGET) && cond && tgt > here.value &&
+			bool short_fwd = (k->flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) && cond && tgt > here.value &&
 							tgt - here.value <= 64 && !internal_target;
 			bool far_back = tgt < here.value && here.value - tgt >= 1024;
 			unsigned ext_cap = 6u;

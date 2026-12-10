@@ -80,6 +80,7 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 		memset(j->set_ref, 0, j->set_count);
 	j->gc_hand = nullptr;
 	j->has_suspended = false;
+	j->keep_async_irq = false;
 	j->rebind_epoch = 0;
 	j->incoming_epoch = 0;
 	j->negative_count = 0;
@@ -106,6 +107,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 		return false;
 	j->mapping_epoch = vm->mapping_epoch;
 	j->use_memo = false;
+	j->keep_async_irq = (j->flags & C64_ASYNC_IRQ) != 0;
 	if (j->hi_tlb) {
 		memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
 		j->hi_tlb_mapping_epoch = UINT64_MAX;
@@ -405,9 +407,7 @@ void c64_jit_discover(const c64_frozen *r, c64_cfg_node *n) {
 		unsigned fx = d.info->effects;
 		if (!observed && (d.info->opcode == C64_OP_SIMD ||
 							((fx & C64_EFFECT_FLOW) && d.info->opcode != C64_OP_B) ||
-							(fx & C64_EFFECT_RFLAGS) ||
-							((r->key.exact || !(r->key.flags & C64_OPEN_BUDGET)) &&
-							(fx & (C64_EFFECT_READ | C64_EFFECT_WRITE))))) {
+							(fx & (C64_EFFECT_RFLAGS | C64_EFFECT_READ | C64_EFFECT_WRITE)))) {
 			n->reads_flags = true;
 			observed = true;
 		}
@@ -468,7 +468,7 @@ static bool peek_kills_flags(c64_engine *e, c64_guest_pc pc) {
 		unsigned fx = d.info->effects;
 		if (d.info->opcode == C64_OP_SIMD ||
 			((fx & C64_EFFECT_FLOW) && d.info->opcode != C64_OP_B) ||
-			(fx & C64_EFFECT_RFLAGS))
+			(fx & (C64_EFFECT_RFLAGS | C64_EFFECT_READ | C64_EFFECT_WRITE)))
 			return false;
 		if (fx & C64_EFFECT_WFLAGS)
 			return true;
@@ -854,9 +854,9 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 		j->hi_tlb_code_epoch = UINT64_MAX;
 	}
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-	if (j->desktop && !j->exact && (j->open_budget || j->async_irq)) {
-		j->async_irq = true;
-		j->open_budget = false;
+	if (!j->exact && (j->open_budget || j->async_irq)) {
+		j->async_irq = threaded || j->keep_async_irq;
+		j->open_budget = !j->async_irq;
 	}
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
 	if (!threaded)
@@ -873,6 +873,7 @@ void c64_jit_rebind_exec(c64_engine *e, c64_jit *j) {
 	if (!e || !j)
 		return;
 	j->use_memo = false;
+	j->keep_async_irq = false;
 	if (j->backend) {
 		c64_bundle_close(&j->backend->bundle);
 		j->backend->bundle = (c64_bundle){0};

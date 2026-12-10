@@ -69,7 +69,15 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			if (rv_atomic_form(&h, a->key.flags)) {
 				if (h.id != C64_H_DMB && h.id != C64_H_DSB && h.id != C64_H_ISB &&
 					h.id != C64_H_CLREX && h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
-					h.id != C64_H_HINT) {
+					h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
+					h.id != C64_H_READ_CNTVCT && h.id != C64_H_HINT &&
+					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
+					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
+					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
+					h.id != C64_H_CVAU && h.id != C64_H_CVAC &&
+					h.id != C64_H_CIVAC && h.id != C64_H_IVAU &&
+					!(h.id == C64_H_LDR_LITERAL && !a->key.exact &&
+					(pc.value + h.offset) >= C64_APERTURE)) {
 					bool is_load = h.id == C64_H_LDAR || h.id == C64_H_LDXR ||
 									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL;
 					unsigned n =
@@ -78,6 +86,8 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					unsigned expect_op = is_load                          ? RV_LOAD
 										: h.id == C64_H_STLR && h.size < 4 ? RV_STORE
 																			: RV_AMO;
+					unsigned expect_size =
+						(h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4 ? 4u : h.size;
 					for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 						if (cursor >= a->deopt_count)
 							return false;
@@ -87,7 +97,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 							d.frontier != C64_BEFORE_INSTRUCTION || d.instruction != i || d.element != 0 ||
 							d.size != h.size || d.access != acc || (d.slow & 3) || d.slow <= d.offset ||
 							d.recovery != d.slow || !rv_decode(a->words[d.offset / 4], &access) ||
-							access.opcode != expect_op || (1u << (access.f3 & 3)) != d.size)
+							access.opcode != expect_op || (1u << (access.f3 & 3)) != expect_size)
 							return false;
 					}
 				}
@@ -96,14 +106,16 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			}
 			if ((a->key.flags & C64_RVV) && rv_vector_form(&h)) {
 				if (h.count && (a->key.flags & C64_DIRECT_VA) && (a->key.flags & C64_GUARD)) {
-					unsigned n = h.id == C64_H_LD1R ? 1u : (unsigned)h.count;
+					bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
+					unsigned n = is_ldst ? 1u : (unsigned)h.count;
+					unsigned expect_size = is_ldst ? (unsigned)h.size * h.count : (unsigned)h.size;
 					for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 						if (cursor >= a->deopt_count)
 							return false;
 						c64_deopt d = a->deopts[cursor];
 						if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
 							d.frontier != (k ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION) ||
-							d.instruction != i || d.element != k || d.size != h.size ||
+							d.instruction != i || d.element != k || d.size != expect_size ||
 							d.access != (h.load ? C64_ACCESS_READ : C64_ACCESS_WRITE) ||
 							(d.slow & 3) || d.slow <= d.offset || d.recovery != d.slow)
 							return false;

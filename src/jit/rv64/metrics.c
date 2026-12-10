@@ -119,8 +119,9 @@ void rv_measure(rv_emitter *e) {
 	}
 	for (uint32_t i = 0; i < a->deopt_count; ++i) {
 		c64_deopt *d = &a->deopts[i];
+		bool same_slow = d->reason == C64_DEOPT_MEMORY && d->recovery == d->slow;
 		d->offset = actual[d->offset / 4];
-		d->recovery = actual[d->recovery / 4];
+		d->recovery = same_slow ? entry[d->recovery / 4] : actual[d->recovery / 4];
 		if (d->reason == C64_DEOPT_MEMORY)
 			d->slow = entry[d->slow / 4];
 	}
