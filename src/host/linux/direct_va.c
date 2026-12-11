@@ -313,6 +313,66 @@ void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {
 	}
 }
 
+static void shrink_direct_pages(c64_vm *vm) {
+	size_t count = 0;
+	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+		c64_page *p = vm->pages[i];
+		p->zero_clean = false;
+		if (p->heap_data) {
+			free(p->shared_host);
+			p->shared_host = nullptr;
+			p->heap_data = false;
+		}
+		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next)
+			++count;
+	}
+	if (!count)
+		return;
+	/* Two-pass shrink: allocate all compact headers before freeing any 4 KiB
+		page buffers so glibc does not interleave small headers into freed page
+		holes, allowing malloc_trim(0) to return the contiguous ELF load heap. */
+	size_t map_bytes = count * sizeof(c64_page *);
+	c64_page **old = count >= 64
+						? mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+								MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+						: MAP_FAILED;
+	if (old != MAP_FAILED) {
+		size_t n = 0;
+		for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+			c64_page *p = vm->pages[i];
+			if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
+				c64_page *slim = malloc(sizeof(*slim));
+				if (slim) {
+					*slim = *p;
+					slim->direct_only = true;
+					vm->pages[i] = slim;
+					old[n++] = p;
+				}
+			}
+		}
+		for (size_t k = 0; k < n; ++k)
+			free(old[k]);
+		munmap(old, map_bytes);
+#ifdef __GLIBC__
+		if (n >= 64)
+			(void)malloc_trim(0);
+#endif
+		return;
+	}
+	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+		c64_page *p = vm->pages[i];
+		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
+			c64_page *slim = malloc(sizeof(*slim));
+			if (slim) {
+				*slim = *p;
+				slim->direct_only = true;
+				vm->pages[i] = slim;
+				free(p);
+			}
+		}
+	}
+}
+
 void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 	if (mode == C64_VA_AUTO) {
 		const char *value = secure_getenv("CRAFT64_TEST_VA");
@@ -387,32 +447,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 		i = j;
 	}
 	d->fd = fd;
-	size_t shrunk = 0;
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
-		c64_page *p = vm->pages[i];
-		p->zero_clean = false;
-		if (p->heap_data) {
-			free(p->shared_host);
-			p->shared_host = nullptr;
-			p->heap_data = false;
-		}
-		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
-			c64_page *slim = malloc(sizeof(*slim));
-			if (slim) {
-				*slim = *p;
-				slim->direct_only = true;
-				vm->pages[i] = slim;
-				free(p);
-				++shrunk;
-			}
-		}
-	}
-#ifdef __GLIBC__
-	if (shrunk >= 256)
-		(void)malloc_trim(0);
-#else
-	(void)shrunk;
-#endif
+	shrink_direct_pages(vm);
 	return;
 fail:
 	if (fd >= 0)
@@ -519,24 +554,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 		}
 		i = j;
 	}
-	for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number); ++i) {
-		c64_page *p = new_vm->pages[i];
-		p->zero_clean = false;
-		if (p->heap_data) {
-			free(p->shared_host);
-			p->shared_host = nullptr;
-			p->heap_data = false;
-		}
-		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
-			c64_page *slim = malloc(sizeof(*slim));
-			if (slim) {
-				*slim = *p;
-				slim->direct_only = true;
-				new_vm->pages[i] = slim;
-				free(p);
-			}
-		}
-	}
+	shrink_direct_pages(new_vm);
 	return true;
 }
 #else

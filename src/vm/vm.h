@@ -209,6 +209,7 @@ struct c64_vm {
 	struct c64_remote *remote;
 	pthread_rwlock_t lock;
 	bool threaded;
+	bool jit_multi;
 	bool wall_clock;
 	c64_libc_slot *libc_thunks;
 	unsigned libc_thunk_count;

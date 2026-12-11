@@ -132,13 +132,12 @@ void c64_jit_reset_exec(c64_jit *j) {
 }
 
 static void store_translation_cache(const c64_frozen *r, c64_artifact *art, bool use_shm,
-									bool shared) {
+									bool shared, bool multi) {
 	if (r->libc_thunk)
 		return;
 	if (use_shm) {
-		if (!c64_shm_put(&r->key, art) && shared)
-			c64_memo_put(&r->key, art);
-	} else if (shared) {
+		(void)c64_shm_put(&r->key, art);
+	} else if (shared && (r->static_code || multi)) {
 		c64_memo_put(&r->key, art);
 	}
 }
@@ -161,12 +160,15 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 	}
 	if (st != C64_OK)
 		return st;
+	if (e->jit->is_worker && !__atomic_load_n(&e->vm->jit_multi, __ATOMIC_RELAXED))
+		__atomic_store_n(&e->vm->jit_multi, true, __ATOMIC_RELEASE);
 	c64_artifact art;
 	c64_frozen candidate = *r;
 	for (;;) {
 		c64_backend *backend = e->jit->backend;
 		bool use_shm = candidate.static_code && e->jit->use_shm && c64_shm_active();
-		bool shared = e->jit->use_memo || __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+		bool multi = __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE);
+		bool shared = e->jit->use_memo;
 		if (!candidate.libc_thunk &&
 			((use_shm && c64_shm_get(&candidate, &art)) ||
 			(shared && c64_memo_get(&candidate, &art)))) {
@@ -199,7 +201,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 			if (imported) {
 				st = c64_install_cached(e, &candidate, &art, fresh);
 				if (st == C64_OK || st == C64_ERR_CAPACITY) {
-					store_translation_cache(r, &art, use_shm, shared);
+					store_translation_cache(r, &art, use_shm, shared, multi);
 					break;
 				}
 			}
@@ -217,7 +219,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 					c64_pack_put_id(&backend->disk, &r->key, &art, same_req ? &pack_id : nullptr))
 					++e->jit->stats.pack_writes;
 				if (st == C64_OK || st == C64_ERR_CAPACITY)
-					store_translation_cache(r, &art, use_shm, shared);
+					store_translation_cache(r, &art, use_shm, shared, multi);
 				break;
 			}
 			if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
@@ -240,7 +242,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 		if (imported) {
 			st = c64_install_cached(e, &candidate, &art, fresh);
 			if (st == C64_OK || st == C64_ERR_CAPACITY) {
-				store_translation_cache(r, &art, use_shm, shared);
+				store_translation_cache(r, &art, use_shm, shared, multi);
 				break;
 			}
 		}
@@ -266,7 +268,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 				c64_pack_put(&backend->disk, &r->key, &art))
 				++e->jit->stats.pack_writes;
 			if (st == C64_OK || st == C64_ERR_CAPACITY)
-				store_translation_cache(r, &art, use_shm, shared);
+				store_translation_cache(r, &art, use_shm, shared, multi);
 			break;
 		}
 		if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
@@ -621,7 +623,7 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 			requests[i].key.flags |=
 				(unsigned)nodes[i].dead_edges * C64_DEAD_TAKEN | dead_sides[i];
 		bool use_shm = requests[i].static_code && e->jit->use_shm && c64_shm_active();
-		bool shared = e->jit->use_memo || __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+		bool shared = e->jit->use_memo;
 		if (be->inline_demand || requests[i].libc_thunk || in_bundle ||
 			c64_pack_exists(&be->disk, &requests[i].key) ||
 			(use_shm && c64_shm_exists(&requests[i].key)) ||
@@ -685,9 +687,9 @@ static void relink_incoming_block(c64_jit *j, c64_jit_block *b, unsigned new_set
 }
 
 static void grow_cache(c64_jit *j) {
-	if (j->set_count >= j->max_sets || j->host_count < (size_t)j->set_count * 4u)
+	if (j->set_count >= j->max_sets || j->host_count < (size_t)j->set_count * 5u)
 		return;
-	unsigned new_sets = j->set_count * 4u;
+	unsigned new_sets = j->set_count * 2u;
 	if (new_sets > j->max_sets)
 		new_sets = j->max_sets;
 	size_t new_total = (size_t)new_sets * j->way_count;
@@ -743,7 +745,7 @@ static void grow_cache(c64_jit *j) {
 
 c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_block **out) {
 	if (e->jit->set_count < e->jit->max_sets &&
-		e->jit->host_count >= (size_t)e->jit->set_count * 4u)
+		e->jit->host_count >= (size_t)e->jit->set_count * 5u)
 		grow_cache(e->jit);
 	c64_chain_sync(e);
 	c64_jit_block *b = find(e, pc);

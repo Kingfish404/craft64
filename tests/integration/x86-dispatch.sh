@@ -202,11 +202,35 @@ printf '%s\n' "$out" | grep -F "/opt/game/lib64" >/dev/null
 printf '%s\n' "$out" | grep -Fx "LD_PRELOAD=" >/dev/null
 printf '%s\n' "$out" | grep -Fx "SteamAppId=413150" >/dev/null
 
-# Also test dry-run mode on craft64-steam-compat directly.
+# Also test dry-run mode and config.vdf bind on craft64-steam-compat directly.
 dry=$("$compat" run --dry-run --runner "$work/mock-felix86" --rootfs "$work/fex-mesa" --gpu virgl -- "$work/game_x64" --dry)
 printf '%s\n' "$dry" | grep -Fx "gpu_mode=virgl" >/dev/null
 printf '%s\n' "$dry" | grep -Fx "GALLIUM_DRIVER=virpipe" >/dev/null
 printf '%s\n' "$dry" | grep -Fx "FELIX86_ROOTFS=$work/fex-mesa" >/dev/null
+
+mkdir -p "$work/steam-home/config"
+cat >"$work/steam-home/config/config.vdf" <<'EOF'
+"InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"AutoUpdateWindowEnabled"		"0"
+			}
+		}
+	}
+}
+EOF
+"$compat" bind --appid 413150 --tool CRaft64-Box64 --steam-home "$work/steam-home" >/dev/null
+"$compat" bind --appid 105600 --tool CRaft64-felix86 --steam-home "$work/steam-home" >/dev/null
+grep -F '"CompatToolMapping"' "$work/steam-home/config/config.vdf" >/dev/null
+grep -F '"413150"' "$work/steam-home/config/config.vdf" >/dev/null
+grep -F '"CRaft64-Box64"' "$work/steam-home/config/config.vdf" >/dev/null
+grep -F '"105600"' "$work/steam-home/config/config.vdf" >/dev/null
+grep -F '"CRaft64-felix86"' "$work/steam-home/config/config.vdf" >/dev/null
 
 "$compat" uninstall --steam-home "$work/steam-home" >/dev/null
 test ! -d "$fdir"

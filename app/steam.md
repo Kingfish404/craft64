@@ -108,6 +108,50 @@ if [ -z "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" ] && [ -f "$dir/fex-mesa/graphics_
   export STEAM_COMPAT_GRAPHICS_PROVIDER="$dir/fex-mesa/graphics_provider.json"
 fi
 export CRAFT64_HOST_THUNKS="${CRAFT64_HOST_THUNKS:-1}"
+# Default to single-layer native RV64 x86-64 game translation (box64 preferred, felix86 fallback)
+# when installed, eliminating x86-64 -> AArch64 -> RV64 double translation.
+# Set CRAFT64_X86_64_RUNNER=off to fall back to Valve's built-in FEX-Emu chain.
+x86_runner="${CRAFT64_X86_64_RUNNER:-}"
+if [ -z "$x86_runner" ]; then
+  if command -v box64 >/dev/null 2>&1; then
+    x86_runner="$(command -v box64)"
+  elif command -v felix86 >/dev/null 2>&1; then
+    x86_runner="$(command -v felix86)"
+  fi
+fi
+x86_flags=()
+if [ -n "$x86_runner" ] && [ "$x86_runner" != "off" ]; then
+  x86_flags+=(--x86-64-runner "$x86_runner")
+  if [ "${CRAFT64_REPLACE_FEX:-1}" != "0" ]; then
+    x86_flags+=(--replace-fex)
+  fi
+  case "$(basename "$x86_runner" | tr '[:upper:]' '[:lower:]')" in
+    *box64*)
+      if [ -z "${BOX64_BASH:-}" ] && [ -x "$dir/fex-mesa/usr/bin/bash" ]; then
+        export BOX64_BASH="$dir/fex-mesa/usr/bin/bash"
+      fi
+      box_ld="${BOX64_LD_LIBRARY_PATH:-}"
+      for d in "$HOME/.steam/sdk64" "$HOME/.steam/sdk32" \
+               "$dir/fex-mesa/usr/lib/x86_64-linux-gnu" "$dir/fex-mesa/lib/x86_64-linux-gnu"; do
+        [ -d "$d" ] && box_ld="${box_ld:+${box_ld}:}${d}"
+      done
+      [ -n "$box_ld" ] && export BOX64_LD_LIBRARY_PATH="$box_ld"
+      ;;
+    *felix86*)
+      if [ -z "${FELIX86_ROOTFS:-}" ] && [ -d "$dir/fex-mesa" ]; then
+        export FELIX86_ROOTFS="$dir/fex-mesa"
+      fi
+      if [ -z "${FELIX86_NO_CONFIG_FILE:-}" ] && [ ! -r /etc/opt/felix86/config.toml ]; then
+        export FELIX86_NO_CONFIG_FILE=1
+      fi
+      ;;
+  esac
+  if command -v craft64-steam-compat >/dev/null 2>&1 && \
+     [ ! -d "$steam_home/compatibilitytools.d/CRaft64-Box64" ] && \
+     [ ! -d "$steam_home/compatibilitytools.d/CRaft64-felix86" ]; then
+    craft64-steam-compat install --runner auto --steam-home "$steam_home" >/dev/null 2>&1 || true
+  fi
+fi
 if [ -x "$HOME/.local/bin/craft64-wm-decor" ] && ! pgrep -f "craft64-[w]m-decor" >/dev/null 2>&1; then
   setsid -f "$HOME/.local/bin/craft64-wm-decor" >/dev/null 2>&1 </dev/null || true
 fi
@@ -119,6 +163,7 @@ exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
   --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
   --rootfs "$rootfs" \
+  "${x86_flags[@]}" \
   -- "$steam_dir/steam" \
   -no-cef-sandbox "${cef_gpu_flags[@]}" \
   -cef-disable-hang-timeouts -cef-disable-site-isolation -cef-disable-breakpad \
@@ -132,6 +177,7 @@ exec "${CRAFT64_BIN:-craft64}" \
 - `-no-cef-sandbox -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-site-isolation`: Keeps CEF/Chromium in software Skia compositing compatible with X11 / VNC without requiring user namespaces or GPU sandboxing.
 - `-noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles`: Prevents Steam from overwriting the staged `steamrtarm64` client on startup.
 - `-cef-disable-hang-timeouts -cef-disable-breakpad`: Prevents spurious CEF renderer kills during initial JIT warmup.
+- `--x86-64-runner <box64|felix86> --replace-fex`: Auto-enabled by `run-steam.sh` whenever native RV64 `box64` or `felix86` is present in `PATH` (set `CRAFT64_X86_64_RUNNER=off` to opt out back to FEX), delegating x86-64 games directly to single-layer native RV64 translation and auto-registering `CRaft64-Box64` / `CRaft64-felix86` Steam compatibility tools on first start.
 
 ## 4. Desktop Registration
 
@@ -184,7 +230,16 @@ craft64-steam-compat install --runner /usr/bin/box64 --gpu auto
 craft64-steam-compat status
 ```
 
-After restarting Steam, select **Properties -> Compatibility -> Force the use of a specific Steam Play compatibility tool** and pick **`CRaft64-felix86`** or **`CRaft64-Box64`** per game. You can also test any x86-64 game binary directly from a terminal:
+After restarting Steam, select **Properties -> Compatibility -> Force the use of a specific Steam Play compatibility tool** and pick **`CRaft64-Box64`** (recommended default: fastest startup and broadest `.NET`/Mono compatibility) or **`CRaft64-felix86`** (lowest RSS footprint, shares FEX's x86-64 rootfs model) per game. To bind installed games from the CLI (stop Steam first with `craft64-appctl quit steam` so Steam does not overwrite `config.vdf` on exit):
+
+```sh
+craft64-appctl quit steam
+craft64-steam-compat bind --appid 413150 --tool CRaft64-Box64   # Stardew Valley
+craft64-steam-compat bind --appid 105600 --tool CRaft64-Box64   # Terraria
+craft64-appctl start steam
+```
+
+You can also test any x86-64 game binary directly from a terminal:
 
 ```sh
 craft64-steam-compat run --runner auto -- /path/to/game_x86_64

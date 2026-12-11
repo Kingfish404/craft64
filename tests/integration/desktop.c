@@ -299,6 +299,29 @@ static void exec_by_fd(void) {
 	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 17);
 }
 
+static void exec_shebang_by_fd(void) {
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		char exe[240];
+		ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+		assert(n > 0 && (size_t)n < sizeof(exe));
+		exe[n] = '\0';
+		char script[320];
+		int len = snprintf(script, sizeof(script), "#!%s fd-shebang\n# trigger body\n", exe);
+		assert(len > 0 && (size_t)len < sizeof(script));
+		int dst = memfd_create("guest-trigger", MFD_CLOEXEC);
+		assert(dst >= 0);
+		assert(write(dst, script, (size_t)len) == len);
+		assert(fchmod(dst, 0755) == 0);
+		char *args[] = {"trigger-arg0", "trigger-arg1", NULL};
+		execveat(dst, "", args, environ, AT_EMPTY_PATH);
+		_exit(112);
+	}
+	int status;
+	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 19);
+}
+
 struct map_stress {
 	_Atomic int stop;
 	uint64_t acc;
@@ -500,6 +523,16 @@ int main(int argc, char **argv) {
 	}
 	if (argc == 2 && !strcmp(argv[1], "fd-child"))
 		return strcmp(argv[0], "guest-memfd") ? 1 : 17;
+	if (argc == 4 && !strcmp(argv[1], "fd-shebang")) {
+		assert(!strcmp(argv[3], "trigger-arg1"));
+		int sfd = open(argv[2], O_RDONLY);
+		assert(sfd >= 0);
+		char body[320] = {0};
+		ssize_t rn = read(sfd, body, sizeof(body) - 1);
+		close(sfd);
+		assert(rn > 0 && strstr(body, "# trigger body") != NULL);
+		return 19;
+	}
 	if (argc == 2 && !strcmp(argv[1], "overlay"))
 		overlay();
 	uint64_t before, after;
@@ -516,6 +549,7 @@ int main(int argc, char **argv) {
 	sysv_memory();
 	signal_info();
 	exec_by_fd();
+	exec_shebang_by_fd();
 	struct sigaction action = {.sa_handler = signal_handler};
 	sigemptyset(&action.sa_mask);
 	assert(sigaction(SIGUSR1, &action, NULL) == 0);

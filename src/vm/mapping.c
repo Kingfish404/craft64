@@ -778,6 +778,7 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 	size_t shrunk = 0;
 	for (size_t i = 0; live_direct && i < staged->count; ++i) {
 		c64_page *p = staged->pages[i];
+		staged->pages[i] = nullptr;
 		if (!c64_in_aperture(p->number))
 			break;
 		if (p->zero_clean)
@@ -802,17 +803,21 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 				slim->direct_only = true;
 				size_t pos = contiguous ? cfirst + i : c64_page_position(vm, p->number);
 				vm->pages[pos] = slim;
-				free(p);
+				staged->pages[i] = p;
 				++shrunk;
 			}
 		}
+	}
+	if (shrunk) {
+		for (size_t i = 0; i < staged->count; ++i)
+			free(staged->pages[i]);
 	}
 	staged->count = 0;
 	++staged->mapping_epoch;
 	c64_vm_mutated(staged);
 	c64_vm_unlock(vm);
 #if defined(__linux__) && defined(__GLIBC__)
-	if (shrunk >= 256)
+	if (shrunk >= 64)
 		(void)malloc_trim(0);
 #else
 	(void)shrunk;

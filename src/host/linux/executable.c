@@ -304,6 +304,60 @@ static void evict_arenas(c64_jit *j) {
 		if (j->arena_count >= before)
 			break;
 	}
+	/* Release writable code aliases on older sealed arenas (keeping the 4 most
+		recent arenas writable for +/-1 MiB direct jump patching) to enforce
+		stricter W^X and avoid double-counting memfd RX/RW mappings in RSS. */
+	unsigned keep = 0;
+	c64_rx_arena *cutoff = j->arena_tail;
+	while (cutoff && keep < 4u) {
+		cutoff = cutoff->prev;
+		++keep;
+	}
+	bool drop_rw = false;
+	for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+		if (!arena_pinned(j, cur) && cur->rw) {
+			drop_rw = true;
+			break;
+		}
+	}
+	if (drop_rw) {
+		for (size_t bi = 0; bi < j->bucket_count; ++bi) {
+			c64_host_bucket *bk = &j->buckets[bi];
+			for (size_t i = 0; i < bk->count; ++i) {
+				c64_executable *rx = &bk->blocks[i]->rx;
+				c64_rx_arena *ar = rx->slab ? rx->slab->arena : nullptr;
+				if (!ar || !ar->rw || arena_pinned(j, ar))
+					continue;
+				bool older = false;
+				for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+					if (cur == ar) {
+						older = true;
+						break;
+					}
+				}
+				if (!older)
+					continue;
+				for (unsigned k = 0; k < rx->link_count; ++k) {
+					c64_bound_link *l = &rx->links[k];
+					if (!l->rw_jump)
+						continue;
+					if (l->patched)
+						c64_link_patch(j, l, nullptr);
+					l->rw_jump = nullptr;
+				}
+			}
+		}
+		if (j->icache_dirty) {
+			(void)rv_flush_icache(nullptr, nullptr);
+			j->icache_dirty = false;
+		}
+		for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+			if (!arena_pinned(j, cur) && cur->rw) {
+				munmap(cur->rw, cur->code_bytes);
+				cur->rw = nullptr;
+			}
+		}
+	}
 }
 
 static c64_rx_arena *new_arena(c64_jit *j) {

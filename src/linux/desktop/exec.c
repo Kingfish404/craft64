@@ -935,7 +935,7 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	c64_elf_arch shebang_x86 = C64_ELF_OTHER;
 	int interp_fd = -1;
 	char interp[256] = {0}, interp_arg[256] = {0}, interp_path[C64_PATH_LIMIT] = {0};
-	if (elf_arch == C64_ELF_OTHER && path_matches && parse_shebang(fd, interp, interp_arg)) {
+	if (elf_arch == C64_ELF_OTHER && parse_shebang(fd, interp, interp_arg)) {
 		int ifd = open_rootfs_arm64(p, interp, interp_path);
 		if (ifd >= 0) {
 			interp_fd = ifd;
@@ -948,8 +948,9 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 					memcpy(interp_path, interp, strlen(interp) + 1);
 					interp_fd = ifd;
 					shebang_arm = true;
-				} else if ((iarch == C64_ELF_X86_64 && p->x86_64_runner_path) ||
-							(iarch == C64_ELF_I386 && p->i386_runner_path)) {
+				} else if (path_matches &&
+							((iarch == C64_ELF_X86_64 && p->x86_64_runner_path) ||
+							(iarch == C64_ELF_I386 && p->i386_runner_path))) {
 					memcpy(interp_path, interp, strlen(interp) + 1);
 					shebang_x86 = iarch;
 					close(ifd);
@@ -993,6 +994,25 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		free_strings(&env);
 		return err;
 	}
+	int script_gfd = -1;
+	char script_fd_path[64] = {0};
+	if (!err && shebang_arm && !path_matches) {
+		/* Unlinked or memfd-backed scripts (e.g. Alpine apk triggers via fexecve)
+			cannot be reopened by pathname; expose a non-CLOEXEC dup via /proc/self/fd/N. */
+		int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+		if (dup_fd < 0) {
+			err = -errno;
+		} else {
+			(void)lseek(dup_fd, 0, SEEK_SET);
+			int64_t gfd = c64_desktop_install(p, dup_fd, false, 0);
+			if (gfd < 0) {
+				err = (int)gfd;
+			} else {
+				script_gfd = (int)gfd;
+				snprintf(script_fd_path, sizeof(script_fd_path), "/proc/self/fd/%d", script_gfd);
+			}
+		}
+	}
 	if (!err && shebang_arm && interp_fd >= 0) {
 		size_t extra = interp_arg[0] ? 3u : 2u;
 		size_t tail = args.count > 1 ? args.count - 1 : 0;
@@ -1002,12 +1022,22 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 			sargs.v[k++] = interp;
 			if (interp_arg[0])
 				sargs.v[k++] = interp_arg;
-			sargs.v[k++] = !at && orig_path[0] ? orig_path : path;
+			sargs.v[k++] = script_fd_path[0] ? script_fd_path
+											: (!at && orig_path[0] ? orig_path : path);
 			for (size_t j = 1; j < args.count; ++j)
 				sargs.v[k++] = args.v[j];
 			int inproc = exec_arm64_in_process(p, interp_fd, interp_path, &sargs, &env);
 			free(sargs.v);
 			if (inproc <= 0) {
+				if (inproc < 0 && script_gfd >= 0) {
+					pthread_mutex_lock(&p->fd_lock);
+					c64_fd_slot *slots = c64_fd_slots(p);
+					c64_file *sf = slots[script_gfd].file;
+					slots[script_gfd] = (c64_fd_slot){0};
+					pthread_mutex_unlock(&p->fd_lock);
+					if (sf)
+						c64_file_release(p, sf);
+				}
 				close(interp_fd);
 				close(fd);
 				free_strings(&args);
@@ -1069,7 +1099,7 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 				v[k++] = interp_path;
 				if (interp_arg[0])
 					v[k++] = interp_arg;
-				v[k++] = orig_path[0] ? orig_path : path;
+				v[k++] = script_fd_path[0] ? script_fd_path : (orig_path[0] ? orig_path : path);
 				for (size_t j = 1; j < args.count; ++j)
 					v[k++] = args.v[j];
 				err = execute(p, p->launcher_path, v, env.v, -1, nullptr, p->launcher_fd, true);
@@ -1086,6 +1116,15 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		free(v);
 	} else if (!err)
 		err = execute(p, by_fd ? nullptr : path, args.v, env.v, by_fd ? fd : -1, nullptr, -1, false);
+	if (script_gfd >= 0) {
+		pthread_mutex_lock(&p->fd_lock);
+		c64_fd_slot *slots = c64_fd_slots(p);
+		c64_file *sf = slots[script_gfd].file;
+		slots[script_gfd] = (c64_fd_slot){0};
+		pthread_mutex_unlock(&p->fd_lock);
+		if (sf)
+			c64_file_release(p, sf);
+	}
 	close(fd);
 	free_strings(&args);
 	free_strings(&env);

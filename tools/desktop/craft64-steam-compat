@@ -8,6 +8,7 @@ usage() {
 	cat <<'EOF'
 Usage:
   craft64-steam-compat install [OPTIONS]
+  craft64-steam-compat bind --appid ID [--tool NAME] [--steam-home DIR]
   craft64-steam-compat uninstall [--name NAME] [--steam-home DIR]
   craft64-steam-compat status [--steam-home DIR]
   craft64-steam-compat run [OPTIONS] [--] PROGRAM [ARG ...]
@@ -15,6 +16,8 @@ Usage:
 Options:
   --runner auto|box64|felix86|PATH  Native RV64 x86-64 runner (default: auto)
   --name NAME                       Compatibility tool directory/key name
+  --appid ID                        Steam AppID to bind in config/config.vdf
+  --tool NAME                       Compat tool name for bind (default: auto-detect CRaft64-Box64/CRaft64-felix86)
   --rootfs PATH                     x86-64 guest rootfs (used by felix86; auto-detects fex-mesa)
   --gpu auto|virgl|native|sw        GPU mode (default: auto)
   --proton PATH                     Optional x86-64 Proton 'proton' script for Windows games
@@ -76,7 +79,7 @@ filter_ld_library_path() {
 			continue
 		fi
 		case "$seg" in
-		*aarch64-linux-gnu*|*/steamrtarm64*|steamrtarm64|steamrtarm64/*|*/linuxarm64*|linuxarm64|linuxarm64/*)
+		*aarch64-linux-gnu*|*riscv64-linux-gnu*|*/steamrtarm64*|steamrtarm64|steamrtarm64/*|*/linuxarm64*|linuxarm64|linuxarm64/*)
 			continue
 			;;
 		esac
@@ -115,7 +118,13 @@ run_native_x86() {
 		unset LD_PRELOAD
 	fi
 
-	# 2. Select GPU mode (auto prefers live craft64-virgl-server socket).
+	# 2. Force X11 SDL driver under X11/VNC sessions (prevents SDL2 Wayland probe failures in MonoGame/FNA).
+	if [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+		export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
+		export SDL_VIDEO_DRIVER="${SDL_VIDEO_DRIVER:-x11}"
+	fi
+
+	# 3. Select GPU mode (auto prefers live craft64-virgl-server socket).
 	local sock="${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
 	if [[ "$gpu_mode" == "auto" ]]; then
 		if [[ -S "$sock" ]]; then
@@ -300,6 +309,9 @@ getcompatpath|getnativepath)
 	;;
 run|waitforexitandrun)
 	shift
+	if [[ "\${1:-}" == "--" ]]; then
+		shift
+	fi
 	;;
 esac
 
@@ -396,6 +408,90 @@ install)
 		fi
 		install_single_tool "$steam_home" "$tool_name" "$rpath" "$x86_rootfs" "$gpu_mode" "$proton_script"
 	fi
+	;;
+bind)
+	appid=""
+	bind_tool=""
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--appid)      appid="${2:?missing --appid value}"; shift 2 ;;
+		--tool)       bind_tool="${2:?missing --tool value}"; shift 2 ;;
+		--steam-home) steam_home="${2:?missing --steam-home value}"; shift 2 ;;
+		-h|--help)    usage; exit 0 ;;
+		*)            echo "craft64-steam-compat: unknown option: $1" >&2; exit 2 ;;
+		esac
+	done
+	if [[ -z "$appid" || ! "$appid" =~ ^[0-9]+$ ]]; then
+		echo "craft64-steam-compat: bind requires numeric --appid <ID>" >&2
+		exit 2
+	fi
+	if [[ -z "$bind_tool" ]]; then
+		if [[ -d "$steam_home/compatibilitytools.d/CRaft64-Box64" ]]; then
+			bind_tool="CRaft64-Box64"
+		elif [[ -d "$steam_home/compatibilitytools.d/CRaft64-felix86" ]]; then
+			bind_tool="CRaft64-felix86"
+		else
+			echo "craft64-steam-compat: no CRaft64-* tool installed under $steam_home/compatibilitytools.d" >&2
+			exit 1
+		fi
+	fi
+	cfg="$steam_home/config/config.vdf"
+	if [[ ! -f "$cfg" ]]; then
+		echo "craft64-steam-compat: Steam config not found: $cfg" >&2
+		exit 1
+	fi
+	python3 - "$cfg" "$appid" "$bind_tool" <<'PY'
+import re, sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+appid = sys.argv[2]
+tool = sys.argv[3]
+text = cfg_path.read_text(encoding="utf-8", errors="replace")
+
+entry = (
+	f'\t\t\t\t\t"{appid}"\n'
+	f'\t\t\t\t\t{{\n'
+	f'\t\t\t\t\t\t"name"\t\t"{tool}"\n'
+	f'\t\t\t\t\t\t"config"\t\t""\n'
+	f'\t\t\t\t\t\t"priority"\t\t"250"\n'
+	f'\t\t\t\t\t}}\n'
+)
+
+m_map = re.search(r'^(\t+"CompatToolMapping"\s*\n\t+\{\n)', text, re.M)
+if m_map:
+	start = m_map.end()
+	# Find matching closing brace for CompatToolMapping
+	depth = 1
+	pos = start
+	while pos < len(text) and depth > 0:
+		ch = text[pos]
+		if ch == "{":
+			depth += 1
+		elif ch == "}":
+			depth -= 1
+			if depth == 0:
+				break
+		pos += 1
+	body = text[start:pos]
+	app_re = re.compile(rf'\t+"{re.escape(appid)}"\s*\n\t+\{{[^}}]*\}}\n', re.S)
+	if app_re.search(body):
+		new_body = app_re.sub(entry, body, count=1)
+	else:
+		new_body = body + entry
+	updated = text[:start] + new_body + text[pos:]
+else:
+	m_steam = re.search(r'^(\t{3}"Steam"\s*\n\t{3}\{\n)', text, re.M)
+	if not m_steam:
+		raise SystemExit("Unable to locate \"Steam\" section in config.vdf")
+	block = f'\t\t\t\t"CompatToolMapping"\n\t\t\t\t{{\n{entry}\t\t\t\t}}\n'
+	updated = text[:m_steam.end()] + block + text[m_steam.end():]
+
+tmp = cfg_path.with_suffix(".vdf.tmp")
+tmp.write_text(updated, encoding="utf-8")
+tmp.replace(cfg_path)
+print(f"Bound Steam AppID {appid} -> {tool} in {cfg_path}")
+PY
 	;;
 uninstall)
 	while [[ "$#" -gt 0 ]]; do

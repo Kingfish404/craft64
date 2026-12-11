@@ -116,7 +116,7 @@ static size_t memo_budget_bytes(void) {
 	uint64_t target = avail / 64u;
 	if (target < (UINT64_C(16) << 20))
 		target = UINT64_C(16) << 20;
-	uint64_t cap = c64_shm_active() ? (UINT64_C(32) << 20) : (UINT64_C(128) << 20);
+	uint64_t cap = c64_shm_active() ? (UINT64_C(16) << 20) : (UINT64_C(32) << 20);
 	if (target > cap)
 		target = cap;
 	return (size_t)target;
