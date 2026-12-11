@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "linux/desktop_memory.h"
+#include "host/linux/host.h"
 #include "linux/desktop.h"
 #include "executor/executor.h"
 #include "vm/vm.h"
@@ -209,10 +210,14 @@ bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, b
 		if (i < p->sparse_count && p->sparse[i].start <= page) {
 			if (access_permitted(p->sparse[i].perm, access)) {
 				c64_sparse_extent ext = p->sparse[i];
-				uint64_t chunk_start = page & ~UINT64_C(0xffff); /* 64 KiB demand chunk */
+				uint64_t chunk_sz = (ext.end - ext.start >= UINT64_C(0x40000) &&
+									c64_host_memory_available() >= (UINT64_C(1) << 30))
+										? UINT64_C(0x40000)
+										: UINT64_C(0x10000);
+				uint64_t chunk_start = page & ~(chunk_sz - 1u);
 				if (chunk_start < ext.start)
 					chunk_start = ext.start;
-				uint64_t chunk_end = chunk_start + UINT64_C(0x10000);
+				uint64_t chunk_end = chunk_start + chunk_sz;
 				if (chunk_end > ext.end)
 					chunk_end = ext.end;
 				ok = materialize_extent_slice(p, &ext, chunk_start, chunk_end);

@@ -1,13 +1,35 @@
 #include "elf/elf.h"
 #include "base/checked.h"
 #include "base/endian.h"
+#include <stdlib.h>
 #include <string.h>
+
+static int cmp_u64(const void *a, const void *b) {
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void sort_dedup(c64_functions *functions) {
+	if (functions->count <= 1)
+		return;
+	qsort(functions->addresses, functions->count, sizeof(functions->addresses[0]), cmp_u64);
+	size_t out = 1;
+	for (size_t i = 1; i < functions->count; ++i) {
+		if (functions->addresses[i] != functions->addresses[out - 1])
+			functions->addresses[out++] = functions->addresses[i];
+	}
+	functions->count = out;
+}
 
 void c64_function_add(const c64_elf *elf, c64_functions *functions, uint64_t relative_pc) {
 	uint64_t pc;
-	if (functions->count == C64_FUNCTION_LIMIT || relative_pc % 4 ||
-		!c64_add_u64(relative_pc, elf->bias, &pc))
+	if (relative_pc % 4 || !c64_add_u64(relative_pc, elf->bias, &pc))
 		return;
+	if (functions->count == C64_FUNCTION_LIMIT) {
+		sort_dedup(functions);
+		if (functions->count == C64_FUNCTION_LIMIT)
+			return;
+	}
 	size_t lo = 0, hi = elf->count;
 	while (lo < hi) {
 		size_t mid = lo + (hi - lo) / 2;
@@ -21,21 +43,7 @@ void c64_function_add(const c64_elf *elf, c64_functions *functions, uint64_t rel
 	const c64_file_segment *s = &elf->loads[lo - 1];
 	if (!(s->permissions & C64_PERM_EXEC) || s->filesz < 4 || pc - s->address > s->filesz - 4)
 		return;
-	lo = 0;
-	hi = functions->count;
-	while (lo < hi) {
-		size_t mid = lo + (hi - lo) / 2;
-		if (functions->addresses[mid] < pc)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	if (lo < functions->count && functions->addresses[lo] == pc)
-		return;
-	memmove(functions->addresses + lo + 1, functions->addresses + lo,
-			(functions->count - lo) * sizeof(pc));
-	functions->addresses[lo] = pc;
-	++functions->count;
+	functions->addresses[functions->count++] = pc;
 }
 
 static bool section(c64_byte_span file, const uint8_t *sh, c64_byte_span *out) {
@@ -56,8 +64,10 @@ void c64_elf_functions(const c64_elf *elf, c64_functions *functions) {
 	size_t count = c64_load_le16(h + 60), names_index = c64_load_le16(h + 62);
 	c64_byte_span table, names = {0};
 	if (c64_load_le16(h + 58) != 64 ||
-		!c64_file_span(elf->file, c64_load_le64(h + 40), count * 64, &table))
+		!c64_file_span(elf->file, c64_load_le64(h + 40), count * 64, &table)) {
+		sort_dedup(functions);
 		return;
+	}
 	if (names_index < count)
 		(void)section(elf->file, table.data + names_index * 64, &names);
 	size_t budget = 65536;
@@ -94,4 +104,5 @@ void c64_elf_functions(const c64_elf *elf, c64_functions *functions) {
 			}
 		}
 	}
+	sort_dedup(functions);
 }

@@ -373,7 +373,7 @@ typedef struct {
 
 static cached_elf_file interp_cache;
 
-static int read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size) {
+static int read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *out_mapped) {
 	struct stat st;
 	if (fstat(fd, &st) < 0)
 		return -errno;
@@ -382,6 +382,16 @@ static int read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size) {
 	if ((uintmax_t)st.st_size > 128u * 1024u * 1024u)
 		return 1;
 	size_t size = (size_t)st.st_size;
+	if (out_mapped) {
+		void *mapped = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (mapped != MAP_FAILED) {
+			*out_bytes = mapped;
+			*out_size = size;
+			*out_mapped = true;
+			return 0;
+		}
+		*out_mapped = false;
+	}
 	uint8_t *buf = malloc(size);
 	if (!buf)
 		return -ENOMEM;
@@ -425,7 +435,7 @@ static int load_cached_interp(const c64_process *p, const char *interp_name, c64
 	}
 	uint8_t *buf = nullptr;
 	size_t size = 0;
-	int err = read_fd_all(ifd, &buf, &size);
+	int err = read_fd_all(ifd, &buf, &size, nullptr);
 	close(ifd);
 	if (err)
 		return err;
@@ -582,6 +592,14 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 			}
 			if (ok)
 				cmdline_used = pos;
+			else if ((!p->launcher_path || access(p->launcher_path, X_OK) != 0) && host_arg_len > 1) {
+				/* Inside a binfmt_misc(F) container the host launcher path is unreachable;
+					keep in-process execve working even when initial host argv was short. */
+				size_t pl = strnlen(prog, host_arg_len - 1);
+				memcpy(cmdline_buf, prog, pl);
+				cmdline_buf[pl] = 0;
+				cmdline_used = pl + 1;
+			}
 		}
 		if (!cmdline_used) {
 			if (new_cmdline_fd >= 0)
@@ -592,7 +610,8 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	uint8_t *main_bytes = nullptr;
 	size_t main_size = 0;
-	int err = read_fd_all(fd, &main_bytes, &main_size);
+	bool main_mapped = false;
+	int err = read_fd_all(fd, &main_bytes, &main_size, &main_mapped);
 	if (err) {
 		if (new_cmdline_fd >= 0)
 			close(new_cmdline_fd);
@@ -691,7 +710,10 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	free(spans);
 	c64_elf_destroy(&interp_elf);
 	c64_elf_destroy(&main_elf);
-	free(main_bytes);
+	if (main_mapped)
+		munmap(main_bytes, main_size);
+	else
+		free(main_bytes);
 	pthread_mutex_lock(&p->fd_lock);
 	c64_fd_slot *slots = c64_fd_slots(p);
 	for (unsigned k = 0; k < C64_FD_LIMIT; ++k) {
@@ -786,7 +808,10 @@ fail:
 	c64_vm_destroy(new_vm);
 	c64_elf_destroy(&interp_elf);
 	c64_elf_destroy(&main_elf);
-	free(main_bytes);
+	if (main_mapped)
+		munmap(main_bytes, main_size);
+	else
+		free(main_bytes);
 	return err;
 }
 
@@ -841,28 +866,32 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	}
 	path[n] = 0;
 	struct stat opened, named;
-	bool by_fd = at || stat(path, &named) < 0 || fstat(fd, &opened) < 0 || named.st_dev != opened.st_dev ||
-				named.st_ino != opened.st_ino;
+	bool path_matches = stat(path, &named) == 0 && fstat(fd, &opened) == 0 &&
+						named.st_dev == opened.st_dev && named.st_ino == opened.st_ino;
+	bool by_fd = at || !path_matches;
 	if (faccessat(AT_FDCWD, proc, X_OK, AT_EACCESS) < 0) {
 		err = -errno;
 		close(fd);
 		return err;
 	}
 	bool shebang_arm = false;
+	int interp_fd = -1;
 	char interp[256] = {0}, interp_arg[256] = {0}, interp_path[C64_PATH_LIMIT] = {0};
-	if (!arm && !by_fd && parse_shebang(fd, interp, interp_arg)) {
+	if (!arm && path_matches && parse_shebang(fd, interp, interp_arg)) {
 		int ifd = open_rootfs_arm64(p, interp, interp_path);
 		if (ifd >= 0) {
-			close(ifd);
+			interp_fd = ifd;
 			shebang_arm = true;
 		} else if (interp[0] == '/') {
 			ifd = open(interp, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 			if (ifd >= 0) {
 				if (is_arm64_elf_fd(ifd)) {
 					memcpy(interp_path, interp, strlen(interp) + 1);
+					interp_fd = ifd;
 					shebang_arm = true;
+				} else {
+					close(ifd);
 				}
-				close(ifd);
 			}
 		}
 	}
@@ -870,6 +899,31 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	err = read_strings(p, a[i + 1], &args);
 	if (!err)
 		err = read_strings(p, a[i + 2], &env);
+	if (!err && shebang_arm && interp_fd >= 0) {
+		size_t extra = interp_arg[0] ? 3u : 2u;
+		size_t tail = args.count > 1 ? args.count - 1 : 0;
+		strings sargs = {.v = calloc(extra + tail + 1, sizeof(*sargs.v)), .count = extra + tail};
+		if (sargs.v) {
+			size_t k = 0;
+			sargs.v[k++] = interp;
+			if (interp_arg[0])
+				sargs.v[k++] = interp_arg;
+			sargs.v[k++] = !at && orig_path[0] ? orig_path : path;
+			for (size_t j = 1; j < args.count; ++j)
+				sargs.v[k++] = args.v[j];
+			int inproc = exec_arm64_in_process(p, interp_fd, interp_path, &sargs, &env);
+			free(sargs.v);
+			if (inproc <= 0) {
+				close(interp_fd);
+				close(fd);
+				free_strings(&args);
+				free_strings(&env);
+				return inproc;
+			}
+		}
+	}
+	if (interp_fd >= 0)
+		close(interp_fd);
 	if (!err && arm && !shebang_arm) {
 		int inproc = exec_arm64_in_process(p, fd, path, &args, &env);
 		if (inproc <= 0) {

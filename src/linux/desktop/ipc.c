@@ -207,8 +207,10 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 	struct epoll_event *events = a[2] <= 64 ? stack_events : calloc(a[2], sizeof(*events));
 	if (!events)
 		return -ENOMEM;
-	int64_t rc = c64_host_result(syscall(nr == 441 ? SYS_epoll_pwait2 : SYS_epoll_pwait, fd, events, a[2],
-										nr == 441 ? (uintptr_t)(a[3] ? &timeout : nullptr) : a[3],
+	int64_t rc = c64_host_result(syscall(nr == 441 ? SYS_epoll_pwait2 : SYS_epoll_pwait, fd, events,
+										(int)a[2],
+										nr == 441 ? (long)(uintptr_t)(a[3] ? &timeout : nullptr)
+													: (long)(int)a[3],
 										a[4] ? &mask : nullptr, a[5]));
 	if (rc > 0) {
 		c64_thread *t = c64_current_thread;

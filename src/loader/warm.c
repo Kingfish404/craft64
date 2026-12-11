@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -36,7 +37,8 @@ struct c64_loader {
 	c64_digest identity;
 	c64_run_config run;
 	uint64_t random_address;
-	int root, exe_fd;
+	int root, exe_fd, interp_fd;
+	bool analyzed;
 };
 
 static c64_status file_error(int error) {
@@ -53,8 +55,19 @@ static c64_status file_error(int error) {
 
 typedef struct {
 	uint8_t *bytes;
+	size_t size;
+	bool mapped;
 	c64_elf plan;
 } image_file;
+
+static void release_image(image_file *image) {
+	c64_elf_destroy(&image->plan);
+	if (image->mapped)
+		munmap(image->bytes, image->size);
+	else
+		free(image->bytes);
+	*image = (image_file){0};
+}
 
 static c64_status read_image(int fd, uint64_t bias, image_file *image) {
 	if (fd < 0)
@@ -68,30 +81,108 @@ static c64_status read_image(int fd, uint64_t bias, image_file *image) {
 	if (!S_ISREG(st.st_mode) || st.st_size < 64 || (uintmax_t)st.st_size > SIZE_MAX)
 		goto done;
 	size_t size = (size_t)st.st_size;
-	image->bytes = malloc(size);
-	if (!image->bytes) {
-		status = C64_ERR_NOMEM;
-		goto done;
-	}
-	for (size_t pos = 0; pos < size;) {
-		size_t chunk = size - pos;
-		if (chunk > 1024 * 1024)
-			chunk = 1024 * 1024;
-		ssize_t n = read(fd, image->bytes + pos, chunk);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n < 0) {
-			status = file_error(errno);
+	void *mapped = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (mapped != MAP_FAILED) {
+		image->bytes = mapped;
+		image->size = size;
+		image->mapped = true;
+	} else {
+		image->bytes = malloc(size);
+		if (!image->bytes) {
+			status = C64_ERR_NOMEM;
 			goto done;
 		}
-		if (!n)
-			goto done;
-		pos += (size_t)n;
+		image->size = size;
+		image->mapped = false;
+		for (size_t pos = 0; pos < size;) {
+			size_t chunk = size - pos;
+			if (chunk > 1024 * 1024)
+				chunk = 1024 * 1024;
+			ssize_t n = pread(fd, image->bytes + pos, chunk, (off_t)pos);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n < 0) {
+				status = file_error(errno);
+				goto done;
+			}
+			if (!n)
+				goto done;
+			pos += (size_t)n;
+		}
 	}
 	status = c64_elf_parse((c64_byte_span){image->bytes, size}, bias, &image->plan);
 done:
 	close(fd);
 	return status;
+}
+
+static c64_status analyze_files(c64_loader *loader, const image_file files[2], size_t count) {
+	static const uint8_t domain[] = "craft64.loaded-image.v1";
+	uint8_t lengths[2][8];
+	c64_byte_span identity[5] = {{domain, sizeof(domain)}};
+	c64_status st = C64_OK;
+	loader->function_count = 0;
+	for (size_t i = 0; i < count && st == C64_OK; ++i) {
+		const c64_elf *elf = &files[i].plan;
+		c64_functions roots = {0};
+		c64_elf_functions(elf, &roots);
+		/* Main and interpreter are independent bounded ELF scans. Merge
+			their sorted, disjoint executable addresses for the public view. */
+		size_t left = loader->function_count, right = roots.count;
+		loader->function_count += right;
+		while (right) {
+			size_t dst = left + right - 1;
+			if (left && loader->functions[left - 1] > roots.addresses[right - 1])
+				loader->functions[dst] = loader->functions[--left];
+			else
+				loader->functions[dst] = roots.addresses[--right];
+		}
+		c64_store_le64(lengths[i], elf->file.size);
+		identity[2 * i + 1] = (c64_byte_span){lengths[i], 8};
+		identity[2 * i + 2] = elf->file;
+	}
+	size_t total_file = files[0].plan.file.size + (count > 1 ? files[1].plan.file.size : 0);
+	if (total_file < 32768 || !c64_host_sha256(identity, 2 * count + 1, &loader->identity)) {
+		c64_sha256 hash;
+		c64_sha256_init(&hash);
+		for (size_t i = 0; i < 2 * count + 1 && st == C64_OK; ++i)
+			st = c64_sha256_update(&hash, identity[i]);
+		c64_sha256_final(&hash, &loader->identity);
+	}
+	if (st == C64_OK)
+		__atomic_store_n(&loader->analyzed, true, __ATOMIC_RELEASE);
+	return st;
+}
+
+static void ensure_analyzed(const c64_loader *cloader) {
+	if (!cloader || __atomic_load_n(&cloader->analyzed, __ATOMIC_ACQUIRE))
+		return;
+	c64_loader *loader = (c64_loader *)(uintptr_t)cloader;
+	pthread_mutex_lock(&loader->cache->lock);
+	if (!__atomic_load_n(&loader->analyzed, __ATOMIC_RELAXED) && loader->exe_fd >= 0) {
+		image_file files[2] = {0};
+		size_t count = 0;
+		int mfd = fcntl(loader->exe_fd, F_DUPFD_CLOEXEC, 0);
+		c64_status st = mfd >= 0 ? read_image(mfd, C64_PIE_BASE, &files[0]) : C64_ERR_INTERNAL;
+		if (st == C64_OK) {
+			count = 1;
+			if (loader->interp_fd >= 0) {
+				int ifd = fcntl(loader->interp_fd, F_DUPFD_CLOEXEC, 0);
+				st = ifd >= 0 ? read_image(ifd, C64_INTERP_BASE, &files[1]) : C64_ERR_INTERNAL;
+				if (st == C64_OK)
+					count = 2;
+			}
+		}
+		if (st == C64_OK)
+			(void)analyze_files(loader, files, count);
+		for (size_t i = 0; i < count; ++i)
+			release_image(&files[i]);
+		if (loader->interp_fd >= 0) {
+			close(loader->interp_fd);
+			loader->interp_fd = -1;
+		}
+	}
+	pthread_mutex_unlock(&loader->cache->lock);
 }
 
 static c64_status load(c64_loader *loader, const c64_image_config *image, const char *path) {
@@ -117,6 +208,8 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 		int fd = c64_root_file(loader->root, main->interpreter, 0);
 		if (fd < 0 && loader->run.desktop && (errno == ENOENT || errno == ENOTDIR))
 			fd = open(main->interpreter, O_RDONLY | O_CLOEXEC);
+		if (fd >= 0)
+			loader->interp_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
 		st = read_image(fd, C64_INTERP_BASE, files + 1);
 		interp = &files[1].plan;
 		++count;
@@ -134,24 +227,8 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 			st = C64_ERR_NOMEM;
 	}
 	if (st == C64_OK) {
-		static const uint8_t domain[] = "craft64.loaded-image.v1";
-		uint8_t lengths[2][8];
-		c64_byte_span identity[5] = {{domain, sizeof(domain)}};
-		for (size_t i = 0; i < count && st == C64_OK; ++i) {
-			c64_elf *elf = &files[i].plan;
-			c64_functions roots = {0};
-			c64_elf_functions(elf, &roots);
-			/* Main and interpreter are independent bounded ELF scans. Merge
-				their sorted, disjoint executable addresses for the public view. */
-			size_t left = loader->function_count, right = roots.count;
-			loader->function_count += right;
-			while (right) {
-				size_t dst = left + right - 1;
-				if (left && loader->functions[left - 1] > roots.addresses[right - 1])
-					loader->functions[dst] = loader->functions[--left];
-				else
-					loader->functions[dst] = roots.addresses[--right];
-			}
+		for (size_t i = 0; i < count; ++i) {
+			const c64_elf *elf = &files[i].plan;
 			for (size_t j = 0; j < elf->count; ++j) {
 				const c64_file_segment *s = &elf->loads[j];
 				if (!(s->permissions & C64_PERM_EXEC))
@@ -161,23 +238,18 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 				loader->executable[loader->executable_count++] =
 					(c64_guest_range){{start}, {end - start}};
 			}
-			c64_store_le64(lengths[i], elf->file.size);
-			identity[2 * i + 1] = (c64_byte_span){lengths[i], 8};
-			identity[2 * i + 2] = elf->file;
 		}
-		size_t total_file = main->file.size + (interp ? interp->file.size : 0);
-		if (total_file < 32768 || !c64_host_sha256(identity, 2 * count + 1, &loader->identity)) {
-			c64_sha256 hash;
-			c64_sha256_init(&hash);
-			for (size_t i = 0; i < 2 * count + 1 && st == C64_OK; ++i)
-				st = c64_sha256_update(&hash, identity[i]);
-			c64_sha256_final(&hash, &loader->identity);
+		if (loader->run.pretranslate == C64_PRETRANSLATE_AOT ||
+			loader->run.executor == C64_EXECUTOR_PROCESS) {
+			st = analyze_files(loader, files, count);
+			if (loader->interp_fd >= 0) {
+				close(loader->interp_fd);
+				loader->interp_fd = -1;
+			}
 		}
 	}
-	for (size_t i = 0; i < count; ++i) {
-		c64_elf_destroy(&files[i].plan);
-		free(files[i].bytes);
-	}
+	for (size_t i = 0; i < count; ++i)
+		release_image(&files[i]);
 	return st;
 }
 
@@ -285,6 +357,7 @@ c64_status c64_loader_prepare(const c64_image_config *image, const c64_run_confi
 		return C64_ERR_NOMEM;
 	loader->root = -1;
 	loader->exe_fd = -1;
+	loader->interp_fd = -1;
 	if (path) {
 		char resolved[PATH_MAX];
 		loader->exe_path = strdup(realpath(path, resolved) ? resolved : path);
@@ -435,6 +508,7 @@ c64_status c64_loader_finish(c64_loader **owner, c64_run_report **out) {
 const uint64_t *c64_loader_functions(const c64_loader *loader, size_t *count) {
 	if (!loader || !count)
 		return nullptr;
+	ensure_analyzed(loader);
 	*count = loader->function_count;
 	return loader->functions;
 }
@@ -447,7 +521,10 @@ const c64_guest_range *c64_loader_executable_ranges(const c64_loader *loader, si
 }
 
 const c64_digest *c64_loader_identity(const c64_loader *loader) {
-	return loader ? &loader->identity : nullptr;
+	if (!loader)
+		return nullptr;
+	ensure_analyzed(loader);
+	return &loader->identity;
 }
 
 void c64_loader_destroy(c64_loader *loader) {
@@ -458,6 +535,8 @@ void c64_loader_destroy(c64_loader *loader) {
 		close(loader->root);
 	if (loader->exe_fd >= 0)
 		close(loader->exe_fd);
+	if (loader->interp_fd >= 0)
+		close(loader->interp_fd);
 	if (loader->cache) {
 		c64_jit_destroy(loader->cache->available);
 		c64_bundle_close(&loader->cache->bundle);

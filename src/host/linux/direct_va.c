@@ -423,6 +423,14 @@ fail:
 /* Reuse old_vm's Direct-VA aperture, memfd, alias, generations and permissions
 	in new_vm across in-process execve(), avoiding 64 GiB/32 GiB munmap+mmap
 	and memfd_create churn on every exec. */
+static bool page_reusable(const c64_page *old_p, const c64_page *new_p) {
+	return old_p && new_p && !new_p->zero_clean && !old_p->shared_host && !c64_page_aliased(old_p) &&
+			!new_p->shared_host && !c64_page_aliased(new_p);
+}
+
+/* Transfer an existing direct-VA aperture to a freshly mapped VM during
+	in-place execve, avoiding full 64 GiB munmap/mmap and memfd_create churn
+	and skipping hole-punch / remapping for overlapping ELF/loader pages. */
 bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 	if (!old_vm || !new_vm || !old_vm->direct.mapping || old_vm->direct.fd < 0 ||
 		!old_vm->direct.alias || !old_vm->direct.generations || !old_vm->direct.permissions ||
@@ -437,12 +445,26 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 			return false;
 	}
 	c64_direct_va *d = &old_vm->direct;
+	size_t ni = 0;
 	for (size_t i = 0; i < old_vm->count && c64_in_aperture(old_vm->pages[i]->number);) {
 		c64_page *p = old_vm->pages[i];
+		while (ni < new_vm->count && new_vm->pages[ni]->number < p->number)
+			++ni;
+		if (ni < new_vm->count && new_vm->pages[ni]->number == p->number &&
+			page_reusable(p, new_vm->pages[ni])) {
+			++i;
+			continue;
+		}
 		size_t j = i + 1;
 		while (j < old_vm->count && c64_in_aperture(old_vm->pages[j]->number) &&
-				old_vm->pages[j]->number == p->number + (j - i))
+				old_vm->pages[j]->number == p->number + (j - i)) {
+			while (ni < new_vm->count && new_vm->pages[ni]->number < old_vm->pages[j]->number)
+				++ni;
+			if (ni < new_vm->count && new_vm->pages[ni]->number == old_vm->pages[j]->number &&
+				page_reusable(old_vm->pages[j], new_vm->pages[ni]))
+				break;
 			++j;
+		}
 		uint64_t addr = p->number * C64_PAGE_SIZE;
 		size_t pages = j - i;
 		size_t bytes = pages * C64_PAGE_SIZE;
@@ -461,24 +483,39 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 	c64_direct_va *nd = &new_vm->direct;
 	for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number);) {
 		c64_page *p = new_vm->pages[i];
+		int want_prot = host_protection(p->permissions);
+		uint8_t prev0 = nd->permissions[p->number];
+		bool need_mmap = !prev0 || host_protection(prev0) != want_prot;
 		size_t j = i;
 		do {
 			c64_page *q = new_vm->pages[j];
+			uint8_t prev = nd->permissions[q->number];
 			nd->generations[q->number] = q->generation;
 			nd->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
-			if (!q->zero_clean)
-				memcpy(nd->alias + q->number * C64_PAGE_SIZE,
-						q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
+			if (!q->zero_clean) {
+				const uint8_t *src = q->shared_host ? q->shared_host : q->data;
+				uint8_t *dst = nd->alias + q->number * C64_PAGE_SIZE;
+				if (!(prev && !(prev & C64_PERM_WRITE) && !(q->permissions & C64_PERM_WRITE) &&
+					memcmp(dst, src, C64_PAGE_SIZE) == 0))
+					memcpy(dst, src, C64_PAGE_SIZE);
+			}
 			++j;
-		} while (j < new_vm->count && c64_in_aperture(new_vm->pages[j]->number) &&
-				new_vm->pages[j]->number == p->number + j - i &&
-				new_vm->pages[j]->permissions == p->permissions);
-		uint64_t addr = p->number * C64_PAGE_SIZE;
-		if (mmap((void *)(nd->bias + addr), (j - i) * C64_PAGE_SIZE,
-				host_protection(p->permissions), MAP_SHARED | MAP_FIXED, nd->fd,
-				(off_t)addr) == MAP_FAILED) {
-			c64_direct_close(new_vm, false);
-			return false;
+			if (j >= new_vm->count || !c64_in_aperture(new_vm->pages[j]->number) ||
+				new_vm->pages[j]->number != p->number + j - i ||
+				host_protection(new_vm->pages[j]->permissions) != want_prot)
+				break;
+			uint8_t next_prev = nd->permissions[new_vm->pages[j]->number];
+			bool next_need = !next_prev || host_protection(next_prev) != want_prot;
+			if (next_need != need_mmap)
+				break;
+		} while (true);
+		if (need_mmap) {
+			uint64_t addr = p->number * C64_PAGE_SIZE;
+			if (mmap((void *)(nd->bias + addr), (j - i) * C64_PAGE_SIZE, want_prot,
+					MAP_SHARED | MAP_FIXED, nd->fd, (off_t)addr) == MAP_FAILED) {
+				c64_direct_close(new_vm, false);
+				return false;
+			}
 		}
 		i = j;
 	}

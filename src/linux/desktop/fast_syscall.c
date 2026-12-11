@@ -409,12 +409,12 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		}
 		int64_t rc = c64_host_result(
 #ifdef SYS_epoll_pwait2
-			nr == 441 ? syscall(SYS_epoll_pwait2, host, direct_dst ? direct_dst : (void *)evs, a[2],
-								a[3] ? (uintptr_t)&ts : 0, nullptr, a[5])
+			nr == 441 ? syscall(SYS_epoll_pwait2, host, direct_dst ? direct_dst : (void *)evs,
+								(int)a[2], a[3] ? (uintptr_t)&ts : 0, nullptr, a[5])
 						:
 #endif
-						syscall(SYS_epoll_pwait, host, direct_dst ? direct_dst : (void *)evs, a[2],
-								a[3], nullptr, a[5]));
+						syscall(SYS_epoll_pwait, host, direct_dst ? direct_dst : (void *)evs,
+								(int)a[2], (long)(int)a[3], nullptr, a[5]));
 		if (threaded) {
 			c64_fast_unpin_fd(p, t, f);
 			c64_gate_enter_shared(p, t);
