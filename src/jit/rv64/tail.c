@@ -239,6 +239,26 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 		rv_bind(e, pic_miss, rv_offset(e));
 		rv_move(e, R_A0, R_T1);
 		(void)lookup(e, &miss, false, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+		uint32_t pic_nojit = rv_edge(e, rv_b(0, R_T1, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 8));
+		rv_put(e, rv_i(RV_IMM, R_A2, 3, R_T0, C64_PIC_LOG_CAP));
+		uint32_t pic_full = rv_edge(e, rv_b(0, R_A2, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T1, 0));
+		uint32_t pic_null = rv_edge(e, rv_b(0, R_A2, 0, 0));
+		rv_shift_i(e, R_T0, R_T0, 3, C64_SHIFT_LSL);
+		rv_alu(e, R_A2, 0, R_A2, R_T0, 0);
+		rv_put(e, rv_s(RV_STORE, 3, R_A2, R_A0, 0));
+		rv_shift_i(e, R_T0, R_T0, 3, C64_SHIFT_LSR);
+		rv_addi(e, R_T0, R_T0, 1);
+		rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T0, 8));
+		uint32_t pic_logged = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, pic_full, rv_offset(e));
+		rv_bind(e, pic_null, rv_offset(e));
+		rv_addi(e, R_T0, 0, C64_PIC_LOG_CAP + 1);
+		rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T0, 8));
+		rv_bind(e, pic_nojit, rv_offset(e));
+		rv_bind(e, pic_logged, rv_offset(e));
 		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 16));    /* invalidate pc first (signal-safe) */
 		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 8));  /* refill entry */
 		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 16)); /* publish pc */
@@ -1141,14 +1161,12 @@ void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
 	}
 }
 
-void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty, uint8_t q_size,
+void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint8_t f_dirty, uint8_t f_double, bool flush_fflags) {
 	if (!rv_no_budget_count(e))
 		rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin));
-	if (q_dirty)
-		rv_vector_cold_store(e, q_dirty, q_size);
-	if (f_dirty || flush_fflags)
-		rv_vector_cold_state(e, 0, f_dirty, f_double, flush_fflags);
+	if (q_dirty || f_dirty || flush_fflags)
+		rv_vector_cold_state(e, q_dirty, f_dirty, f_double, flush_fflags);
 	if (e->defer_mutation)
 		rv_addi(e, R_T4, R_T4, 1);
 	uint32_t fop = (uint32_t)(p - e->unit->ops);

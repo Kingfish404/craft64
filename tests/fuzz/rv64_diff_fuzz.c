@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "aarch64/helpers.h"
 #include "artifact/artifact.h"
 #include "base/endian.h"
@@ -19,6 +22,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+#include <fcntl.h>
+#include <ucontext.h>
+#endif
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -26,6 +33,62 @@ static void on_signal(int sig) {
 	(void)sig;
 	g_stop = 1;
 }
+
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+static size_t ill_put_str(char *buf, size_t cap, size_t pos, const char *s) {
+	while (*s && pos + 1u < cap)
+		buf[pos++] = *s++;
+	return pos;
+}
+
+static size_t ill_put_hex(char *buf, size_t cap, size_t pos, uint64_t v) {
+	static const char hex[] = "0123456789abcdef";
+	pos = ill_put_str(buf, cap, pos, "0x");
+	bool started = false;
+	for (int shift = 60; shift >= 0; shift -= 4) {
+		unsigned d = (unsigned)((v >> shift) & 0xfu);
+		if (d || started || shift == 0) {
+			started = true;
+			if (pos + 1u < cap)
+				buf[pos++] = hex[d];
+		}
+	}
+	return pos;
+}
+
+static void on_sigill(int sig, siginfo_t *info, void *opaque) {
+	ucontext_t *u = (ucontext_t *)opaque;
+	uintptr_t pc = (uintptr_t)u->uc_mcontext.__gregs[REG_PC];
+	uint32_t insn = pc ? *(const uint32_t *)pc : 0u;
+	uint64_t vt = 0, vl = 0;
+	__asm__ volatile("csrr %0, 0xc21\n csrr %1, 0xc20" : "=r"(vt), "=r"(vl));
+	const char *path = getenv("CRAFT64_TRACE_CRASH");
+	int fd = (path && path[0]) ? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : 2;
+	if (fd >= 0) {
+		char buf[256];
+		size_t n = 0;
+		n = ill_put_str(buf, sizeof(buf), n, "SIGILL code=");
+		n = ill_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)(info ? info->si_code : 0));
+		n = ill_put_str(buf, sizeof(buf), n, " pc=");
+		n = ill_put_hex(buf, sizeof(buf), n, (uint64_t)pc);
+		n = ill_put_str(buf, sizeof(buf), n, " insn=");
+		n = ill_put_hex(buf, sizeof(buf), n, insn);
+		n = ill_put_str(buf, sizeof(buf), n, " vtype=");
+		n = ill_put_hex(buf, sizeof(buf), n, vt);
+		n = ill_put_str(buf, sizeof(buf), n, " vl=");
+		n = ill_put_hex(buf, sizeof(buf), n, vl);
+		n = ill_put_str(buf, sizeof(buf), n, "\n");
+		ssize_t wr = write(fd, buf, n);
+		(void)wr;
+		if (fd != 2)
+			close(fd);
+	}
+	struct sigaction dfl = {.sa_handler = SIG_DFL};
+	sigemptyset(&dfl.sa_mask);
+	sigaction(sig, &dfl, NULL);
+	raise(sig);
+}
+#endif
 
 /* Global lock-free statistics and coverage bitmaps. */
 static _Atomic uint64_t g_execs = 0;
@@ -791,7 +854,10 @@ static int run_repro(const char *path) {
 		fprintf(stderr, "engine setup failed\n");
 		return 2;
 	}
-	bool ok = diff_one(ref, jit, &fc, true);
+	/* Run several times on the same JIT engine so both cold and hot compiled blocks execute. */
+	bool ok = true;
+	for (unsigned pass = 0; pass < 6u && ok; ++pass)
+		ok = diff_one(ref, jit, &fc, true);
 	c64_engine_destroy(ref);
 	c64_engine_destroy(jit);
 	printf("repro %s: %s\n", path, ok ? "PASS (no mismatch)" : "FAIL (mismatch reproduced)");
@@ -852,6 +918,11 @@ int main(int argc, char **argv) {
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+	struct sigaction ill = {.sa_sigaction = on_sigill, .sa_flags = SA_SIGINFO};
+	sigemptyset(&ill.sa_mask);
+	sigaction(SIGILL, &ill, NULL);
+#endif
 
 	g_start_time = time(NULL);
 	pthread_t tids[16];

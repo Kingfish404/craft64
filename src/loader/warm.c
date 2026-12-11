@@ -121,8 +121,12 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 		interp = &files[1].plan;
 		++count;
 	}
-	if (st == C64_OK)
-		st = c64_elf_map(c64_engine_memory(loader->initial), main, interp, &loader->image);
+	if (st == C64_OK) {
+		c64_vm *vm = c64_engine_memory(loader->initial);
+		st = c64_elf_map(vm, main, interp, &loader->image);
+		if (st == C64_OK && interp && loader->run.desktop && !loader->run.services.clock)
+			c64_vm_register_libc_memory(vm, interp->file.data, interp->file.size, C64_INTERP_BASE);
+	}
 	if (st == C64_OK) {
 		size_t segments = main->count + (interp ? interp->count : 0);
 		loader->executable = calloc(segments, sizeof(*loader->executable));

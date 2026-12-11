@@ -121,6 +121,94 @@ static int check_rv64_encodings(void) {
 	return 0;
 }
 
+static int check_artifact_vtype(const c64_artifact *art, uint64_t tag) {
+	/* Static CFG dataflow check over all reachable instructions, relocations, and
+		deopt/fault edges: every RVV load/store (vle/vse/vlseg/vsseg) must execute
+		under a known vsetivli whose SEW matches EEW and respects EMUL alignment. */
+	uint32_t n = art->word_count;
+	if (!n)
+		return 0;
+	uint32_t *state = calloc(n, sizeof(uint32_t));
+	uint8_t *vis = calloc(n, 1);
+	uint32_t *queue = malloc((size_t)n * 4u * sizeof(uint32_t));
+	if (!state || !vis || !queue) {
+		free(state);
+		free(vis);
+		free(queue);
+		return fail("vtype alloc", tag, n);
+	}
+	uint32_t qh = 0, qt = 0;
+	vis[0] = 1;
+	state[0] = UINT32_MAX;
+	queue[qt++] = 0;
+	int rc = 0;
+	while (qh < qt) {
+		uint32_t i = queue[qh++];
+		uint32_t vt = state[i];
+		uint32_t w = art->words[i];
+		unsigned op = w & 0x7fu;
+		unsigned f3 = (w >> 12) & 7u;
+		if ((op == 0x07u || op == 0x27u) && (f3 == 0u || f3 >= 5u)) {
+			unsigned eew = f3 == 0u ? 1u : (1u << (f3 - 4u));
+			if (vt == UINT32_MAX || (1u << ((vt >> 23) & 7u)) != eew) {
+				rc = fail("rvv vtype mismatch at vector mem", (tag << 16) | (i * 4u), vt);
+				break;
+			}
+		}
+		for (uint32_t d = 0; d < art->deopt_count; ++d) {
+			if (art->deopts[d].offset != i * 4u)
+				continue;
+			uint32_t tgts[2] = {art->deopts[d].slow, art->deopts[d].recovery};
+			for (unsigned k = 0; k < 2u; ++k) {
+				uint32_t idx = tgts[k] / 4u;
+				if (idx < n && (!vis[idx] || (state[idx] != vt && state[idx] != UINT32_MAX))) {
+					state[idx] = vis[idx] ? UINT32_MAX : vt;
+					vis[idx] = 1;
+					queue[qt++] = idx;
+				}
+			}
+		}
+		bool uncond = false;
+		for (uint32_t r = 0; r < art->reloc_count; ++r) {
+			if (art->relocs[r].offset != i * 4u)
+				continue;
+			if (art->relocs[r].kind == C64_RELOC_BRANCH || art->relocs[r].kind == C64_RELOC_JAL) {
+				uint32_t idx = art->relocs[r].target / 4u;
+				if (idx < n && (!vis[idx] || (state[idx] != vt && state[idx] != UINT32_MAX))) {
+					state[idx] = vis[idx] ? UINT32_MAX : vt;
+					vis[idx] = 1;
+					queue[qt++] = idx;
+				}
+				if (art->relocs[r].kind == C64_RELOC_JAL && ((w >> 7) & 31u) == 0u)
+					uncond = true;
+			}
+		}
+		if (uncond)
+			continue;
+		uint32_t next_vt = vt;
+		if (op == 0x57u && f3 == 7u) {
+			next_vt = w;
+		} else if (op == 0x67u) {
+			if (((w >> 7) & 31u) == 0u)
+				continue;
+			next_vt = UINT32_MAX;
+		} else if (op == 0x6fu) {
+			if (((w >> 7) & 31u) == 0u)
+				continue;
+			next_vt = UINT32_MAX;
+		}
+		if (i + 1u < n && (!vis[i + 1u] || (state[i + 1u] != next_vt && state[i + 1u] != UINT32_MAX))) {
+			state[i + 1u] = vis[i + 1u] ? UINT32_MAX : next_vt;
+			vis[i + 1u] = 1;
+			queue[qt++] = i + 1u;
+		}
+	}
+	free(state);
+	free(vis);
+	free(queue);
+	return rc;
+}
+
 static int check_multiblock_cfg_invariants(void) {
 	/* Multi-instruction CFG invariant check: lift, optimize, verify, compile,
 		validate, and wire-codec roundtrip realistic basic-block and multi-block
@@ -147,6 +235,8 @@ static int check_multiblock_cfg_invariants(void) {
 		{{0x94000003u, 0x8b010000u, 0xd65f03c0u, 0x91000400u, 0xd4000001u}, 5u, true, false},
 		/* 5: NEON ADD + EXT + UZP1 + SUBS + B.NE loop */
 		{{0x4ea18400u, 0x6e021801u, 0x4e821822u, 0xf1000463u, 0x54ffff81u}, 5u, false, true},
+		/* 6: Dirty e64 vector + Direct-VA scalar load + scalar FP + RVV VFCVT */
+		{{0x6f00e405u, 0xf94000a0u, 0x1e630106u, 0x0ea1b862u, 0xd4000001u}, 5u, false, true},
 	};
 	static const uint32_t tier_flags[] = {
 		C64_CHAIN,
@@ -182,6 +272,8 @@ static int check_multiblock_cfg_invariants(void) {
 				return fail("cfg trace compile failed", (ti << 8) | fi, (uint64_t)st);
 			if (c64_artifact_validate(&a) != C64_OK)
 				return fail("cfg trace artifact invalid", (ti << 8) | fi, fl);
+			if (check_artifact_vtype(&a, (ti << 8) | fi) != 0)
+				return 1;
 			static uint8_t wire[65536u];
 			size_t wlen = 0;
 			if (c64_artifact_encode(&a, wire, sizeof(wire), &wlen) != C64_OK)

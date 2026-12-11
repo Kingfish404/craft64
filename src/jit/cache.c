@@ -32,6 +32,7 @@ void c64_jit_destroy(c64_jit *j) {
 	free(j->set_next);
 	free(j->set_ref);
 	free(j->incoming);
+	free(j->pic_log);
 	free(j);
 }
 
@@ -184,7 +185,8 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 			bool imported = false;
 			c64_digest pack_id;
 			bool have_pack_id = false;
-			if (!candidate.libc_thunk && !ticket && backend->disk.dir >= 0) {
+			bool use_disk = !candidate.libc_thunk && candidate.static_code && backend->disk.dir >= 0;
+			if (!ticket && use_disk) {
 				imported = c64_bundle_get(&backend->bundle, &backend->disk, &candidate, &art);
 				if (imported)
 					++e->jit->stats.aot_installs;
@@ -203,7 +205,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 			}
 			if (!candidate.libc_thunk)
 				++e->jit->stats.compile_requests;
-			bool need_seal = !candidate.libc_thunk && backend->disk.dir >= 0;
+			bool need_seal = use_disk;
 			c64_guest_pc successors[2];
 			uint32_t successor_count = 0;
 			st = c64_jit_lower(&candidate, &art, successors, &successor_count, need_seal);
@@ -211,8 +213,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 				st = c64_install_result(e, &candidate, &art, fresh, true);
 				bool same_req = have_pack_id && candidate.key.count == r->key.count &&
 								candidate.key.flags == r->key.flags;
-				if ((st == C64_OK || st == C64_ERR_CAPACITY) && !candidate.libc_thunk &&
-					backend->disk.dir >= 0 &&
+				if ((st == C64_OK || st == C64_ERR_CAPACITY) && use_disk &&
 					c64_pack_put_id(&backend->disk, &r->key, &art, same_req ? &pack_id : nullptr))
 					++e->jit->stats.pack_writes;
 				if (st == C64_OK || st == C64_ERR_CAPACITY)
@@ -226,7 +227,8 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 			continue;
 		}
 		bool imported = false;
-		if (!ticket) {
+		bool use_disk = candidate.static_code && backend->disk.dir >= 0;
+		if (!ticket && use_disk) {
 			imported = c64_bundle_get(&backend->bundle, &backend->disk, &candidate, &art);
 			if (imported)
 				++e->jit->stats.aot_installs;
@@ -260,7 +262,8 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 			ticket = nullptr;
 		}
 		if (compiled) {
-			if ((st == C64_OK || st == C64_ERR_CAPACITY) && c64_pack_put(&backend->disk, &r->key, &art))
+			if ((st == C64_OK || st == C64_ERR_CAPACITY) && use_disk &&
+				c64_pack_put(&backend->disk, &r->key, &art))
 				++e->jit->stats.pack_writes;
 			if (st == C64_OK || st == C64_ERR_CAPACITY)
 				store_translation_cache(r, &art, use_shm, shared);
@@ -827,6 +830,7 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 	if (j->incoming)
 		memset(j->incoming, 0, j->set_count * sizeof(*j->incoming));
 	j->pic_head = nullptr;
+	j->pic_log_len = 0;
 	if (j->table) {
 		c64_chain_table_reset(j->table);
 		memset(j->table_pages, 0, sizeof(j->table_pages));

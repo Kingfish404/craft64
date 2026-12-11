@@ -147,6 +147,24 @@ static void invalidation(void) {
 	C64_CHECK(c64_engine_step(e).instructions == 1 && e->context.x[0] == 92 &&
 				e->jit->stats.compiled_blocks == 1);
 	c64_engine_destroy(e);
+
+	c64_test_begin("paired store of non-core registers to executable page commits both halves");
+	/* STP X12, X13, [X2]; ADD X0, X0, #1; ADD X0, X0, #1; ADD X0, X0, #1; ADD X0, X0, #1; SVC */
+	const uint32_t pair_words[] = {
+		0xa900344c, 0x91000400, 0x91000400, 0x91000400, 0x91000400, 0xd4000001
+	};
+	e = program(pair_words, C64_COUNT(pair_words));
+	C64_REQUIRE(e);
+	/* Replace the four ADD #1 instructions with ADD #2, #3, #4, #5 via a single 16-byte STP. */
+	e->context.x[12] = (uint64_t)0x91000800u | ((uint64_t)0x91000c00u << 32);
+	e->context.x[13] = (uint64_t)0x91001000u | ((uint64_t)0x91001400u << 32);
+	e->context.x[2] = 0x1004;
+	C64_REQUIRE(enable(e, true, C64_PRETRANSLATE_OFF));
+	r = c64_engine_run(e, (c64_budget){true, 6});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && r.instructions == 6 && e->context.x[0] == 14 &&
+				e->context.x[12] == ((uint64_t)0x91000800u | ((uint64_t)0x91000c00u << 32)) &&
+				e->context.x[13] == ((uint64_t)0x91001000u | ((uint64_t)0x91001400u << 32)));
+	c64_engine_destroy(e);
 }
 
 static void tlb(void) {

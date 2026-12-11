@@ -1135,6 +1135,78 @@ static void diff_fuzz_regressions(void) {
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
 	}
+	/* 10. Scalar FP -> RVV FP fflags serialization (guards SpacemiT X100 FCVT/FMAX->VFCVT hazard). */
+	{
+		const uint32_t prog[] = {
+			0x4ee1cca3u, /* fmls v3.2d, v5.2d, v1.2d */
+			0x1e630106u, /* ucvtf d6, w8 */
+			0x0ea1b862u, /* fcvtzs v2.2s, v3.2s (lane 1 = -qNaN -> must bail & set IOC, v2 = 0) */
+			0x6ea12846u, /* sqxtun2 v6.4s, v2.2d */
+			0x9e630040u, /* ucvtf d0, x2 */
+			0x2ea1b826u, /* fcvtzu v6.2s, v1.2s (both lanes = -qNaN -> must bail & set IOC, v6 = 0) */
+			0x1e626841u, /* fmaxnm d1, d2, d2 */
+			0x4ea1b8e0u, /* fcvtzs v0.4s, v7.4s (lane 1 = +qNaN -> must bail & set IOC, v0.s[1] = 0) */
+			0xd4000001u, /* svc #0 */
+		};
+		const c64_va_mode modes[] = {C64_VA_AUTO, C64_VA_BIASED, C64_VA_PORTABLE};
+		for (unsigned m = 0; m < C64_COUNT(modes); ++m) {
+			c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+			C64_REQUIRE(ref);
+			ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+			ref->context.x[2] = UINT64_C(0x123456789abcdef1);
+			ref->context.x[8] = 0x12345678u;
+			ref->context.v[1] = (c64_vector128){UINT64_MAX, 0};
+			ref->context.v[2] = (c64_vector128){UINT64_C(0x3ff0000000000000), 0};
+			ref->context.v[3] = (c64_vector128){UINT64_C(0xfff0000000000000),
+												UINT64_C(0xfff0000000000000)};
+			ref->context.v[5] = (c64_vector128){0, 0};
+			ref->context.v[7] = (c64_vector128){UINT64_C(0x7ff0000000000000),
+												UINT64_C(0x4029000000000000)};
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+			c64_run_config cfg = c64_run_config_default();
+			cfg.pretranslate = C64_PRETRANSLATE_OFF;
+			cfg.va_mode = modes[m];
+			cfg.engine = C64_ENGINE_JIT;
+			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 64});
+			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 64});
+			C64_CHECK(r0.kind == j0.kind && r0.pc.value == j0.pc.value);
+			C64_CHECK(ref->context.fpsr == jit->context.fpsr);
+			C64_CHECK(!memcmp(&ref->context.v[0], &jit->context.v[0], sizeof(c64_vector128)));
+			C64_CHECK(!memcmp(&ref->context.v[2], &jit->context.v[2], sizeof(c64_vector128)));
+			C64_CHECK(!memcmp(&ref->context.v[6], &jit->context.v[6], sizeof(c64_vector128)));
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
+	/* 11. Direct-VA scalar fault with dirty e64 vector reg must flush via vsetivli e8 + vse8.v. */
+	{
+		const uint32_t prog[] = {
+			0x6f00e405u, /* movi v5.2d, #0 (leaves v5 dirty with e64 vtype) */
+			0xf94000a0u, /* ldr x0, [x5] (unmapped -> SIGSEGV -> point->slow -> rv_vector_cold_store) */
+			0xd4000001u, /* svc #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		ref->context.x[5] = 0x1100de33u; /* unmapped unaligned address inside 32 GiB Direct-VA */
+		ref->context.v[5] = (c64_vector128){UINT64_C(0x1122334455667788),
+											UINT64_C(0x99aabbccddeeff00)};
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_BIASED;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+		C64_CHECK(r0.kind == C64_EXIT_FAULT && j0.kind == C64_EXIT_FAULT);
+		C64_CHECK(r0.pc.value == j0.pc.value &&
+					r0.fault.address.value == j0.fault.address.value);
+		C64_CHECK(!memcmp(&ref->context.v[5], &jit->context.v[5], sizeof(c64_vector128)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
 }
 
 void c64_test_rvv(void) {

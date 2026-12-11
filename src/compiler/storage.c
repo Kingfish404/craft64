@@ -296,14 +296,18 @@ static bool read_usage(c64_storage *s, struct timespec dir_mtime) {
 }
 
 static void write_usage(c64_storage *s) {
+	struct stat dst;
+	if (fstat(s->dir, &dst))
+		return;
+	struct timespec mt = modified(&dst);
+	s->stamp = mt;
 	if (s->used < UINT64_C(1024) * 1024)
 		return;
 	int fd = openat(s->dir, ".c64-usage", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return;
-	struct stat dst;
 	if (!fstat(s->dir, &dst)) {
-		struct timespec mt = modified(&dst);
+		mt = modified(&dst);
 		cache_usage u = {USAGE_MAGIC, s->used, (int64_t)mt.tv_sec, (int64_t)mt.tv_nsec};
 		if (pwrite(fd, &u, sizeof(u), 0) == (ssize_t)sizeof(u))
 			s->stamp = mt;

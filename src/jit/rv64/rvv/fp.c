@@ -541,6 +541,7 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_alu(e, R_A0, 6, R_T0, R_T1, 0);
 		rv_alu(e, R_A0, 6, R_A0, R_T2, 0);
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_A0, 0, 0));
+		rv_put(e, rv_csr(0, 2, 0, 1)); /* Drain scalar FP fflags before any subsequent RVV FP op. */
 		rv_shift_i(e, R_A0, R_T0, 31, C64_SHIFT_LSL);
 		rv_shift_i(e, R_T1, R_T1, 30, C64_SHIFT_LSL);
 		rv_alu(e, R_A0, 6, R_A0, R_T1, 0);
@@ -587,6 +588,7 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		}
 		unsigned dst = h->rd < 8 ? 10u + h->rd : F0;
 		rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, dst, src, kind));
+		rv_put(e, rv_csr(0, 2, 0, 1)); /* Serialize fflags: avoids RVV FP fflags drop after scalar FCVT. */
 		if (!(fmt == 1 && !is64))
 			e->fflags_pending = true;
 		store_scalar_fp(e, h->rd, h->size, dst);
@@ -639,6 +641,7 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
 		unsigned f3 = (h->id == C64_H_FMAX || h->id == C64_H_FMAXNM) ? 1u : 0u;
 		rv_put(e, rv_float(RV_FMINMAX, fmt, f3, F0, fn, fm));
+		rv_put(e, rv_csr(0, 2, 0, 1)); /* Drain scalar FP fflags before any subsequent RVV FP op. */
 		store_scalar_fp(e, h->rd, h->size, F0);
 		return;
 	}

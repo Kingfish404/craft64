@@ -188,11 +188,21 @@ void c64_chain_destroy(c64_jit *j) {
 	j->bucket_cap = 0;
 	j->host_count = 0;
 	j->pic_head = nullptr;
+	j->pic_log_len = 0;
 }
 
 static void clear_pics(c64_jit *j) {
-	for (c64_bound_link *l = j->pic_head; l; l = l->next)
-		l->pc = 1;
+	uint64_t n = j->pic_log_len;
+	if (!n)
+		return;
+	if (n <= C64_PIC_LOG_CAP && j->pic_log) {
+		for (uint64_t i = 0; i < n; ++i)
+			j->pic_log[i]->pc = 1;
+	} else {
+		for (c64_bound_link *l = j->pic_head; l; l = l->next)
+			l->pc = 1;
+	}
+	j->pic_log_len = 0;
 }
 static size_t slot(uint64_t pc) {
 	return rv_chain_slot(pc);
@@ -227,10 +237,8 @@ static void refresh(c64_jit *j, uint64_t pc, const c64_jit_block *b) {
 
 static void unlink_block(c64_jit *j, const c64_jit_block *b) {
 	bool active = b->key.mapping_epoch >= j->rebind_epoch;
-	if (b != &j->prefix && active) {
+	if (b != &j->prefix && active)
 		refresh(j, b->key.pc.value, nullptr);
-		clear_pics(j);
-	}
 	if (b->incoming_epoch == j->incoming_epoch) {
 		for (unsigned k = 0; k < b->rx.link_count; ++k) {
 			c64_bound_link *l = &b->rx.links[k];
@@ -259,6 +267,7 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		*b = (c64_jit_block){0};
 		return 0;
 	}
+	clear_pics(j);
 	uintptr_t start = 0, limit = 0;
 	if (!c64_slab_arena_range(b->rx.slab, &start, &limit)) {
 		start = 0;
@@ -296,6 +305,7 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 }
 
 void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+	clear_pics(j);
 	size_t bi = 0;
 	if (j->bucket_count && j->buckets[0].start != 0)
 		bi = bucket_lower_bound(j, start);

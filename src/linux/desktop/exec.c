@@ -636,6 +636,9 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		goto fail;
 	}
 	if (!p->services.clock) {
+		if (interp_ptr)
+			c64_vm_register_libc_memory(new_vm, interp_ptr->file.data, interp_ptr->file.size,
+										C64_INTERP_BASE);
 		img.vdso = C64_VDSO_BASE;
 		c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
 								C64_LIBC_CLOCK_GETTIME, false);

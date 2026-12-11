@@ -232,9 +232,14 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 						C64_PERM_READ | C64_PERM_WRITE);
 		if (st == C64_OK)
 			st = c64_vm_write(staged, image->vdso, vdso_page, sizeof(vdso_page), nullptr);
-		if (st == C64_OK)
+		if (st == C64_OK) {
 			st = c64_vm_protect(staged, (c64_guest_range){{image->vdso}, {C64_PAGE_SIZE}},
 								C64_PERM_READ | C64_PERM_EXEC);
+			c64_page *vp = st == C64_OK ? c64_translate_page(staged, image->vdso / C64_PAGE_SIZE)
+										: nullptr;
+			if (vp)
+				vp->static_code = true;
+		}
 	}
 	if (st == C64_OK)
 		st = c64_vm_install(vm, staged, false);

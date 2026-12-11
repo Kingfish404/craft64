@@ -198,7 +198,8 @@ enum {
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
 	RV_SHADOW_DEPTH = 128,
 	C64_HI_TLB_BITS = 12,
-	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS
+	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
+	C64_PIC_LOG_CAP = 1024
 };
 static inline size_t rv_chain_slot(uint64_t pc) {
 	return (size_t)(((pc >> 2) ^ (pc >> (2 + RV_CHAIN_BITS))) & (RV_CHAIN_SIZE - 1));
@@ -381,7 +382,7 @@ void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask);
 void rv_vector_loop_sync(rv_emitter *e);
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);
-void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty, uint8_t q_size);
+void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty);
 void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
 							bool flush_fflags);
 void rv_vector_cold(rv_emitter *e);
@@ -409,7 +410,7 @@ void rv_side_stubs(rv_emitter *e);
 void rv_chain_tail(rv_emitter *e, const c64_ir *u);
 void rv_chain_return(rv_emitter *e);
 void rv_call_preserve(rv_emitter *e, bool restore);
-void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty, uint8_t q_size,
+void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint8_t f_dirty, uint8_t f_double, bool flush_fflags);
 void rv_fault_defer_flags(rv_emitter *e, uint32_t fop);
 void rv_fault_zext(rv_emitter *e, uint32_t fop);

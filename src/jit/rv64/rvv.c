@@ -278,18 +278,14 @@ void rv_vector_loop_sync(rv_emitter *e) {
 	e->q_size = 0;
 	e->f_loaded = 0;
 }
-void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty, uint8_t q_size) {
+void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty) {
 	if (!q_dirty)
 		return;
-	unsigned sz = q_size;
-	if (!sz) {
-		rv_put(e, rv_vset(1));
-		sz = 1;
-	}
+	rv_put(e, rv_vset(1));
 	for (unsigned q = 0; q < 32; ++q)
 		if (q_dirty & rv_v_bit(q)) {
 			rv_addi(e, R_T0, rv_ctx(e), rv_v_vec_offset(q));
-			rv_put(e, rv_vmem(true, sz, q, R_T0));
+			rv_put(e, rv_vmem(true, 1, q, R_T0));
 		}
 }
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size) {

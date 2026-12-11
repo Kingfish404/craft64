@@ -320,6 +320,7 @@ bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
 								uint64_t map_size);
+void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, uint64_t load_bias);
 void c64_vm_register_thunk_pc(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc);
 void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size);
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc);

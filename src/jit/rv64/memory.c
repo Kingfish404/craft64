@@ -101,6 +101,18 @@ static inline void store_le_sized(uint8_t *p, uint64_t value, unsigned size) {
 #endif
 }
 
+static bool page_has_translated_code(const c64_page *page) {
+	if (!page)
+		return false;
+	const c64_page *p = page;
+	do {
+		if ((p->permissions & C64_PERM_EXEC) && __atomic_load_n(&p->translated, __ATOMIC_ACQUIRE))
+			return true;
+		p = p->alias_next;
+	} while (p && p != page);
+	return false;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -124,11 +136,11 @@ static uint64_t native_memory_slow(c64_native_frame *f, uint64_t address, uint64
 	if (store) {
 		c64_store_le64(bytes, value);
 		c64_page *page = c64_translate_page(f->vm, address / C64_PAGE_SIZE);
-		if (page && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page)))
+		if (page_has_translated_code(page))
 			f->stop = 1;
 		if ((address % C64_PAGE_SIZE) + size > C64_PAGE_SIZE) {
 			page = c64_translate_page(f->vm, (address + size - 1) / C64_PAGE_SIZE);
-			if (page && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page)))
+			if (page_has_translated_code(page))
 				f->stop = 1;
 		}
 		f->status = c64_vm_write(f->vm, address, bytes, size, &f->fault);
@@ -384,27 +396,35 @@ void rv_memory_cold(rv_emitter *e) {
 			out_of_aperture = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		if (c->q_dirty)
-			rv_vector_cold_store(e, c->q_dirty, c->q_size);
+			rv_vector_cold_store(e, c->q_dirty);
 		emit_slow_call(e, c->op);
 		uint32_t ok = rv_edge(e, rv_b(0, R_A4, 0, 0));
+		if (!e->unit->vector_prefix)
+			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		point->recovery = rv_offset(e);
 		rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p->origin << 8 | (uint64_t)c->fault << 16);
-		rv_chain_fault(e, p, 0, 0, c->f_dirty, c->f_double, c->flush_fflags);
+		rv_chain_fault(e, p, 0, c->f_dirty, c->f_double, c->flush_fflags);
 		rv_bind(e, ok, rv_offset(e));
 		if (c->commit) {
 			/* Complete the remaining element (for paired stores) and straight-line
 				base writeback on an executable-page write before refetching. */
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, stop));
 			uint32_t clean = rv_edge(e, rv_b(0, R_A4, 0, 0));
+			if (!e->unit->vector_prefix)
+				load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 			uint32_t wb_start = c->resume;
 			if (c->pair_second) {
 				const struct rv_cold_access *c2 = &e->cold[c->pair_second];
 				const c64_ir_op *p2 = &e->unit->ops[c2->op];
 				emit_slow_call(e, c2->op);
 				uint32_t ok2 = rv_edge(e, rv_b(0, R_A4, 0, 0));
+				if (!e->unit->vector_prefix)
+					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 				rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p2->origin << 8 | (uint64_t)c2->fault << 16);
-				rv_chain_fault(e, p2, 0, 0, c2->f_dirty, c2->f_double, c2->flush_fflags);
+				rv_chain_fault(e, p2, 0, c2->f_dirty, c2->f_double, c2->flush_fflags);
 				rv_bind(e, ok2, rv_offset(e));
+				if (!e->unit->vector_prefix)
+					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 				wb_start = c2->resume;
 			}
 			for (uint32_t off = wb_start; off < c->commit; off += 4)
@@ -442,12 +462,12 @@ void rv_memory_cold(rv_emitter *e) {
 		if (out_of_aperture != UINT32_MAX) {
 			rv_bind(e, out_of_aperture, rv_offset(e));
 			rv_li(e, R_A0, C64_GUARD_EXIT);
-			rv_chain_fault(e, p, c->q_dirty, c->q_size, c->f_dirty, c->f_double, c->flush_fflags);
+			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags);
 		}
 		if (c->bail != UINT32_MAX) {
 			rv_bind(e, c->bail, rv_offset(e));
 			rv_li(e, R_A0, C64_GUARD_EXIT);
-			rv_chain_fault(e, p, c->q_dirty, c->q_size, c->f_dirty, c->f_double, c->flush_fflags);
+			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags);
 		}
 	}
 }
@@ -547,7 +567,7 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 	point->recovery = rv_offset(e);
 	rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p->origin << 8 | (uint64_t)fault << 16);
 	if (e->chain)
-		rv_chain_fault(e, p, 0, 0, 0, 0, false);
+		rv_chain_fault(e, p, 0, 0, 0, false);
 	else
 		rv_leave(e);
 	rv_bind(e, ok, rv_offset(e));

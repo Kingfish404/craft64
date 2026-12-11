@@ -426,6 +426,10 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 				if (pread_full(fd, soname, want, str_off + val)) {
 					is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
 					is_libm = !strncmp(soname, "libm.so", 7) || !strncmp(soname, "libm-", 5);
+					if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
+						is_libc = true;
+						is_libm = true;
+					}
 				}
 				break;
 			}
@@ -446,7 +450,6 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 		strbuf[str_sz] = '\0';
 		if (is_libc || is_libm) {
 			pthread_once(&sym_hash_once, init_sym_hashes);
-			const sym_hash_table *ht = is_libc ? &libc_sym_ht : &libm_sym_ht;
 			libc_elf_cache_entry cached = {
 				.valid = have_stat,
 				.dev = have_stat ? st.st_dev : 0,
@@ -467,7 +470,9 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 				unsigned type = st_info & 15u;
 				if (!st_shndx || !st_value || st_name >= str_sz || (type != 2u && type != 10u))
 					continue;
-				uint16_t kind = lookup_sym_hash(ht, strbuf + st_name);
+				uint16_t kind = is_libc ? lookup_sym_hash(&libc_sym_ht, strbuf + st_name) : 0;
+				if (!kind && is_libm)
+					kind = lookup_sym_hash(&libm_sym_ht, strbuf + st_name);
 				if (!kind)
 					continue;
 				uint64_t pc = load_bias + st_value;
@@ -497,6 +502,118 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 	}
 	free(symbuf);
 	free(strbuf);
+}
+
+void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, uint64_t load_bias) {
+	if (!vm || !elf || size < 64)
+		return;
+	if (elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2 || elf[5] != 1)
+		return;
+	if (rd16(elf + 16) != 3 || rd16(elf + 18) != 183) /* ET_DYN, EM_AARCH64 */
+		return;
+	uint64_t phoff = rd64(elf + 32), shoff = rd64(elf + 40);
+	unsigned phent = rd16(elf + 54), phnum = rd16(elf + 56);
+	unsigned shent = rd16(elf + 58), shnum = rd16(elf + 60);
+	if (!phoff || !shoff || phent < 56 || phnum == 0 || phnum > 64 || shent < 64 || shnum == 0 ||
+		shnum > 256 || phoff > size || (uint64_t)phent * phnum > size - phoff || shoff > size ||
+		(uint64_t)shent * shnum > size - shoff)
+		return;
+	uint64_t exec_lo[16], exec_hi[16];
+	unsigned nexec = 0;
+	uint64_t dyn_off = 0, dyn_sz = 0;
+	for (unsigned i = 0; i < phnum; ++i) {
+		const uint8_t *ph = elf + phoff + (size_t)i * phent;
+		uint32_t ptype = rd32(ph), pflags = rd32(ph + 4);
+		uint64_t poff = rd64(ph + 8), pvaddr = rd64(ph + 16), pfilesz = rd64(ph + 32);
+		if (ptype == 1 && (pflags & 1u) && pfilesz && nexec < 16u) {
+			exec_lo[nexec] = pvaddr;
+			exec_hi[nexec] = pvaddr + pfilesz;
+			++nexec;
+		} else if (ptype == 2) {
+			dyn_off = poff;
+			dyn_sz = pfilesz;
+		}
+	}
+	if (!nexec || !dyn_off || !dyn_sz || dyn_off > size || dyn_sz > size - dyn_off || dyn_sz > 65536)
+		return;
+	uint64_t sym_off = 0, sym_sz = 0, sym_ent = 0, str_off = 0, str_sz = 0;
+	for (unsigned i = 0; i < shnum; ++i) {
+		const uint8_t *sh = elf + shoff + (size_t)i * shent;
+		if (rd32(sh + 4) == 11) { /* SHT_DYNSYM */
+			uint32_t link = rd32(sh + 40);
+			sym_off = rd64(sh + 24);
+			sym_sz = rd64(sh + 32);
+			sym_ent = rd64(sh + 56);
+			if (link < shnum) {
+				const uint8_t *lsh = elf + shoff + (size_t)link * shent;
+				if (rd32(lsh + 4) == 3) { /* SHT_STRTAB */
+					str_off = rd64(lsh + 24);
+					str_sz = rd64(lsh + 32);
+				}
+			}
+			break;
+		}
+	}
+	if (!sym_off || !sym_sz || sym_ent < 24 || sym_off > size || sym_sz > size - sym_off ||
+		sym_sz > 4u * 1024u * 1024u || !str_off || !str_sz || str_off > size ||
+		str_sz > size - str_off || str_sz > 8u * 1024u * 1024u)
+		return;
+	char soname[64] = {0};
+	bool is_libc = false, is_libm = false;
+	const uint8_t *dynbuf = elf + dyn_off;
+	const char *strbuf = (const char *)(elf + str_off);
+	for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
+		uint64_t tag = rd64(dynbuf + off), val = rd64(dynbuf + off + 8);
+		if (!tag)
+			break;
+		if (tag == 14 && val < str_sz) { /* DT_SONAME */
+			size_t maxn = (size_t)(str_sz - val);
+			if (maxn > sizeof(soname) - 1)
+				maxn = sizeof(soname) - 1;
+			memcpy(soname, strbuf + val, maxn);
+			soname[maxn] = '\0';
+			is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
+			is_libm = !strncmp(soname, "libm.so", 7) || !strncmp(soname, "libm-", 5);
+			if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
+				is_libc = true;
+				is_libm = true;
+			}
+			break;
+		}
+	}
+	if (!is_libc && !is_libm)
+		return;
+	pthread_once(&sym_hash_once, init_sym_hashes);
+	const uint8_t *symbuf = elf + sym_off;
+	pthread_mutex_lock(&thunk_lock);
+	for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
+		const uint8_t *s = symbuf + off;
+		uint32_t st_name = rd32(s);
+		uint8_t st_info = s[4];
+		uint16_t st_shndx = rd16(s + 6);
+		uint64_t st_value = rd64(s + 8);
+		unsigned type = st_info & 15u;
+		if (!st_shndx || !st_value || st_name >= str_sz || (type != 2u && type != 10u))
+			continue;
+		/* Ensure name is NUL-terminated within str_sz. */
+		if (!memchr(strbuf + st_name, '\0', (size_t)(str_sz - st_name)))
+			continue;
+		uint16_t kind = is_libc ? lookup_sym_hash(&libc_sym_ht, strbuf + st_name) : 0;
+		if (!kind && is_libm)
+			kind = lookup_sym_hash(&libm_sym_ht, strbuf + st_name);
+		if (!kind)
+			continue;
+		bool in_exec = false;
+		for (unsigned k = 0; k < nexec; ++k) {
+			if (st_value >= exec_lo[k] && st_value < exec_hi[k]) {
+				in_exec = true;
+				break;
+			}
+		}
+		if (in_exec)
+			register_slot(vm, load_bias + st_value, kind, type == 10u);
+	}
+	pthread_mutex_unlock(&thunk_lock);
 }
 
 void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size) {

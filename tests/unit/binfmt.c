@@ -186,6 +186,16 @@ static void rootfs_user_discovery(void) {
 	C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
 	C64_CHECK(options.image.rootfs != nullptr && strcmp(options.image.rootfs, p3) == 0);
 
+	/* Verify musl loader (Alpine) is also recognized by rootfs auto-discovery. */
+	C64_REQUIRE(unlink(ld) == 0);
+	C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib/ld-musl-aarch64.so.1", dir) > 0);
+	fd = open(ld, O_CREAT | O_WRONLY, 0600);
+	C64_REQUIRE(fd >= 0);
+	close(fd);
+	options = (c64_cli_options){0};
+	C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
+	C64_CHECK(options.image.rootfs != nullptr && strcmp(options.image.rootfs, p3) == 0);
+
 	if (saved_xdg) {
 		(void)setenv("XDG_DATA_HOME", saved_xdg, 1);
 		free(saved_xdg);

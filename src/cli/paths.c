@@ -69,12 +69,19 @@ bool c64_cli_default_worker(c64_cli_options *options, const char *launcher) {
 }
 
 static bool has_aarch64_loader(const char *root) {
-	char probe[4096];
+	static const char *const loaders[] = {
+		"lib/ld-linux-aarch64.so.1",
+		"lib/ld-musl-aarch64.so.1",
+	};
 	const char *sep = strcmp(root, "/") == 0 ? "" : "/";
-	if (!c64_format(probe, sizeof(probe), "%s%slib/ld-linux-aarch64.so.1", root, sep))
-		return false;
-	struct stat st;
-	return stat(probe, &st) == 0 && S_ISREG(st.st_mode) && access(probe, R_OK) == 0;
+	for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); ++i) {
+		char probe[4096];
+		struct stat st;
+		if (c64_format(probe, sizeof(probe), "%s%s%s", root, sep, loaders[i]) &&
+			stat(probe, &st) == 0 && S_ISREG(st.st_mode) && access(probe, R_OK) == 0)
+			return true;
+	}
+	return false;
 }
 
 static bool try_rootfs(c64_cli_options *options, const char *candidate) {
@@ -87,6 +94,8 @@ static bool try_rootfs(c64_cli_options *options, const char *candidate) {
 }
 
 bool c64_cli_default_rootfs(c64_cli_options *options, const char *launcher) {
+	if (options->binfmt_active && try_rootfs(options, "/"))
+		return true;
 	char exe[4096];
 	const ssize_t count = readlink("/proc/self/exe", exe, sizeof(exe));
 	if (count > 0 && (size_t)count < sizeof(exe)) {

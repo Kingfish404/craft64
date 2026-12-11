@@ -76,6 +76,8 @@ typedef struct {
 typedef struct c64_rx_slab c64_rx_slab;
 typedef struct c64_rx_arena c64_rx_arena;
 typedef struct c64_jit {
+	c64_bound_link **pic_log;
+	uint64_t pic_log_len;
 	c64_digest profile, image;
 	bool exact;
 	unsigned isa, flags;
@@ -115,6 +117,7 @@ typedef struct c64_jit {
 	uint8_t *set_ref;
 	c64_jit_block *blocks;
 } c64_jit;
+static_assert(offsetof(c64_jit, pic_log) == 0 && offsetof(c64_jit, pic_log_len) == 8);
 
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);
 c64_chain_entry *c64_chain_table_create(void);

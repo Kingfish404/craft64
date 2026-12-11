@@ -25,7 +25,7 @@ enum {
 	SHM_BUCKETS = 1u << 19,             /* 524,288 buckets = 2 MiB */
 	SHM_BUCKET_OFFSET = 4096u,          /* page-aligned bucket table */
 	SHM_CHUNK_BYTES = 2u << 20,         /* 2 MiB fallocate growth chunks */
-	SHM_MIN_CAP = 16u << 20,            /* 16 MiB minimum capacity */
+	SHM_MIN_CAP = 8u << 20,             /* 8 MiB minimum capacity (fits 62.5 MiB container /dev/shm) */
 	SHM_MAX_CAP = 1024u << 20,          /* 1024 MiB maximum capacity */
 	SHM_MAX_CHAIN = 64u,                /* bounded probe length */
 	SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
@@ -236,7 +236,9 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 	struct statvfs vfs;
 	if (fstatvfs(dir_fd, &vfs) == 0 && vfs.f_frsize > 0) {
 		uint64_t fs_avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
-		uint64_t fs_cap = fs_avail / 4u;
+		uint64_t fs_cap = fs_avail <= (UINT64_C(128) << 20) ? fs_avail / 2u
+						: fs_avail <= (UINT64_C(256) << 20) ? (UINT64_C(64) << 20)
+															: fs_avail / 4u;
 		if (fs_cap < cap)
 			cap = fs_cap;
 	}
