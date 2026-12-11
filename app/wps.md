@@ -73,9 +73,13 @@ case "$gpu_mode" in
     export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
     ;;
 esac
+cache_args=()
+if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
+  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
+fi
 exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
-  --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
+  "${cache_args[@]}" \
   --rootfs "$rootfs" \
   -- "$office_dir/$app" "$@"
 ```

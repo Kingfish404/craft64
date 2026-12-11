@@ -159,9 +159,13 @@ cef_gpu_flags=(-cef-disable-gpu -cef-disable-gpu-compositing)
 if [ "${STEAM_CEF_GPU:-0}" = "1" ]; then
   cef_gpu_flags=()
 fi
+cache_args=()
+if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
+  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
+fi
 exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
-  --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
+  "${cache_args[@]}" \
   --rootfs "$rootfs" \
   "${x86_flags[@]}" \
   -- "$steam_dir/steam" \

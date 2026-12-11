@@ -9,12 +9,19 @@ thread_local bool c64_vm_gate_held;
 
 /* Only mapped descriptors participate in alias rings. Futex pins can retain
 	an unlinked descriptor after the guest mapping disappears. */
-void c64_page_unlink(c64_page *p) {
-	if (p->alias_next && p->alias_next != p) {
-		c64_page *prev = p->alias_next;
-		while (prev->alias_next != p)
-			prev = prev->alias_next;
-		prev->alias_next = p->alias_next;
+void c64_page_unlink(c64_vm *vm, c64_page *p) {
+	if (p->alias_next) {
+		if (vm) {
+			unsigned slot = c64_shared_ino_slot(p->device, p->inode);
+			if (vm->shared_ino_counts[slot])
+				--vm->shared_ino_counts[slot];
+		}
+		if (p->alias_next != p) {
+			c64_page *prev = p->alias_next;
+			while (prev->alias_next != p)
+				prev = prev->alias_next;
+			prev->alias_next = p->alias_next;
+		}
 	}
 	p->alias_next = nullptr;
 }
@@ -211,8 +218,9 @@ bool c64_vm_mark_translated(c64_vm *vm, uint64_t address) {
 	c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
 	bool is_static = false;
 	if (p) {
-		__atomic_store_n(&p->translated, true, __ATOMIC_SEQ_CST);
 		is_static = p->static_code && !(p->permissions & C64_PERM_WRITE);
+		if (!is_static || !__atomic_load_n(&p->translated, __ATOMIC_ACQUIRE))
+			__atomic_store_n(&p->translated, true, __ATOMIC_SEQ_CST);
 	}
 	c64_vm_rdunlock(vm);
 	return is_static;

@@ -503,7 +503,21 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 		for (uint32_t k = op; k--;) {
 			c64_ir_tag tg = e->unit->ops[k].tag;
 			if (tg == C64_IR_FLAGS || tg == C64_IR_LOGIC_FLAGS || tg == C64_IR_COND_FLAGS) {
-				if (e->flag_mode[k] == 2 || (e->fused && k == e->flag_op)) {
+				bool simd_kill = false;
+				for (uint32_t o = e->unit->ops[k].origin + 1;
+					e->unit->vector_prefix && o < p->origin; ++o) {
+					c64_helper h;
+					if (e->unit->origins[o].opcode == C64_OP_SIMD &&
+						c64_helper_classify(e->unit->origins[o].word, &h) &&
+						(h.effects.write_state & C64_H_NZCV)) {
+						simd_kill = true;
+						break;
+					}
+				}
+				if (!simd_kill &&
+					(e->flag_mode[k] == 2 ||
+					(e->fused && k == e->flag_op &&
+						(e->edge_flags || e->unit->term.tag == C64_CONDITIONAL)))) {
 					flag_op = k;
 					defer_in_stub = true;
 				}

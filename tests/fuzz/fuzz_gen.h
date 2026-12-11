@@ -12,6 +12,8 @@ enum {
 	FUZZ_DATA_ADDR = 0x50000u,
 	FUZZ_DATA_PAGES = 2u,
 	FUZZ_DATA_SIZE = FUZZ_DATA_PAGES * C64_PAGE_SIZE,
+	FUZZ_RO_ADDR = 0x54000u,
+	FUZZ_RO_SIZE = C64_PAGE_SIZE,
 	FUZZ_MAX_INSNS = 64u,
 	FUZZ_BUDGET = 512u,
 	FUZZ_RESET_INTERVAL = 512u,
@@ -26,7 +28,10 @@ typedef enum {
 	MODE_MEM = 3,
 	MODE_ELF = 4,
 	MODE_CFG = 5,
-	MODE_MT = 6
+	MODE_MT = 6,
+	MODE_EXC = 7,
+	MODE_IRQ = 8,
+	MODE_SVE = 9
 } fuzz_mode;
 
 typedef struct {
@@ -75,10 +80,11 @@ static inline uint32_t pick_base_reg(rng_t *r) {
 }
 
 static inline uint32_t sanitize_random_word(uint32_t w) {
-	/* Exclude non-deterministic RNDR/CNTVCT system register reads. */
+	/* Exclude non-deterministic RNDR/CNTVCT and unbounded random MOPS. */
 	c64_helper rh = {0};
 	if (c64_helper_classify(w, &rh) &&
-		(rh.id == C64_H_READ_RNDR || rh.id == C64_H_READ_CNTVCT))
+		(rh.id == C64_H_READ_RNDR || rh.id == C64_H_READ_CNTVCT ||
+		rh.id == C64_H_MOPS_CPY || rh.id == C64_H_MOPS_SET))
 		return UINT32_C(0xd503201f); /* NOP */
 	return w;
 }
@@ -407,8 +413,9 @@ static inline uint32_t gen_vector_fp(rng_t *r) {
 		return (q << 30) | tmpl[rng_range(r, 8u)] | (fsz << 22) | (vn << 5) | vd;
 	}
 	case 11: /* Vector UZP1/TRN1/ZIP1/UZP2/TRN2/ZIP2 */ {
+		static const uint32_t ops[6] = {1u, 2u, 3u, 5u, 6u, 7u};
 		uint32_t esz = q ? (rng_u32(r) & 3u) : rng_range(r, 3u);
-		uint32_t op = 1u + rng_range(r, 6u);
+		uint32_t op = ops[rng_range(r, 6u)];
 		return (q << 30) | 0x0e000800u | (esz << 22) | (vm << 16) | (op << 12) | (vn << 5) | vd;
 	}
 	case 12: /* Vector TBL / TBX (1..4 table regs; bias vd inside table!) */ {
@@ -608,22 +615,30 @@ static inline uint32_t gen_vector_fp(rng_t *r) {
 	}
 }
 
+#include "fuzz_gen_ext.h"
+
 static inline uint32_t gen_body_insn(rng_t *r, fuzz_mode mode, uint32_t protect_mask) {
 	uint32_t roll = rng_range(r, 100u);
 	uint32_t w;
 	if (roll >= 96u) {
 		w = sanitize_random_word(rng_u32(r));
 	} else if (mode == MODE_SCALAR) {
-		w = (roll < 80u) ? gen_scalar_alu(r) : gen_memory(r);
+		w = (roll < 75u) ? gen_scalar_alu(r) : gen_memory(r);
 	} else if (mode == MODE_VECTOR) {
-		w = (roll < 75u) ? gen_vector_fp(r) : gen_scalar_alu(r);
+		w = (roll < 45u) ? gen_vector_fp(r) : (roll < 85u ? gen_ext_neon_fp(r) : gen_scalar_alu(r));
+	} else if (mode == MODE_SVE) {
+		w = (roll < 70u) ? gen_sve(r) : (roll < 85u ? gen_ext_neon_fp(r) : gen_scalar_alu(r));
 	} else if (mode == MODE_MEM) {
-		w = (roll < 70u) ? gen_memory(r) : gen_scalar_alu(r);
+		w = (roll < 65u) ? gen_memory(r) : (roll < 85u ? gen_ext_neon_fp(r) : gen_scalar_alu(r));
 	} else {
-		if (roll < 40u)
+		if (roll < 30u)
 			w = gen_scalar_alu(r);
-		else if (roll < 72u)
+		else if (roll < 54u)
 			w = gen_vector_fp(r);
+		else if (roll < 78u)
+			w = gen_ext_neon_fp(r);
+		else if (roll < 84u)
+			w = gen_sve(r);
 		else
 			w = gen_memory(r);
 	}
@@ -779,6 +794,14 @@ static inline void generate_case(rng_t *r, fuzz_mode mode, fuzz_case *out) {
 	out->va_mode = va_modes[rng_range(r, 3u)];
 	out->state_seed = rng_next(r);
 
+	if (mode == MODE_EXC || (mode == MODE_MIXED && (rng_u32(r) & 15u) == 15u)) {
+		generate_exc_case(r, out);
+		return;
+	}
+	if (mode == MODE_IRQ) {
+		generate_irq_case(r, out);
+		return;
+	}
 	if (mode == MODE_CFG || (mode == MODE_MIXED && (rng_u32(r) & 3u) == 0)) {
 		generate_cfg_case(r, out);
 		return;

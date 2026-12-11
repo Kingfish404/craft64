@@ -81,6 +81,7 @@ typedef struct {
 	uint32_t capacity, count, values, effects, instructions, origin_capacity;
 	unsigned vector_prefix;
 	uint16_t libc_thunk;
+	bool libc_thunk_mops;
 	bool trace;
 	c64_terminator term;
 } c64_ir;

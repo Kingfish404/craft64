@@ -117,6 +117,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	c64_block_key *k = &r->key;
 	r->profile = e->profile;
 	r->libc_thunk = 0;
+	r->libc_thunk_mops = false;
 	r->unguarded = (flags & (C64_GUARD | C64_INDEX_GUARD)) !=
 					(e->jit->flags & (C64_GUARD | C64_INDEX_GUARD));
 	if (!e->jit->exact &&
@@ -158,10 +159,13 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			return st;
 		}
 		c64_decoded d;
-		c64_helper h;
+		c64_helper h = {0};
 		if (!c64_jit_decode_tier(here, word, &r->profile, k->flags, &d, &h)) {
-			if (i)
+			if (i) {
+				if (r->libc_thunk && (h.id == C64_H_MOPS_CPY || h.id == C64_H_MOPS_SET))
+					r->libc_thunk_mops = true;
 				break;
+			}
 			k->source[k->count++] = word;
 			return C64_ERR_UNSUPPORTED;
 		}

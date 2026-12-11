@@ -38,6 +38,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	unit.trace = (r->key.flags & C64_CHAIN) != 0;
 	unit.profile = r->profile;
 	unit.libc_thunk = r->libc_thunk;
+	unit.libc_thunk_mops = r->libc_thunk_mops;
 	c64_terminator term = {0};
 	c64_guest_pc pc = r->key.pc;
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and

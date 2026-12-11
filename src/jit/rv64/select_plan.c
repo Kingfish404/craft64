@@ -537,7 +537,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (h.effects.read_state & C64_H_FPSR)
 			reads_fpsr = true;
 		bool is_128 = (h.count && h.size == 16) ||
-						(!h.count && h.length == 16 && rv_vector_form(&h));
+						(!h.count && h.length == 16 && rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
 		if (is_128) {
 			if (!h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL)
 				scalar_touched |= h.effects.write_vec;

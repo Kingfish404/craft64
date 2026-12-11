@@ -11,15 +11,40 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/cachectl.h>
 #include <unistd.h>
 
-static _Atomic bool icache_syscall_blocked;
+#ifndef PR_RISCV_SET_ICACHE_FLUSH_CTX
+#define PR_RISCV_SET_ICACHE_FLUSH_CTX 71
+#endif
+#ifndef PR_RISCV_CTX_SW_FENCEI_ON
+#define PR_RISCV_CTX_SW_FENCEI_ON 0
+#endif
+#ifndef PR_RISCV_SCOPE_PER_PROCESS
+#define PR_RISCV_SCOPE_PER_PROCESS 0
+#endif
 
-static int rv_flush_icache(void *start, void *end) {
+static _Atomic bool icache_syscall_blocked;
+static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
+static _Atomic int icache_sw_fencei;
+
+static void rv_icache_ctx_init(void) {
+	/* Linux 6.10+ guarantees fence.i on hart switches for tasks with
+		PR_RISCV_CTX_SW_FENCEI_ON, allowing thread-private JIT arenas to flush
+		via bare userspace fence.i without global SBI IPI shootdowns. */
+	int state = prctl(PR_RISCV_SET_ICACHE_FLUSH_CTX, PR_RISCV_CTX_SW_FENCEI_ON,
+					PR_RISCV_SCOPE_PER_PROCESS, 0, 0) == 0
+					? 1
+					: -1;
+	__atomic_store_n(&icache_sw_fencei, state, __ATOMIC_RELEASE);
+}
+
+static int rv_flush_icache_global(void *start, void *end) {
 	if (!__atomic_load_n(&icache_syscall_blocked, __ATOMIC_RELAXED)) {
 		if (__riscv_flush_icache(start, end, 0) == 0)
 			return 0;
@@ -30,9 +55,35 @@ static int rv_flush_icache(void *start, void *end) {
 	__asm__ volatile("fence.i" ::: "memory");
 	return 0;
 }
+
+static int rv_flush_icache_thread(void) {
+	int state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
+	if (state == 0) {
+		pthread_once(&icache_ctx_once, rv_icache_ctx_init);
+		state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
+	}
+	if (state > 0) {
+		__asm__ volatile("fence.i" ::: "memory");
+		return 0;
+	}
+	return rv_flush_icache_global(nullptr, nullptr);
+}
 #else
 #define C64_NATIVE 0
 #endif
+
+bool c64_icache_fast(void) {
+#if C64_NATIVE
+	int state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
+	if (state == 0) {
+		pthread_once(&icache_ctx_once, rv_icache_ctx_init);
+		state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
+	}
+	return state > 0;
+#else
+	return true;
+#endif
+}
 
 c64_chain_entry *c64_chain_table_create(void) {
 #if C64_NATIVE
@@ -180,6 +231,8 @@ static void release_arena(c64_rx_arena *a) {
 		else
 			j->arena_tail = a->prev;
 		--j->arena_count;
+		if (a->rw && j->rw_arena_count)
+			--j->rw_arena_count;
 	}
 	if (a->rw)
 		munmap(a->rw, a->code_bytes);
@@ -307,54 +360,33 @@ static void evict_arenas(c64_jit *j) {
 	/* Release writable code aliases on older sealed arenas (keeping the 4 most
 		recent arenas writable for +/-1 MiB direct jump patching) to enforce
 		stricter W^X and avoid double-counting memfd RX/RW mappings in RSS. */
-	unsigned keep = 0;
-	c64_rx_arena *cutoff = j->arena_tail;
-	while (cutoff && keep < 4u) {
-		cutoff = cutoff->prev;
-		++keep;
-	}
-	bool drop_rw = false;
-	for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
-		if (!arena_pinned(j, cur) && cur->rw) {
-			drop_rw = true;
-			break;
+	if (j->rw_arena_count > 4u) {
+		unsigned keep = 0;
+		c64_rx_arena *cutoff = j->arena_tail;
+		while (cutoff && keep < 4u) {
+			cutoff = cutoff->prev;
+			++keep;
 		}
-	}
-	if (drop_rw) {
-		for (size_t bi = 0; bi < j->bucket_count; ++bi) {
-			c64_host_bucket *bk = &j->buckets[bi];
-			for (size_t i = 0; i < bk->count; ++i) {
-				c64_executable *rx = &bk->blocks[i]->rx;
-				c64_rx_arena *ar = rx->slab ? rx->slab->arena : nullptr;
-				if (!ar || !ar->rw || arena_pinned(j, ar))
-					continue;
-				bool older = false;
-				for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
-					if (cur == ar) {
-						older = true;
-						break;
-					}
-				}
-				if (!older)
-					continue;
-				for (unsigned k = 0; k < rx->link_count; ++k) {
-					c64_bound_link *l = &rx->links[k];
-					if (!l->rw_jump)
-						continue;
-					if (l->patched)
-						c64_link_patch(j, l, nullptr);
-					l->rw_jump = nullptr;
-				}
-			}
-		}
-		if (j->icache_dirty) {
-			(void)rv_flush_icache(nullptr, nullptr);
-			j->icache_dirty = false;
-		}
+		bool drop_rw = false;
 		for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
-			if (!arena_pinned(j, cur) && cur->rw) {
-				munmap(cur->rw, cur->code_bytes);
-				cur->rw = nullptr;
+			if (arena_pinned(j, cur) || !cur->rw)
+				continue;
+			c64_chain_drop_rw_range(j, (uintptr_t)cur->rx,
+									(uintptr_t)(cur->rx + cur->code_bytes));
+			drop_rw = true;
+		}
+		if (drop_rw) {
+			if (j->icache_dirty) {
+				(void)rv_flush_icache_thread();
+				j->icache_dirty = false;
+			}
+			for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+				if (!arena_pinned(j, cur) && cur->rw) {
+					munmap(cur->rw, cur->code_bytes);
+					cur->rw = nullptr;
+					if (j->rw_arena_count)
+						--j->rw_arena_count;
+				}
 			}
 		}
 	}
@@ -422,6 +454,7 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 			j->arena_head = a;
 		j->arena_tail = a;
 		++j->arena_count;
+		++j->rw_arena_count;
 	}
 	return a;
 }
@@ -511,10 +544,10 @@ static c64_status seal(c64_rx_slab *s) {
 			return C64_OK;
 		}
 		uint8_t *code = s->arena->rx;
-		return rv_flush_icache(code, code + s->arena->code_bytes) ? C64_ERR_INTERNAL : C64_OK;
+		return rv_flush_icache_global(code, code + s->arena->code_bytes) ? C64_ERR_INTERNAL : C64_OK;
 	}
 	uint8_t *code = (uint8_t *)s + s->header;
-	if (mprotect(code, s->used, PROT_READ | PROT_EXEC) || rv_flush_icache(code, code + s->used))
+	if (mprotect(code, s->used, PROT_READ | PROT_EXEC) || rv_flush_icache_global(code, code + s->used))
 		return C64_ERR_INTERNAL;
 	size_t page = (size_t)sysconf(_SC_PAGESIZE);
 	size_t end = s->header + ((s->used + page - 1) & ~(page - 1));
@@ -530,7 +563,8 @@ static void bind_jump(const c64_rx_slab *s, c64_bound_link *l, void *entry) {
 	if (delta < -1048576 || delta > 1048574)
 		return;
 	uint32_t *w = rw_word(s, l->jump);
-	unsigned rd = l->admit_delta == 0 ? 0 : *w >> 7 & 31;
+	unsigned op = *w & 127u;
+	unsigned rd = (op == RV_JAL || op == RV_JALR) ? ((*w >> 7) & 31u) : 0u;
 	*w = rv_j(rd, (int)delta);
 	l->fixed_entry = entry;
 }
@@ -541,8 +575,10 @@ static void bind_conditional(const c64_rx_slab *s, const c64_executable *rx) {
 	if (rx->link_count != 2)
 		return;
 	const c64_bound_link *first = &rx->links[0], *second = &rx->links[1];
-	if (first->admit_delta != 0 || second->admit_delta != 0 ||
-		!second->fixed_entry || (void *)first->jump == rx->base)
+	if (first->is_pic || second->is_pic || !first->jump || !second->jump ||
+		first->admit_delta != 0 || second->admit_delta != 0 ||
+		!second->fixed_entry || (void *)first->jump == rx->base ||
+		(void *)first->jump == rx->cold_base)
 		return;
 	uint32_t *site = first->jump - 1;
 	uint32_t *wsite = rw_word(s, site);
@@ -711,12 +747,10 @@ void c64_jit_arena_prefork(c64_jit *j) {
 			}
 		}
 	}
-	if (j->icache_dirty) {
-		for (c64_rx_arena *a = j->arena_head; a; a = a->next)
-			if (a->rw)
-				(void)rv_flush_icache(a->rx, a->rx + a->code_bytes);
-		j->icache_dirty = false;
-	}
+	for (c64_rx_arena *a = j->arena_head; a; a = a->next)
+		if (a->rw)
+			(void)rv_flush_icache_global(a->rx, a->rx + a->code_bytes);
+	j->icache_dirty = false;
 	if (j->arena) {
 		j->arena->state = ARENA_SEALED;
 		j->arena->last_seen_epoch = j->gc_epoch;
@@ -727,6 +761,8 @@ void c64_jit_arena_prefork(c64_jit *j) {
 		if (a->rw) {
 			munmap(a->rw, a->code_bytes);
 			a->rw = nullptr;
+			if (j->rw_arena_count)
+				--j->rw_arena_count;
 		}
 	}
 #else
@@ -748,7 +784,7 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 				if (j)
 					j->icache_dirty = true;
 				else
-					(void)rv_flush_icache(l->jump, l->jump + 1);
+					(void)rv_flush_icache_global(l->jump, l->jump + 1);
 				l->patched = true;
 				return;
 			}
@@ -759,7 +795,7 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 		if (j)
 			j->icache_dirty = true;
 		else
-			(void)rv_flush_icache(l->jump, l->jump + 1);
+			(void)rv_flush_icache_global(l->jump, l->jump + 1);
 		l->patched = false;
 	}
 #else
@@ -783,6 +819,8 @@ c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count) {
 			continue;
 		for (unsigned k = 0; k < rx->link_count; ++k) {
 			c64_bound_link *l = &rx->links[k];
+			if (l->is_pic || !l->jump)
+				continue;
 			for (unsigned t = 0; t < count; ++t)
 				if (blocks[t].rx.base && blocks[t].rx.slab == s &&
 					blocks[t].key.pc.value == l->pc) {
@@ -1026,7 +1064,7 @@ c64_status c64_publish_words(const uint32_t *words, size_t count, c64_executable
 		return C64_ERR_NOMEM;
 	for (size_t i = 0; i < count; ++i)
 		c64_store_le32(p + 4 * i, words[i]);
-	if (mprotect(p, n, PROT_READ | PROT_EXEC) || rv_flush_icache(p, p + n)) {
+	if (mprotect(p, n, PROT_READ | PROT_EXEC) || rv_flush_icache_global(p, p + n)) {
 		munmap(p, n);
 		return C64_ERR_INTERNAL;
 	}
@@ -1043,7 +1081,7 @@ c64_status c64_publish_words(const uint32_t *words, size_t count, c64_executable
 uint64_t c64_native_call(const c64_executable *rx, c64_native_frame *frame, uint64_t limit) {
 #if C64_NATIVE
 	if (frame && frame->jit && frame->jit->icache_dirty) {
-		(void)rv_flush_icache(nullptr, nullptr);
+		(void)rv_flush_icache_thread();
 		frame->jit->icache_dirty = false;
 	}
 	c64_native_fn entry;

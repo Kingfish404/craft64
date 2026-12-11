@@ -18,6 +18,7 @@ typedef struct {
 	c64_block_key key;
 	c64_guest_profile profile;
 	uint16_t libc_thunk;
+	bool libc_thunk_mops;
 	bool unguarded;
 	bool static_code;
 } c64_frozen;
@@ -101,7 +102,7 @@ typedef struct c64_jit {
 	c64_bound_link **incoming;
 	c64_bound_link *pic_head;
 	c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
-	unsigned arena_count, arena_limit;
+	unsigned arena_count, arena_limit, rw_arena_count;
 	uint32_t gc_epoch;
 	c64_rx_slab *building;
 	struct c64_backend *backend;
@@ -130,6 +131,7 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *block);
 size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *block);
 void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit);
+void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_destroy(c64_jit *j);
 void c64_chain_sync(c64_engine *e);
 bool c64_chain_reactivate(c64_engine *e, c64_jit_block *b);
@@ -139,6 +141,7 @@ c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count);
 c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_compiled,
 							c64_executable *out);
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target);
+bool c64_icache_fast(void);
 uintptr_t c64_slab_base(const c64_rx_slab *slab);
 bool c64_slab_is_single(const c64_rx_slab *slab);
 bool c64_slab_arena_range(const c64_rx_slab *slab, uintptr_t *start, uintptr_t *limit);

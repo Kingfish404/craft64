@@ -75,7 +75,7 @@ case "$gpu_mode" in
     export MESA_LOADER_DRIVER_OVERRIDE=swrast
     export GALLIUM_DRIVER=llvmpipe
     if [ "${FEISHU_GPU:-0}" != "1" ]; then
-      extra_flags+=(--disable-gpu)
+      extra_flags+=(--disable-gpu --num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0)
     fi
     ;;
 esac
@@ -96,9 +96,13 @@ if [ -n "$ipc_timeout" ] && [ "$ipc_timeout" != "0" ]; then
   extra_flags+=(--ipc-connection-timeout="$ipc_timeout")
 fi
 
+cache_args=()
+if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
+  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
+fi
 exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
-  --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
+  "${cache_args[@]}" \
   --rootfs "$rootfs" \
   -- "$app_dir/feishu" "${extra_flags[@]}" "$@"
 ```
@@ -113,10 +117,11 @@ ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feis
 
 ## 4. Runtime Notes & Configuration
 
-- **CRITICAL — Keep `--artifact-cache off` on eMMC / lower-IOPS hosts**: Feishu loads ~650 MiB of native `.so` code (`libframe.so` 322 MiB + `liblark.so` 94 MiB + helpers). Enabling the disk artifact cache writes >310 MiB / 140k+ cache entries on cold start, severely throttling eMMC boards (such as SpacemiT K1) from ~1 min to >6 min. Keep `CRAFT64_ARTIFACT_CACHE=off` (the launcher default).
+- **Zero-disk `/dev/shm` shared cache (default)**: Feishu loads ~650 MiB of native `.so` code (`libframe.so` 322 MiB + `liblark.so` 94 MiB + helpers) across 7–8 processes. Leaving `--artifact-cache` unset uses `craft64`'s in-memory `/dev/shm` shared translation cache with **zero disk I/O** (safe on eMMC hosts) while sharing compiled code across all Feishu processes and relaunches. Avoid passing an explicit disk directory on eMMC boards; set `CRAFT64_ARTIFACT_CACHE=off` only on RAM-constrained hosts.
 - **CRITICAL — `--remote-debugging-port=9222` (`FEISHU_DEBUG_PORT=9222`, launcher default)**: Because `--no-sandbox` disables Chromium's zygote, cold-spawning Feishu's separate `renderer-messenger-standalone` process requires re-loading `libframe.so` (322 MiB), which exceeds Feishu's ~20 s browser watchdog and causes an infinite `SIGKILL` respawn loop after login on lower-clocked RV64 cores. Passing `--remote-debugging-port=9222` activates Feishu's `[DevtoolsMode]`, keeping Messenger inside the already-warm `profile_main` renderer with zero watchdog kills (production Feishu keeps `lark.pc.devtools.enable=0`, so no external debugging socket is exposed).
 - **CRITICAL — `--ipc-connection-timeout=120` (`FEISHU_IPC_TIMEOUT=120`, launcher default)**: Raises Chromium's `ChildThreadImpl::EnsureConnected()` IPC handshake timeout from 15 s to 120 s so `jsruntime_service` does not self-terminate with `exit(0)` during concurrent 7–8 process cold startup on 8-core RV64 boards.
 - **Memory requirement**: Feishu's 7–8 process tree (`browser`, `monitor`, `gpu-process`, `NetworkService`, `StorageService`, `backend`, `jsruntime_service`, `renderer`) settles at **~7.5–10.5 GiB RSS** (with adaptive worker JIT caches on 16 GiB hosts leaving >5 GiB available). Hosts should have at least 16 GiB RAM (32 GiB recommended for concurrent heavy apps).
+- **Software compositor anti-starvation flags (default in `sw` mode)**: In CPU software-compositing mode (`--disable-gpu`), Feishu's 60 FPS loading spinner sprite sheet (`7500x300`) can saturate 4 software rasterizer threads and starve the renderer main thread during `passport` / Messenger bootstrap on lower-clocked RV64 cores (e.g., SpacemiT K1 1.6 GHz). Passing `--num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0` cuts compositor overhead and prevents infinite loading.
 - **Slow-core first-load watchdog banner on K1**: On lower-clocked RV64 cores (e.g., SpacemiT K1 1.6 GHz), cold-booting the initial passport or Messenger JS bundle can display Feishu's non-fatal toast banner (`检测到页面出现异常 重新加载`) before initial bundle evaluation finishes. Wait for the sidebar and chat list to finish painting (or click **重新加载** once warm if needed).
 - **User Data & Cache**: `$HOME/.config/LarkShell/` (profile, local storage, logs).
 

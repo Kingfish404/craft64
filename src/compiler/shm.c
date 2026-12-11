@@ -22,16 +22,18 @@
 #include <unistd.h>
 
 enum {
-	SHM_BUCKETS = 1u << 19,             /* 524,288 buckets = 2 MiB */
+	SHM_BUCKETS = 1u << 20,             /* 1,048,576 buckets = 4 MiB */
 	SHM_BUCKET_OFFSET = 4096u,          /* page-aligned bucket table */
 	SHM_CHUNK_BYTES = 2u << 20,         /* 2 MiB fallocate growth chunks */
 	SHM_MIN_CAP = 8u << 20,             /* 8 MiB minimum capacity (fits 62.5 MiB container /dev/shm) */
-	SHM_MAX_CAP = 1024u << 20,          /* 1024 MiB maximum capacity */
 	SHM_MAX_CHAIN = 64u,                /* bounded probe length */
 	SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
-	SHM_VERSION = 2u,
+	SHM_VERSION = 3u,
 	SHM_STALE_SEC = 600,                /* sweep old-fingerprint files >10 min old */
 };
+
+static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(3072) << 20; /* 3072 MiB automatic cap */
+static const uint64_t SHM_HARD_MAX_CAP = UINT64_C(4096) << 20;    /* 4096 MiB env-configured cap */
 
 #define SHM_MAGIC UINT64_C(0x324d485334364300) /* "\0C64SHM2" */
 
@@ -77,7 +79,6 @@ typedef struct {
 	uint32_t deferred_edges, cold_offset;
 	uint8_t exact, kills_entry_flags;
 	uint8_t reserved[6];
-	uint8_t host[32];
 	alignas(8) uint8_t payload[];
 } c64_shm_entry;
 
@@ -222,12 +223,14 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 	uint64_t cap = requested;
 	if (!cap) {
 		uint64_t avail = c64_host_memory_available();
-		if (avail >= (UINT64_C(12) << 30))
-			cap = SHM_MAX_CAP;
-		else if (avail >= (UINT64_C(8) << 30))
-			cap = UINT64_C(768) << 20;
+		if (avail >= (UINT64_C(22) << 30))
+			cap = SHM_DEFAULT_MAX_CAP;
+		else if (avail >= (UINT64_C(10) << 30))
+			cap = UINT64_C(2048) << 20;
+		else if (avail >= (UINT64_C(6) << 30))
+			cap = UINT64_C(1280) << 20;
 		else if (avail >= (UINT64_C(4) << 30))
-			cap = UINT64_C(256) << 20;
+			cap = UINT64_C(512) << 20;
 		else if (avail >= (UINT64_C(2) << 30))
 			cap = UINT64_C(128) << 20;
 		else
@@ -248,8 +251,8 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 		min_cap = floor_cap;
 	if (cap < min_cap)
 		return 0;
-	if (cap > SHM_MAX_CAP)
-		cap = SHM_MAX_CAP;
+	if (cap > SHM_HARD_MAX_CAP)
+		cap = SHM_HARD_MAX_CAP;
 	return cap & ~UINT64_C(4095);
 }
 
@@ -259,7 +262,7 @@ static bool shm_try_attach(int dir_fd, const char *name, const uint64_t fp[2]) {
 		return false;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !shm_owned_file(&st) || st.st_size <= 0 ||
-		(uint64_t)st.st_size > SHM_MAX_CAP) {
+		(uint64_t)st.st_size > SHM_HARD_MAX_CAP) {
 		close(fd);
 		return false;
 	}
@@ -525,18 +528,26 @@ bool c64_shm_enable(bool default_on) {
 			atexit(shm_stats_dump);
 		}
 	}
+	uint64_t req_bytes = 0;
+	const char *mb_env = secure_getenv("CRAFT64_SHARED_CACHE_MB");
+	if (mb_env && mb_env[0]) {
+		char *end = nullptr;
+		unsigned long long mb = strtoull(mb_env, &end, 10);
+		if (end && *end == '\0' && mb > 0 && mb <= (SHM_HARD_MAX_CAP >> 20))
+			req_bytes = (uint64_t)mb << 20;
+	}
 	bool ok = false;
 	if (env && env[0] == '/') {
-		ok = shm_open_in_dir(env, 0);
+		ok = shm_open_in_dir(env, req_bytes);
 	} else {
 		char path[4096];
 		if (c64_format(path, sizeof(path), "/dev/shm/craft64-%ju", (uintmax_t)geteuid()))
-			ok = shm_open_in_dir(path, 0);
+			ok = shm_open_in_dir(path, req_bytes);
 		if (!ok) {
 			const char *runtime = secure_getenv("XDG_RUNTIME_DIR");
 			if (runtime && runtime[0] == '/' &&
 				c64_format(path, sizeof(path), "%s/craft64-shm", runtime))
-				ok = shm_open_in_dir(path, 0);
+				ok = shm_open_in_dir(path, req_bytes);
 		}
 	}
 	__atomic_store_n(&shm_state, ok ? 1 : -1, __ATOMIC_RELEASE);
@@ -608,7 +619,7 @@ bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 	a->deferred_edges = e->deferred_edges;
 	a->cold_offset = e->cold_offset;
 	a->kills_entry_flags = e->kills_entry_flags != 0;
-	memcpy(a->host, e->host, sizeof(a->host));
+	memset(a->host, 0, sizeof(a->host));
 	const uint8_t *p = e->payload + align8((size_t)e->req_count * sizeof(uint32_t));
 	if (e->word_count)
 		memcpy(a->words, p, (size_t)e->word_count * sizeof(a->words[0]));
@@ -706,7 +717,6 @@ bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
 	e->exact = (uint8_t)request->exact;
 	e->kills_entry_flags = a->kills_entry_flags ? 1u : 0u;
 	memset(e->reserved, 0, sizeof(e->reserved));
-	memcpy(e->host, a->host, sizeof(e->host));
 	uint8_t *p = e->payload;
 	memcpy(p, request->source, (size_t)request->count * sizeof(uint32_t));
 	p += s_src;

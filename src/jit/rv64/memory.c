@@ -144,7 +144,7 @@ static uint64_t native_memory_slow(c64_native_frame *f, uint64_t address, uint64
 				f->stop = 1;
 		}
 		f->status = c64_vm_write(f->vm, address, bytes, size, &f->fault);
-		if (f->reservation)
+		if (!threaded && f->reservation)
 			c64_reservation_clear((c64_reservation *)f->reservation);
 	} else
 		f->status = c64_vm_read(f->vm, address, bytes, size, &f->fault);
@@ -189,9 +189,11 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
 				return load_le_sized(host_page + off, size);
 			if (store && (tlb_flags & 2u)) {
 				store_le_sized(host_page + off, value, size);
-				c64_reservation *r = (c64_reservation *)f->reservation;
-				if (r && (r->size || *r->address))
-					c64_reservation_clear(r);
+				if (!threaded) {
+					c64_reservation *r = (c64_reservation *)f->reservation;
+					if (r && (r->size || *r->address))
+						c64_reservation_clear(r);
+				}
 				return 0;
 			}
 		}

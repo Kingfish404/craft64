@@ -143,7 +143,9 @@ static void store_translation_cache(const c64_frozen *r, c64_artifact *art, bool
 }
 
 static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status st, bool seed,
-								c64_jit_block *fresh, c64_ticket *ticket) {
+								c64_jit_block *fresh, c64_ticket *ticket, bool *shm_hit) {
+	if (shm_hit)
+		*shm_hit = false;
 	if (st == C64_ERR_UNSUPPORTED) {
 		fresh->key = c64_block_meta_from_key(&r->key);
 		fresh->negative = true;
@@ -169,17 +171,19 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 		bool use_shm = candidate.static_code && e->jit->use_shm && c64_shm_active();
 		bool multi = __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE);
 		bool shared = e->jit->use_memo;
-		if (!candidate.libc_thunk &&
-			((use_shm && c64_shm_get(&candidate, &art)) ||
-			(shared && c64_memo_get(&candidate, &art)))) {
+		bool hit_shm = !candidate.libc_thunk && use_shm && c64_shm_get(&candidate, &art);
+		if (hit_shm || (!candidate.libc_thunk && shared && c64_memo_get(&candidate, &art))) {
 			st = c64_install_result(e, &candidate, &art, fresh, true);
 			if (st == C64_OK || st == C64_ERR_CAPACITY) {
 				if (ticket) {
 					c64_ticket_release(ticket);
 					ticket = nullptr;
 				}
-				if (st == C64_OK)
+				if (st == C64_OK) {
 					++e->jit->stats.pack_hits;
+					if (shm_hit && hit_shm)
+						*shm_hit = true;
+				}
 				break;
 			}
 		}
@@ -482,16 +486,141 @@ static bool peek_kills_flags(c64_engine *e, c64_guest_pc pc) {
 	return false;
 }
 
+static uint32_t compute_dead_flags(c64_engine *e, c64_cfg_node *node, const c64_frozen *req,
+									const c64_cfg_node *nodes, unsigned count) {
+	bool need_dead = e->jit->mesh_diagnostics || (node->has_wflags && !node->is_call);
+	if (!need_dead)
+		return 0;
+	for (unsigned s = 0; s < node->count; ++s) {
+		bool found = false;
+		for (unsigned t = 0; t < count; ++t)
+			if (nodes[t].pc.value == node->successor[s].value) {
+				if (nodes[t].kills_flags)
+					node->dead_edges |= (uint8_t)(1u << s);
+				found = true;
+				break;
+			}
+		if (!found && peek_kills_flags(e, node->successor[s]))
+			node->dead_edges |= (uint8_t)(1u << s);
+	}
+	uint32_t dead_side = 0;
+	if (node->has_wflags && !node->is_call && node->side_count) {
+		c64_guest_pc spc = node->pc;
+		uint64_t slr = 0;
+		uint64_t pcs[C64_BLOCK_INSNS];
+		for (uint32_t k = 0; k < req->key.count; ++k) {
+			pcs[k] = spc.value;
+			spc = c64_trace_step(spc, req->key.source[k], &slr);
+		}
+		unsigned ext_idx = 0;
+		bool any_int = false, all_int_dead = true;
+		for (unsigned s = 0; s < node->side_count; ++s) {
+			uint64_t tgt = node->side_targets[s].value;
+			bool internal = false;
+			for (uint32_t k = 0; k < req->key.count; ++k)
+				if (pcs[k] == tgt) {
+					internal = true;
+					break;
+				}
+			bool kills = false, found = false;
+			for (unsigned t = 0; t < count; ++t)
+				if (nodes[t].pc.value == tgt) {
+					kills = nodes[t].kills_flags;
+					found = true;
+					break;
+				}
+			if (!found)
+				kills = peek_kills_flags(e, (c64_guest_pc){tgt});
+			if (internal) {
+				any_int = true;
+				if (!kills)
+					all_int_dead = false;
+				continue;
+			}
+			if (ext_idx < 10 && kills)
+				dead_side |= UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + ext_idx);
+			++ext_idx;
+		}
+		if (any_int && all_int_dead)
+			dead_side |= C64_DEAD_INT_SIDES;
+	}
+	return dead_side;
+}
+
+/* Opportunistically pull same-page successors that are already cached in /dev/shm
+	into the open slab before sealing. Zero speculative compilation; resolves direct
+	intra-slab jumps and amortizes icache flushes on kernels without sw-fence.i. */
+static void shm_extend_batch(c64_engine *e, c64_cfg_node *nodes, c64_jit_block *fresh,
+							unsigned *countp, unsigned max_nodes) {
+	unsigned count = *countp;
+	uint64_t root_page = nodes[0].pc.value >> 12;
+	c64_artifact art;
+	for (unsigned cur = 0; cur < count && count < max_nodes; ++cur) {
+		unsigned total_succ = (unsigned)nodes[cur].count + (unsigned)nodes[cur].side_count;
+		for (unsigned s = 0; s < total_succ && count < max_nodes; ++s) {
+			if (nodes[cur].is_call && s == 0)
+				continue;
+			c64_guest_pc target = s < nodes[cur].count
+									? nodes[cur].successor[s]
+									: nodes[cur].side_targets[s - nodes[cur].count];
+			if ((target.value >> 12) != root_page)
+				continue;
+			bool dup = false;
+			for (unsigned k = 0; k < count; ++k)
+				if (nodes[k].pc.value == target.value) {
+					dup = true;
+					break;
+				}
+			if (dup)
+				continue;
+			bool is_ifunc = false;
+			if (__atomic_load_n(&e->vm->pending_ifuncs, __ATOMIC_ACQUIRE) &&
+				c64_vm_lookup_libc_thunk(e->vm, target.value, &is_ifunc) && is_ifunc)
+				continue;
+			size_t set = cache_index(e->jit, target.value);
+			unsigned in_set = 0;
+			for (unsigned m = 0; m < count; ++m)
+				in_set += cache_index(e->jit, nodes[m].pc.value) == set;
+			if (in_set >= e->jit->way_count || find(e, target))
+				continue;
+			c64_cfg_node nd = {.pc = target};
+			c64_frozen req;
+			if (c64_jit_freeze_discover(e, target, &req, &nd) != C64_OK ||
+				!req.static_code || req.libc_thunk)
+				continue;
+			uint32_t ds = compute_dead_flags(e, &nd, &req, &nd, 1);
+			req.key.flags |= (unsigned)nd.dead_edges * C64_DEAD_TAKEN | ds;
+			if (!c64_shm_get(&req, &art))
+				continue;
+			fresh[count] = (c64_jit_block){0};
+			c64_status ist = c64_install_result(e, &req, &art, &fresh[count], true);
+			if (ist != C64_OK) {
+				if (ist == C64_ERR_CAPACITY)
+					goto done;
+				continue;
+			}
+			fresh[count].unguarded = req.unguarded;
+			++e->jit->stats.pack_hits;
+			nodes[count] = nd;
+			++count;
+		}
+	}
+done:
+	*countp = count;
+}
+
 /* Lay out the frozen batch in guest-PC order and resolve its internal edges
 	while writable. Publish cache entries only after the whole slab is RX. */
 static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool seed,
 						c64_jit_block **out) {
 	if (limit > C64_CFG_LIMIT)
 		limit = C64_CFG_LIMIT;
-	c64_cfg_node nodes[C64_CFG_LIMIT] = {{.pc = pc}};
+	c64_cfg_node nodes[C64_CFG_LIMIT];
+	nodes[0] = (c64_cfg_node){.pc = pc};
 	c64_frozen requests[C64_CFG_LIMIT];
 	c64_status status[C64_CFG_LIMIT];
-	bool cached[C64_CFG_LIMIT] = {0};
+	bool cached[C64_CFG_LIMIT];
+	cached[0] = false;
 	unsigned count = 1;
 	for (unsigned i = 0; i < count; ++i) {
 		c64_cfg_node *node = &nodes[i];
@@ -528,72 +657,22 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 				unsigned in_set = 0;
 				for (unsigned m = 0; m < count; ++m)
 					in_set += cache_index(e->jit, nodes[m].pc.value) == set;
-				if (in_set < e->jit->way_count)
-					nodes[count++].pc = target;
+				if (in_set < e->jit->way_count) {
+					nodes[count] = (c64_cfg_node){.pc = target};
+					cached[count] = false;
+					++count;
+				}
 			}
 		}
 	}
 	/* Only an immediate, installed successor can authorize dropping a
 		recipe. A later edge can still miss or encounter a budget boundary. */
-	uint32_t dead_sides[C64_CFG_LIMIT] = {0};
+	uint32_t dead_sides[C64_CFG_LIMIT];
 	for (unsigned i = 0; i < count; ++i) {
+		dead_sides[i] = 0;
 		if (cached[i])
 			continue;
-		bool need_dead = e->jit->mesh_diagnostics || (nodes[i].has_wflags && !nodes[i].is_call);
-		if (!need_dead)
-			continue;
-		for (unsigned s = 0; s < nodes[i].count; ++s) {
-			bool found = false;
-			for (unsigned t = 0; t < count; ++t)
-				if (nodes[t].pc.value == nodes[i].successor[s].value) {
-					if (nodes[t].kills_flags)
-						nodes[i].dead_edges |= (uint8_t)(1u << s);
-					found = true;
-					break;
-				}
-			if (!found && peek_kills_flags(e, nodes[i].successor[s]))
-				nodes[i].dead_edges |= (uint8_t)(1u << s);
-		}
-		if (nodes[i].has_wflags && !nodes[i].is_call && nodes[i].side_count) {
-			c64_guest_pc spc = nodes[i].pc;
-			uint64_t slr = 0;
-			uint64_t pcs[C64_BLOCK_INSNS];
-			for (uint32_t k = 0; k < requests[i].key.count; ++k) {
-				pcs[k] = spc.value;
-				spc = c64_trace_step(spc, requests[i].key.source[k], &slr);
-			}
-			unsigned ext_idx = 0;
-			bool any_int = false, all_int_dead = true;
-			for (unsigned s = 0; s < nodes[i].side_count; ++s) {
-				uint64_t tgt = nodes[i].side_targets[s].value;
-				bool internal = false;
-				for (uint32_t k = 0; k < requests[i].key.count; ++k)
-					if (pcs[k] == tgt) {
-						internal = true;
-						break;
-					}
-				bool kills = false, found = false;
-				for (unsigned t = 0; t < count; ++t)
-					if (nodes[t].pc.value == tgt) {
-						kills = nodes[t].kills_flags;
-						found = true;
-						break;
-					}
-				if (!found)
-					kills = peek_kills_flags(e, (c64_guest_pc){tgt});
-				if (internal) {
-					any_int = true;
-					if (!kills)
-						all_int_dead = false;
-					continue;
-				}
-				if (ext_idx < 10 && kills)
-					dead_sides[i] |= UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + ext_idx);
-				++ext_idx;
-			}
-			if (any_int && all_int_dead)
-				dead_sides[i] |= C64_DEAD_INT_SIDES;
-		}
+		dead_sides[i] = compute_dead_flags(e, &nodes[i], &requests[i], nodes, count);
 	}
 	c64_jit_block fresh[C64_CFG_LIMIT];
 	memset(fresh, 0, count * sizeof(fresh[0]));
@@ -602,8 +681,14 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 	for (unsigned i = 0; i < count; ++i)
 		if (status[i] == C64_OK && !cached[i])
 			++new_blocks;
+	unsigned shm_cap = (!seed && limit == 1 && !e->jit->exact && !e->jit->region_diagnostics &&
+						!e->jit->mesh_diagnostics && e->jit->use_shm && c64_shm_active() &&
+						count == 1 && status[0] == C64_OK && !cached[0] &&
+						requests[0].static_code && !requests[0].libc_thunk)
+							? (c64_icache_fast() ? 4u : 8u)
+							: 0u;
 	e->jit->batching = true;
-	e->jit->batch_cap = new_blocks ? new_blocks : 1u;
+	e->jit->batch_cap = shm_cap ? shm_cap : (new_blocks ? new_blocks : 1u);
 	unsigned order[C64_CFG_LIMIT];
 	for (unsigned i = 0; i < count; ++i) {
 		unsigned pos = i;
@@ -613,8 +698,9 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 		}
 		order[pos] = i;
 	}
-	c64_ticket *tickets[C64_CFG_LIMIT] = {0};
+	c64_ticket *tickets[C64_CFG_LIMIT];
 	for (unsigned i = 0; i < count; ++i) {
+		tickets[i] = nullptr;
 		if (status[i] != C64_OK || cached[i])
 			continue;
 		c64_backend *be = e->jit->backend;
@@ -634,16 +720,23 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 		if (!i && status[i] != C64_OK)
 			root_status = status[i];
 	}
+	bool root_shm_hit = false;
 	for (unsigned k = 0; k < count; ++k) {
 		unsigned i = order[k];
 		if (status[i] != C64_OK && (status[i] != C64_ERR_UNSUPPORTED || (!seed && i)))
 			continue;
 		if (cached[i])
 			continue;
-		c64_status st = compile_frozen(e, &requests[i], status[i], seed, &fresh[i], tickets[i]);
-		if (!i)
+		bool hit = false;
+		c64_status st = compile_frozen(e, &requests[i], status[i], seed, &fresh[i], tickets[i],
+										!i ? &hit : nullptr);
+		if (!i) {
 			root_status = st;
+			root_shm_hit = hit;
+		}
 	}
+	if (shm_cap > 1 && root_shm_hit && root_status == C64_OK && fresh[0].rx.base)
+		shm_extend_batch(e, nodes, fresh, &count, shm_cap);
 	c64_status st = c64_seal_batch(e->jit, fresh, count);
 	if (e->jit->region_diagnostics)
 		fprintf(stderr, "craft64: region_pc=0x%" PRIx64 " candidates=%u seed=%u status=%s\n",
@@ -807,7 +900,7 @@ void c64_jit_unguard(c64_engine *e, uint64_t pc) {
 	if (st != C64_OK)
 		return;
 	r.unguarded = true;
-	if (compile_frozen(e, &r, C64_OK, false, &fresh, nullptr) != C64_OK)
+	if (compile_frozen(e, &r, C64_OK, false, &fresh, nullptr, nullptr) != C64_OK)
 		return;
 	fresh.unguarded = true;
 	install_slot(e, &fresh);

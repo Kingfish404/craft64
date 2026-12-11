@@ -22,8 +22,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+#if defined(__linux__)
 #include <fcntl.h>
+#include <threads.h>
 #include <ucontext.h>
 #endif
 
@@ -34,16 +35,28 @@ static void on_signal(int sig) {
 	g_stop = 1;
 }
 
+static _Atomic uint64_t g_irq_signals = 0;
+
+#if defined(__linux__)
+static void on_async_irq(int sig, siginfo_t *info, void *opaque) {
+	(void)sig;
+	(void)info;
+	atomic_fetch_add_explicit(&g_irq_signals, 1, memory_order_relaxed);
+	c64_signal_interrupt(opaque);
+}
+#endif
+
 #if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
-static size_t ill_put_str(char *buf, size_t cap, size_t pos, const char *s) {
+static thread_local const fuzz_case *g_tls_case = NULL;
+static size_t crash_put_str(char *buf, size_t cap, size_t pos, const char *s) {
 	while (*s && pos + 1u < cap)
 		buf[pos++] = *s++;
 	return pos;
 }
 
-static size_t ill_put_hex(char *buf, size_t cap, size_t pos, uint64_t v) {
+static size_t crash_put_hex(char *buf, size_t cap, size_t pos, uint64_t v) {
 	static const char hex[] = "0123456789abcdef";
-	pos = ill_put_str(buf, cap, pos, "0x");
+	pos = crash_put_str(buf, cap, pos, "0x");
 	bool started = false;
 	for (int shift = 60; shift >= 0; shift -= 4) {
 		unsigned d = (unsigned)((v >> shift) & 0xfu);
@@ -56,28 +69,41 @@ static size_t ill_put_hex(char *buf, size_t cap, size_t pos, uint64_t v) {
 	return pos;
 }
 
-static void on_sigill(int sig, siginfo_t *info, void *opaque) {
+static void on_host_crash(int sig, siginfo_t *info, void *opaque) {
 	ucontext_t *u = (ucontext_t *)opaque;
-	uintptr_t pc = (uintptr_t)u->uc_mcontext.__gregs[REG_PC];
-	uint32_t insn = pc ? *(const uint32_t *)pc : 0u;
+	uintptr_t pc = u ? (uintptr_t)u->uc_mcontext.__gregs[REG_PC] : 0u;
+	uint32_t insn = (sig == SIGILL && pc && (pc & 3u) == 0) ? *(const uint32_t *)pc : 0u;
 	uint64_t vt = 0, vl = 0;
 	__asm__ volatile("csrr %0, 0xc21\n csrr %1, 0xc20" : "=r"(vt), "=r"(vl));
 	const char *path = getenv("CRAFT64_TRACE_CRASH");
 	int fd = (path && path[0]) ? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : 2;
 	if (fd >= 0) {
-		char buf[256];
+		char buf[512];
 		size_t n = 0;
-		n = ill_put_str(buf, sizeof(buf), n, "SIGILL code=");
-		n = ill_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)(info ? info->si_code : 0));
-		n = ill_put_str(buf, sizeof(buf), n, " pc=");
-		n = ill_put_hex(buf, sizeof(buf), n, (uint64_t)pc);
-		n = ill_put_str(buf, sizeof(buf), n, " insn=");
-		n = ill_put_hex(buf, sizeof(buf), n, insn);
-		n = ill_put_str(buf, sizeof(buf), n, " vtype=");
-		n = ill_put_hex(buf, sizeof(buf), n, vt);
-		n = ill_put_str(buf, sizeof(buf), n, " vl=");
-		n = ill_put_hex(buf, sizeof(buf), n, vl);
-		n = ill_put_str(buf, sizeof(buf), n, "\n");
+		n = crash_put_str(buf, sizeof(buf), n, "HOST_CRASH sig=");
+		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)sig);
+		n = crash_put_str(buf, sizeof(buf), n, " code=");
+		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)(info ? info->si_code : 0));
+		n = crash_put_str(buf, sizeof(buf), n, " si_addr=");
+		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)(uintptr_t)(info ? info->si_addr : NULL));
+		n = crash_put_str(buf, sizeof(buf), n, " pc=");
+		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)pc);
+		n = crash_put_str(buf, sizeof(buf), n, " insn=");
+		n = crash_put_hex(buf, sizeof(buf), n, insn);
+		n = crash_put_str(buf, sizeof(buf), n, " vtype=");
+		n = crash_put_hex(buf, sizeof(buf), n, vt);
+		n = crash_put_str(buf, sizeof(buf), n, " vl=");
+		n = crash_put_hex(buf, sizeof(buf), n, vl);
+		const fuzz_case *fc = g_tls_case;
+		if (fc && fc->magic == FUZZ_REPRO_MAGIC && fc->ninsns <= FUZZ_MAX_INSNS) {
+			n = crash_put_str(buf, sizeof(buf), n, " seed=");
+			n = crash_put_hex(buf, sizeof(buf), n, fc->state_seed);
+			n = crash_put_str(buf, sizeof(buf), n, " va=");
+			n = crash_put_hex(buf, sizeof(buf), n, fc->va_mode);
+			n = crash_put_str(buf, sizeof(buf), n, " n=");
+			n = crash_put_hex(buf, sizeof(buf), n, fc->ninsns);
+		}
+		n = crash_put_str(buf, sizeof(buf), n, "\n");
 		ssize_t wr = write(fd, buf, n);
 		(void)wr;
 		if (fd != 2)
@@ -95,6 +121,10 @@ static _Atomic uint64_t g_execs = 0;
 static _Atomic uint64_t g_jit_execs = 0;
 static _Atomic uint64_t g_cfg_execs = 0;
 static _Atomic uint64_t g_mt_execs = 0;
+static _Atomic uint64_t g_exc_execs = 0;
+static _Atomic uint64_t g_exc_recoveries = 0;
+static _Atomic uint64_t g_irq_execs = 0;
+static _Atomic uint64_t g_irq_deliveries = 0;
 static _Atomic uint64_t g_elf_execs = 0;
 static _Atomic uint64_t g_art_execs = 0;
 static _Atomic uint64_t g_mismatches = 0;
@@ -103,6 +133,9 @@ static _Atomic uint64_t g_scalar_cov[2] = {0, 0};
 static _Atomic uint64_t g_helper_cov[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 static _Atomic uint64_t g_exit_cov = 0;
 static _Atomic uint64_t g_seen_hashes[FUZZ_MAX_CRASHES];
+
+static pthread_t g_worker_tids[16];
+static _Atomic uint32_t g_worker_irq_armed[16];
 
 static pthread_mutex_t g_crash_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_workdir[512] = "./fuzz-work";
@@ -200,6 +233,12 @@ static void init_guest_state(c64_engine *eng, const fuzz_case *fc,
 		uint64_t v = rng_next(&r);
 		c64_store_le64(data_init + i, v);
 	}
+	/* Seed active SVE predicates so predicated SVE/SVE2 ops compute real lanes. */
+	eng->sve_p[0] = 0xffffu;
+	for (unsigned p = 1; p < 16u; ++p)
+		eng->sve_p[p] = (uint16_t)(rng_u32(&r) & 0xffffu);
+	eng->sve_ffr = 0xffffu;
+	eng->dit = (rng_u32(&r) & 1u) != 0;
 }
 
 static bool setup_engine(c64_engine **out, c64_engine_mode emode, c64_va_mode vmode) {
@@ -218,11 +257,25 @@ static bool setup_engine(c64_engine **out, c64_engine_mode emode, c64_va_mode vm
 		*out = NULL;
 		return false;
 	}
+	(void)c64_engine_set_zva(*out, 64u);
 	c64_vm *vm = c64_engine_memory(*out);
 	c64_guest_range cr = {{FUZZ_CODE_ADDR}, {C64_PAGE_SIZE}};
 	c64_guest_range dr = {{FUZZ_DATA_ADDR}, {FUZZ_DATA_SIZE}};
+	c64_guest_range rr = {{FUZZ_RO_ADDR}, {FUZZ_RO_SIZE}};
 	if (c64_vm_map(vm, cr, C64_PERM_READ | C64_PERM_EXEC) != C64_OK ||
-		c64_vm_map(vm, dr, C64_PERM_READ | C64_PERM_WRITE) != C64_OK) {
+		c64_vm_map(vm, dr, C64_PERM_READ | C64_PERM_WRITE) != C64_OK ||
+		c64_vm_map(vm, rr, C64_PERM_READ | C64_PERM_WRITE) != C64_OK) {
+		c64_engine_destroy(*out);
+		*out = NULL;
+		return false;
+	}
+	/* Populate deterministic RO page once and drop write permission to test RO write faults. */
+	uint8_t ro_init[FUZZ_RO_SIZE];
+	for (size_t i = 0; i < sizeof(ro_init); ++i)
+		ro_init[i] = (uint8_t)((i * 37u) ^ 0xa5u);
+	c64_fault fault = {0};
+	if (c64_vm_write(vm, FUZZ_RO_ADDR, ro_init, sizeof(ro_init), &fault) != C64_OK ||
+		c64_vm_protect(vm, rr, C64_PERM_READ) != C64_OK) {
 		c64_engine_destroy(*out);
 		*out = NULL;
 		return false;
@@ -265,6 +318,22 @@ static void record_coverage(const fuzz_case *fc, c64_exit_kind exit_k) {
 	cov_mark_exit((unsigned)exit_k);
 }
 
+static void mkdir_parents(const char *path) {
+	char tmp[640];
+	size_t n = strlen(path);
+	if (n == 0 || n >= sizeof(tmp))
+		return;
+	memcpy(tmp, path, n + 1u);
+	for (char *p = tmp + 1; *p; ++p) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+	(void)mkdir(tmp, 0755);
+}
+
 static bool save_mismatch(const fuzz_case *fc, const char *reason, const c64_report_view *ref_r,
 							const c64_report_view *jit_r, const c64_guest_context *ref_c,
 							const c64_guest_context *jit_c) {
@@ -289,8 +358,7 @@ static bool save_mismatch(const fuzz_case *fc, const char *reason, const c64_rep
 		atomic_store_explicit(&g_saved_crashes, saved + 1, memory_order_relaxed);
 		char dir[600], p_bin[680], p_txt[680];
 		snprintf(dir, sizeof(dir), "%s/crashes", g_workdir);
-		(void)mkdir(g_workdir, 0755);
-		(void)mkdir(dir, 0755);
+		mkdir_parents(dir);
 		snprintf(p_bin, sizeof(p_bin), "%s/mismatch-%016" PRIx64 ".repro", dir, h);
 		snprintf(p_txt, sizeof(p_txt), "%s/mismatch-%016" PRIx64 ".txt", dir, h);
 		FILE *fb = fopen(p_bin, "wb");
@@ -334,13 +402,24 @@ static bool save_mismatch(const fuzz_case *fc, const char *reason, const c64_rep
 }
 
 static bool compare_results(const c64_report_view *rr, const c64_report_view *jr,
-							const c64_guest_context *rc, const c64_guest_context *jc,
+							const c64_engine *re, const c64_engine *je,
 							char reason[128]) {
+	const c64_guest_context *rc = &re->context;
+	const c64_guest_context *jc = &je->context;
 	reason[0] = '\0';
 	if (rr->kind != jr->kind)
 		snprintf(reason, 128, "exit_kind ref=%d jit=%d", (int)rr->kind, (int)jr->kind);
 	else if (rr->pc.value != jr->pc.value)
 		snprintf(reason, 128, "pc ref=0x%" PRIx64 " jit=0x%" PRIx64, rr->pc.value, jr->pc.value);
+	else if (rr->kind == C64_EXIT_SYSCALL && rr->svc_immediate != jr->svc_immediate)
+		snprintf(reason, 128, "svc_imm ref=0x%x jit=0x%x", rr->svc_immediate, jr->svc_immediate);
+	else if ((rr->kind == C64_EXIT_FAULT || rr->kind == C64_EXIT_BREAKPOINT ||
+			rr->kind == C64_EXIT_SYSCALL || rr->kind == C64_EXIT_UNSUPPORTED ||
+			rr->kind == C64_EXIT_EXCEPTION) &&
+			rr->has_instruction && jr->has_instruction &&
+			rr->origin_pc.value != jr->origin_pc.value)
+		snprintf(reason, 128, "origin_pc ref=0x%" PRIx64 " jit=0x%" PRIx64,
+			rr->origin_pc.value, jr->origin_pc.value);
 	else if (rr->kind == C64_EXIT_FAULT &&
 			(rr->fault.kind != jr->fault.kind || rr->fault.access != jr->fault.access ||
 			rr->fault.address.value != jr->fault.address.value))
@@ -355,6 +434,10 @@ static bool compare_results(const c64_report_view *rr, const c64_report_view *jr
 		snprintf(reason, 128, "tpidr_el0 mismatch");
 	else if (rc->fpcr != jc->fpcr)
 		snprintf(reason, 128, "fpcr ref=0x%08x jit=0x%08x", rc->fpcr, jc->fpcr);
+	else if (re->dit != je->dit)
+		snprintf(reason, 128, "dit ref=%d jit=%d", (int)re->dit, (int)je->dit);
+	else if (re->sve_ffr != je->sve_ffr)
+		snprintf(reason, 128, "sve_ffr ref=0x%04x jit=0x%04x", re->sve_ffr, je->sve_ffr);
 	else {
 		for (unsigned i = 0; i < 31u && !reason[0]; ++i) {
 			if (rc->x[i] != jc->x[i])
@@ -364,24 +447,68 @@ static bool compare_results(const c64_report_view *rr, const c64_report_view *jr
 			if (rc->v[i].lo != jc->v[i].lo || rc->v[i].hi != jc->v[i].hi)
 				snprintf(reason, 128, "v%u mismatch", i);
 		}
+		for (unsigned i = 0; i < 16u && !reason[0]; ++i) {
+			if (re->sve_p[i] != je->sve_p[i])
+				snprintf(reason, 128, "sve_p%u ref=0x%04x jit=0x%04x", i, re->sve_p[i], je->sve_p[i]);
+		}
 	}
 	return reason[0] == '\0';
 }
 
-static bool diff_one(c64_engine *ref, c64_engine *jit, const fuzz_case *fc, bool verbose) {
+static bool apply_exc_handler(c64_engine *eng, const c64_report_view *rep, const fuzz_case *fc) {
+	/* Simulate deterministic guest trap/signal handler recovery so post-exception
+		continuation is differentially verified across interpreter and JIT. */
+	c64_guest_context *c = c64_engine_context(eng);
+	uint64_t code_end = FUZZ_CODE_ADDR + (uint64_t)fc->ninsns * 4u;
+	c64_clear_monitor(eng);
+	if (rep->kind == C64_EXIT_SYSCALL) {
+		c->x[0] = UINT64_C(0x12340000) ^ rep->svc_immediate;
+		return c->pc.value >= FUZZ_CODE_ADDR && c->pc.value < code_end;
+	}
+	if (rep->kind == C64_EXIT_BREAKPOINT || rep->kind == C64_EXIT_UNSUPPORTED ||
+		rep->kind == C64_EXIT_EXCEPTION) {
+		if (c->pc.value + 4u >= code_end)
+			return false;
+		c->pc.value += 4u;
+		return true;
+	}
+	if (rep->kind == C64_EXIT_FAULT) {
+		if (rep->fault.access == C64_ACCESS_FETCH) {
+			if (fc->ninsns < 2u)
+				return false;
+			c->pc.value = code_end - 4u; /* Resume at terminal BRK #0 */
+			return true;
+		}
+		/* Data fault: repair X12 if it holds the faulting address, or step past fault. */
+		if (c->x[12] < FUZZ_DATA_ADDR || c->x[12] >= FUZZ_DATA_ADDR + FUZZ_DATA_SIZE - 64u)
+			c->x[12] = FUZZ_DATA_ADDR + 0x100u;
+		else if (c->pc.value + 4u < code_end)
+			c->pc.value += 4u;
+		else
+			return false;
+		return true;
+	}
+	return false;
+}
+
+static bool diff_one(c64_engine *ref, c64_engine *jit, const fuzz_case *fc, bool verbose,
+					bool recover_exc) {
 	uint8_t data_init[FUZZ_DATA_SIZE];
 	init_guest_state(ref, fc, data_init);
-	memset(ref->sve_p, 0, sizeof(ref->sve_p));
-	ref->sve_ffr = 0;
-	ref->dit = false;
 	*c64_engine_context(jit) = *c64_engine_context(ref);
-	memset(jit->sve_p, 0, sizeof(jit->sve_p));
-	jit->sve_ffr = 0;
-	jit->dit = false;
+	memcpy(jit->sve_p, ref->sve_p, sizeof(jit->sve_p));
+	jit->sve_ffr = ref->sve_ffr;
+	jit->dit = ref->dit;
+	c64_clear_monitor(ref);
+	c64_clear_monitor(jit);
+	c64_interrupt_clear();
 
 	if (!load_case_into(ref, fc, data_init) || !load_case_into(jit, fc, data_init))
 		return true;
 
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+	g_tls_case = fc;
+#endif
 	c64_budget b = {.present = true, .instructions = FUZZ_BUDGET};
 	c64_report_view rr = c64_engine_run(ref, b);
 	c64_report_view jr = c64_engine_run(jit, b);
@@ -394,15 +521,88 @@ static bool diff_one(c64_engine *ref, c64_engine *jit, const fuzz_case *fc, bool
 	const c64_guest_context *jc = c64_engine_context(jit);
 
 	char reason[128] = {0};
-	if (compare_results(&rr, &jr, rc, jc, reason)) {
+	bool fast_stores = __atomic_load_n(&jit->vm->threaded, __ATOMIC_ACQUIRE);
+	if (compare_results(&rr, &jr, ref, jit, reason)) {
 		uint8_t rmem[FUZZ_DATA_SIZE], jmem[FUZZ_DATA_SIZE];
 		c64_fault f1 = {0}, f2 = {0};
 		if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR, rmem, sizeof(rmem), &f1) == C64_OK &&
 			c64_vm_read(c64_engine_memory(jit), FUZZ_DATA_ADDR, jmem, sizeof(jmem), &f2) == C64_OK) {
-			if (memcmp(rmem, jmem, sizeof(rmem)) != 0)
+			/* Under C64_FAST_STORES (skip_gen), a single Direct-VA store straddling
+				a page boundary whose second page faults may leave partial bytes on
+				the mapped page (ARM ARM B2.7.2/D1.14 CONSTRAINED UNPREDICTABLE). */
+			bool xpage_store_fault = fast_stores && rr.kind == C64_EXIT_FAULT &&
+									rr.fault.access == C64_ACCESS_WRITE &&
+									(rr.fault.address.value & 0xfffu) == 0 &&
+									rr.fault.address.value > FUZZ_DATA_ADDR &&
+									rr.fault.address.value <= FUZZ_DATA_ADDR + FUZZ_DATA_SIZE;
+			if (xpage_store_fault) {
+				size_t end = (size_t)(rr.fault.address.value - FUZZ_DATA_ADDR);
+				size_t start = end > 64u ? end - 64u : 0u;
+				if ((start > 0 && memcmp(rmem, jmem, start) != 0) ||
+					(end < sizeof(rmem) && memcmp(rmem + end, jmem + end, sizeof(rmem) - end) != 0)) {
+					snprintf(reason, sizeof(reason), "guest_memory mismatch");
+				} else if (memcmp(rmem + start, jmem + start, end - start) != 0) {
+					(void)c64_vm_write(c64_engine_memory(ref), FUZZ_DATA_ADDR + start,
+									jmem + start, end - start, &f1);
+				}
+			} else if (memcmp(rmem, jmem, sizeof(rmem)) != 0) {
 				snprintf(reason, sizeof(reason), "guest_memory mismatch");
+			}
 		}
 	}
+
+	/* Optional synchronous exception recovery & continuation check. */
+	if (!reason[0] && recover_exc &&
+		(rr.kind == C64_EXIT_FAULT || rr.kind == C64_EXIT_SYSCALL ||
+		rr.kind == C64_EXIT_BREAKPOINT || rr.kind == C64_EXIT_UNSUPPORTED ||
+		rr.kind == C64_EXIT_EXCEPTION)) {
+		bool r_cont = apply_exc_handler(ref, &rr, fc);
+		bool j_cont = apply_exc_handler(jit, &jr, fc);
+		if (r_cont && j_cont) {
+			c64_budget rb = {.present = true, .instructions = 128u};
+			c64_report_view rr2 = c64_engine_run(ref, rb);
+			c64_report_view jr2 = c64_engine_run(jit, rb);
+			atomic_fetch_add_explicit(&g_exc_recoveries, 1, memory_order_relaxed);
+			if (!compare_results(&rr2, &jr2, ref, jit, reason)) {
+				char wrapped[128];
+				snprintf(wrapped, sizeof(wrapped), "exc_resume: %.108s", reason);
+				snprintf(reason, sizeof(reason), "%s", wrapped);
+				rr = rr2;
+				jr = jr2;
+			} else {
+				uint8_t rmem[FUZZ_DATA_SIZE], jmem[FUZZ_DATA_SIZE];
+				c64_fault f1 = {0}, f2 = {0};
+				if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR, rmem, sizeof(rmem), &f1) ==
+						C64_OK &&
+					c64_vm_read(c64_engine_memory(jit), FUZZ_DATA_ADDR, jmem, sizeof(jmem), &f2) ==
+						C64_OK) {
+					bool xpage2 = fast_stores && rr2.kind == C64_EXIT_FAULT &&
+								rr2.fault.access == C64_ACCESS_WRITE &&
+								(rr2.fault.address.value & 0xfffu) == 0 &&
+								rr2.fault.address.value > FUZZ_DATA_ADDR &&
+								rr2.fault.address.value <= FUZZ_DATA_ADDR + FUZZ_DATA_SIZE;
+					bool bad_mem = false;
+					if (xpage2) {
+						size_t end = (size_t)(rr2.fault.address.value - FUZZ_DATA_ADDR);
+						size_t start = end > 64u ? end - 64u : 0u;
+						bad_mem = (start > 0 && memcmp(rmem, jmem, start) != 0) ||
+								(end < sizeof(rmem) &&
+								memcmp(rmem + end, jmem + end, sizeof(rmem) - end) != 0);
+					} else {
+						bad_mem = memcmp(rmem, jmem, sizeof(rmem)) != 0;
+					}
+					if (bad_mem) {
+						snprintf(reason, sizeof(reason), "exc_resume: guest_memory mismatch");
+						rr = rr2;
+						jr = jr2;
+					}
+				}
+			}
+		}
+	}
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+	g_tls_case = NULL;
+#endif
 
 	if (reason[0]) {
 		atomic_fetch_add_explicit(&g_mismatches, 1, memory_order_relaxed);
@@ -634,10 +834,13 @@ static void fuzz_mt_shared_jit(rng_t *r) {
 				if (!load_case_into(ref, &fc, data_init))
 					break;
 				*c64_engine_context(ref) = init_ctxs[t];
+				memset(ref->sve_p, 0, sizeof(ref->sve_p));
+				ref->sve_ffr = 0;
+				ref->dit = false;
+				c64_clear_monitor(ref);
 				c64_report_view rr = c64_engine_run(ref, bud);
 				char reason[128] = {0};
-				if (compare_results(&rr, &args[t].rep, c64_engine_context(ref),
-						c64_engine_context(threads[t]), reason) && have_jmem) {
+				if (compare_results(&rr, &args[t].rep, ref, threads[t], reason) && have_jmem) {
 					uint8_t rslice[0x800u];
 					if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR + t * 0x800u,
 							rslice, sizeof(rslice), &f2) == C64_OK &&
@@ -697,12 +900,132 @@ static void fuzz_elf_and_artifact(rng_t *r) {
 	atomic_fetch_add_explicit(&g_art_execs, 1, memory_order_relaxed);
 }
 
+static void fuzz_async_interrupt(unsigned tid, rng_t *r, c64_engine *ref, c64_engine *jit) {
+	/* Asynchronous host signal (SIGUSR1 -> c64_signal_interrupt) differential test:
+		arms the background IRQ pacer while JIT executes multi-block loops under both
+		budgeted (exact=2) and open-budget threaded async_irq (exact=4) regimes,
+		resuming on each C64_EXIT_LIMIT preemption and verifying bit-exact state
+		and memory against the un-interrupted interpreter oracle. */
+	fuzz_case fc;
+	generate_irq_case(r, &fc);
+	uint8_t data_init[FUZZ_DATA_SIZE];
+	init_guest_state(ref, &fc, data_init);
+	*c64_engine_context(jit) = *c64_engine_context(ref);
+	memcpy(jit->sve_p, ref->sve_p, sizeof(jit->sve_p));
+	jit->sve_ffr = ref->sve_ffr;
+	jit->dit = ref->dit;
+	c64_clear_monitor(ref);
+	c64_clear_monitor(jit);
+	c64_interrupt_clear();
+
+	if (!load_case_into(ref, &fc, data_init) || !load_case_into(jit, &fc, data_init))
+		return;
+
+	/* Reference oracle runs uninterrupted to completion. */
+	c64_budget total_bud = {.present = true, .instructions = 4096u};
+	c64_report_view rr = c64_engine_run(ref, total_bud);
+
+	bool open_async = (rng_u32(r) & 1u) != 0;
+	bool prev_threaded = __atomic_load_n(&jit->vm->threaded, __ATOMIC_RELAXED);
+	if (open_async)
+		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+	g_tls_case = &fc;
+#endif
+#if defined(__linux__)
+	sigset_t usr1_set;
+	sigemptyset(&usr1_set);
+	sigaddset(&usr1_set, SIGUSR1);
+	(void)pthread_sigmask(SIG_UNBLOCK, &usr1_set, NULL);
+#endif
+	atomic_store_explicit(&g_worker_irq_armed[tid], 1u, memory_order_release);
+
+	c64_report_view jr = {0};
+	unsigned slices = 0;
+	for (; slices < 128u; ++slices) {
+		/* c64_signal_interrupt() intentionally clamps regs[R_T3] to force an early
+			C64_EXIT_LIMIT preemption, so resume with a fresh slice budget just like
+			the desktop scheduler while capping total slices to guarantee termination. */
+		c64_budget step_bud = open_async
+			? (c64_budget){.present = false, .instructions = 0}
+			: total_bud;
+		jr = c64_engine_run(jit, step_bud);
+		if (jr.kind == C64_EXIT_LIMIT && c64_interrupt_pending()) {
+			c64_interrupt_clear();
+			atomic_fetch_add_explicit(&g_irq_deliveries, 1, memory_order_relaxed);
+			continue;
+		}
+		break;
+	}
+
+	atomic_store_explicit(&g_worker_irq_armed[tid], 0u, memory_order_release);
+#if defined(__linux__)
+	(void)pthread_sigmask(SIG_BLOCK, &usr1_set, NULL);
+	struct timespec zero_ts = {0, 0};
+	while (sigtimedwait(&usr1_set, NULL, &zero_ts) == SIGUSR1)
+		;
+#endif
+#if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
+	g_tls_case = NULL;
+#endif
+	c64_interrupt_clear();
+	if (open_async)
+		__atomic_store_n(&jit->vm->threaded, prev_threaded, __ATOMIC_RELEASE);
+
+	record_coverage(&fc, rr.kind);
+	atomic_fetch_add_explicit(&g_irq_execs, 1, memory_order_relaxed);
+	if (c64_native_available())
+		atomic_fetch_add_explicit(&g_jit_execs, 1, memory_order_relaxed);
+
+	char reason[128] = {0};
+	if (compare_results(&rr, &jr, ref, jit, reason)) {
+		uint8_t rmem[FUZZ_DATA_SIZE], jmem[FUZZ_DATA_SIZE];
+		c64_fault f1 = {0}, f2 = {0};
+		if (c64_vm_read(c64_engine_memory(ref), FUZZ_DATA_ADDR, rmem, sizeof(rmem), &f1) == C64_OK &&
+			c64_vm_read(c64_engine_memory(jit), FUZZ_DATA_ADDR, jmem, sizeof(jmem), &f2) == C64_OK &&
+			memcmp(rmem, jmem, sizeof(rmem)) != 0)
+			snprintf(reason, sizeof(reason), "irq guest_memory mismatch");
+	}
+	if (reason[0]) {
+		char full[128];
+		snprintf(full, sizeof(full), "irq(open=%d,slices=%u): %.88s", (int)open_async, slices, reason);
+		atomic_fetch_add_explicit(&g_mismatches, 1, memory_order_relaxed);
+		(void)save_mismatch(&fc, full, &rr, &jr, c64_engine_context(ref), c64_engine_context(jit));
+	}
+}
+
+#if defined(__linux__)
+static void *irq_pacer_main(void *arg) {
+	(void)arg;
+	rng_t r = {g_base_seed ^ UINT64_C(0x517cc1b727220a95)};
+	while (!g_stop) {
+		struct timespec ts = {.tv_sec = 0, .tv_nsec = (long)(80000u + rng_range(&r, 160000u))};
+		(void)nanosleep(&ts, NULL);
+		for (unsigned t = 0; t < g_threads; ++t) {
+			if (atomic_load_explicit(&g_worker_irq_armed[t], memory_order_acquire) != 0)
+				(void)pthread_kill(g_worker_tids[t], SIGUSR1);
+		}
+	}
+	return NULL;
+}
+#endif
+
 static void *worker_main(void *arg) {
 	unsigned tid = (unsigned)(uintptr_t)arg;
+	g_worker_tids[tid] = pthread_self();
+#if defined(__linux__)
+	/* Keep SIGUSR1 blocked except inside the armed JIT window of fuzz_async_interrupt. */
+	sigset_t usr1_blk;
+	sigemptyset(&usr1_blk);
+	sigaddset(&usr1_blk, SIGUSR1);
+	(void)pthread_sigmask(SIG_BLOCK, &usr1_blk, NULL);
+#endif
 	rng_t r = {g_base_seed ^ ((uint64_t)(tid + 1u) * UINT64_C(0x9e3779b97f4a7c15))};
 	c64_engine *ref = NULL;
 	c64_engine *jit_direct = NULL, *jit_port = NULL;
 	c64_va_mode direct_mode = (tid & 1u) ? C64_VA_BIASED : C64_VA_AUTO;
+	bool fast_epoch = (tid & 2u) != 0;
 	uint64_t local_iters = 0;
 
 	while (!g_stop) {
@@ -728,16 +1051,34 @@ static void *worker_main(void *arg) {
 				multi-threaded campaigns stay comfortably inside RV64 Sv39 VA space,
 				alternating C64_VA_AUTO and C64_VA_BIASED across reset epochs. */
 			direct_mode = (direct_mode == C64_VA_AUTO) ? C64_VA_BIASED : C64_VA_AUTO;
+			fast_epoch = !fast_epoch;
 			if (!setup_engine(&ref, C64_ENGINE_INTERP, C64_VA_PORTABLE) ||
 				!setup_engine(&jit_port, C64_ENGINE_JIT, C64_VA_PORTABLE))
 				break;
 			if (!setup_engine(&jit_direct, C64_ENGINE_JIT, direct_mode))
 				jit_direct = NULL;
+			/* Alternate C64_FAST_STORES (superblocks, vector-loop pinning, diamonds) per epoch.
+				Keep ref->vm->threaded in sync so exclusive-monitor semantics match. */
+			if (fast_epoch) {
+				__atomic_store_n(&ref->vm->threaded, true, __ATOMIC_RELEASE);
+				__atomic_store_n(&jit_port->vm->threaded, true, __ATOMIC_RELEASE);
+				if (jit_direct)
+					__atomic_store_n(&jit_direct->vm->threaded, true, __ATOMIC_RELEASE);
+			}
+		}
+		if (g_mode == MODE_IRQ) {
+			c64_engine *jit = ((local_iters & 3u) == 0 || !jit_direct) ? jit_port : jit_direct;
+			fuzz_async_interrupt(tid, &r, ref, jit);
+			++local_iters;
+			atomic_fetch_add_explicit(&g_execs, 1, memory_order_relaxed);
+			continue;
 		}
 		fuzz_case fc;
 		generate_case(&r, g_mode, &fc);
 		if (g_mode == MODE_CFG)
 			atomic_fetch_add_explicit(&g_cfg_execs, 1, memory_order_relaxed);
+		if (g_mode == MODE_EXC)
+			atomic_fetch_add_explicit(&g_exc_execs, 1, memory_order_relaxed);
 		c64_engine *jit;
 		if (fc.va_mode == C64_VA_PORTABLE || !jit_direct) {
 			fc.va_mode = C64_VA_PORTABLE;
@@ -746,15 +1087,19 @@ static void *worker_main(void *arg) {
 			fc.va_mode = (uint32_t)direct_mode;
 			jit = jit_direct;
 		}
-		(void)diff_one(ref, jit, &fc, false);
+		bool recover_exc = (g_mode == MODE_EXC) || ((local_iters & 3u) == 0);
+		(void)diff_one(ref, jit, &fc, false, recover_exc);
 		if ((local_iters & 63u) == 0)
 			fuzz_elf_and_artifact(&r);
+		if (g_mode == MODE_MIXED && (local_iters & 127u) == 64u)
+			fuzz_async_interrupt(tid, &r, ref, jit_direct ? jit_direct : jit_port);
 		if (g_mode == MODE_MIXED && (local_iters & 255u) == 128u)
 			fuzz_mt_shared_jit(&r);
 		++local_iters;
 		atomic_fetch_add_explicit(&g_execs, 1, memory_order_relaxed);
 	}
 
+	atomic_store_explicit(&g_worker_irq_armed[tid], 0u, memory_order_release);
 	if (ref)
 		c64_engine_destroy(ref);
 	if (jit_direct)
@@ -772,6 +1117,9 @@ static const char *mode_name(fuzz_mode m) {
 	case MODE_ELF: return "elf";
 	case MODE_CFG: return "cfg";
 	case MODE_MT: return "mt";
+	case MODE_EXC: return "exc";
+	case MODE_IRQ: return "irq";
+	case MODE_SVE: return "sve";
 	default: return "mixed";
 	}
 }
@@ -785,6 +1133,10 @@ static void write_status(void) {
 	uint64_t jits = atomic_load_explicit(&g_jit_execs, memory_order_relaxed);
 	uint64_t cfgs = atomic_load_explicit(&g_cfg_execs, memory_order_relaxed);
 	uint64_t mts = atomic_load_explicit(&g_mt_execs, memory_order_relaxed);
+	uint64_t excs = atomic_load_explicit(&g_exc_execs, memory_order_relaxed);
+	uint64_t exc_rec = atomic_load_explicit(&g_exc_recoveries, memory_order_relaxed);
+	uint64_t irqs = atomic_load_explicit(&g_irq_execs, memory_order_relaxed);
+	uint64_t irq_del = atomic_load_explicit(&g_irq_deliveries, memory_order_relaxed);
 	uint64_t elfs = atomic_load_explicit(&g_elf_execs, memory_order_relaxed);
 	uint64_t arts = atomic_load_explicit(&g_art_execs, memory_order_relaxed);
 	uint64_t mism = atomic_load_explicit(&g_mismatches, memory_order_relaxed);
@@ -794,7 +1146,7 @@ static void write_status(void) {
 	unsigned ecov = count_exit_cov();
 	double eps = (double)execs / elapsed;
 
-	(void)mkdir(g_workdir, 0755);
+	mkdir_parents(g_workdir);
 	char tmp[600], dst[600];
 	snprintf(tmp, sizeof(tmp), "%s/status.json.tmp", g_workdir);
 	snprintf(dst, sizeof(dst), "%s/status.json", g_workdir);
@@ -812,6 +1164,10 @@ static void write_status(void) {
 			"  \"jit_execs\": %" PRIu64 ",\n"
 			"  \"cfg_execs\": %" PRIu64 ",\n"
 			"  \"mt_execs\": %" PRIu64 ",\n"
+			"  \"exc_execs\": %" PRIu64 ",\n"
+			"  \"exc_recoveries\": %" PRIu64 ",\n"
+			"  \"irq_execs\": %" PRIu64 ",\n"
+			"  \"irq_deliveries\": %" PRIu64 ",\n"
 			"  \"elf_execs\": %" PRIu64 ",\n"
 			"  \"artifact_execs\": %" PRIu64 ",\n"
 			"  \"mismatches\": %" PRIu64 ",\n"
@@ -822,15 +1178,17 @@ static void write_status(void) {
 			"  \"updated_epoch\": %ld\n"
 			"}\n",
 			(long)getpid(), mode_name(g_mode), c64_native_available() ? "true" : "false",
-			g_threads, (uint64_t)(now - g_start_time), execs, eps, jits, cfgs, mts, elfs, arts,
-			mism, saved, scov, hcov, ecov, (long)now);
+			g_threads, (uint64_t)(now - g_start_time), execs, eps, jits, cfgs, mts, excs, exc_rec,
+			irqs, irq_del, elfs, arts, mism, saved, scov, hcov, ecov, (long)now);
 		fclose(f);
 		(void)rename(tmp, dst);
 	}
 	printf("[fuzz] uptime=%" PRIu64 "s mode=%s jit=%s execs=%" PRIu64 " (%.1f/s) "
-		"mt=%" PRIu64 " cov(scalar=%u/73 helper=%u/%u exit=%u) mismatches=%" PRIu64 " saved=%" PRIu64 "\n",
+		"mt=%" PRIu64 " exc_rec=%" PRIu64 " irq=%" PRIu64 "/%" PRIu64
+		" cov(scalar=%u/73 helper=%u/%u exit=%u) mismatches=%" PRIu64 " saved=%" PRIu64 "\n",
 		(uint64_t)(now - g_start_time), mode_name(g_mode), c64_native_available() ? "on" : "off",
-		execs, eps, mts, scov, hcov, (unsigned)C64_HELPER_COUNT, ecov, mism, saved);
+		execs, eps, mts, exc_rec, irqs, irq_del, scov, hcov, (unsigned)C64_HELPER_COUNT, ecov,
+		mism, saved);
 	fflush(stdout);
 }
 
@@ -854,10 +1212,13 @@ static int run_repro(const char *path) {
 		fprintf(stderr, "engine setup failed\n");
 		return 2;
 	}
-	/* Run several times on the same JIT engine so both cold and hot compiled blocks execute. */
+	/* Run both standard and fast-stores (superblock/vector-loop) passes on cold & hot blocks. */
 	bool ok = true;
-	for (unsigned pass = 0; pass < 6u && ok; ++pass)
-		ok = diff_one(ref, jit, &fc, true);
+	for (unsigned pass = 0; pass < 6u && ok; ++pass) {
+		__atomic_store_n(&ref->vm->threaded, pass >= 3u, __ATOMIC_RELEASE);
+		__atomic_store_n(&jit->vm->threaded, pass >= 3u, __ATOMIC_RELEASE);
+		ok = diff_one(ref, jit, &fc, true, true);
+	}
 	c64_engine_destroy(ref);
 	c64_engine_destroy(jit);
 	printf("repro %s: %s\n", path, ok ? "PASS (no mismatch)" : "FAIL (mismatch reproduced)");
@@ -887,6 +1248,12 @@ int main(int argc, char **argv) {
 				g_mode = MODE_CFG;
 			else if (strcmp(m, "mt") == 0)
 				g_mode = MODE_MT;
+			else if (strcmp(m, "exc") == 0)
+				g_mode = MODE_EXC;
+			else if (strcmp(m, "irq") == 0)
+				g_mode = MODE_IRQ;
+			else if (strcmp(m, "sve") == 0)
+				g_mode = MODE_SVE;
 			else
 				g_mode = MODE_MIXED;
 		} else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc)
@@ -898,7 +1265,8 @@ int main(int argc, char **argv) {
 		else {
 			fprintf(stderr,
 				"Usage: %s [-t threads] [-d workdir] [-s seed] "
-				"[-m mixed|scalar|vector|mem|cfg|mt|elf] [--seconds N] [--report-sec N] [--repro file]\n",
+				"[-m mixed|scalar|vector|mem|cfg|mt|exc|irq|sve|elf] "
+				"[--seconds N] [--report-sec N] [--repro file]\n",
 				argv[0]);
 			return 2;
 		}
@@ -918,10 +1286,21 @@ int main(int argc, char **argv) {
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
+#if defined(__linux__)
+	struct sigaction irq = {.sa_sigaction = on_async_irq, .sa_flags = SA_SIGINFO | SA_RESTART};
+	sigemptyset(&irq.sa_mask);
+	sigaction(SIGUSR1, &irq, NULL);
+#endif
 #if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
-	struct sigaction ill = {.sa_sigaction = on_sigill, .sa_flags = SA_SIGINFO};
-	sigemptyset(&ill.sa_mask);
-	sigaction(SIGILL, &ill, NULL);
+	/* Install crash capture BEFORE any c64_engine_create so CRaft64's Direct-VA
+		SIGSEGV/SIGBUS handler saves and chains to us ONLY on unexpected host crashes. */
+	struct sigaction crash = {.sa_sigaction = on_host_crash, .sa_flags = SA_SIGINFO};
+	sigemptyset(&crash.sa_mask);
+	sigaction(SIGILL, &crash, NULL);
+	sigaction(SIGFPE, &crash, NULL);
+	sigaction(SIGABRT, &crash, NULL);
+	sigaction(SIGSEGV, &crash, NULL);
+	sigaction(SIGBUS, &crash, NULL);
 #endif
 
 	g_start_time = time(NULL);
@@ -932,6 +1311,12 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 	}
+#if defined(__linux__)
+	pthread_t pacer_tid;
+	bool pacer_started = false;
+	if (g_mode == MODE_IRQ || g_mode == MODE_MIXED)
+		pacer_started = (pthread_create(&pacer_tid, NULL, irq_pacer_main, NULL) == 0);
+#endif
 
 	uint64_t next_report = g_report_sec;
 	while (!g_stop) {
@@ -949,6 +1334,10 @@ int main(int argc, char **argv) {
 
 	for (unsigned t = 0; t < g_threads; ++t)
 		pthread_join(tids[t], NULL);
+#if defined(__linux__)
+	if (pacer_started)
+		pthread_join(pacer_tid, NULL);
+#endif
 	write_status();
 	return atomic_load_explicit(&g_mismatches, memory_order_relaxed) == 0 ? 0 : 1;
 }

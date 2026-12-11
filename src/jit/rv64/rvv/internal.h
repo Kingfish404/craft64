@@ -35,7 +35,6 @@ void rv_v_slow(rv_emitter *e, unsigned i);
 struct rv_vec_cold *rv_v_alloc_vec_cold(rv_emitter *e, unsigned i);
 void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra);
 
-bool rv_v_scalar_fp_form(const c64_helper *h);
 bool rv_v_is_vec_fp_op(const c64_helper *h);
 void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved);
 void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved);

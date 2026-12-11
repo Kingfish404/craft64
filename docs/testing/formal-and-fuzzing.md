@@ -42,19 +42,22 @@ Run the bounded local sanitizer smoke (`FUZZ_SMOKE_TIME` controls seconds per ha
 make -j"$(nproc)" fuzz-smoke FUZZ_SMOKE_TIME=2
 ```
 
-## 3. Continuous Native RV64 Differential & Concurrency Fuzzing (`rv64_diff_fuzz`)
+## 3. Continuous Native RV64 Differential, Exception & Interrupt Fuzzing (`rv64_diff_fuzz`)
 
-`tests/fuzz/rv64_diff_fuzz.c` and its shared generator `tests/fuzz/fuzz_gen.h` build a zero-dependency, multi-threaded native RV64 fuzzer (`build/rv64/craft64-rv64-fuzz`) that executes randomized AArch64 programs up to 64 instructions (512-instruction budget) in both **CRaft64 Interpreter** and **CRaft64 Native RV64/RVV JIT** across `C64_VA_AUTO`, `C64_VA_BIASED`, and `C64_VA_PORTABLE`, plus periodic ELF/artifact codec fuzzing:
+`tests/fuzz/rv64_diff_fuzz.c` and its shared generators `tests/fuzz/fuzz_gen.h` + `tests/fuzz/fuzz_gen_ext.h` build a zero-dependency, multi-threaded native RV64 fuzzer (`build/rv64/craft64-rv64-fuzz`) that executes randomized AArch64 programs up to 64 instructions in both **CRaft64 Interpreter** and **CRaft64 Native RV64/RVV JIT** across `C64_VA_AUTO`, `C64_VA_BIASED`, and `C64_VA_PORTABLE`, plus periodic ELF/artifact codec fuzzing:
 
-- **Expanded instruction pool**: 20 scalar ALU families (including extended-register arithmetic, valid logical immediates, `CCMP` imm/reg, `BFM`/`EXTR`, `ADC`/`SBC`, widening multiplies, `CRC32*`, `MRS`/`MSR`), 12 memory/atomic/barrier families (scaled/unscaled/pre-post/reg-offset/signed loads, `LDP`/`STP`/`LDNP`/`STNP`, `LDAR`/`STLR`, `LDXR`/`STXR`/`LDAXR`/`STLXR`, full LSE `LDADD`..`SWP`/`CAS*`, barriers, `LDR` literal), and 26 scalar/vector FP, NEON, and Crypto families (FMA, `FRINT*`, `FCVT*`, `FCCMP`/`FCSEL`, widening/narrowing/saturating/rounding NEON, `TBL`/`TBX` with destination-in-table aliasing bias, `LD1`..`LD4`/`LD1R`, AES/PMULL).
+- **Full-ISA instruction pool (`73/73` scalar opcodes + `348/350` deterministic helper forms)**: combines targeted semantic generators with a table-driven synthesizer over `src/aarch64/helper_forms.def` (excluding only hardware-nondeterministic `RNDR` and `CNTVCT`), covering scalar integer/bitfield/CRC32/MOPS/FLAGM/DIT/HBC, all memory/exclusive/LSE/LRCPC/CASP/LDXP-STXP atomics, full scalar/vector FP (`FRINT32/64`, `FP16` conversions, `FJCVTZS`, `FMA`, `FPCR` rounding modes), AdvSIMD/NEON (integer/FP/scalar-`D`/by-element/saturating/widening/narrowing/DotProd/RDMA/FCMA/BF16/I8MM/`TBL`/`TBX`/`LD1`–`LD4`), Crypto (AES/PMULL64/SHA1/SHA256/SHA3), and all 8 ARMv9 SVE/SVE2 families (`-m sve`).
 - **Multi-block CFG mode (`-m cfg`)**: generates nested if-then-else diamonds, bounded `SUBS+B.NE` and `SUB+CBNZ` countdown loops with internal branches and memory/SIMD ops, leaf `BL`+`RET` call chains, indirect `ADR+BR`/`ADR+BLR` dispatch, bounded `LDAXR+STLXR` retry loops, and chained basic blocks.
+- **Synchronous exception & fault recovery mode (`-m exc`)**: maps a dedicated read-only page (`FUZZ_RO_ADDR`) and unmapped guard gaps alongside RW guest RAM (with `DC ZVA` enabled), generating `SVC #imm16`, `BRK #imm16`, `UDF`/unallocated traps, read-only page writes (scalar/LSE/NEON/`DC ZVA`/`MOPS`/`SVE`), unmapped accesses, cross-page boundary-straddling faults (`LDP`/`STP`/`LDR Q`/`ST1` post-index writeback rollback), and NX execute faults — then simulating deterministic guest exception/signal handlers (`apply_exc_handler`) and resuming both interpreter and JIT to verify post-exception continuation.
+- **Asynchronous host interrupt mode (`-m irq`)**: runs a background pacer thread delivering real `SIGUSR1` signals into executing JIT worker threads (`on_async_irq` → `c64_signal_interrupt(ucontext)`), exercising both budgeted (`exact=2`) and open-budget threaded `async_irq` (`exact=4`) preemption, clearing and resuming on every `C64_EXIT_LIMIT`, and asserting bit-identical final state and memory against the un-interrupted interpreter oracle.
 - **Multi-threaded shared-JIT mode (`-m mt`)**: spawns 2–4 barrier-synchronized guest threads sharing a single `c64_vm` and `c64_jit` backend (`c64_engine_create_thread_with_jit`) to verify both (a) disjoint-slice parallel execution of hot shared blocks bit-for-bit against the single-threaded interpreter, and (b) exact shared-memory atomic counter invariants under concurrent `LDADDAL` (32/64-bit), `CASAL`, and `LDAXR`/`STLXR` contention.
+- **Host fatal-signal capture**: installs an async-signal-safe crash handler (`SIGILL`, `SIGFPE`, `SIGABRT`, plus fallback chaining behind CRaft64's Direct-VA `SIGSEGV`/`SIGBUS` handler) that records signal, `si_code`, `si_addr`, host `pc`, RV64 instruction word, `vtype`/`vl`, and the worker's active `fuzz_case` seed.
 
-For every differential test case, the oracle asserts bit-for-bit equality of exit kind, `pc`, fault metadata `(kind, access, address)`, `x0..x30`, `sp`, `nzcv`, `tpidr_el0`, `fpcr`, `v0..v31`, and all 8 KiB of guest data memory. Any divergence is deduplicated and saved as a self-contained `.repro` binary and `.txt` diff under `<workdir>/crashes/` for deterministic replay via `--repro <file>`.
+For every differential test case, the oracle asserts bit-for-bit equality of exit kind, `pc`, `origin_pc`, `svc_immediate`, fault metadata `(kind, access, address)`, `x0..x30`, `sp`, `nzcv`, `tpidr_el0`, `fpcr`, `dit`, `v0..v31`, `sve_p0..15`, `sve_ffr`, and all 8 KiB of guest data memory. Any divergence is deduplicated and saved as a self-contained `.repro` binary and `.txt` diff under `<workdir>/crashes/` for deterministic replay via `--repro <file>`.
 
 ### Local QEMU RVV 1.0 Smoke
 
-Runs `mixed`, `cfg`, and `mt` campaigns under QEMU RVA23 + RVV 1.0 (`VLEN=256`):
+Runs `mixed`, `cfg`, `exc`, `irq`, and `mt` campaigns under QEMU RVA23 + RVV 1.0 (`VLEN=256`):
 
 ```sh
 make rv64-fuzz-smoke
@@ -62,7 +65,7 @@ make rv64-fuzz-smoke
 
 ### Dedicated-Core Remote RV64 Fleet (`tests/fuzz/fleet.sh`)
 
-To run continuous background fuzzing on one or more RV64 Linux boards without disturbing interactive or benchmark workloads, `tests/fuzz/fleet.sh` pins each worker to dedicated cores (`FUZZ_CPUS=4-7`, `FUZZ_THREADS=4`, i.e., half of an 8-core board), applies `nice -n 19` and `ionice -c 3`, stages binaries atomically, and assigns complementary campaign modes (`mixed`, `cfg`, `mt`) across boards:
+To run continuous background fuzzing on one or more RV64 Linux boards without disturbing interactive or benchmark workloads, `tests/fuzz/fleet.sh` pins each worker to dedicated cores (`FUZZ_CPUS=4-7`, `FUZZ_THREADS=4`, i.e., half of an 8-core board), applies `nice -n 19` and `ionice -c 3`, stages binaries atomically, and assigns complementary campaign modes (e.g., `mixed`, `exc`, `irq`, `cfg`, `mt`) across boards:
 
 ```text
 FUZZ_HOSTS="<host1> <host2> <host3>" ./tests/fuzz/fleet.sh deploy

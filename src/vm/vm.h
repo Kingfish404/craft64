@@ -218,8 +218,7 @@ struct c64_vm {
 	uint64_t thunk_bloom[8];
 	uint64_t ifunc_bloom[4];
 	bool has_aliased;
-	uint64_t shared_bloom[32];
-	uint64_t shared_wide_bloom[16];
+	uint32_t shared_ino_counts[2048];
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
 	void *before_direct_unmap_ctx;
@@ -315,8 +314,12 @@ c64_status c64_vm_map_host_buffer(c64_vm *vm, void *host_ptr, size_t size, unsig
 uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access access);
 /* The caller holds the VM lock while using this pointer or retaining its page. */
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access);
+static inline unsigned c64_shared_ino_slot(uint64_t device, uint64_t inode) {
+	uint64_t h = inode * UINT64_C(0x9e3779b97f4a7c15) ^ device * UINT64_C(0xbf58476d1ce4e5b9);
+	return (unsigned)((h ^ (h >> 32)) & 2047u);
+}
 void c64_page_free(c64_page *p);
-void c64_page_unlink(c64_page *p);
+void c64_page_unlink(c64_vm *vm, c64_page *p);
 bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,

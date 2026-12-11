@@ -96,9 +96,13 @@ if [ -n "${EASYEDA_DEBUG_PORT:-}" ]; then
   extra_flags+=(--remote-debugging-port="$EASYEDA_DEBUG_PORT")
 fi
 
+cache_args=()
+if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
+  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
+fi
 exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
-  --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
+  "${cache_args[@]}" \
   --rootfs "$rootfs" \
   -- "$app_dir/easyeda-pro" "${extra_flags[@]}" "$@"
 ```

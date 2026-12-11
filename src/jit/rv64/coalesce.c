@@ -158,11 +158,11 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 	/* Identify self-loop 32-bit registers whose writes occur after all memory
 		ops and whose in-loop reads only consume the low 32 bits; their upper
 		zero-extension can be deferred once to the loop exit. */
-	uint32_t cand_zext = 0, wrote_before_mem = 0, read_before_write_loop = 0, written_all = 0;
+	uint32_t cand_zext = 0, read_before_write_loop = 0, written_all = 0;
 	for (uint32_t i = 0; i < u->count; ++i)
 		if (u->ops[i].tag == C64_IR_WRITE && !e->dead_write[i])
 			written_all |= UINT32_C(1) << u->ops[i].reg;
-	bool self = false;
+	bool self = false, has_mem = false;
 	if (e->chain && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) && !u->vector_prefix &&
 		(u->term.tag == C64_CONDITIONAL || u->term.tag == C64_COMPARE_ZERO)) {
 		c64_guest_pc succ[2];
@@ -170,13 +170,12 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		for (size_t k = 0; k < sc; ++k)
 			self |= succ[k].value == u->entry.value;
 		bool has_side = false;
-		int64_t last_mem = -1;
 		for (uint32_t i = 0; i < u->count; ++i) {
 			c64_ir_tag tag = u->ops[i].tag;
 			if (tag == C64_IR_SIDE_EXIT)
 				has_side = true;
 			if (tag == C64_IR_LOAD || tag == C64_IR_STORE)
-				last_mem = (int64_t)i;
+				has_mem = true;
 		}
 		if (self && !has_side) {
 			uint32_t written = 0, bad = 0, read_before_write = 0;
@@ -189,8 +188,6 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 					written |= bit;
 					if (!e->art->host[p->reg] || p->type != C64_I32)
 						bad |= bit;
-					else if ((int64_t)i <= last_mem)
-						wrote_before_mem |= bit;
 				} else if (p->tag == C64_IR_IMPORT) {
 					uint32_t bit = UINT32_C(1) << p->reg;
 					if (p->type != C64_I32)
@@ -204,8 +201,9 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 							u->term.tag == C64_CONDITIONAL && e->fused &&
 							!e->term_ccmp && u->ops[e->flag_op].tag == C64_IR_FLAGS;
 			cand_zext = written & ~bad &
-						(~wrote_before_mem | (rv_has(e, C64_GUARD) ? read_before_write : 0u) |
-						(can_iter1 ? wrote_before_mem : 0u));
+						(!has_mem ? ~UINT32_C(0)
+								: ((rv_has(e, C64_GUARD) ? read_before_write : 0u) |
+									(can_iter1 ? ~UINT32_C(0) : 0u)));
 		}
 	}
 	bool cmp32_sign_a = false, cmp32_sign_b = false;
@@ -381,6 +379,10 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				if (e->patterns[i].b && !bit32 && !rot32)
 					e->low_only[e->patterns[i].b - 1] = false;
 			}
+			if (e->sel_fold[i].op) {
+				e->low_only[e->sel_fold[i].base - 1] = false;
+				e->low_only[e->sel_fold[i].delta - 1] = false;
+			}
 			if (e->address_base[i])
 				e->low_only[e->address_base[i] - 1] = false;
 		}
@@ -404,7 +406,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		cand_zext &= ~drop;
 	}
 	e->deferred_zext = cand_zext;
-	e->deferred_zext_iter1 = cand_zext & wrote_before_mem & ~read_before_write_loop;
+	e->deferred_zext_iter1 = has_mem ? (cand_zext & ~read_before_write_loop) : 0u;
 	if (cmp32_nn_guard && e->fused) {
 		const c64_ir_op *fp = &u->ops[e->flag_op];
 		if ((cmp32_sign_a && e->low_only[fp->a - 1]) ||
@@ -499,7 +501,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		e->deferred_zext_iter1 &= need_def;
 	}
 	word_imports(e, u);
-	e->word_guards |= e->deferred_zext & wrote_before_mem & ~e->deferred_zext_iter1;
+	if (has_mem)
+		e->word_guards |= e->deferred_zext & ~e->deferred_zext_iter1;
 	uint32_t next[32], scanned = u->instructions;
 	for (unsigned g = 0; g < 32; ++g)
 		next[g] = u->count + 1;

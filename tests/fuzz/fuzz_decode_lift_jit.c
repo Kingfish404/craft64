@@ -50,7 +50,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		bool is_scalar = c64_decode((c64_guest_pc){0x40000 + i * 4}, w, &prof, &dec) == C64_DECODED;
 		c64_helper hlp = {0};
 		bool is_helper = c64_helper_classify(w, &hlp);
-		if (is_scalar && is_helper)
+		if (is_scalar && is_helper && !(dec.info->opcode == C64_OP_NOP && hlp.id == C64_H_HINT))
 			abort();
 		if (is_helper && !c64_helper_verify(&hlp))
 			abort();

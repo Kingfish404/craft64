@@ -616,6 +616,165 @@ static void selected_idioms(void) {
 		}
 }
 
+static void helper_flag_before_edge_flags(void) {
+	if (!c64_native_available())
+		return;
+	c64_test_begin("ADCS/MSR NZCV/FCMP before deferred SUBS preserves edge_flags");
+	const uint32_t pre_ops[3] = {
+		0xba0a02c0u, /* adcs x0, x22, x10 */
+		0xd51b4200u, /* msr nzcv, x0 */
+		0x1e612000u, /* fcmp d0, d1 */
+	};
+	for (unsigned k = 0; k < 3; ++k) {
+		const uint32_t prog[] = {
+			0xd2800067u, /* mov x7, #3 */
+			0xea000001u, /* ands x1, x0, x0 (flag-killing loop target) */
+			0x5400006bu, /* b.lt +12 */
+			0xd503201fu, /* nop */
+			0xd503201fu, /* nop */
+			pre_ops[k],  /* helper writing NZCV + flag_kind=PACKED */
+			0xf10004e7u, /* subs x7, x7, #1 (deferred flag_op!) */
+			0x54ffff41u, /* b.ne -24 (taken to ands -> C64_DEAD_TAKEN!) */
+			0x52800022u, /* mov w2, #1 */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		ref->context.x[0] = 0;
+		ref->context.x[10] = 1;
+		ref->context.x[22] = 2;
+		ref->context.v[0].lo = UINT64_C(0x3ff0000000000000);
+		ref->context.v[1].lo = UINT64_C(0x4000000000000000);
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_BIASED;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(ref->context.nzcv == 0x60000000u && jit->context.nzcv == ref->context.nzcv);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* Also verify MSR NZCV / ADCS / FCMP between elided SUBS and CBNZ side-exit is not clobbered. */
+	{
+		const uint32_t prog[] = {
+			0xd2800047u, /* mov x7, #2 */
+			0xf10004e7u, /* subs x7, x7, #1 (elided flag_mode==2 before msr nzcv) */
+			0x54ffffe1u, /* b.ne -4 */
+			0xd51b4201u, /* msr nzcv, x1 (kills subs flags!) */
+			0x35000043u, /* cbnz w3, +8 (side exit must NOT defer dead subs!) */
+			0xd503201fu, /* nop */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		ref->context.x[1] = 0xe0000000u;
+		ref->context.x[3] = 1;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_AUTO;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(ref->context.nzcv == 0xe0000000u && jit->context.nzcv == 0xe0000000u);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* Verify Zicond sel_fold zero-extends UXTW delta and ASYNC_IRQ never mutates R_T3. */
+	{
+		const uint32_t prog[] = {
+			0x54000044u, /* b.mi +8 (if-converted into C64_IR_SELECT with p->imm=1) */
+			0xcb214084u, /* sub x4, x4, w1, uxtw (sel_fold delta is I32 import) */
+			0xd503201fu, /* nop */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_frozen r = {.profile = c64_profile_default(),
+						.key = {.abi = C64_NATIVE_ABI,
+								.pc = {0x40000},
+								.mapping_epoch = 1,
+								.generation = 1,
+								.count = 3,
+								.flags = C64_CHAIN | C64_ZBA | C64_ZBB | C64_ZBS | C64_ZICOND |
+										C64_ASYNC_IRQ | C64_FAST_STORES}};
+		memcpy(r.key.source, prog, 12);
+		c64_artifact a;
+		c64_guest_pc next[2];
+		unsigned count;
+		C64_REQUIRE(c64_jit_compile(&r, &a, next, &count) == C64_OK &&
+					c64_artifact_validate(&a) == C64_OK);
+		bool touched_t3 = false;
+		for (uint32_t j = 0; j < a.word_count; ++j) {
+			rv_decoded d = {0};
+			if (rv_decode_isa(a.words[j], C64_SCALAR_ISA, &d) && d.rd == R_T3 &&
+				(d.opcode == RV_OP || d.opcode == RV_IMM))
+				touched_t3 = true;
+		}
+		C64_CHECK(!touched_t3);
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->context.x[1] = UINT64_C(0xba6c4dbc99f10e7a);
+		ref->context.x[4] = UINT64_C(0x0000000000050e00);
+		ref->context.nzcv = 0;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_BIASED;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+		jit->jit->keep_async_irq = true;
+		jit->jit->async_irq = true;
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){false, 0});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(jit->context.x[4] == ref->context.x[4]);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* Verify iteration-0 fault before a deferred-zext W write preserves upper 32 bits. */
+	{
+		const uint32_t prog[] = {
+			0xd2800067u, /* mov x7, #3 */
+			0x3861788fu, /* ldrb w15, [x4, x1, lsl #0] (faults on iter 0) */
+			0x128fcfb3u, /* movn w19, #0x7e7d (32-bit write AFTER memory op) */
+			0xf10004e7u, /* subs x7, x7, #1 */
+			0x54ffffa1u, /* b.ne -12 */
+			0xd4200000u, /* brk #0 */
+		};
+		const c64_va_mode modes[2] = {C64_VA_AUTO, C64_VA_PORTABLE};
+		for (unsigned m = 0; m < 2; ++m) {
+			c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+			C64_REQUIRE(ref);
+			ref->context.x[4] = UINT64_C(0x76053f621a051463);
+			ref->context.x[1] = 0;
+			ref->context.x[19] = UINT64_C(0xd8edf18d8ad977e3);
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+			c64_run_config cfg = c64_run_config_default();
+			cfg.pretranslate = C64_PRETRANSLATE_OFF;
+			cfg.va_mode = modes[m];
+			cfg.engine = C64_ENGINE_JIT;
+			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+			C64_CHECK(r0.kind == C64_EXIT_FAULT && j0.kind == C64_EXIT_FAULT);
+			C64_CHECK(jit->context.x[19] == UINT64_C(0xd8edf18d8ad977e3));
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -627,4 +786,5 @@ void c64_test_rv64(void) {
 	flag_edges();
 	spill_across_call();
 	inventory();
+	helper_flag_before_edge_flags();
 }

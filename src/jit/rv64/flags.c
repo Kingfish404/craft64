@@ -50,12 +50,24 @@ static void packed_predicate(rv_emitter *e, c64_condition cond) {
 }
 
 static void resolve_call(rv_emitter *e) {
-	rv_vector_flush(e);
+	/* Called inside a conditional cold branch that rejoins the hot path:
+		preserve live vector/FP cache state without mutating emitter masks. */
+	rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double, false);
 	rv_call_preserve(e, false);
 	rv_move(e, R_A0, R_FRAME);
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, resolve_flags)));
 	rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
 	rv_call_preserve(e, true);
+	if (e->q_loaded)
+		rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
+	else if (e->q_size)
+		rv_put(e, rv_vset(e->q_size));
+	for (unsigned q = 0; q < 8; ++q)
+		if (e->f_loaded & (1u << q)) {
+			bool dbl = (e->f_double & (1u << q)) != 0;
+			rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
+						(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
+		}
 }
 
 void rv_predicate(rv_emitter *e, c64_condition cond) {

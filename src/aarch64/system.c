@@ -20,6 +20,37 @@ static void init_crc32_tables(void) {
 	}
 }
 
+static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n) {
+	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= C64_APERTURE ||
+		n > C64_APERTURE - addr)
+		return false;
+	const uint8_t *perm = vm->direct.permissions;
+	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
+	for (uint64_t pg = first; pg <= last; ++pg)
+		if ((perm[pg] & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE)
+			return false;
+	if (vm->has_aliased) {
+		size_t pos = c64_page_position(vm, first);
+		for (uint64_t pg = first; pg <= last; ++pg, ++pos)
+			if (pos >= vm->count || vm->pages[pos]->number != pg ||
+				c64_page_aliased(vm->pages[pos]))
+				return false;
+	}
+	return true;
+}
+
+static bool mops_direct_read_ok(const c64_vm *vm, uint64_t addr, uint64_t n) {
+	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= C64_APERTURE ||
+		n > C64_APERTURE - addr)
+		return false;
+	const uint8_t *perm = vm->direct.permissions;
+	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
+	for (uint64_t pg = first; pg <= last; ++pg)
+		if (!(perm[pg] & C64_PERM_READ))
+			return false;
+	return true;
+}
+
 c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 	c64_guest_context *c = &e->context;
 	uint64_t value = c64_gpr(c, h->rd);
@@ -115,7 +146,35 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 		if (!n)
 			break;
 		bool backward = !fwd_only && dst > src && (dst - src) < n;
-		uint8_t chunk[256];
+		if (!e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions &&
+			dst < C64_APERTURE && src < C64_APERTURE && n <= C64_APERTURE - dst &&
+			n <= C64_APERTURE - src) {
+			c64_vm_rdlock(e->vm);
+			if (mops_direct_write_ok(e->vm, dst, n) && mops_direct_read_ok(e->vm, src, n)) {
+				if (__atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX) {
+					c64_vm_rdunlock(e->vm);
+					return c64_memory_exit(C64_ERR_OVERFLOW);
+				}
+				c64_vm_mutated(e->vm);
+				uint64_t mut = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
+				memmove((void *)(e->vm->direct.bias + dst),
+						(const void *)(e->vm->direct.bias + src), (size_t)n);
+				if (e->vm->direct.generations) {
+					uint64_t first = dst >> 12, last = (dst + n - 1) >> 12;
+					for (uint64_t pg = first; pg <= last; ++pg)
+						__atomic_store_n(&e->vm->direct.generations[pg], mut, __ATOMIC_RELEASE);
+				}
+				c64_vm_rdunlock(e->vm);
+				if (!backward) {
+					c64_set_gpr(c, h->rd, dst + n);
+					c64_set_gpr(c, h->rm, src + n);
+				}
+				c64_set_gpr(c, h->rn, 0);
+				break;
+			}
+			c64_vm_rdunlock(e->vm);
+		}
+		uint8_t chunk[4096];
 		uint64_t rem = n;
 		if (backward) {
 			while (rem) {
@@ -156,8 +215,32 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 			c->nzcv = 0;
 		if (!n)
 			break;
-		uint8_t chunk[256];
-		memset(chunk, val, sizeof(chunk));
+		if (!e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions &&
+			dst < C64_APERTURE && n <= C64_APERTURE - dst) {
+			c64_vm_rdlock(e->vm);
+			if (mops_direct_write_ok(e->vm, dst, n)) {
+				if (__atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX) {
+					c64_vm_rdunlock(e->vm);
+					return c64_memory_exit(C64_ERR_OVERFLOW);
+				}
+				c64_vm_mutated(e->vm);
+				uint64_t mut = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
+				memset((void *)(e->vm->direct.bias + dst), val, (size_t)n);
+				if (e->vm->direct.generations) {
+					uint64_t first = dst >> 12, last = (dst + n - 1) >> 12;
+					for (uint64_t pg = first; pg <= last; ++pg)
+						__atomic_store_n(&e->vm->direct.generations[pg], mut, __ATOMIC_RELEASE);
+				}
+				c64_vm_rdunlock(e->vm);
+				c64_set_gpr(c, h->rd, dst + n);
+				c64_set_gpr(c, h->rn, 0);
+				break;
+			}
+			c64_vm_rdunlock(e->vm);
+		}
+		uint8_t chunk[4096];
+		size_t fill = n < sizeof(chunk) ? (size_t)n : sizeof(chunk);
+		memset(chunk, val, fill);
 		uint64_t pos = 0, rem = n;
 		while (rem) {
 			size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;

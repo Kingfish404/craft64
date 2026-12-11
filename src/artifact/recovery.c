@@ -74,11 +74,11 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
 					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
-					h.id != C64_H_CVAU && h.id != C64_H_CVAC &&
-					h.id != C64_H_CIVAC && h.id != C64_H_IVAU &&
 					!(h.id == C64_H_LDR_LITERAL && !a->key.exact &&
 					(pc.value + h.offset) >= C64_APERTURE)) {
-					bool is_load = h.id == C64_H_LDAR || h.id == C64_H_LDXR ||
+					bool is_cache = h.id == C64_H_CVAU || h.id == C64_H_CVAC ||
+									h.id == C64_H_CIVAC || h.id == C64_H_IVAU;
+					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDXR ||
 									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL;
 					unsigned n =
 						(h.id == C64_H_CAS || h.id == C64_H_STXR || h.id == C64_H_STLXR) ? 2u : 1u;
@@ -86,8 +86,9 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					unsigned expect_op = is_load                          ? RV_LOAD
 										: h.id == C64_H_STLR && h.size < 4 ? RV_STORE
 																			: RV_AMO;
-					unsigned expect_size =
-						(h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4 ? 4u : h.size;
+					unsigned d_size = is_cache ? 1u : h.size;
+					unsigned expect_size = is_cache ? 1u
+						: (h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4 ? 4u : h.size;
 					for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 						if (cursor >= a->deopt_count)
 							return false;
@@ -95,7 +96,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 						rv_decoded access;
 						if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
 							d.frontier != C64_BEFORE_INSTRUCTION || d.instruction != i || d.element != 0 ||
-							d.size != h.size || d.access != acc || (d.slow & 3) || d.slow <= d.offset ||
+							d.size != d_size || d.access != acc || (d.slow & 3) || d.slow <= d.offset ||
 							d.recovery != d.slow || !rv_decode(a->words[d.offset / 4], &access) ||
 							access.opcode != expect_op || (1u << (access.f3 & 3)) != expect_size)
 							return false;

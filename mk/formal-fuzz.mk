@@ -16,7 +16,7 @@ formal: $(FORMAL_CHECK)
 	@python3 tests/formal/prove.py
 	@$(RUNNER) $(FORMAL_CHECK)
 
-$(HOST_FUZZ_BIN): tests/fuzz/rv64_diff_fuzz.c tests/fuzz/fuzz_gen.h $(LIB)
+$(HOST_FUZZ_BIN): tests/fuzz/rv64_diff_fuzz.c tests/fuzz/fuzz_gen.h tests/fuzz/fuzz_gen_ext.h $(LIB)
 	@mkdir -p $(@D)
 	$(CC) $(COMMON) $< $(LIB) -o $@ $(LDLIBS)
 
@@ -37,6 +37,10 @@ rv64-fuzz-smoke: rv64-fuzz-bin
 		$(RV64_FUZZ_BIN) -t 2 -m mixed -d $(BUILD_ROOT)/rv64/fuzz-smoke/mixed --seconds 3 --report-sec 3
 	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256 \
 		$(RV64_FUZZ_BIN) -t 2 -m cfg -d $(BUILD_ROOT)/rv64/fuzz-smoke/cfg --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256 \
+		$(RV64_FUZZ_BIN) -t 2 -m exc -d $(BUILD_ROOT)/rv64/fuzz-smoke/exc --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256 \
+		$(RV64_FUZZ_BIN) -t 2 -m irq -d $(BUILD_ROOT)/rv64/fuzz-smoke/irq --seconds 3 --report-sec 3
 	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256 \
 		$(RV64_FUZZ_BIN) -t 2 -m mt -d $(BUILD_ROOT)/rv64/fuzz-smoke/mt --seconds 3 --report-sec 3
 

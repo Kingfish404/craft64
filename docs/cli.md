@@ -48,6 +48,8 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_JIT_PRETRANSLATE` | Default pretranslation mode (`off`, `entry` or `aot`). Overridden by `--jit-pretranslate`. |
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
+| `CRAFT64_SHARED_CACHE` | In-memory `/dev/shm` shared translation cache directory, `off`/`0` to disable, or unset/empty to use `/dev/shm/craft64-<euid>` automatically when `--artifact-cache` is default. |
+| `CRAFT64_SHARED_CACHE_MB` | Optional `/dev/shm` shared translation cache capacity in MiB (up to 4096 MiB; automatic default scales with available RAM up to 3072 MiB on hosts with ≥22 GiB available). |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
 | `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
 | `CRAFT64_X86_64_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_X86_64` child binaries. Overridden by `--x86-64-runner`. |

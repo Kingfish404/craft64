@@ -220,7 +220,7 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 			e->pred_flag_op = 0;
 			rv_predicate(e, cond);
 		}
-		if (p->imm && e->chain && !e->hoist_t3) {
+		if (p->imm && e->chain && !rv_no_budget_count(e)) {
 			if (p->imm == 1)
 				rv_alu(e, R_T3, 0, R_T3, rv_bool(e), 0);
 			else if (p->imm == 2 && rv_has(e, C64_ZBA))

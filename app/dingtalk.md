@@ -84,10 +84,14 @@ export LIBGL_ALWAYS_SOFTWARE=1
 export MESA_LOADER_DRIVER_OVERRIDE=swrast
 export GALLIUM_DRIVER=llvmpipe
 
+cache_args=()
+if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
+  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
+fi
 cd "$rel_dir"
 exec "${CRAFT64_BIN:-craft64}" \
   --desktop \
-  --artifact-cache "${CRAFT64_ARTIFACT_CACHE:-off}" \
+  "${cache_args[@]}" \
   --rootfs "$rootfs" \
   -- "$rel_dir/com.alibabainc.dingtalk" --no-sandbox --disable-gpu --disable-gpu-compositing "$@"
 ```

@@ -371,6 +371,7 @@ static inline bool rv_no_budget_count(const rv_emitter *e) {
 	return e->chain && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !e->art->key.exact;
 }
 bool rv_vector_form(const c64_helper *h);
+bool rv_v_scalar_fp_form(const c64_helper *h);
 bool rv_atomic_form(const c64_helper *h, unsigned flags);
 bool rv_vector_word(uint32_t word);
 uint32_t rv_vset(unsigned size);

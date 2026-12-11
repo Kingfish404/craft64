@@ -379,41 +379,81 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 					memcpy(dst.host, src.host, (size_t)x2);
 				else
 					memmove(dst.host, src.host, (size_t)x2);
-			} else {
-				if (x0 < x1 + x2 && x1 < x0 + x2)
-					return 0;
-				uint64_t rem = x2;
-				size_t di = dst.first_idx, si = src.first_idx;
-				size_t doff = (size_t)(x0 & (C64_PAGE_SIZE - 1));
-				size_t soff = (size_t)(x1 & (C64_PAGE_SIZE - 1));
-				uint8_t *dp = dst.host;
-				const uint8_t *sp = src.host;
-				while (rem) {
-					size_t dc = dp ? (size_t)rem : C64_PAGE_SIZE - doff;
-					size_t sc = sp ? (size_t)rem : C64_PAGE_SIZE - soff;
-					size_t chunk = dc < sc ? dc : sc;
-					if ((uint64_t)chunk > rem)
-						chunk = (size_t)rem;
-					uint8_t *dcur = dp ? dp : c64_page_data(vm, vm->pages[di]) + doff;
-					const uint8_t *scur = sp ? sp : c64_page_data(vm, vm->pages[si]) + soff;
-					memcpy(dcur, scur, chunk);
-					rem -= chunk;
-					if (dp) {
-						dp += chunk;
-					} else {
-						doff += chunk;
-						if (doff == C64_PAGE_SIZE) {
-							doff = 0;
-							++di;
+			} else if (x0 != x1) {
+				bool backward = x0 > x1 && x0 - x1 < x2;
+				if (backward) {
+					uint64_t rem = x2;
+					uint64_t dst_end = x0 + x2;
+					uint64_t src_end = x1 + x2;
+					size_t di = dst.host ? 0
+										: dst.first_idx + (size_t)(((dst_end - 1) >> 12) - (x0 >> 12));
+					size_t si = src.host ? 0
+										: src.first_idx + (size_t)(((src_end - 1) >> 12) - (x1 >> 12));
+					size_t doff = (size_t)((dst_end - 1) & (C64_PAGE_SIZE - 1)) + 1u;
+					size_t soff = (size_t)((src_end - 1) & (C64_PAGE_SIZE - 1)) + 1u;
+					uint8_t *dp = dst.host ? dst.host + x2 : nullptr;
+					const uint8_t *sp = src.host ? src.host + x2 : nullptr;
+					while (rem) {
+						size_t dc = dp ? (size_t)rem : doff;
+						size_t sc = sp ? (size_t)rem : soff;
+						size_t chunk = dc < sc ? dc : sc;
+						if ((uint64_t)chunk > rem)
+							chunk = (size_t)rem;
+						if (dp)
+							dp -= chunk;
+						else
+							doff -= chunk;
+						if (sp)
+							sp -= chunk;
+						else
+							soff -= chunk;
+						uint8_t *dcur = dp ? dp : c64_page_data(vm, vm->pages[di]) + doff;
+						const uint8_t *scur = sp ? sp : c64_page_data(vm, vm->pages[si]) + soff;
+						memmove(dcur, scur, chunk);
+						rem -= chunk;
+						if (!dp && !doff && rem) {
+							doff = C64_PAGE_SIZE;
+							--di;
+						}
+						if (!sp && !soff && rem) {
+							soff = C64_PAGE_SIZE;
+							--si;
 						}
 					}
-					if (sp) {
-						sp += chunk;
-					} else {
-						soff += chunk;
-						if (soff == C64_PAGE_SIZE) {
-							soff = 0;
-							++si;
+				} else {
+					uint64_t rem = x2;
+					size_t di = dst.first_idx, si = src.first_idx;
+					size_t doff = (size_t)(x0 & (C64_PAGE_SIZE - 1));
+					size_t soff = (size_t)(x1 & (C64_PAGE_SIZE - 1));
+					uint8_t *dp = dst.host;
+					const uint8_t *sp = src.host;
+					while (rem) {
+						size_t dc = dp ? (size_t)rem : C64_PAGE_SIZE - doff;
+						size_t sc = sp ? (size_t)rem : C64_PAGE_SIZE - soff;
+						size_t chunk = dc < sc ? dc : sc;
+						if ((uint64_t)chunk > rem)
+							chunk = (size_t)rem;
+						uint8_t *dcur = dp ? dp : c64_page_data(vm, vm->pages[di]) + doff;
+						const uint8_t *scur = sp ? sp : c64_page_data(vm, vm->pages[si]) + soff;
+						memmove(dcur, scur, chunk);
+						rem -= chunk;
+						if (dp) {
+							dp += chunk;
+						} else {
+							doff += chunk;
+							if (doff == C64_PAGE_SIZE) {
+								doff = 0;
+								++di;
+							}
+						}
+						if (sp) {
+							sp += chunk;
+						} else {
+							soff += chunk;
+							if (soff == C64_PAGE_SIZE) {
+								soff = 0;
+								++si;
+							}
 						}
 					}
 				}

@@ -52,7 +52,21 @@ static void atomic_hi_tlb_fill(c64_engine *e, uint64_t addr, c64_page *page, boo
 		case C64_H_LDCLR: old = __atomic_fetch_and(_p, (T)~(rs), __ATOMIC_SEQ_CST); break;         \
 		case C64_H_LDEOR: old = __atomic_fetch_xor(_p, (T)(rs), __ATOMIC_SEQ_CST); break;          \
 		case C64_H_LDSET: old = __atomic_fetch_or(_p, (T)(rs), __ATOMIC_SEQ_CST); break;           \
-		case C64_H_SWP: old = __atomic_exchange_n(_p, (T)(rs), __ATOMIC_SEQ_CST); break;           \
+		case C64_H_SWP: {                                                                          \
+			if (sizeof(T) < 4) {                                                                   \
+				/* GCC 14 RV64GC omits masking upper bits in sub-word __atomic_exchange_n;         \
+					use a CAS loop whose expander masks both expected and replacement lanes. */     \
+				T _cur = __atomic_load_n(_p, __ATOMIC_RELAXED);                                    \
+				T _rep = (T)(rs);                                                                  \
+				while (!__atomic_compare_exchange_n(_p, &_cur, _rep, true, __ATOMIC_SEQ_CST,       \
+													__ATOMIC_RELAXED))                             \
+					;                                                                              \
+				old = _cur;                                                                        \
+			} else {                                                                               \
+				old = __atomic_exchange_n(_p, (T)(rs), __ATOMIC_SEQ_CST);                          \
+			}                                                                                      \
+			break;                                                                                 \
+		}                                                                                          \
 		case C64_H_LDSMAX:                                                                         \
 		case C64_H_LDSMIN:                                                                         \
 		case C64_H_LDUMAX:                                                                         \
@@ -277,6 +291,8 @@ static c64_exit_kind casp_exec(c64_engine *e, const c64_helper *h, uint64_t addr
 	return C64_EXIT_BLOCK;
 }
 
+enum { C64_RES_PAIR = 0x100u };
+
 static c64_exit_kind pair_excl_exec(c64_engine *e, const c64_helper *h, uint64_t addr,
 									unsigned size, bool threaded, c64_fault *fault) {
 	c64_guest_context *c = &e->context;
@@ -302,7 +318,7 @@ static c64_exit_kind pair_excl_exec(c64_engine *e, const c64_helper *h, uint64_t
 				hi = __atomic_load_n(&p[1], __ATOMIC_SEQ_CST);
 				pthread_mutex_unlock(&casp128_lock);
 			}
-			e->reservation.size = size;
+			e->reservation.size = size | C64_RES_PAIR;
 			e->reservation.value = lo;
 			e->reservation.value2 = hi;
 			e->reservation.epoch = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
@@ -323,7 +339,7 @@ static c64_exit_kind pair_excl_exec(c64_engine *e, const c64_helper *h, uint64_t
 				lo = c64_load_le64(bytes);
 				hi = c64_load_le64(bytes + 8);
 			}
-			e->reservation.size = size;
+			e->reservation.size = size | C64_RES_PAIR;
 			e->reservation.value = lo;
 			e->reservation.value2 = hi;
 			e->reservation.epoch = vm->mutation;
@@ -335,7 +351,7 @@ static c64_exit_kind pair_excl_exec(c64_engine *e, const c64_helper *h, uint64_t
 	}
 	/* C64_H_STXP / STLXP */
 	uint64_t rt0 = c64_gpr(c, h->rd), rt1 = c64_gpr(c, h->ra);
-	bool match = e->reservation.size == size && c->exclusive_address == addr &&
+	bool match = e->reservation.size == (size | C64_RES_PAIR) && c->exclusive_address == addr &&
 				(threaded || e->reservation.epoch == vm->mutation);
 	uint64_t exp0 = e->reservation.value, exp1 = e->reservation.value2;
 	c64_clear_monitor(e);

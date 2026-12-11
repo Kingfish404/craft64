@@ -11,12 +11,12 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 		h->id == C64_H_PRFUM || h->id == C64_H_PRFM_REG ||
 		h->id == C64_H_ADC || h->id == C64_H_ADCS || h->id == C64_H_SBC || h->id == C64_H_SBCS)
 		return true;
+	if (!(flags & C64_DIRECT_VA))
+		return false;
 	if ((h->id == C64_H_CVAU || h->id == C64_H_CVAC || h->id == C64_H_CIVAC ||
 		h->id == C64_H_IVAU) &&
 		(flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
 		return true;
-	if (!(flags & C64_DIRECT_VA))
-		return false;
 	if (h->id == C64_H_LDAR || h->id == C64_H_STLR ||
 		h->id == C64_H_LDXR || h->id == C64_H_LDAXR ||
 		h->id == C64_H_STXR || h->id == C64_H_STLXR)
@@ -257,6 +257,10 @@ void rv_vector_pin(rv_emitter *e, uint32_t mask) {
 	e->q_size = 0;
 }
 void rv_vector_loop_sync(rv_emitter *e) {
+	/* Flush scalar-FP dirty cache BEFORE reloading pinned RVV vectors so a
+		register written via fa0..fa7 is visible in ctx->v[] before reload_q. */
+	for (unsigned q = 0; q < 8; ++q)
+		rv_v_flush_scalar_one(e, q);
 	uint32_t flush_q = e->q_dirty & ~e->loop_q_pin;
 	uint32_t reload_q = e->loop_q_pin & ~e->q_loaded;
 	if (flush_q || reload_q) {
@@ -269,8 +273,6 @@ void rv_vector_loop_sync(rv_emitter *e) {
 			if (reload_q & rv_v_bit(q))
 				rv_v_context_mem(e, false, q);
 	}
-	for (unsigned q = 0; q < 8; ++q)
-		rv_v_flush_scalar_one(e, q);
 	if (!e->loop_defers_fflags)
 		rv_v_flush_fflags_nx(e);
 	e->q_loaded = e->loop_q_pin;
@@ -318,8 +320,11 @@ void rv_v_load(rv_emitter *e, unsigned q) {
 	}
 }
 unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved) {
-	uint32_t clean = ~(*reserved | e->q_loaded | e->q_dirty);
-	unsigned q = clean ? (unsigned)__builtin_ctz(clean) : (unsigned)__builtin_ctz(~*reserved);
+	uint32_t clean = ~(*reserved | e->q_loaded | e->q_dirty | e->loop_q_pin);
+	uint32_t nonpin = ~(*reserved | e->loop_q_pin);
+	unsigned q = clean  ? (unsigned)__builtin_ctz(clean)
+				: nonpin ? (unsigned)__builtin_ctz(nonpin)
+						: (unsigned)__builtin_ctz(~*reserved);
 	if (e->q_dirty & rv_v_bit(q))
 		rv_v_context_mem(e, true, q);
 	e->q_loaded &= ~rv_v_bit(q);
@@ -392,12 +397,8 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 	if (store) {
 		if (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC))
 			return nullptr;
-		if (!(f->exact & 1u) && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
-			c64_reservation *r = (c64_reservation *)f->reservation;
-			if (r && (r->size || *r->address))
-				c64_reservation_clear(r);
+		if (!(f->exact & 1u) && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
 			return c64_page_data(vm, p) + addr % C64_PAGE_SIZE;
-		}
 		if (vm->direct.mapping)
 			c64_native_commit_stores(f);
 		if (__atomic_load_n(&vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX)

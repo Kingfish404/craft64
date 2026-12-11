@@ -27,8 +27,8 @@ static void atomic_clear_monitor(rv_emitter *e) {
 }
 
 static void atomic_stamp_write(rv_emitter *e, bool skip_gen) {
+	atomic_clear_monitor(e);
 	if (!skip_gen) {
-		atomic_clear_monitor(e);
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, generations)));
 		rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
 		rv_shift_i(e, R_A3, R_A3, 3, C64_SHIFT_LSL);
@@ -92,7 +92,6 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, offsetof(c64_guest_context, nzcv)));
 			rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
 			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
-			e->edge_flags = false;
 			e->incoming_compare = false;
 		}
 		if (h->rd < 31)
@@ -123,7 +122,6 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, offsetof(c64_guest_context, nzcv)));
 		rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
-		e->edge_flags = false;
 		e->incoming_compare = false;
 		return;
 	}
@@ -138,31 +136,6 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_call_preserve(e, true);
 		if (h->rd < 31)
 			rv_v_write_gpr(e, h->rd, R_A0);
-		return;
-	}
-	if (h->id == C64_H_CVAU || h->id == C64_H_CVAC || h->id == C64_H_CIVAC) {
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), offsetof(c64_guest_context, invalidation_epoch)));
-		rv_addi(e, R_T0, R_T0, 1);
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, offsetof(c64_guest_context, invalidation_epoch)));
-		return;
-	}
-	if (h->id == C64_H_IVAU) {
-		static_assert(offsetof(c64_jit, last_ivau_page) < 2048 && offsetof(c64_jit, ic_ivau) < 2048);
-		rv_vector_flush(e);
-		unsigned addr = rv_v_gpr(e, h->rd, R_A1, false);
-		rv_shift_i(e, R_T0, addr, 12, C64_SHIFT_LSR);
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T1, offsetof(c64_jit, last_ivau_page)));
-		uint32_t same = rv_edge(e, rv_b(0, R_T0, R_T1, 0));
-		rv_move(e, R_T2, addr);
-		rv_call_preserve(e, false);
-		rv_move(e, R_A0, R_FRAME);
-		rv_move(e, R_A1, R_T2);
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, jit)));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_jit, ic_ivau)));
-		rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
-		rv_call_preserve(e, true);
-		rv_bind(e, same, rv_offset(e));
 		return;
 	}
 	if (h->id == C64_H_DMB || h->id == C64_H_DSB) {
@@ -201,8 +174,10 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	rv_vector_flush(e);
 	struct rv_vec_cold *vc = &e->vec_cold[e->vec_cold_count++];
 	*vc = (struct rv_vec_cold){.origin = i};
-	bool is_write = h->id != C64_H_LDAR && h->id != C64_H_LDXR && h->id != C64_H_LDAXR &&
-					h->id != C64_H_LDR_LITERAL;
+	bool is_cache = h->id == C64_H_CVAU || h->id == C64_H_CVAC ||
+					h->id == C64_H_CIVAC || h->id == C64_H_IVAU;
+	bool is_write = !is_cache && h->id != C64_H_LDAR && h->id != C64_H_LDXR &&
+					h->id != C64_H_LDAXR && h->id != C64_H_LDR_LITERAL;
 	bool skip_gen = (rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
 	unsigned w = h->size == 8 ? 3u : h->size == 4 ? 2u : h->size == 2 ? 1u : 0u;
 
@@ -225,6 +200,9 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			return;
 		}
 		rv_li(e, R_A1, lit_addr);
+	} else if (is_cache) {
+		unsigned base = rv_v_gpr(e, h->rd, R_A1, false);
+		rv_move(e, R_A1, base);
 	} else {
 		unsigned base = rv_v_gpr(e, h->rn, R_A1, true);
 		rv_move(e, R_A1, base);
@@ -239,9 +217,12 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		uint32_t m_size = rv_edge(e, rv_b(1, R_T1, R_T2, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), offsetof(c64_guest_context, exclusive_address)));
 		uint32_t m_addr = rv_edge(e, rv_b(1, R_T1, R_A1, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T0, offsetof(c64_reservation, epoch)));
-		rv_addi(e, R_T2, R_T4, -1);
-		uint32_t m_epoch = rv_edge(e, rv_b(1, R_T1, R_T2, 0));
+		uint32_t m_epoch = UINT32_MAX;
+		if (!skip_gen) {
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T0, offsetof(c64_reservation, epoch)));
+			rv_addi(e, R_T2, R_T4, -1);
+			m_epoch = rv_edge(e, rv_b(1, R_T1, R_T2, 0));
+		}
 
 		/* Monitor matches. Validate Direct-VA bounds/alignment before mutating monitor
 			so any C64_GUARD_EXIT / SIGSEGV fallback sees the intact monitor. */
@@ -317,7 +298,8 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		uint32_t fail_off = rv_offset(e);
 		rv_bind(e, m_size, fail_off);
 		rv_bind(e, m_addr, fail_off);
-		rv_bind(e, m_epoch, fail_off);
+		if (m_epoch != UINT32_MAX)
+			rv_bind(e, m_epoch, fail_off);
 		rv_bind(e, m_val, fail_off);
 		atomic_clear_monitor(e);
 		if (h->rm < 31) {
@@ -329,16 +311,9 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		return;
 	}
 
-	/* Validate Direct-VA aperture + alignment (FEAT_LSE2 relaxes LDAR/STLR in
-		non-exact desktop mode to any non-page-crossing access and probes hi_tlb
-		for high-VA accesses). */
-	bool lse2 = (h->id == C64_H_LDAR || (h->id == C64_H_STLR && w < 2)) && skip_gen;
-	if (lse2 && h->size > 1) {
-		rv_addi(e, R_T0, R_A1, (int)h->size - 1);
-		rv_alu(e, R_T0, 4, R_T0, R_A1, 0);
-		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-	} else if (h->size > 1) {
+	/* Validate natural alignment; unaligned accesses defer to the interpreter
+		helper so FEAT_LSE2 (desktop) and strict Alignment-fault modes match exactly. */
+	if (h->size > 1) {
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A1, (int)h->size - 1));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
@@ -347,7 +322,8 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 
 	/* Compute host pointer in R_A2 (with out-of-line hi_tlb fallback for high-VA). */
 	bool ptr_checked = !e->art->key.exact && !rv_has(e, C64_BIASED) && rv_has(e, C64_GUARD) &&
-						h->id != C64_H_LDR_LITERAL && (e->checked_gpr & (UINT32_C(1) << h->rn));
+						h->id != C64_H_LDR_LITERAL && !is_cache &&
+						(e->checked_gpr & (UINT32_C(1) << h->rn));
 	if (ptr_checked) {
 		rv_move(e, R_A2, R_A1);
 	} else {
@@ -373,6 +349,34 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 
 	switch (h->id) {
+	case C64_H_CVAU:
+	case C64_H_CVAC:
+	case C64_H_CIVAC:
+		atomic_deopt(e, vc, C64_ACCESS_READ, 1, i);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A2, 0)); /* lbu probe */
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), offsetof(c64_guest_context, invalidation_epoch)));
+		rv_addi(e, R_T0, R_T0, 1);
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, offsetof(c64_guest_context, invalidation_epoch)));
+		return;
+	case C64_H_IVAU: {
+		static_assert(offsetof(c64_jit, last_ivau_page) < 2048 && offsetof(c64_jit, ic_ivau) < 2048);
+		atomic_deopt(e, vc, C64_ACCESS_READ, 1, i);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A2, 0)); /* lbu probe */
+		rv_shift_i(e, R_T0, R_A1, 12, C64_SHIFT_LSR);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T1, offsetof(c64_jit, last_ivau_page)));
+		uint32_t same = rv_edge(e, rv_b(0, R_T0, R_T1, 0));
+		rv_move(e, R_T2, R_A1);
+		rv_call_preserve(e, false);
+		rv_move(e, R_A0, R_FRAME);
+		rv_move(e, R_A1, R_T2);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_jit, ic_ivau)));
+		rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
+		rv_call_preserve(e, true);
+		rv_bind(e, same, rv_offset(e));
+		return;
+	}
 	case C64_H_LDR_LITERAL: {
 		bool sign = (h->word >> 31) != 0;
 		unsigned f3 = h->size == 8 ? 3u : (sign ? 2u : 6u);
@@ -410,7 +414,7 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		return;
 	case C64_H_STLR: {
 		unsigned val = rv_v_gpr(e, h->rd, R_T0, false);
-		if (w >= 2 && !lse2) {
+		if (w >= 2) {
 			/* Aligned 32/64-bit STLR: single RCsc amoswap.aqrl avoids two fences. */
 			atomic_deopt(e, vc, C64_ACCESS_WRITE, h->size, i);
 			rv_put(e, rv_atomic(0, w, R_A2, val, 1u, true, true));

@@ -557,7 +557,6 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, offsetof(c64_guest_context, nzcv)));
 		rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
-		e->edge_flags = false;
 		e->incoming_compare = false;
 		return;
 	}

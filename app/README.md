@@ -54,7 +54,7 @@ Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specificati
 
 All GUI applications share `$HOME/Applications/desktop-rootfs` (~1.8 GiB, Ubuntu 24.04 ARM64 `ports.ubuntu.com`):
 
-- Contains `/lib/ld-linux-aarch64.so.1`, glibc, libstdc++, X11/XCB, Fontconfig, FreeType, DejaVu/Noto fonts, GTK/GDK/Cairo/Pango, Mesa `25.2.8` (`virpipe` / `llvmpipe` / `swrast` + `libvulkan_virtio.so`), ALSA/PulseAudio, OpenSSL 3, zlib, zstd, pixman, NSS/NSPR, AT-SPI2, and D-Bus client libraries.
+- Contains `/lib/ld-linux-aarch64.so.1`, glibc, libstdc++, X11/XCB, Fontconfig, FreeType, DejaVu fallback fonts, GTK/GDK/Cairo/Pango, Mesa `25.2.8` (`virpipe` / `llvmpipe` / `swrast` + `libvulkan_virtio.so`), ALSA/PulseAudio, OpenSSL 3, zlib, zstd, pixman, NSS/NSPR, AT-SPI2, and D-Bus client libraries. Under `--desktop --rootfs`, `craft64` prefers the host's `/usr/share/fonts`, `/usr/share/fontconfig`, and `/etc/fonts` (inheriting system CJK/emoji fonts, locale fontconfig rules, and `/var/cache/fontconfig`) and falls back to `desktop-rootfs` only when absent on the host.
 - Package inventory with exact versions and SHA-256 digests is stored in `$HOME/Applications/desktop-rootfs/packages.tsv`.
 - **Adding a missing ARM64 library without `root`**:
   1. Download the Ubuntu 24.04 `arm64` `.deb` from `http://ports.ubuntu.com/ubuntu-ports/pool/...`.
@@ -189,7 +189,7 @@ On RV64 distributions that run a Wayland compositor (`labwc`) + `Xwayland :0` + 
    - For Qt5/Qt6 apps (WeChat, WPS, DingTalk): set `QT_QPA_PLATFORM=xcb` (and `QT_ENABLE_REGEXP_JIT=0` for WPS/DingTalk).
 2. **`craft64` Launch Flags**:
    - Desktop apps require `--desktop --rootfs "$HOME/Applications/desktop-rootfs"`.
-   - Use `--artifact-cache off` by default unless benchmarking/testing disk cache behavior (critical on eMMC hosts such as SpacemiT K1 for large binaries like Feishu).
+   - Leave `--artifact-cache` unset by default (only pass `--artifact-cache "$CRAFT64_ARTIFACT_CACHE"` when explicitly overridden) so `craft64` enables its zero-disk-I/O cross-process `/dev/shm` shared translation cache (`/dev/shm/craft64-<uid>/memo-*.shm`) without writing per-block files to disk.
    - Host library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`) are enabled automatically in desktop mode; `CRAFT64_HOST_THUNKS=1` explicitly enables extended host thunks.
 3. **Never Run Broad `pkill -9 -f craft64`**:
    - Broad `pkill` patterns can kill your own SSH shell command line or unrelated services. Always use `craft64-appctl quit <app>` or narrow bracketed patterns (`pkill -9 -f "[s]teamrtarm64"`, `pkill -9 -f "[w]ps-office/office6"`).

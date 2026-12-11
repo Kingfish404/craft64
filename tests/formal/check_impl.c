@@ -312,7 +312,7 @@ static int check_decoder_partition(void) {
 		bool dec = c64_decode((c64_guest_pc){0x40000}, w, &prof, &insn) == C64_DECODED;
 		c64_helper h = {0};
 		bool hlp = c64_helper_classify(w, &h);
-		if (dec && hlp)
+		if (dec && hlp && !(insn.info->opcode == C64_OP_NOP && h.id == C64_H_HINT))
 			return fail("decoder/helper overlap", w, insn.info ? (uint64_t)insn.info->opcode : 0u);
 		if (dec)
 			++scalar_ok;

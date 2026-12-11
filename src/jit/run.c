@@ -394,7 +394,25 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			}
 			if (b->negative) {
 				c64_helper dh;
-				bool use_helper = b->helper && c64_helper_classify((uint32_t)b->key.source_hash, &dh);
+				bool use_helper = false;
+				if (b->helper) {
+					static thread_local struct {
+						uint32_t word;
+						bool valid;
+						c64_helper h;
+					} hcache[64];
+					uint32_t w = (uint32_t)b->key.source_hash;
+					unsigned slot = (w ^ (w >> 16) ^ (w >> 24)) & 63u;
+					if (hcache[slot].valid && hcache[slot].word == w) {
+						dh = hcache[slot].h;
+						use_helper = true;
+					} else if (c64_helper_classify(w, &dh)) {
+						hcache[slot].word = w;
+						hcache[slot].h = dh;
+						hcache[slot].valid = true;
+						use_helper = true;
+					}
+				}
 				if (use_helper && prof)
 					helper_profile_record(dh.id);
 				c64_report_view v =
@@ -451,8 +469,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.entry = entry;
 		f.bias = e->vm->direct.bias;
 		j->last_ivau_page = UINT64_MAX;
-		uint64_t start_mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
-		f.mutation = start_mutation;
+		f.mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
 		if (!exact && j->hi_tlb) {
@@ -476,15 +493,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		if (j->flags & C64_DIRECT_VA) {
 			if (!threaded && e->vm->mutation != f.mutation)
 				c64_native_commit_stores(&f);
-			if (threaded && e->reservation.size) {
-				if (e->reservation.epoch == f.mutation)
-					e->reservation.epoch = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
-				else if (f.mutation != start_mutation) {
-					e->reservation.size = 0;
-					e->reservation.epoch = 0;
-					e->context.exclusive_address = 0;
-				}
-			}
+			if (threaded && e->reservation.size)
+				e->reservation.epoch = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
 		}
 		if ((int64_t)f.flag_kind != RV_FLAGS_PACKED)
 			c64_native_resolve_flags(&f);

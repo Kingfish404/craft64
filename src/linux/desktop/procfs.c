@@ -57,8 +57,14 @@ static bool rootfs_fallback_allowed(const char *path) {
 }
 
 static bool overlay(const char *path) {
-	static const char *const roots[] = {"/lib",         "/lib64",     "/usr/lib", "/usr/share",
-										"/usr/libexec", "/etc/fonts", "/etc/ssl"};
+	/* Fonts and fontconfig rules are architecture-independent; prefer the host
+		desktop installation (CJK/emoji/locale rules and /var/cache/fontconfig)
+		and fall back to the guest rootfs only when absent on the host. */
+	if ((!strncmp(path, "/usr/share/fonts", 16) && (!path[16] || path[16] == '/')) ||
+		(!strncmp(path, "/usr/share/fontconfig", 21) && (!path[21] || path[21] == '/')))
+		return false;
+	static const char *const roots[] = {"/lib",         "/lib64",       "/usr/lib",
+										"/usr/share",   "/usr/libexec", "/etc/ssl"};
 	for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i) {
 		size_t n = strlen(roots[i]);
 		if (!strncmp(path, roots[i], n) && (!path[n] || path[n] == '/'))

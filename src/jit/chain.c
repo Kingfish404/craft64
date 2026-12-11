@@ -388,8 +388,29 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 	}
 }
 
+void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+	size_t bi = bucket_lower_bound(j, start);
+	if (bi >= j->bucket_count)
+		return;
+	c64_host_bucket *bk = &j->buckets[bi];
+	if (bk->start != start || bk->limit != limit)
+		return;
+	for (size_t i = 0; i < bk->count; ++i) {
+		c64_executable *rx = &bk->blocks[i]->rx;
+		for (unsigned k = 0; k < rx->link_count; ++k) {
+			c64_bound_link *l = &rx->links[k];
+			if (!l->rw_jump)
+				continue;
+			if (l->patched)
+				c64_link_patch(j, l, nullptr);
+			l->rw_jump = nullptr;
+		}
+	}
+}
+
 static void publish_target(c64_jit *j, c64_jit_block *b, c64_page *page) {
-	if (page)
+	if (page && (!(page->static_code && !(page->permissions & C64_PERM_WRITE)) ||
+				!__atomic_load_n(&page->translated, __ATOMIC_ACQUIRE)))
 		__atomic_store_n(&page->translated, true, __ATOMIC_RELEASE);
 	uint64_t pc = b->key.pc.value;
 	refresh(j, pc, b);

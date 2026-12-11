@@ -272,11 +272,15 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	}
 	bool is_full = kind >= C64_THUNK_HOST_BASE;
 	uint32_t skip = UINT32_MAX;
-	if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
-		kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP || kind == C64_LIBC_STRNCPY ||
-		kind == C64_LIBC_STRNCAT || kind == C64_LIBC_MEMCPY_CHK || kind == C64_LIBC_MEMMOVE_CHK ||
-		kind == C64_LIBC_MEMSET_CHK || kind == C64_LIBC_STRNCPY_CHK ||
-		kind == C64_LIBC_STRNCAT_CHK) {
+	uint32_t zero_ret = UINT32_MAX;
+	if (e->unit->libc_thunk_mops) {
+		if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET)
+			zero_ret = rv_edge(e, rv_b(0, rv_core[2], 0, 0)); /* beqz x2, zero_ret */
+	} else if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
+				kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP || kind == C64_LIBC_STRNCPY ||
+				kind == C64_LIBC_STRNCAT || kind == C64_LIBC_MEMCPY_CHK ||
+				kind == C64_LIBC_MEMMOVE_CHK || kind == C64_LIBC_MEMSET_CHK ||
+				kind == C64_LIBC_STRNCPY_CHK || kind == C64_LIBC_STRNCAT_CHK) {
 		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[2], 32)); /* sltiu t0, x2, 32 */
 		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	} else if (kind == C64_LIBC_BZERO) {
@@ -331,10 +335,12 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
 	if (!is_full)
 		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
-	if (!rv_no_budget_count(e))
-		rv_addi(e, R_T3, R_T3, -1);
 	if (libc_thunk_writes_mem(kind))
 		rv_addi(e, R_T4, R_T4, 1);
+	if (zero_ret != UINT32_MAX)
+		rv_bind(e, zero_ret, rv_offset(e));
+	if (!rv_no_budget_count(e))
+		rv_addi(e, R_T3, R_T3, -1);
 	rv_move(e, R_A1, rv_core[30]);
 	rv_li(e, R_A2, e->unit->entry.value);
 	rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
