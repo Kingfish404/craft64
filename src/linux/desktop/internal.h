@@ -113,5 +113,27 @@ int c64_desktop_gather(c64_process *p, c64_ipc_payload *io, uint64_t addr, uint6
 						bool vector, bool input, bool clamp);
 int c64_desktop_scatter(c64_process *p, const c64_ipc_payload *io, size_t size);
 int64_t c64_desktop_fd_pair(c64_process *p, int fds[2], uint64_t addr, bool cloexec);
+
+/* Heterogeneous x86 runner delegation helpers (x86_dispatch.c). */
+typedef enum {
+	C64_ELF_OTHER = 0,
+	C64_ELF_AARCH64,
+	C64_ELF_X86_64,
+	C64_ELF_I386
+} c64_elf_arch;
+
+typedef struct {
+	char **v;
+	size_t count;
+} c64_x86_env;
+
+c64_elf_arch c64_classify_elf_fd(int fd);
+void c64_runner_open(const char *spec, char **out_path, int *out_fd);
+bool c64_x86_match_fex(const c64_process *p, const char *path, char *const argv[], size_t argc,
+						size_t *out_target_idx, c64_elf_arch *out_arch,
+						char resolved_target[C64_PATH_LIMIT]);
+int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *const envp[],
+						size_t envc, bool from_fex, c64_x86_env *out);
+void c64_x86_env_destroy(c64_x86_env *env);
 #endif
 #endif

@@ -163,3 +163,48 @@ exec "${CRAFT64_BIN:-craft64}" \
 - **Always quit completely via** `craft64-appctl quit steam` (or right-click titlebar -> `Quit App Completely`). Simply closing the X11 window leaves `steam` and `steamwebhelper` running in the background.
 - **Stale `/dev/shm` IPC**: If Steam crashed or was killed abruptly, stale `/dev/shm/u$(id -u)-Shm_*` or `ValveIPCSharedObj-Steam` files can prevent the next launch from opening a window; `craft64-appctl quit steam` and `run-steam.sh` automatically remove them when no Steam instance is alive.
 - **`perf record` on `steamwebhelper` renderer**: Chromium sets `PR_SET_DUMPABLE=0` on renderer processes, so non-root `perf record -p <renderer_pid>` fails with `No such process`; profile the main `steam` PID or standalone benchmarks instead.
+
+## 7. Single-Layer Native RV64 x86-64 Game Acceleration (`felix86` / `box64`)
+
+Running Valve's ARM64 `steamrtarm64` client under `craft64` avoids 32-bit x86 Steam client issues, while delegating x86-64 game child processes directly to a native RV64 x86-64 translator (`felix86` or `box64`) eliminates double `x86-64 -> AArch64 -> RV64` translation (and reduces `.NET`/Mono games from 3-layer to 2-layer JIT).
+
+### Option A: Steam Custom Compatibility Tool (`craft64-steam-compat`)
+
+Install [tools/desktop/craft64-steam-compat](../tools/desktop/craft64-steam-compat) to `$HOME/.local/bin/craft64-steam-compat` and register native RV64 `felix86` / `box64` entries in `$HOME/.local/share/Steam/compatibilitytools.d/`:
+
+```sh
+# Auto-detect installed native RV64 felix86 / box64 and install Steam compatibility tools
+craft64-steam-compat install
+
+# Or register an explicit runner and reuse the existing x86-64 fex-mesa rootfs with virpipe
+craft64-steam-compat install --runner /usr/bin/felix86 --rootfs "$HOME/Applications/steam/fex-mesa" --gpu auto
+craft64-steam-compat install --runner /usr/bin/box64 --gpu auto
+
+# Check detected runners, rootfs, virgl socket, and installed tools
+craft64-steam-compat status
+```
+
+After restarting Steam, select **Properties -> Compatibility -> Force the use of a specific Steam Play compatibility tool** and pick **`CRaft64-felix86`** or **`CRaft64-Box64`** per game. You can also test any x86-64 game binary directly from a terminal:
+
+```sh
+craft64-steam-compat run --runner auto -- /path/to/game_x86_64
+```
+
+- **`felix86` + `fex-mesa` + `virpipe`**: `felix86` shares FEX's x86-64 rootfs model and streams OpenGL 3.3 / GLES 3.2 over `/tmp/.virgl_test` (`craft64-virgl-server`) out of the box.
+- **`box64` native wrapping**: Skipping `SteamLinuxRuntime_soldier` (`srt-bwrap`) lets `box64` wrap host RV64 `libGL`/`libEGL`/`libVulkan`/`libSDL2` directly (`--gpu native`), or share `/tmp/.virgl_test` (`--gpu virgl`).
+- **Windows games (Proton)**: ARM64EC Proton mixes ARM64 and x86-64 inside one process and cannot cross the `execve` boundary; pass `--proton /path/to/x86_64-proton/proton` with a standard x86-64 WoW64 Proton build instead.
+
+### Option B: Transparent `craft64` Heterogeneous `execve` Delegation
+
+To delegate x86-64 child processes (and optionally redirect Valve's default `FEX`/`FEXInterpreter` invocations) automatically across the entire Steam process tree without changing per-game Steam settings, set the runner flags or environment variables when launching Steam:
+
+```sh
+# Delegate direct x86-64 ELF execs and redirect FEXInterpreter launches to native RV64 felix86
+CRAFT64_X86_64_RUNNER=/usr/bin/felix86 CRAFT64_REPLACE_FEX=1 craft64-steam
+
+# Or pass explicit CLI flags directly to craft64
+craft64 --desktop --rootfs "$HOME/Applications/desktop-rootfs" \
+  --x86-64-runner /usr/bin/box64 --replace-fex -- "$HOME/.local/share/Steam/steamrtarm64/steam" ...
+```
+
+`craft64` pre-opens the native runner descriptor above the guest fd table (enabling execution even inside `srt-bwrap` via `/run/host/lib/ld-linux-riscv64-lp64d.so.1`), strips ARM64 `LD_LIBRARY_PATH` segments and incompatible `LD_PRELOAD` entries (saving the original preload in `CRAFT64_ORIG_LD_PRELOAD`), moves remaining game library paths into `BOX64_LD_LIBRARY_PATH` for `box64`, and propagates directory `FEX_ROOTFS` values to `FELIX86_ROOTFS` for `felix86`.

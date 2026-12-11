@@ -652,6 +652,11 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		if (first_dst >= u->count)
 			continue;
 		bool bad = diamond_val_bad(u, u->term.value, op, first_dst);
+		if (!bad && u->term.tag == C64_COMPARE_ZERO && u->term.value &&
+			e->omit[u->term.value - 1]) {
+			const c64_ir_op *td = &u->ops[u->definitions[u->term.value - 1]];
+			bad = diamond_val_bad(u, td->a, op, first_dst);
+		}
 		if (!bad && e->fused && (e->edge_flags || u->term.tag == C64_CONDITIONAL)) {
 			if (e->flag_op > op && e->flag_op < first_dst)
 				bad = true;
@@ -660,7 +665,19 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 				bad = diamond_val_bad(u, fp->a, op, first_dst) ||
 						diamond_val_bad(u, fp->b, op, first_dst) ||
 						diamond_val_bad(u, fp->c, op, first_dst);
+				if (!bad && e->term_ccmp && e->side_flag[e->flag_op] > 0) {
+					uint32_t fi1 = (uint32_t)(e->side_flag[e->flag_op] - 1);
+					const c64_ir_op *fp1 = &u->ops[fi1];
+					bad = (fi1 > op && fi1 < first_dst) ||
+							diamond_val_bad(u, fp1->a, op, first_dst) ||
+							diamond_val_bad(u, fp1->b, op, first_dst) ||
+							diamond_val_bad(u, fp1->c, op, first_dst);
+				}
 			}
+		}
+		for (uint32_t w = op + 1; !bad && w < first_dst; ++w) {
+			if (e->dead_const_end[w] > first_dst || e->fault_zext_end[w] > first_dst)
+				bad = true;
 		}
 		for (uint32_t w = 0; !bad && w < first_dst; ++w) {
 			if (e->fault_zext_end[w] > op && e->fault_zext_end[w] <= first_dst) {
@@ -684,13 +701,21 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		}
 		for (uint32_t k = first_dst; !bad && k < u->count; ++k) {
 			const c64_ir_op *q = &u->ops[k];
-			if (e->dead_write[k] || e->dead_flags[k] || (q->dst && e->omit[q->dst - 1]))
+			if (e->dead_write[k] || (e->dead_flags[k] && e->flag_mode[k] != 2) ||
+				(q->dst && e->omit[q->dst - 1]))
 				continue;
 			if (diamond_val_bad(u, q->a, op, first_dst) ||
 				diamond_val_bad(u, q->b, op, first_dst) ||
 				diamond_val_bad(u, q->c, op, first_dst)) {
 				bad = true;
 				break;
+			}
+			if (q->tag == C64_IR_SIDE_EXIT && q->mode && q->a && e->omit[q->a - 1]) {
+				const c64_ir_op *td = &u->ops[u->definitions[q->a - 1]];
+				if (diamond_val_bad(u, td->a, op, first_dst)) {
+					bad = true;
+					break;
+				}
 			}
 			if (e->patterns[k].valid &&
 				(diamond_val_bad(u, e->patterns[k].a, op, first_dst) ||
@@ -710,14 +735,22 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 			}
 			if (e->side_flag[k] > 0) {
 				uint32_t fi = (uint32_t)(e->side_flag[k] - 1);
-				if (fi > op && fi < first_dst) {
+				const c64_ir_op *fp = &u->ops[fi];
+				if ((fi > op && fi < first_dst) ||
+					diamond_val_bad(u, fp->a, op, first_dst) ||
+					diamond_val_bad(u, fp->b, op, first_dst) ||
+					diamond_val_bad(u, fp->c, op, first_dst)) {
 					bad = true;
 					break;
 				}
 			}
 			if (e->ccmp_flag[k] > 0) {
 				uint32_t fi = (uint32_t)(e->ccmp_flag[k] - 1);
-				if (fi > op && fi < first_dst) {
+				const c64_ir_op *fp = &u->ops[fi];
+				if ((fi > op && fi < first_dst) ||
+					diamond_val_bad(u, fp->a, op, first_dst) ||
+					diamond_val_bad(u, fp->b, op, first_dst) ||
+					diamond_val_bad(u, fp->c, op, first_dst)) {
 					bad = true;
 					break;
 				}

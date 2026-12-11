@@ -25,9 +25,13 @@ static const enum_choice pretranslate_choices[] = {
 	ITEM(pretranslate, C64_PRETRANSLATE_AOT, "aot")
 };
 
-typedef enum { FLAG, NEG_FLAG, BOOL_ENV, ACTION, CHOICE, STRING, NONEMPTY, ROOTFS_ENV, CACHE, DEFAULT_CACHE, BUDGET, U64, U32, BOUNDED_INT } value_kind;
+typedef enum { FLAG, NEG_FLAG, BOOL_ENV, ACTION, CHOICE, STRING, NONEMPTY, ROOTFS_ENV, RUNNER_ENV, CACHE, DEFAULT_CACHE, BUDGET, U64, U32, BOUNDED_INT } value_kind;
 typedef struct { uint64_t min, max; } bounds;
-enum { CLI_SET_ENGINE = 1u << 0, CLI_SET_PRETRANSLATE = 1u << 1, CLI_SET_ROOTFS = 1u << 2, CLI_SET_DESKTOP = 1u << 3 };
+enum {
+	CLI_SET_ENGINE = 1u << 0, CLI_SET_PRETRANSLATE = 1u << 1, CLI_SET_ROOTFS = 1u << 2,
+	CLI_SET_DESKTOP = 1u << 3, CLI_SET_X86_64_RUNNER = 1u << 4, CLI_SET_I386_RUNNER = 1u << 5,
+	CLI_SET_REPLACE_FEX = 1u << 6
+};
 typedef struct {
 	value_kind kind;
 	size_t offset;
@@ -50,6 +54,9 @@ static const option option_table[] = {
 	{"--rootfs", "PATH", "Guest filesystem root", {FIELD(NONEMPTY, image.rootfs), .flag_bit = CLI_SET_ROOTFS}},
 	{"--desktop", nullptr, "Full Linux compatibility mode (default)", {FIELD(FLAG, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
 	{"--sandbox", nullptr, "Single-task deterministic sandbox mode", {FIELD(NEG_FLAG, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
+	{"--x86-64-runner", "PATH|off", "Native runner for x86-64 ELF programs", {FIELD(RUNNER_ENV, run.x86_64_runner), .flag_bit = CLI_SET_X86_64_RUNNER}},
+	{"--i386-runner", "PATH|off", "Native runner for 32-bit x86 ELF programs", {FIELD(RUNNER_ENV, run.i386_runner), .flag_bit = CLI_SET_I386_RUNNER}},
+	{"--replace-fex", nullptr, "Redirect FEX launches to --x86-64-runner", {FIELD(FLAG, run.replace_fex), .flag_bit = CLI_SET_REPLACE_FEX}},
 	{"--argv0", "NAME", "Override guest argv[0]", {FIELD(NONEMPTY, argv0)}},
 	{"--max-instructions", "N", "Instruction budget (zero stops at entry)", NUMBER(run.budget, 0, UINT64_MAX)},
 	{"--jit-pretranslate", "off|entry|aot", "Native pretranslation mode (default entry)", {FIELD(CHOICE, run.pretranslate), .choices = pretranslate_choices, .count = COUNT(pretranslate_choices), .width = sizeof(((c64_run_config *)nullptr)->pretranslate), .flag_bit = CLI_SET_PRETRANSLATE}},
@@ -83,6 +90,9 @@ static const env_option env_table[] = {
 	{"CRAFT64_JIT_PERF_DUMP", "Include code dumps with perf maps", .value = {FIELD(FLAG, run.perf_dump)}},
 	{"CRAFT64_SYSCALL_TRACE", "Trace guest system calls", .value = {FIELD(FLAG, run.syscall_trace)}},
 	{"CRAFT64_DESKTOP", "Full Linux compatibility mode (1|0, default 1)", .value = {FIELD(BOOL_ENV, run.desktop), .flag_bit = CLI_SET_DESKTOP}},
+	{"CRAFT64_X86_64_RUNNER", "Native runner for x86-64 ELF programs (PATH, command, or off)", .value = {FIELD(RUNNER_ENV, run.x86_64_runner), .flag_bit = CLI_SET_X86_64_RUNNER}},
+	{"CRAFT64_I386_RUNNER", "Native runner for 32-bit x86 ELF programs (PATH, command, or off)", .value = {FIELD(RUNNER_ENV, run.i386_runner), .flag_bit = CLI_SET_I386_RUNNER}},
+	{"CRAFT64_REPLACE_FEX", "Redirect FEX/FEXInterpreter launches to x86-64 runner (1|0)", .value = {FIELD(BOOL_ENV, run.replace_fex), .flag_bit = CLI_SET_REPLACE_FEX}},
 	{"CRAFT64_COMPILER_FD", "Internal worker channel", NUMBER(compiler_fd, 0, INT_MAX), "invalid compiler descriptor"},
 	{"CRAFT64_TEST_WORKER", "Test worker executable override", .value = {FIELD(STRING, test_worker)}}
 };
@@ -137,6 +147,11 @@ static bool apply_value(c64_cli_options *out, const binding *b, const char *text
 		bool off = !*text || strcmp(text, "off") == 0;
 		out->rootfs_disabled = off;
 		out->image.rootfs = off ? nullptr : text;
+		break;
+	}
+	case RUNNER_ENV: {
+		bool off = !*text || strcmp(text, "off") == 0;
+		*(const char **)field = off ? nullptr : text;
 		break;
 	}
 	case CACHE: {

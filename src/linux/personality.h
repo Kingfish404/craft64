@@ -98,6 +98,8 @@ struct c64_process {
 	const char *rootfs_path;
 	char *launcher_path;
 	int launcher_fd;
+	char *x86_64_runner_path, *i386_runner_path;
+	int x86_64_runner_fd, i386_runner_fd;
 	c64_file *initial_stdio[3];
 	bool destroying_fds;
 	pthread_mutex_t fd_lock, thread_lock, futex_wait_lock;

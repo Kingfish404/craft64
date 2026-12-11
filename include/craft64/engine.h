@@ -44,6 +44,8 @@ typedef struct {
 	uint32_t compiler_workers;       /* Zero requests automatic sizing. */
 	const char *compiler_worker;     /* Null selects the sibling executable. */
 	const char *launcher_path;       /* Null resolves /proc/self/exe. */
+	const char *x86_64_runner;       /* Optional native runner for EM_X86_64 binaries. */
+	const char *i386_runner;         /* Optional native runner for EM_386 binaries. */
 	c64_cache_mode cache_mode;
 	const char *cache_directory;     /* Null requests selection at cache open. */
 	uint64_t cache_bytes;
@@ -56,6 +58,7 @@ typedef struct {
 	bool perf_dump;
 	bool syscall_trace;
 	bool desktop;
+	bool replace_fex;                /* Delegate FEX/FEXInterpreter launches to x86_64_runner. */
 	c64_process_services services;
 	c64_va_mode va_mode;
 } c64_run_config;

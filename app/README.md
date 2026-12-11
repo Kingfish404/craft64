@@ -39,7 +39,7 @@ Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specificati
 
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
-| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, desktop symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`, and single-file CLI wrappers (`<cmd>` / `craft64-<cmd>`). |
+| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, `craft64-steam-compat`, desktop symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`, and single-file CLI wrappers (`<cmd>` / `craft64-<cmd>`). |
 | Single-file ARM64 CLI binaries | `$HOME/Applications/bin/` | Standalone single-binary ARM64 CLI tools (e.g., `herdr-linux-aarch64`), kept separate from multi-file GUI bundles under `$HOME/Applications/<app>/`. |
 | Self-contained ARM64 GUI app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh` for desktop GUI applications. Never install ARM64 binaries into host `/usr`. |
 | Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (214 packages recorded in `packages.tsv`), passed via `--rootfs`. |

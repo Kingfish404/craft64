@@ -1207,6 +1207,39 @@ static void diff_fuzz_regressions(void) {
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
 	}
+	/* 12. Diamond branch must not skip an SSA import consumed by a fused CMP+B.cond at join. */
+	{
+		const uint32_t prog[] = {
+			0x36100069u, /* 0x40000: tbz w9, #2, +12 (0x4000c) */
+			0x7100211fu, /* 0x40004: cmp w8, #8 (first import of w8 inside skipped region) */
+			0x540000c3u, /* 0x40008: b.cc +24 (0x40020) */
+			0x71001d1fu, /* 0x4000c: cmp w8, #7 (fused into next b.cc via side_flag) */
+			0x54000063u, /* 0x40010: b.cc +12 (0x4001c) */
+			0xd2800020u, /* 0x40014: mov x0, #1 */
+			0xd4000001u, /* 0x40018: svc #0 */
+			0xd2800040u, /* 0x4001c: mov x0, #2 */
+			0xd4000001u, /* 0x40020: svc #0 */
+		};
+		const c64_va_mode modes[] = {C64_VA_AUTO, C64_VA_BIASED, C64_VA_PORTABLE};
+		for (unsigned m = 0; m < C64_COUNT(modes); ++m) {
+			c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+			C64_REQUIRE(ref);
+			ref->context.x[8] = 9;
+			ref->context.x[9] = 0; /* bit 2 clear -> takes diamond branch over 0x40004..0x40008 */
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+			c64_run_config cfg = c64_run_config_default();
+			cfg.pretranslate = C64_PRETRANSLATE_OFF;
+			cfg.va_mode = modes[m];
+			cfg.engine = C64_ENGINE_JIT;
+			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			c64_report_view r0 = c64_engine_run(ref, (c64_budget){false, 0});
+			c64_report_view j0 = c64_engine_run(jit, (c64_budget){false, 0});
+			C64_CHECK(r0.kind == j0.kind && r0.pc.value == j0.pc.value);
+			C64_CHECK(ref->context.x[0] == 1 && jit->context.x[0] == 1);
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
 }
 
 void c64_test_rvv(void) {

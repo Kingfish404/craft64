@@ -12,6 +12,7 @@ mkdir -p root/usr/share/craft64-test root/lib
 printf overlay > root/lib/desktop-data
 ln -s /lib/desktop-data root/usr/share/craft64-test/link
 timeout 120 "$@" "$cli" --desktop --artifact-cache off --rootfs "$work/root" -- ./desktop overlay
+sh "$base/tests/integration/x86-dispatch.sh" "$cli" "$@"
 image="$base/build/weixin/WeChatLinux_arm64.AppImage"
 if [ "$#" -eq 0 ] && [ -f "$image" ]; then
 	timeout 180 "$cli" --desktop --artifact-cache off -- "$image" --appimage-extract wechat-payload.sha256

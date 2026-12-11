@@ -1,9 +1,11 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "test.h"
 #include "base/endian.h"
 #include "cli/options.h"
 #include "craft64/loader.h"
+#include "linux/desktop/internal.h"
 
+#include <elf.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,8 +225,160 @@ static void rootfs_user_discovery(void) {
 	(void)rmdir(dir);
 }
 
+#ifdef __linux__
+static const char *find_env_val(char *const env[], const char *key) {
+	size_t klen = strlen(key);
+	for (size_t i = 0; env && env[i]; ++i)
+		if (strncmp(env[i], key, klen) == 0 && env[i][klen] == '=')
+			return env[i] + klen + 1u;
+	return nullptr;
+}
+
+static void write_fake_elf(const char *path, uint8_t cls, uint16_t machine) {
+	uint8_t hdr[64] = {0};
+	memcpy(hdr, ELFMAG, SELFMAG);
+	hdr[EI_CLASS] = cls;
+	hdr[EI_DATA] = ELFDATA2LSB;
+	hdr[EI_VERSION] = EV_CURRENT;
+	c64_store_le16(hdr + 16, ET_EXEC);
+	c64_store_le16(hdr + 18, machine);
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+	close(fd);
+}
+
+static void x86_runner_dispatch_unit(void) {
+	c64_test_begin("x86 runner CLI parsing, ELF classification, FEX match and env sanitization");
+	c64_cli_options options;
+
+	/* Env defaults + CLI overrides for --x86-64-runner, --i386-runner, --replace-fex. */
+	char *simple[] = {"craft64", "guest"};
+	char *renv[] = {"CRAFT64_X86_64_RUNNER=/usr/bin/felix86", "CRAFT64_I386_RUNNER=/usr/bin/box32",
+					"CRAFT64_REPLACE_FEX=1", nullptr};
+	C64_REQUIRE(c64_cli_parse(2, simple, renv, 2, &options) == 0);
+	C64_CHECK(options.run.x86_64_runner && strcmp(options.run.x86_64_runner, "/usr/bin/felix86") == 0);
+	C64_CHECK(options.run.i386_runner && strcmp(options.run.i386_runner, "/usr/bin/box32") == 0);
+	C64_CHECK(options.run.replace_fex);
+	c64_cli_options_destroy(&options);
+
+	char *override_args[] = {"craft64", "--x86-64-runner", "/usr/bin/box64", "--i386-runner", "off",
+							"guest"};
+	C64_REQUIRE(c64_cli_parse((int)C64_COUNT(override_args), override_args, renv, 2, &options) == 0);
+	C64_CHECK(options.run.x86_64_runner && strcmp(options.run.x86_64_runner, "/usr/bin/box64") == 0);
+	C64_CHECK(options.run.i386_runner == nullptr);
+	C64_CHECK(options.run.replace_fex);
+	c64_cli_options_destroy(&options);
+
+	char *cli_fex[] = {"craft64", "--x86-64-runner", "felix86", "--replace-fex", "guest"};
+	char *fex_off[] = {"CRAFT64_REPLACE_FEX=0", nullptr};
+	C64_REQUIRE(c64_cli_parse((int)C64_COUNT(cli_fex), cli_fex, fex_off, 2, &options) == 0);
+	C64_CHECK(options.run.x86_64_runner && strcmp(options.run.x86_64_runner, "felix86") == 0);
+	C64_CHECK(options.run.replace_fex);
+	c64_cli_options_destroy(&options);
+
+	/* ELF classification and FEX interception checks. */
+	char dir[] = "/tmp/craft64-x86unit-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+	char x64_path[160], i386_path[160], arm_path[160], script_path[160], rootfs_dir[160];
+	C64_REQUIRE(snprintf(x64_path, sizeof(x64_path), "%s/game64", dir) > 0);
+	C64_REQUIRE(snprintf(i386_path, sizeof(i386_path), "%s/game32", dir) > 0);
+	C64_REQUIRE(snprintf(arm_path, sizeof(arm_path), "%s/helper_arm64", dir) > 0);
+	C64_REQUIRE(snprintf(script_path, sizeof(script_path), "%s/launch.sh", dir) > 0);
+	C64_REQUIRE(snprintf(rootfs_dir, sizeof(rootfs_dir), "%s/fex-rootfs", dir) > 0);
+	C64_REQUIRE(mkdir(rootfs_dir, 0700) == 0);
+	write_fake_elf(x64_path, ELFCLASS64, EM_X86_64);
+	write_fake_elf(i386_path, ELFCLASS32, EM_386);
+	write_fake_elf(arm_path, ELFCLASS64, EM_AARCH64);
+	int sfd = open(script_path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+	C64_REQUIRE(sfd >= 0);
+	C64_REQUIRE(write(sfd, "#!/bin/sh\nexit 0\n", 17) == 17);
+	close(sfd);
+
+	int fd = open(x64_path, O_RDONLY);
+	C64_REQUIRE(fd >= 0);
+	C64_CHECK(c64_classify_elf_fd(fd) == C64_ELF_X86_64);
+	close(fd);
+	fd = open(i386_path, O_RDONLY);
+	C64_REQUIRE(fd >= 0);
+	C64_CHECK(c64_classify_elf_fd(fd) == C64_ELF_I386);
+	close(fd);
+	fd = open(arm_path, O_RDONLY);
+	C64_REQUIRE(fd >= 0);
+	C64_CHECK(c64_classify_elf_fd(fd) == C64_ELF_AARCH64);
+	close(fd);
+	fd = open(script_path, O_RDONLY);
+	C64_REQUIRE(fd >= 0);
+	C64_CHECK(c64_classify_elf_fd(fd) == C64_ELF_OTHER);
+	close(fd);
+
+	c64_process proc = {.rootfs_path = "/opt/arm64-sysroot",
+						.x86_64_runner_path = "/usr/bin/felix86",
+						.run = {.replace_fex = true}};
+	size_t tidx = 0;
+	c64_elf_arch farch = C64_ELF_OTHER;
+	char resolved[C64_PATH_LIMIT] = {0};
+
+	char *fex_interp_argv[] = {"FEXInterpreter", x64_path, "--windowed", nullptr};
+	C64_CHECK(c64_x86_match_fex(&proc, "/opt/FEX/FEXInterpreter", fex_interp_argv, 3, &tidx, &farch,
+								resolved));
+	C64_CHECK(tidx == 1 && farch == C64_ELF_X86_64 && strcmp(resolved, x64_path) == 0);
+
+	char *fex_loader_argv[] = {"FEX", "-c", "/tmp/cfg", "--", script_path, "arg1", nullptr};
+	C64_CHECK(c64_x86_match_fex(&proc, "/opt/FEX/FEX", fex_loader_argv, 5, &tidx, &farch, resolved));
+	C64_CHECK(tidx == 4 && farch == C64_ELF_X86_64 && strcmp(resolved, script_path) == 0);
+
+	char *fex_ver_argv[] = {"FEX", "--version", nullptr};
+	C64_CHECK(!c64_x86_match_fex(&proc, "/opt/FEX/FEX", fex_ver_argv, 2, &tidx, &farch, resolved));
+
+	char *fex_arm_argv[] = {"FEXInterpreter", arm_path, nullptr};
+	C64_CHECK(!c64_x86_match_fex(&proc, "/opt/FEX/FEXInterpreter", fex_arm_argv, 2, &tidx, &farch,
+								resolved));
+
+	/* Environment sanitization for box64 vs felix86. */
+	char fex_rootfs_kv[192];
+	C64_REQUIRE(snprintf(fex_rootfs_kv, sizeof(fex_rootfs_kv), "FEX_ROOTFS=%s", rootfs_dir) > 0);
+	char *dirty_env[] = {
+		"DISPLAY=:0",
+		"LD_LIBRARY_PATH=/opt/arm64-sysroot/usr/lib:/usr/lib/aarch64-linux-gnu:/home/u/.local/share/Steam/steamrtarm64:/opt/game/lib64",
+		"LD_PRELOAD=/home/u/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so",
+		fex_rootfs_kv,
+		nullptr
+	};
+
+	c64_x86_env box_env = {0};
+	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/box64", dirty_env, 4, false, &box_env) == 0);
+	C64_CHECK(find_env_val(box_env.v, "LD_LIBRARY_PATH") == nullptr);
+	C64_CHECK(find_env_val(box_env.v, "LD_PRELOAD") == nullptr);
+	C64_CHECK(find_env_val(box_env.v, "CRAFT64_ORIG_LD_PRELOAD") != nullptr);
+	const char *box_ld = find_env_val(box_env.v, "BOX64_LD_LIBRARY_PATH");
+	C64_CHECK(box_ld != nullptr && strcmp(box_ld, "/opt/game/lib64") == 0);
+	C64_CHECK(find_env_val(box_env.v, "DISPLAY") && strcmp(find_env_val(box_env.v, "DISPLAY"), ":0") == 0);
+	c64_x86_env_destroy(&box_env);
+
+	c64_x86_env felix_env = {0};
+	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/felix86", dirty_env, 4, true, &felix_env) == 0);
+	const char *felix_ld = find_env_val(felix_env.v, "LD_LIBRARY_PATH");
+	C64_CHECK(felix_ld != nullptr && strcmp(felix_ld, "/opt/game/lib64") == 0);
+	C64_CHECK(find_env_val(felix_env.v, "LD_PRELOAD") == nullptr);
+	const char *fr = find_env_val(felix_env.v, "FELIX86_ROOTFS");
+	C64_CHECK(fr != nullptr && strcmp(fr, rootfs_dir) == 0);
+	c64_x86_env_destroy(&felix_env);
+
+	(void)unlink(x64_path);
+	(void)unlink(i386_path);
+	(void)unlink(arm_path);
+	(void)unlink(script_path);
+	(void)rmdir(rootfs_dir);
+	(void)rmdir(dir);
+}
+#endif
+
 void c64_test_binfmt(void) {
 	binfmt_cli_modes();
 	binfmt_program_fd_exec();
 	rootfs_user_discovery();
+#ifdef __linux__
+	x86_runner_dispatch_unit();
+#endif
 }

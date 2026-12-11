@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "linux/desktop.h"
+#include "linux/desktop/internal.h"
 #include "linux/desktop_memory.h"
 #ifdef __linux__
 #include "base/endian.h"
@@ -87,7 +87,8 @@ static int read_strings(c64_process *p, uint64_t address, strings *out) {
 /* Stage original targets outside the set of destination descriptors. Cycles are
 	read from these copies. A failed exec restores every modified descriptor. */
 static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[], char *const env[],
-						int image_fd, char *image_number, int launcher_fd) {
+						int image_fd, char *image_number, int launcher_fd,
+						bool is_craft64_launcher) {
 	struct {
 		int saved, flags, source;
 		bool changed;
@@ -129,8 +130,12 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 			ret = -EMFILE;
 		else {
 			map[extra].source = image_fd;
-			if (image_number)
-				snprintf(image_number, 16, "%d", extra);
+			if (image_number) {
+				if (is_craft64_launcher)
+					snprintf(image_number, 32, "%d", extra);
+				else
+					snprintf(image_number, 32, "/proc/self/fd/%d", extra);
+			}
 		}
 	}
 	for (int i = 0; !ret && i < C64_FD_LIMIT; ++i) {
@@ -206,8 +211,10 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 							lv[k++] = argv[0];
 						}
 						lv[k++] = (char *)target_prog;
-						lv[k++] = "--craft64-internal-launcher";
-						lv[k++] = (char *)program;
+						if (is_craft64_launcher) {
+							lv[k++] = "--craft64-internal-launcher";
+							lv[k++] = (char *)program;
+						}
 						for (size_t j = 1; j < argc; ++j)
 							lv[k++] = argv[j];
 						execve(ldso, lv, env);
@@ -245,6 +252,7 @@ typedef struct {
 	c64_fd_slot *slots;
 	int image_fd, launcher_fd, result;
 	char *image_number;
+	bool is_craft64_launcher;
 } exec_request;
 
 static void *exec_thread(void *opaque) {
@@ -258,18 +266,19 @@ static void *exec_thread(void *opaque) {
 		r->result = -errno;
 	else
 		r->result = remap_exec(r->slots, r->program, r->argv, r->env, r->image_fd, r->image_number,
-								r->launcher_fd);
+								r->launcher_fd, r->is_craft64_launcher);
 	pthread_mutex_unlock(&r->p->fd_lock);
 	return nullptr;
 }
 
 static int execute(c64_process *p, const char *program, char *const argv[], char *const env[], int image_fd,
-					char *image_number, int launcher_fd) {
+					char *image_number, int launcher_fd, bool is_craft64_launcher) {
 	pthread_mutex_lock(&p->thread_lock);
 	bool multiple = __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) > 1;
 	pthread_mutex_unlock(&p->thread_lock);
 	if (multiple) {
-		exec_request r = {p, program, argv, env, c64_fd_slots(p), image_fd, launcher_fd, 0, image_number};
+		exec_request r = {p, program, argv, env, c64_fd_slots(p), image_fd, launcher_fd, 0,
+							image_number, is_craft64_launcher};
 		pthread_t helper;
 		int err = pthread_create(&helper, nullptr, exec_thread, &r);
 		if (err)
@@ -278,15 +287,14 @@ static int execute(c64_process *p, const char *program, char *const argv[], char
 		return r.result;
 	}
 	pthread_mutex_lock(&p->fd_lock);
-	int result = remap_exec(c64_fd_slots(p), program, argv, env, image_fd, image_number, launcher_fd);
+	int result = remap_exec(c64_fd_slots(p), program, argv, env, image_fd, image_number, launcher_fd,
+							is_craft64_launcher);
 	pthread_mutex_unlock(&p->fd_lock);
 	return result;
 }
 
 static bool is_arm64_elf_fd(int fd) {
-	uint8_t header[20];
-	return pread(fd, header, sizeof(header), 0) == sizeof(header) && !memcmp(header, ELFMAG, SELFMAG) &&
-			header[EI_CLASS] == ELFCLASS64 && header[18] == EM_AARCH64 && header[19] == 0;
+	return c64_classify_elf_fd(fd) == C64_ELF_AARCH64;
 }
 
 static bool is_bin_path(const char *path) {
@@ -815,6 +823,55 @@ fail:
 	return err;
 }
 
+static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char *target_path,
+								const char *interp_arg, const char *script_path,
+								const strings *args, size_t arg_start, const strings *env,
+								int image_fd, bool from_fex) {
+	const char *runner_path = nullptr;
+	int runner_fd = -1;
+	if (x86_arch == C64_ELF_X86_64) {
+		runner_path = p->x86_64_runner_path;
+		runner_fd = p->x86_64_runner_fd;
+	} else if (x86_arch == C64_ELF_I386) {
+		if (p->i386_runner_path) {
+			runner_path = p->i386_runner_path;
+			runner_fd = p->i386_runner_fd;
+		} else if (from_fex) {
+			runner_path = p->x86_64_runner_path;
+			runner_fd = p->x86_64_runner_fd;
+		}
+	}
+	if (!runner_path && runner_fd < 0)
+		return -ENOENT;
+	c64_x86_env senv = {0};
+	int err = c64_x86_sanitize_env(p, runner_path, env->v, env->count, from_fex, &senv);
+	if (err)
+		return err;
+	size_t tail = args->count > arg_start ? args->count - arg_start : 0;
+	char **v = calloc(tail + 6u, sizeof(*v));
+	if (!v) {
+		c64_x86_env_destroy(&senv);
+		return -ENOMEM;
+	}
+	char fd_target[32];
+	size_t k = 0;
+	/* Preserve full runner path in argv[0]: box64 resolves itself from argv[0]
+		when invoked from outside PATH. */
+	v[k++] = (char *)(runner_path ? runner_path : "x86-runner");
+	v[k++] = image_fd >= 0 ? fd_target : (char *)target_path;
+	if (interp_arg && *interp_arg)
+		v[k++] = (char *)interp_arg;
+	if (script_path && *script_path)
+		v[k++] = (char *)script_path;
+	for (size_t j = arg_start; j < args->count; ++j)
+		v[k++] = args->v[j];
+	err = execute(p, runner_path, v, senv.v, image_fd, image_fd >= 0 ? fd_target : nullptr,
+					runner_fd, false);
+	free(v);
+	c64_x86_env_destroy(&senv);
+	return err;
+}
+
 static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	c64_process *p = c->p;
 	unsigned i = at ? 1 : 0;
@@ -858,8 +915,8 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		}
 	}
 	ssize_t n = readlink(proc, path, sizeof(path));
-	if (!arm)
-		arm = is_arm64_elf_fd(fd);
+	c64_elf_arch elf_arch = arm ? C64_ELF_AARCH64 : c64_classify_elf_fd(fd);
+	arm = elf_arch == C64_ELF_AARCH64;
 	if (n <= 0 || (size_t)n >= sizeof(path)) {
 		close(fd);
 		return -ENOENT;
@@ -875,9 +932,10 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		return err;
 	}
 	bool shebang_arm = false;
+	c64_elf_arch shebang_x86 = C64_ELF_OTHER;
 	int interp_fd = -1;
 	char interp[256] = {0}, interp_arg[256] = {0}, interp_path[C64_PATH_LIMIT] = {0};
-	if (!arm && path_matches && parse_shebang(fd, interp, interp_arg)) {
+	if (elf_arch == C64_ELF_OTHER && path_matches && parse_shebang(fd, interp, interp_arg)) {
 		int ifd = open_rootfs_arm64(p, interp, interp_path);
 		if (ifd >= 0) {
 			interp_fd = ifd;
@@ -885,10 +943,16 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		} else if (interp[0] == '/') {
 			ifd = open(interp, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 			if (ifd >= 0) {
-				if (is_arm64_elf_fd(ifd)) {
+				c64_elf_arch iarch = c64_classify_elf_fd(ifd);
+				if (iarch == C64_ELF_AARCH64) {
 					memcpy(interp_path, interp, strlen(interp) + 1);
 					interp_fd = ifd;
 					shebang_arm = true;
+				} else if ((iarch == C64_ELF_X86_64 && p->x86_64_runner_path) ||
+							(iarch == C64_ELF_I386 && p->i386_runner_path)) {
+					memcpy(interp_path, interp, strlen(interp) + 1);
+					shebang_x86 = iarch;
+					close(ifd);
 				} else {
 					close(ifd);
 				}
@@ -899,6 +963,36 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	err = read_strings(p, a[i + 1], &args);
 	if (!err)
 		err = read_strings(p, a[i + 2], &env);
+	if (!err && arm && !shebang_arm && p->run.replace_fex && p->x86_64_runner_path) {
+		size_t fex_tidx = 0;
+		c64_elf_arch fex_arch = C64_ELF_OTHER;
+		char fex_target[C64_PATH_LIMIT];
+		if (c64_x86_match_fex(p, path, args.v, args.count, &fex_tidx, &fex_arch, fex_target)) {
+			err = exec_via_x86_runner(p, fex_arch, fex_target, nullptr, nullptr, &args,
+									fex_tidx + 1u, &env, -1, true);
+			close(fd);
+			free_strings(&args);
+			free_strings(&env);
+			return err;
+		}
+	}
+	if (!err && ((elf_arch == C64_ELF_X86_64 && p->x86_64_runner_path) ||
+				(elf_arch == C64_ELF_I386 && p->i386_runner_path))) {
+		err = exec_via_x86_runner(p, elf_arch, path, nullptr, nullptr, &args, 1u, &env,
+								by_fd ? fd : -1, false);
+		close(fd);
+		free_strings(&args);
+		free_strings(&env);
+		return err;
+	}
+	if (!err && shebang_x86 != C64_ELF_OTHER) {
+		err = exec_via_x86_runner(p, shebang_x86, interp_path, interp_arg,
+								!at && orig_path[0] ? orig_path : path, &args, 1u, &env, -1, false);
+		close(fd);
+		free_strings(&args);
+		free_strings(&env);
+		return err;
+	}
 	if (!err && shebang_arm && interp_fd >= 0) {
 		size_t extra = interp_arg[0] ? 3u : 2u;
 		size_t tail = args.count > 1 ? args.count - 1 : 0;
@@ -934,7 +1028,7 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 		}
 	}
 	if (!err && (arm || shebang_arm)) {
-		char **v = calloc(args.count + 16, sizeof(*v));
+		char **v = calloc(args.count + 24, sizeof(*v));
 		if (!p->launcher_path && p->launcher_fd < 0)
 			err = -ENOENT;
 		else if (!v)
@@ -953,7 +1047,17 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 				v[k++] = "--rootfs";
 				v[k++] = (char *)p->rootfs_path;
 			}
-			char number[16];
+			if (p->x86_64_runner_path) {
+				v[k++] = "--x86-64-runner";
+				v[k++] = p->x86_64_runner_path;
+			}
+			if (p->i386_runner_path) {
+				v[k++] = "--i386-runner";
+				v[k++] = p->i386_runner_path;
+			}
+			if (p->run.replace_fex)
+				v[k++] = "--replace-fex";
+			char number[32];
 			if (arm && by_fd) {
 				v[k++] = "--craft64-internal-image-fd";
 				v[k++] = number;
@@ -968,7 +1072,7 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 				v[k++] = orig_path[0] ? orig_path : path;
 				for (size_t j = 1; j < args.count; ++j)
 					v[k++] = args.v[j];
-				err = execute(p, p->launcher_path, v, env.v, -1, nullptr, p->launcher_fd);
+				err = execute(p, p->launcher_path, v, env.v, -1, nullptr, p->launcher_fd, true);
 			} else {
 				v[k++] = "--argv0";
 				v[k++] = args.count ? args.v[0] : path;
@@ -976,12 +1080,12 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 				v[k++] = path;
 				for (size_t j = 1; j < args.count; ++j)
 					v[k++] = args.v[j];
-				err = execute(p, p->launcher_path, v, env.v, by_fd ? fd : -1, number, p->launcher_fd);
+				err = execute(p, p->launcher_path, v, env.v, by_fd ? fd : -1, number, p->launcher_fd, true);
 			}
 		}
 		free(v);
 	} else if (!err)
-		err = execute(p, by_fd ? nullptr : path, args.v, env.v, by_fd ? fd : -1, nullptr, -1);
+		err = execute(p, by_fd ? nullptr : path, args.v, env.v, by_fd ? fd : -1, nullptr, -1, false);
 	close(fd);
 	free_strings(&args);
 	free_strings(&env);

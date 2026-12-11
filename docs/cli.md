@@ -8,6 +8,9 @@ The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Put each option va
 | `--rootfs` | Directory for guest files and the ELF interpreter. The main executable is opened at the host program path. |
 | `--desktop` | Full Linux compatibility mode (default): local executor, writable host paths, rootfs overlay, host sockets, IPC, threads, fork and exec. |
 | `--sandbox` | Single-task deterministic sandbox mode (58-syscall isolated personality without host filesystem writes or threading). |
+| `--x86-64-runner` | Native host runner (`PATH`, command name in `PATH`, or `off`) for `EM_X86_64` child binaries (such as `felix86` or `box64`). Pre-opened above guest fds so delegation also works inside `srt-bwrap` containers, with automatic stripping of ARM64 `LD_LIBRARY_PATH` and incompatible `LD_PRELOAD`. |
+| `--i386-runner` | Native host runner (`PATH`, command name in `PATH`, or `off`) for 32-bit `EM_386` child binaries (such as `box32`). |
+| `--replace-fex` | When `--x86-64-runner` is configured, transparently redirect ARM64 `FEX`/`FEXInterpreter`/`FEXLoader` launches targeting x86 executables or scripts directly to the native host x86 runner (avoiding double `x86 -> AArch64 -> RV64` translation). |
 | `--argv0` | Override guest `argv[0]` while opening the host ELF at `PROGRAM`. Useful for multicall binaries and wrappers. |
 | `--max-instructions` | Maximum retired instructions per run. Zero stops before the first instruction. Omission permits an unlimited run. |
 | `--jit-pretranslate` | `off` discovers code on demand, `entry` (default) seeds entry successors, `aot` builds or maps the bounded ELF bundle. |
@@ -47,6 +50,10 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
 | `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
+| `CRAFT64_X86_64_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_X86_64` child binaries. Overridden by `--x86-64-runner`. |
+| `CRAFT64_I386_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_386` child binaries. Overridden by `--i386-runner`. |
+| `CRAFT64_REPLACE_FEX` | Redirect `FEX`/`FEXInterpreter` launches to `CRAFT64_X86_64_RUNNER` (`1` to enable, `0` default). Overridden by `--replace-fex`. |
+| `CRAFT64_X86_KEEP_PRELOAD` | Set to `1` to preserve host `LD_PRELOAD` when delegating to a native x86 runner (by default `LD_PRELOAD` is stripped and saved to `CRAFT64_ORIG_LD_PRELOAD` to prevent cross-architecture `ld.so` errors). |
 | `CRAFT64_HOST_THUNKS` | Enable (`1`, default) or disable (`0`) native host-library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `liblz4`, `libbrotli`, `liblzma`, `libbz2`, `libwebp`, `libxxhash`, `libcrypto`, `libpixman`). |
 | `CRAFT64_GRAPHICS_THUNKS` | Enable (`1`) or disable (`0`) host EGL 1.5 / OpenGL ES 3.2 / Vulkan thunks with X11 display bridging and zero-copy `glMapBufferRange` host-buffer mapping. When unset, auto-disabled if `LIBGL_ALWAYS_SOFTWARE=1` or `GALLIUM_DRIVER` selects `virpipe`, `llvmpipe`, or `softpipe`. |
 | `CRAFT64_COMPILER_FD` | Private inherited worker channel. The worker requires one valid decimal descriptor. |

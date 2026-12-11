@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "linux/desktop.h"
+#include "linux/desktop/internal.h"
 #include "linux/desktop_memory.h"
 #include "elf/elf.h"
 #include "jit/frontend.h"
@@ -30,6 +30,8 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 						.exe_fd = -1,
 						.cmdline_fd = -1,
 						.launcher_fd = -1,
+						.x86_64_runner_fd = -1,
+						.i386_runner_fd = -1,
 						.heap_floor = heap,
 						.brk = heap,
 						.mmap_cursor = 0x80000000,
@@ -92,6 +94,10 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 			} else
 				p->launcher_fd = self_fd;
 		}
+#ifdef __linux__
+		c64_runner_open(config->x86_64_runner, &p->x86_64_runner_path, &p->x86_64_runner_fd);
+		c64_runner_open(config->i386_runner, &p->i386_runner_path, &p->i386_runner_fd);
+#endif
 		DIR *fddir = opendir("/proc/self/fd");
 		if (fddir) {
 			int dfd = dirfd(fddir);
@@ -145,6 +151,18 @@ void c64_process_destroy(c64_process *p) {
 	if (p->launcher_fd >= 0) {
 		close(p->launcher_fd);
 		p->launcher_fd = -1;
+	}
+	free(p->x86_64_runner_path);
+	p->x86_64_runner_path = nullptr;
+	if (p->x86_64_runner_fd >= 0) {
+		close(p->x86_64_runner_fd);
+		p->x86_64_runner_fd = -1;
+	}
+	free(p->i386_runner_path);
+	p->i386_runner_path = nullptr;
+	if (p->i386_runner_fd >= 0) {
+		close(p->i386_runner_fd);
+		p->i386_runner_fd = -1;
 	}
 	if (p->locks_ready) {
 		pthread_cond_destroy(&p->thread_cond);

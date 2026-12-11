@@ -1,0 +1,489 @@
+#!/usr/bin/env bash
+# craft64-steam-compat: install, inspect, and invoke native RV64 x86-64 runners
+# (felix86 / box64) as Steam compatibility tools under ARM64 Steam on CRaft64,
+# eliminating double translation (x86-64 -> AArch64 -> RV64 -> single x86-64 -> RV64).
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage:
+  craft64-steam-compat install [OPTIONS]
+  craft64-steam-compat uninstall [--name NAME] [--steam-home DIR]
+  craft64-steam-compat status [--steam-home DIR]
+  craft64-steam-compat run [OPTIONS] [--] PROGRAM [ARG ...]
+
+Options:
+  --runner auto|box64|felix86|PATH  Native RV64 x86-64 runner (default: auto)
+  --name NAME                       Compatibility tool directory/key name
+  --rootfs PATH                     x86-64 guest rootfs (used by felix86; auto-detects fex-mesa)
+  --gpu auto|virgl|native|sw        GPU mode (default: auto)
+  --proton PATH                     Optional x86-64 Proton 'proton' script for Windows games
+  --steam-home DIR                  Steam root directory (default: $HOME/.local/share/Steam)
+  --dry-run                         Print resolved environment and command without executing
+  -h, --help                        Show this help
+EOF
+}
+
+detect_runner_kind() {
+	local base
+	base=$(basename "$1" | tr '[:upper:]' '[:lower:]')
+	case "$base" in
+	*box64*|*box32*) printf '%s\n' "box64" ;;
+	*felix86*)       printf '%s\n' "felix86" ;;
+	*)               printf '%s\n' "generic" ;;
+	esac
+}
+
+resolve_runner_path() {
+	local spec="$1"
+	if [[ "$spec" == */* ]]; then
+		if [[ -x "$spec" ]]; then
+			readlink -f "$spec" 2>/dev/null || printf '%s\n' "$spec"
+			return 0
+		fi
+		return 1
+	fi
+	local found
+	found=$(command -v "$spec" 2>/dev/null || true)
+	if [[ -n "$found" && -x "$found" ]]; then
+		readlink -f "$found" 2>/dev/null || printf '%s\n' "$found"
+		return 0
+	fi
+	return 1
+}
+
+default_x86_rootfs() {
+	local candidate="${FELIX86_ROOTFS:-}"
+	if [[ -n "$candidate" && -d "$candidate" ]]; then
+		printf '%s\n' "$candidate"
+		return 0
+	fi
+	if [[ -d "$HOME/Applications/steam/fex-mesa" ]]; then
+		printf '%s\n' "$HOME/Applications/steam/fex-mesa"
+		return 0
+	fi
+	printf '\n'
+}
+
+filter_ld_library_path() {
+	local raw="$1"
+	local rootfs="${CRAFT64_ROOTFS:-}"
+	local out="" seg
+	local IFS=":"
+	for seg in $raw; do
+		[[ -z "$seg" ]] && continue
+		if [[ -n "$rootfs" && ( "$seg" == "$rootfs" || "$seg" == "$rootfs"/* ) ]]; then
+			continue
+		fi
+		case "$seg" in
+		*aarch64-linux-gnu*|*/steamrtarm64*|steamrtarm64|steamrtarm64/*|*/linuxarm64*|linuxarm64|linuxarm64/*)
+			continue
+			;;
+		esac
+		if [[ -n "$out" ]]; then
+			out="${out}:${seg}"
+		else
+			out="$seg"
+		fi
+	done
+	printf '%s' "$out"
+}
+
+run_native_x86() {
+	local runner_path="$1"
+	local x86_rootfs="$2"
+	local gpu_mode="$3"
+	local proton_script="$4"
+	local dry_run="$5"
+	shift 5
+
+	if [[ "$#" -lt 1 ]]; then
+		echo "craft64-steam-compat: missing target program" >&2
+		return 2
+	fi
+
+	local kind
+	kind=$(detect_runner_kind "$runner_path")
+
+	# 1. Strip ARM64 LD_LIBRARY_PATH pollution and incompatible host LD_PRELOAD.
+	local filtered_ld=""
+	if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+		filtered_ld=$(filter_ld_library_path "$LD_LIBRARY_PATH")
+	fi
+	if [[ "${CRAFT64_X86_KEEP_PRELOAD:-0}" != "1" && -n "${LD_PRELOAD:-}" ]]; then
+		export CRAFT64_ORIG_LD_PRELOAD="${CRAFT64_ORIG_LD_PRELOAD:-$LD_PRELOAD}"
+		unset LD_PRELOAD
+	fi
+
+	# 2. Select GPU mode (auto prefers live craft64-virgl-server socket).
+	local sock="${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
+	if [[ "$gpu_mode" == "auto" ]]; then
+		if [[ -S "$sock" ]]; then
+			gpu_mode="virgl"
+		elif [[ "$kind" == "box64" ]]; then
+			gpu_mode="native"
+		else
+			gpu_mode="sw"
+		fi
+	fi
+	case "$gpu_mode" in
+	virgl)
+		export LIBGL_ALWAYS_SOFTWARE=1
+		export GALLIUM_DRIVER=virpipe
+		export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
+		export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
+		export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
+		unset MESA_LOADER_DRIVER_OVERRIDE || true
+		;;
+	native)
+		export LIBGL_ALWAYS_SOFTWARE=0
+		unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+		;;
+	sw)
+		export LIBGL_ALWAYS_SOFTWARE=1
+		export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
+		export MESA_LOADER_DRIVER_OVERRIDE=swrast
+		;;
+	*)
+		echo "craft64-steam-compat: unknown GPU mode: $gpu_mode" >&2
+		return 2
+		;;
+	esac
+
+	# 3. Runner-specific environment setup.
+	export CRAFT64_X86_64_RUNNER="$runner_path"
+	if [[ "$kind" == "box64" ]]; then
+		local box_ld="${BOX64_LD_LIBRARY_PATH:-}"
+		local extra_dir
+		for extra_dir in "$HOME/.steam/sdk64" "$HOME/.steam/sdk32" \
+			"${x86_rootfs:+$x86_rootfs/usr/lib/x86_64-linux-gnu}" \
+			"${x86_rootfs:+$x86_rootfs/lib/x86_64-linux-gnu}"; do
+			if [[ -n "$extra_dir" && -d "$extra_dir" ]]; then
+				box_ld="${box_ld:+${box_ld}:}${extra_dir}"
+			fi
+		done
+		if [[ -n "$filtered_ld" ]]; then
+			box_ld="${box_ld:+${box_ld}:}${filtered_ld}"
+		fi
+		if [[ -n "$box_ld" ]]; then
+			export BOX64_LD_LIBRARY_PATH="$box_ld"
+		fi
+		if [[ -z "${BOX64_BASH:-}" && -n "$x86_rootfs" && -x "$x86_rootfs/usr/bin/bash" ]]; then
+			export BOX64_BASH="$x86_rootfs/usr/bin/bash"
+		fi
+		unset LD_LIBRARY_PATH
+		export BOX64_DYNAREC="${BOX64_DYNAREC:-1}"
+		export BOX64_LOG="${BOX64_LOG:-0}"
+	else
+		if [[ -n "$filtered_ld" ]]; then
+			export LD_LIBRARY_PATH="$filtered_ld"
+		else
+			unset LD_LIBRARY_PATH
+		fi
+		if [[ "$kind" == "felix86" ]]; then
+			if [[ -z "${FELIX86_NO_CONFIG_FILE:-}" && ! -r /etc/opt/felix86/config.toml ]]; then
+				export FELIX86_NO_CONFIG_FILE=1
+			fi
+			if [[ -z "${FELIX86_ROOTFS:-}" && -n "$x86_rootfs" && -d "$x86_rootfs" ]]; then
+				export FELIX86_ROOTFS="$x86_rootfs"
+			fi
+		fi
+	fi
+
+	# 4. Build final native RV64 command (handle #! shell-script game launchers cleanly).
+	local cmd=()
+	local target="$1"
+	local is_script=0
+	if [[ -f "$target" ]]; then
+		local magic=""
+		magic=$(LC_ALL=C head -c 2 "$target" 2>/dev/null || true)
+		[[ "$magic" == "#!" ]] && is_script=1
+	fi
+	if [[ -n "$proton_script" ]]; then
+		cmd=("$runner_path" "$proton_script" "$@")
+	elif [[ "$kind" == "felix86" && "$is_script" == "1" ]]; then
+		local x86_bash=""
+		local rfs="${FELIX86_ROOTFS:-$x86_rootfs}"
+		if [[ -n "$rfs" && -x "$rfs/usr/bin/bash" ]]; then
+			x86_bash="$rfs/usr/bin/bash"
+		elif [[ -n "$rfs" && -x "$rfs/bin/sh" ]]; then
+			x86_bash="$rfs/bin/sh"
+		fi
+		if [[ -n "$x86_bash" ]]; then
+			cmd=("$runner_path" "$x86_bash" "$@")
+		else
+			cmd=("$runner_path" "$@")
+		fi
+	else
+		cmd=("$runner_path" "$@")
+	fi
+
+	if [[ "$dry_run" == "1" || "${CRAFT64_COMPAT_DRY_RUN:-0}" == "1" ]]; then
+		printf 'runner=%s\n' "$runner_path"
+		printf 'kind=%s\n' "$kind"
+		printf 'gpu_mode=%s\n' "$gpu_mode"
+		printf 'LD_LIBRARY_PATH=%s\n' "${LD_LIBRARY_PATH:-}"
+		printf 'LD_PRELOAD=%s\n' "${LD_PRELOAD:-}"
+		printf 'CRAFT64_ORIG_LD_PRELOAD=%s\n' "${CRAFT64_ORIG_LD_PRELOAD:-}"
+		printf 'BOX64_LD_LIBRARY_PATH=%s\n' "${BOX64_LD_LIBRARY_PATH:-}"
+		printf 'FELIX86_ROOTFS=%s\n' "${FELIX86_ROOTFS:-}"
+		printf 'GALLIUM_DRIVER=%s\n' "${GALLIUM_DRIVER:-}"
+		printf 'exec='
+		printf '%q ' "${cmd[@]}"
+		printf '\n'
+		return 0
+	fi
+
+	exec "${cmd[@]}"
+}
+
+install_single_tool() {
+	local steam_home="$1"
+	local tool_name="$2"
+	local runner_path="$3"
+	local x86_rootfs="$4"
+	local gpu_mode="$5"
+	local proton_script="$6"
+
+	local kind display_name from_os
+	kind=$(detect_runner_kind "$runner_path")
+	if [[ -n "$proton_script" ]]; then
+		from_os="windows"
+		display_name="${tool_name} (Native RV64 ${kind} + Proton)"
+	else
+		from_os="linux"
+		display_name="${tool_name} (Native RV64 ${kind}, x86-64 -> RV64)"
+	fi
+
+	local compat_dir="$steam_home/compatibilitytools.d/$tool_name"
+	mkdir -p "$compat_dir"
+
+	cat >"$compat_dir/compatibilitytool.vdf" <<EOF
+"compatibilitytools"
+{
+	"compat_tools"
+	{
+		"${tool_name}"
+		{
+			"install_path" "."
+			"display_name" "${display_name}"
+			"from_oslist"  "${from_os}"
+			"to_oslist"    "linux"
+		}
+	}
+}
+EOF
+
+	cat >"$compat_dir/toolmanifest.vdf" <<'EOF'
+"manifest"
+{
+	"version" "2"
+	"commandline" "/launch.sh %verb%"
+	"use_sessions" "1"
+}
+EOF
+
+	cat >"$compat_dir/launch.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+RUNNER=$(printf '%q' "$runner_path")
+X86_ROOTFS=$(printf '%q' "$x86_rootfs")
+GPU_MODE=$(printf '%q' "$gpu_mode")
+PROTON_SCRIPT=$(printf '%q' "$proton_script")
+SELF_HELPER=$(printf '%q' "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")")
+
+verb="\${1:-}"
+case "\$verb" in
+getcompatpath|getnativepath)
+	printf '%s\n' "\${2:-}"
+	exit 0
+	;;
+run|waitforexitandrun)
+	shift
+	;;
+esac
+
+if [[ "\$#" -lt 1 ]]; then
+	echo "${tool_name}: missing command" >&2
+	exit 2
+fi
+
+if command -v craft64-steam-compat >/dev/null 2>&1; then
+	args=(--runner "\$RUNNER" --gpu "\$GPU_MODE")
+	[[ -n "\$X86_ROOTFS" ]] && args+=(--rootfs "\$X86_ROOTFS")
+	[[ -n "\$PROTON_SCRIPT" ]] && args+=(--proton "\$PROTON_SCRIPT")
+	exec craft64-steam-compat run "\${args[@]}" -- "\$@"
+fi
+
+if [[ -x "\$SELF_HELPER" ]]; then
+	args=(--runner "\$RUNNER" --gpu "\$GPU_MODE")
+	[[ -n "\$X86_ROOTFS" ]] && args+=(--rootfs "\$X86_ROOTFS")
+	[[ -n "\$PROTON_SCRIPT" ]] && args+=(--proton "\$PROTON_SCRIPT")
+	exec "\$SELF_HELPER" run "\${args[@]}" -- "\$@"
+fi
+
+# Minimal standalone fallback if craft64-steam-compat is moved.
+unset LD_PRELOAD LD_LIBRARY_PATH
+export CRAFT64_X86_64_RUNNER="\$RUNNER"
+if [[ -n "\$PROTON_SCRIPT" ]]; then
+	exec "\$RUNNER" "\$PROTON_SCRIPT" "\$@"
+fi
+exec "\$RUNNER" "\$@"
+EOF
+	chmod 0755 "$compat_dir/launch.sh"
+	echo "Installed Steam compatibility tool: $tool_name -> $runner_path ($compat_dir)"
+}
+
+cmd="${1:-help}"
+if [[ "$#" -gt 0 ]]; then
+	shift
+fi
+
+runner="auto"
+tool_name=""
+x86_rootfs=""
+gpu_mode="auto"
+proton_script=""
+steam_home="${STEAM_HOME:-$HOME/.local/share/Steam}"
+dry_run="0"
+
+case "$cmd" in
+install)
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--runner)     runner="${2:?missing --runner value}"; shift 2 ;;
+		--name)       tool_name="${2:?missing --name value}"; shift 2 ;;
+		--rootfs)     x86_rootfs="${2:?missing --rootfs value}"; shift 2 ;;
+		--gpu)        gpu_mode="${2:?missing --gpu value}"; shift 2 ;;
+		--proton)     proton_script="${2:?missing --proton value}"; shift 2 ;;
+		--steam-home) steam_home="${2:?missing --steam-home value}"; shift 2 ;;
+		-h|--help)    usage; exit 0 ;;
+		*)            echo "craft64-steam-compat: unknown option: $1" >&2; exit 2 ;;
+		esac
+	done
+	[[ -z "$x86_rootfs" ]] && x86_rootfs=$(default_x86_rootfs)
+	if [[ "$runner" == "auto" ]]; then
+		installed=0
+		for cand in felix86 box64; do
+			if rpath=$(resolve_runner_path "$cand"); then
+				cname="$tool_name"
+				if [[ -z "$cname" ]]; then
+					if [[ "$cand" == "felix86" ]]; then
+						cname="CRaft64-felix86"
+					else
+						cname="CRaft64-Box64"
+					fi
+				fi
+				install_single_tool "$steam_home" "$cname" "$rpath" "$x86_rootfs" "$gpu_mode" "$proton_script"
+				installed=$((installed + 1))
+			fi
+		done
+		if [[ "$installed" -eq 0 ]]; then
+			echo "craft64-steam-compat: neither felix86 nor box64 found in PATH (pass --runner PATH explicitly)" >&2
+			exit 1
+		fi
+	else
+		if ! rpath=$(resolve_runner_path "$runner"); then
+			echo "craft64-steam-compat: runner not executable or not found: $runner" >&2
+			exit 1
+		fi
+		if [[ -z "$tool_name" ]]; then
+			case "$(detect_runner_kind "$rpath")" in
+			felix86) tool_name="CRaft64-felix86" ;;
+			box64)   tool_name="CRaft64-Box64" ;;
+			*)       tool_name="CRaft64-x86" ;;
+			esac
+		fi
+		install_single_tool "$steam_home" "$tool_name" "$rpath" "$x86_rootfs" "$gpu_mode" "$proton_script"
+	fi
+	;;
+uninstall)
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--name)       tool_name="${2:?missing --name value}"; shift 2 ;;
+		--steam-home) steam_home="${2:?missing --steam-home value}"; shift 2 ;;
+		-h|--help)    usage; exit 0 ;;
+		*)            echo "craft64-steam-compat: unknown option: $1" >&2; exit 2 ;;
+		esac
+	done
+	compat_root="$steam_home/compatibilitytools.d"
+	if [[ -n "$tool_name" ]]; then
+		rm -rf "$compat_root/$tool_name"
+		echo "Removed $compat_root/$tool_name"
+	else
+		removed=0
+		for d in "$compat_root"/CRaft64-*; do
+			if [[ -d "$d" ]]; then
+				rm -rf "$d"
+				echo "Removed $d"
+				removed=$((removed + 1))
+			fi
+		done
+		if [[ "$removed" -eq 0 ]]; then
+			echo "No CRaft64-* compatibility tools installed under $compat_root"
+		fi
+	fi
+	;;
+status)
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--steam-home) steam_home="${2:?missing --steam-home value}"; shift 2 ;;
+		-h|--help)    usage; exit 0 ;;
+		*)            echo "craft64-steam-compat: unknown option: $1" >&2; exit 2 ;;
+		esac
+	done
+	printf 'felix86: %s\n' "$(resolve_runner_path felix86 || echo 'not found')"
+	printf 'box64:   %s\n' "$(resolve_runner_path box64 || echo 'not found')"
+	printf 'rootfs:  %s\n' "$(default_x86_rootfs | sed 's/^$/none/')"
+	sock="${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
+	if [[ -S "$sock" ]]; then
+		printf 'virgl:   active (%s)\n' "$sock"
+	else
+		printf 'virgl:   inactive (%s)\n' "$sock"
+	fi
+	compat_root="$steam_home/compatibilitytools.d"
+	printf 'tools:   %s\n' "$compat_root"
+	if [[ -d "$compat_root" ]]; then
+		for d in "$compat_root"/CRaft64-*; do
+			[[ -d "$d" ]] && printf '  - %s\n' "$(basename "$d")"
+		done
+	fi
+	;;
+run)
+	while [[ "$#" -gt 0 ]]; do
+		case "$1" in
+		--runner)     runner="${2:?missing --runner value}"; shift 2 ;;
+		--rootfs)     x86_rootfs="${2:?missing --rootfs value}"; shift 2 ;;
+		--gpu)        gpu_mode="${2:?missing --gpu value}"; shift 2 ;;
+		--proton)     proton_script="${2:?missing --proton value}"; shift 2 ;;
+		--dry-run)    dry_run="1"; shift ;;
+		--)           shift; break ;;
+		-h|--help)    usage; exit 0 ;;
+		-*)           echo "craft64-steam-compat: unknown option: $1" >&2; exit 2 ;;
+		*)            break ;;
+		esac
+	done
+	[[ -z "$x86_rootfs" ]] && x86_rootfs=$(default_x86_rootfs)
+	if [[ "$runner" == "auto" ]]; then
+		rpath=$(resolve_runner_path felix86 || resolve_runner_path box64 || true)
+		if [[ -z "$rpath" ]]; then
+			echo "craft64-steam-compat: neither felix86 nor box64 found in PATH" >&2
+			exit 1
+		fi
+	else
+		if ! rpath=$(resolve_runner_path "$runner"); then
+			echo "craft64-steam-compat: runner not executable or not found: $runner" >&2
+			exit 1
+		fi
+	fi
+	run_native_x86 "$rpath" "$x86_rootfs" "$gpu_mode" "$proton_script" "$dry_run" "$@"
+	;;
+-h|--help|help)
+	usage
+	;;
+*)
+	echo "craft64-steam-compat: unknown command: $cmd" >&2
+	usage >&2
+	exit 2
+	;;
+esac
