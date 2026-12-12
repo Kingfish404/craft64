@@ -608,9 +608,13 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 			}
 		}
 		defer_in_stub = e->flag_mode[flag_op] == 2 || (e->fused && flag_op == e->flag_op);
-		bool prev_same = op > 0 && e->unit->ops[op - 1].tag == C64_IR_SIDE_EXIT &&
+		bool prev_live = e->fused && flag_op == e->flag_op && fp->c && !e->lazy_result &&
+						!e->omit[fp->c - 1] && op > 0 && e->unit->ops[op - 1].condition <= C64_NE;
+		bool prev_same = op > 0 && e->side_count > 0 &&
+						e->side[e->side_count - 1].op == op - 1 &&
+						e->unit->ops[op - 1].tag == C64_IR_SIDE_EXIT &&
 						!e->unit->ops[op - 1].mode && !e->diamond_dst[op - 1] &&
-						!e->diamond_join[p->origin] &&
+						!e->diamond_join[p->origin] && !prev_live &&
 						e->unit->ops[op - 1].origin + 1 == p->origin &&
 						e->side_flag[op - 1] == e->side_flag[op] &&
 						fp->tag == C64_IR_FLAGS && fp->mode == 1 &&

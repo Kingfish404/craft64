@@ -40,7 +40,7 @@ Runbook for obtaining, installing, registering, launching, and cleanly terminati
 
 ## 3. Launcher Script (`$HOME/Applications/weixin/run-weixin.sh`)
 
-Symlink `$HOME/.local/bin/craft64-weixin` -> `$HOME/Applications/weixin/run-weixin.sh` (supports `CRAFT64_GPU_MODE=virgl|thunk|sw`, auto-selecting `virgl` when `craft64-virgl-server` is running):
+Symlink `$HOME/.local/bin/craft64-weixin` -> `$HOME/Applications/weixin/run-weixin.sh` (supports `CRAFT64_GPU_MODE=virgl|thunk|sw`, auto-selecting `virgl` when `craft64-virgl-server` is running, else zero-daemon `thunk` when `/dev/dri/renderD128` is accessible):
 
 ```bash
 #!/usr/bin/env bash
@@ -50,11 +50,19 @@ dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 apps_dir="$(dirname "$dir")"
 rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
 export DISPLAY="${DISPLAY:-:0}"
-export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
+  export XAUTHORITY="$HOME/.Xauthority"
+fi
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 gpu_mode="${CRAFT64_GPU_MODE:-}"
 if [ -z "$gpu_mode" ]; then
-  if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then gpu_mode="virgl"; else gpu_mode="sw"; fi
+  if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
+    gpu_mode="virgl"
+  elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+    gpu_mode="thunk"
+  else
+    gpu_mode="sw"
+  fi
 fi
 case "$gpu_mode" in
   virgl)

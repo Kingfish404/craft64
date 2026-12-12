@@ -80,9 +80,40 @@ export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 export QT_ENABLE_REGEXP_JIT="${QT_ENABLE_REGEXP_JIT:-0}"
 export QT_PLUGIN_PATH="$rel_dir:$rel_dir/plugins"
 export LD_LIBRARY_PATH="$rel_dir:$rel_dir/plugins/dtwebview${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBGL_ALWAYS_SOFTWARE=1
-export MESA_LOADER_DRIVER_OVERRIDE=swrast
-export GALLIUM_DRIVER=llvmpipe
+
+gpu_mode="${CRAFT64_GPU_MODE:-}"
+if [ -z "$gpu_mode" ]; then
+  if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+    gpu_mode="thunk"
+  elif [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
+    gpu_mode="virgl"
+  else
+    gpu_mode="sw"
+  fi
+fi
+
+case "$gpu_mode" in
+  thunk)
+    export CRAFT64_GRAPHICS_THUNKS=1
+    export QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-xcb_egl}"
+    export QT_OPENGL="${QT_OPENGL:-es2}"
+    export LIBGL_ALWAYS_SOFTWARE=0
+    unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+    ;;
+  virgl)
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=virpipe
+    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
+    export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
+    export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
+    export CRAFT64_GRAPHICS_THUNKS=0
+    ;;
+  *)
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export MESA_LOADER_DRIVER_OVERRIDE=swrast
+    export GALLIUM_DRIVER=llvmpipe
+    ;;
+esac
 
 cache_args=()
 if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
@@ -106,6 +137,7 @@ ln -sfn "$HOME/Applications/dingtalk/run-dingtalk.sh" "$HOME/.local/bin/craft64-
 
 ## 4. Runtime Notes & Configuration
 
+- **Zero-daemon Hardware GPU Acceleration for Qt5 (`CRAFT64_GPU_MODE=thunk`, launcher default)**: When `/dev/dri/renderD128` is accessible, `run-dingtalk.sh` enables Route 1 host EGL/GLES 3.2 thunks (`QT_XCB_GL_INTEGRATION=xcb_egl`, `QT_OPENGL=es2`, with `craft64`'s automatic `EGL_OPENGL_BIT -> EGL_OPENGL_ES2_BIT` config/API fallback and depth-32 Pbuffer + `XShmPutImage` presentation), while keeping `--disable-gpu --disable-gpu-compositing` on the command line for DingTalk's embedded `dtwebview` (CEF 109), which otherwise falls back to an unstable `in-process-gpu` mode on Linux.
 - **`QT_ENABLE_REGEXP_JIT=0`**: Prevents Qt5's legacy PCRE/YARR JIT from emitting incompatible self-modifying code paths.
 - **Lightweight footprint**: Unlike full Electron apps, DingTalk's Qt5 + `dtwebview` architecture uses only **4 processes** and **~1.7–1.9 GiB steady RSS** with ~0.1% idle CPU, making it well suited even for entry-level RV64 boards such as SpacemiT K1.
 - **User Data & Cache**: `$HOME/.local/share/DingTalk/` and `$HOME/.config/DingTalk/`.

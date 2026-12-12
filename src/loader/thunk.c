@@ -370,8 +370,9 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 		const uint8_t *ph = phbuf + (size_t)i * phent;
 		uint32_t ptype = rd32(ph), pflags = rd32(ph + 4);
 		uint64_t poff = rd64(ph + 8), pvaddr = rd64(ph + 16), pfilesz = rd64(ph + 32);
-		if (ptype == 1 && (pflags & 1u) && map_off >= poff && map_off < poff + pfilesz) {
-			load_bias = map_addr - (pvaddr + (map_off - poff));
+		uint64_t poff_page = poff & ~(uint64_t)0xfffu;
+		if (ptype == 1 && (pflags & 1u) && map_off >= poff_page && map_off < poff + pfilesz) {
+			load_bias = map_addr + poff - pvaddr - map_off;
 			found_load = true;
 		} else if (ptype == 2) {
 			dyn_off = poff;

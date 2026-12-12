@@ -51,6 +51,7 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind);
 /* Helper utilities shared between host_thunk.c and graphics_thunk.c. */
 void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool write);
 uint64_t c64_thunk_read_arg(c64_native_frame *f, unsigned idx);
+uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str);
 uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host_sym_desc *desc);
 c64_status c64_thunk_vm_map_host(c64_vm *vm, void *host_ptr, size_t size, unsigned perm,
 								uint64_t *guest_va_out, size_t *mapped_size_out);

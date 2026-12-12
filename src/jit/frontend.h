@@ -116,9 +116,23 @@ typedef struct c64_jit {
 	c64_jit_stats stats;
 	uint8_t *set_next;
 	uint8_t *set_ref;
+	uint64_t *set_tags;
 	c64_jit_block *blocks;
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == 0 && offsetof(c64_jit, pic_log_len) == 8);
+
+static inline void c64_jit_set_tag(c64_jit *j, const c64_jit_block *b) {
+	if (j->set_tags && b >= j->blocks &&
+		b < j->blocks + (size_t)j->set_count * j->way_count)
+		j->set_tags[(size_t)(b - j->blocks)] = b->key.count ? (b->key.pc.value | UINT64_C(1)) : 0;
+}
+
+static inline void c64_jit_clear_slot(c64_jit *j, c64_jit_block *b) {
+	*b = (c64_jit_block){0};
+	if (j->set_tags && b >= j->blocks &&
+		b < j->blocks + (size_t)j->set_count * j->way_count)
+		j->set_tags[(size_t)(b - j->blocks)] = 0;
+}
 
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);
 c64_chain_entry *c64_chain_table_create(void);

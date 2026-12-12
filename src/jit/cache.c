@@ -31,6 +31,7 @@ void c64_jit_destroy(c64_jit *j) {
 	free(j->hi_tlb);
 	free(j->set_next);
 	free(j->set_ref);
+	free(j->set_tags);
 	free(j->incoming);
 	free(j->pic_log);
 	free(j);
@@ -79,6 +80,8 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 		memset(j->set_next, 0, j->set_count);
 	if (j->set_ref)
 		memset(j->set_ref, 0, j->set_count);
+	if (j->set_tags)
+		memset(j->set_tags, 0, (size_t)j->set_count * j->way_count * sizeof(*j->set_tags));
 	j->gc_hand = nullptr;
 	j->has_suspended = false;
 	j->keep_async_irq = false;
@@ -314,25 +317,30 @@ static inline uint64_t fast_page_generation(c64_vm *vm, uint64_t address) {
 	return c64_vm_page_generation(vm, address);
 }
 static c64_jit_block *find(c64_engine *e, c64_guest_pc pc) {
-	size_t idx = cache_index(e->jit, pc.value);
-	c64_jit_block *ways = &e->jit->blocks[idx * e->jit->way_count];
-	for (unsigned w = 0; w < e->jit->way_count; ++w) {
-		c64_jit_block *b = &ways[w];
-		if (b->key.count && b->key.pc.value == pc.value) {
-			if (!b->negative && b->rx.base && b->key.mapping_epoch < e->jit->rebind_epoch) {
-				if (!c64_chain_reactivate(e, b))
-					return nullptr;
-				e->jit->set_ref[idx] |= (uint8_t)(1u << w);
-				c64_slab_touch(e->jit, b->rx.slab);
-				return b;
-			}
-			uint64_t gen = fast_page_generation(e->vm, pc.value);
-			if (!current(e, b, gen))
+	c64_jit *j = e->jit;
+	size_t idx = cache_index(j, pc.value);
+	size_t base = idx * j->way_count;
+	const uint64_t *tags = &j->set_tags[base];
+	uint64_t want = pc.value | UINT64_C(1);
+	for (unsigned w = 0; w < j->way_count; ++w) {
+		if (tags[w] != want)
+			continue;
+		c64_jit_block *b = &j->blocks[base + w];
+		if (!b->key.count || b->key.pc.value != pc.value)
+			continue;
+		if (!b->negative && b->rx.base && b->key.mapping_epoch < j->rebind_epoch) {
+			if (!c64_chain_reactivate(e, b))
 				return nullptr;
-			e->jit->set_ref[idx] |= (uint8_t)(1u << w);
-			c64_slab_touch(e->jit, b->rx.slab);
+			j->set_ref[idx] |= (uint8_t)(1u << w);
+			c64_slab_touch(j, b->rx.slab);
 			return b;
 		}
+		uint64_t gen = fast_page_generation(e->vm, pc.value);
+		if (!current(e, b, gen))
+			return nullptr;
+		j->set_ref[idx] |= (uint8_t)(1u << w);
+		c64_slab_touch(j, b->rx.slab);
+		return b;
 	}
 	return nullptr;
 }
@@ -382,6 +390,7 @@ static c64_jit_block *install_slot(c64_engine *e, c64_jit_block *fresh) {
 		--e->jit->negative_count;
 	c64_chain_discard_slab(e->jit, victim);
 	*victim = *fresh;
+	c64_jit_set_tag(e->jit, victim);
 	if (victim->negative) {
 		if (!e->jit->neg_overflow && e->jit->negative_count < 64u)
 			e->jit->neg_slots[e->jit->negative_count] = (uint32_t)(victim - e->jit->blocks);
@@ -789,11 +798,13 @@ static void grow_cache(c64_jit *j) {
 	c64_jit_block *new_blocks = c64_jit_blocks_alloc(new_total);
 	uint8_t *new_next = calloc(new_sets, sizeof(*new_next));
 	uint8_t *new_ref = calloc(new_sets, sizeof(*new_ref));
+	uint64_t *new_tags = calloc(new_total, sizeof(*new_tags));
 	c64_bound_link **new_incoming = calloc(new_sets, sizeof(*new_incoming));
-	if (!new_blocks || !new_next || !new_ref || !new_incoming) {
+	if (!new_blocks || !new_next || !new_ref || !new_tags || !new_incoming) {
 		c64_jit_blocks_free(new_blocks, new_total);
 		free(new_next);
 		free(new_ref);
+		free(new_tags);
 		free(new_incoming);
 		return;
 	}
@@ -810,14 +821,18 @@ static void grow_cache(c64_jit *j) {
 							(new_sets - 1u);
 			c64_jit_block *ways = &new_blocks[nidx * j->way_count];
 			c64_jit_block *dst = nullptr;
+			unsigned dst_way = 0;
 			for (unsigned w = 0; w < j->way_count; ++w) {
 				if (!ways[w].key.count) {
 					dst = &ways[w];
+					dst_way = w;
 					break;
 				}
 			}
 			if (dst) {
 				*dst = *old_b;
+				new_tags[nidx * j->way_count + dst_way] =
+					dst->key.count ? (dst->key.pc.value | UINT64_C(1)) : 0;
 				bk->blocks[i] = dst;
 				relink_incoming_block(j, dst, new_sets, new_incoming);
 			}
@@ -826,10 +841,12 @@ static void grow_cache(c64_jit *j) {
 	c64_jit_blocks_free(j->blocks, (size_t)j->set_count * j->way_count);
 	free(j->set_next);
 	free(j->set_ref);
+	free(j->set_tags);
 	free(j->incoming);
 	j->blocks = new_blocks;
 	j->set_next = new_next;
 	j->set_ref = new_ref;
+	j->set_tags = new_tags;
 	j->incoming = new_incoming;
 	j->set_count = new_sets;
 	j->negative_count = 0;
@@ -935,13 +952,13 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 			for (unsigned ni = 0; ni < j->negative_count; ++ni) {
 				uint32_t slot = j->neg_slots[ni];
 				if (j->blocks[slot].negative)
-					j->blocks[slot] = (c64_jit_block){0};
+					c64_jit_clear_slot(j, &j->blocks[slot]);
 			}
 		} else {
 			size_t total = (size_t)j->set_count * j->way_count;
 			for (size_t i = 0; i < total; ++i)
 				if (j->blocks[i].negative)
-					j->blocks[i] = (c64_jit_block){0};
+					c64_jit_clear_slot(j, &j->blocks[i]);
 		}
 		j->negative_count = 0;
 		j->neg_overflow = false;

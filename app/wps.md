@@ -26,7 +26,7 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
 
 ## 3. Launcher Script (`$HOME/Applications/wps/run-wps.sh`)
 
-Symlink `$HOME/.local/bin/craft64-wps` -> `$HOME/Applications/wps/run-wps.sh`. Set `CRAFT64_GPU_MODE=virgl` (Route 2 `virpipe` via `craft64-virgl-server`), `thunk` (Route 1 host EGL/GLES3 thunk with `QT_XCB_GL_INTEGRATION=xcb_egl`), or `sw` (software `llvmpipe`, default when `virgl_test_server` is not running):
+Symlink `$HOME/.local/bin/craft64-wps` -> `$HOME/Applications/wps/run-wps.sh`. Auto-selects `virgl` (when `craft64-virgl-server` is running), `thunk` (zero-daemon Route 1 host EGL/GLES 3.2 thunk with `QT_XCB_GL_INTEGRATION=xcb_egl` whenever `/dev/dri/renderD128` is accessible), or `sw` (software `llvmpipe` fallback):
 
 ```bash
 #!/usr/bin/env bash
@@ -44,13 +44,21 @@ else
   app="wpsoffice"
 fi
 export DISPLAY="${DISPLAY:-:0}"
-export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
+  export XAUTHORITY="$HOME/.Xauthority"
+fi
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 export QT_ENABLE_REGEXP_JIT="${QT_ENABLE_REGEXP_JIT:-0}"
 export LD_LIBRARY_PATH="$office_dir:$office_dir/addons/cef${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 gpu_mode="${CRAFT64_GPU_MODE:-}"
 if [ -z "$gpu_mode" ]; then
-  if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then gpu_mode="virgl"; else gpu_mode="sw"; fi
+  if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
+    gpu_mode="virgl"
+  elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+    gpu_mode="thunk"
+  else
+    gpu_mode="sw"
+  fi
 fi
 case "$gpu_mode" in
   virgl)

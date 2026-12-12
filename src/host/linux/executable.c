@@ -156,6 +156,7 @@ bool c64_native_available(void) {
 	logical c64_rx_slab so c64_chain_discard_slab retires only its blocks. */
 enum {
 	FAULT_BATCH_MIN = 24,
+	ARENA_POOL_CAP = 32,
 	ARENA_LINK_BYTES = 512u << 10,
 	ARENA_CODE_BYTES = 2304u << 10,
 	THREAD_ARENA_LINK_BYTES = 64u << 10,
@@ -215,6 +216,78 @@ struct c64_rx_slab {
 	alignas(16) c64_bound_link links[];
 };
 
+static pthread_mutex_t arena_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static c64_rx_arena *arena_pool[ARENA_POOL_CAP];
+static unsigned arena_pool_count;
+static pthread_once_t arena_pool_exit_once = PTHREAD_ONCE_INIT;
+
+static void arena_free_unmap(c64_rx_arena *a) {
+	if (a->rw)
+		munmap(a->rw, a->code_bytes);
+	munmap(a->base, a->link_bytes + a->code_bytes);
+	free(a);
+}
+
+static void arena_pool_drain(void) {
+	c64_rx_arena *local[ARENA_POOL_CAP];
+	unsigned n = 0;
+	pthread_mutex_lock(&arena_pool_lock);
+	n = arena_pool_count;
+	for (unsigned i = 0; i < n; ++i)
+		local[i] = arena_pool[i];
+	arena_pool_count = 0;
+	pthread_mutex_unlock(&arena_pool_lock);
+	for (unsigned i = 0; i < n; ++i)
+		arena_free_unmap(local[i]);
+}
+
+static void arena_pool_register_exit(void) {
+	(void)atexit(arena_pool_drain);
+}
+
+static bool arena_pool_push(c64_rx_arena *a) {
+	/* Recycle intact dual-mapped memfd arenas on kernels with fast userspace
+		I-cache ctx-switch support (Linux 6.10+) to avoid memfd munmap/mmap VA
+		churn; skip on QEMU user-mode where munmap invalidates TCG TBs. */
+	if (!a->rw || !c64_icache_fast())
+		return false;
+	pthread_once(&arena_pool_exit_once, arena_pool_register_exit);
+	unsigned dirty_cells = a->cells;
+	a->owner = nullptr;
+	a->prev = a->next = nullptr;
+	a->used = a->cold_used = a->cold_hi_used = a->live_bytes = 0;
+	a->cells = 0;
+	a->references = 0;
+	a->last_seen_epoch = 0;
+	a->state = ARENA_ACTIVE;
+	pthread_mutex_lock(&arena_pool_lock);
+	bool stored = arena_pool_count < ARENA_POOL_CAP;
+	if (stored) {
+		if (dirty_cells)
+			memset(a->base, 0, (size_t)dirty_cells * sizeof(c64_bound_link));
+		arena_pool[arena_pool_count++] = a;
+	}
+	pthread_mutex_unlock(&arena_pool_lock);
+	return stored;
+}
+
+static c64_rx_arena *arena_pool_pop(size_t link_bytes, size_t code_bytes) {
+	c64_rx_arena *a = nullptr;
+	pthread_mutex_lock(&arena_pool_lock);
+	for (unsigned i = arena_pool_count; i > 0; --i) {
+		c64_rx_arena *cand = arena_pool[i - 1];
+		if (cand->link_bytes == link_bytes && cand->code_bytes == code_bytes) {
+			a = cand;
+			arena_pool[i - 1] = arena_pool[--arena_pool_count];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (a)
+		(void)rv_flush_icache_global(a->rx, a->rx + a->code_bytes);
+	return a;
+}
+
 static void release_arena(c64_rx_arena *a) {
 	if (!a || --a->references)
 		return;
@@ -234,10 +307,9 @@ static void release_arena(c64_rx_arena *a) {
 		if (a->rw && j->rw_arena_count)
 			--j->rw_arena_count;
 	}
-	if (a->rw)
-		munmap(a->rw, a->code_bytes);
-	munmap(a->base, a->link_bytes + a->code_bytes);
-	free(a);
+	if (arena_pool_push(a))
+		return;
+	arena_free_unmap(a);
 }
 
 static bool arena_pinned(const c64_jit *j, const c64_rx_arena *a) {
@@ -397,52 +469,56 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 	bool is_worker = j && j->is_worker;
 	size_t link_bytes = is_worker ? THREAD_ARENA_LINK_BYTES : ARENA_LINK_BYTES;
 	size_t code_bytes = is_worker ? THREAD_ARENA_CODE_BYTES : ARENA_CODE_BYTES;
-	size_t total_bytes = link_bytes + code_bytes;
-	int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
-	if (fd < 0)
-		return nullptr;
-	if (ftruncate(fd, (off_t)code_bytes) != 0) {
-		close(fd);
-		return nullptr;
-	}
-	uint8_t *base = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
-						MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-	if (base == MAP_FAILED) {
-		close(fd);
-		return nullptr;
-	}
-	if (mmap(base + link_bytes, code_bytes, PROT_READ | PROT_EXEC,
-			MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
-		munmap(base, total_bytes);
-		close(fd);
-		return nullptr;
-	}
-	uint8_t *rw = mmap(nullptr, code_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	close(fd);
-	if (rw == MAP_FAILED) {
-		munmap(base, total_bytes);
-		return nullptr;
-	}
-	c64_rx_arena *a = calloc(1, sizeof(*a));
+	c64_rx_arena *a = arena_pool_pop(link_bytes, code_bytes);
 	if (!a) {
-		munmap(rw, code_bytes);
-		munmap(base, total_bytes);
-		return nullptr;
+		size_t total_bytes = link_bytes + code_bytes;
+		int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
+		if (fd < 0)
+			return nullptr;
+		if (ftruncate(fd, (off_t)code_bytes) != 0) {
+			close(fd);
+			return nullptr;
+		}
+		uint8_t *base = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
+							MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (base == MAP_FAILED) {
+			close(fd);
+			return nullptr;
+		}
+		if (mmap(base + link_bytes, code_bytes, PROT_READ | PROT_EXEC,
+				MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+			munmap(base, total_bytes);
+			close(fd);
+			return nullptr;
+		}
+		uint8_t *rw = mmap(nullptr, code_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		close(fd);
+		if (rw == MAP_FAILED) {
+			munmap(base, total_bytes);
+			return nullptr;
+		}
+		a = calloc(1, sizeof(*a));
+		if (!a) {
+			munmap(rw, code_bytes);
+			munmap(base, total_bytes);
+			return nullptr;
+		}
+		a->base = base;
+		a->rx = base + link_bytes;
+		a->rw = rw;
+		a->link_bytes = link_bytes;
+		a->code_bytes = code_bytes;
+		if (code_bytes > (1024u << 10)) {
+			a->hot_off = 1024u << 10;
+			a->hot_limit = 1344u << 10;
+		} else {
+			a->hot_off = 0;
+			a->hot_limit = 0;
+		}
+		a->max_cells = (unsigned)(link_bytes / sizeof(c64_bound_link));
 	}
 	a->owner = j;
-	a->base = base;
-	a->rx = base + link_bytes;
-	a->rw = rw;
-	a->link_bytes = link_bytes;
-	a->code_bytes = code_bytes;
-	if (code_bytes > (1024u << 10)) {
-		a->hot_off = 1024u << 10;
-		a->hot_limit = 1344u << 10;
-	} else {
-		a->hot_off = 0;
-		a->hot_limit = 0;
-	}
-	a->max_cells = (unsigned)(link_bytes / sizeof(c64_bound_link));
+	a->prev = a->next = nullptr;
 	a->references = 1;
 	a->last_seen_epoch = j ? j->gc_epoch : 0;
 	a->state = ARENA_ACTIVE;
@@ -725,6 +801,7 @@ void c64_jit_detach_arena(c64_jit *j) {
 	either process ever writing to a shared arena memfd. */
 void c64_jit_arena_prefork(c64_jit *j) {
 #if C64_NATIVE
+	arena_pool_drain();
 	if (!j)
 		return;
 	bool has_rw = j->arena != nullptr;

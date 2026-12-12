@@ -1,6 +1,134 @@
 #define _GNU_SOURCE
 #include "loader/graphics/internal.h"
 
+/* --- Thread-Local GL Pixel-Store & PBO Shadow Cache --- */
+
+typedef struct {
+	bool valid;
+	int32_t unpack_pbo;
+	int32_t pack_pbo;
+	int32_t unpack_align;
+	int32_t unpack_row_len;
+	int32_t unpack_skip_px;
+	int32_t unpack_skip_rows;
+	int32_t unpack_img_h;
+	int32_t unpack_skip_imgs;
+	int32_t pack_align;
+	int32_t pack_row_len;
+	int32_t pack_skip_px;
+	int32_t pack_skip_rows;
+} gl_pixel_shadow;
+
+static thread_local gl_pixel_shadow gl_shadow;
+
+typedef struct {
+	bool active;
+	bool is_int;
+	int32_t vao;
+	int32_t size;
+	uint32_t type;
+	uint8_t norm;
+	int32_t stride;
+	uint64_t guest_ptr;
+	void *host_fn;
+} gl_client_va_entry;
+
+static thread_local gl_client_va_entry gl_client_va[32];
+static thread_local uint32_t gl_client_va_mask;
+
+void c64_gl_shadow_invalidate(void) {
+	gl_shadow.valid = false;
+	gl_client_va_mask = 0;
+}
+
+static void gl_shadow_ensure(void) {
+	if (gl_shadow.valid)
+		return;
+	gl_shadow.unpack_pbo = c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0);
+	gl_shadow.pack_pbo = c64_gfx_host_gl_get_int(C64_GL_PIXEL_PACK_BUFFER_BINDING, 0);
+	gl_shadow.unpack_align = c64_gfx_host_gl_get_int(C64_GL_UNPACK_ALIGNMENT, 4);
+	gl_shadow.unpack_row_len = c64_gfx_host_gl_get_int(C64_GL_UNPACK_ROW_LENGTH, 0);
+	gl_shadow.unpack_skip_px = c64_gfx_host_gl_get_int(C64_GL_UNPACK_SKIP_PIXELS, 0);
+	gl_shadow.unpack_skip_rows = c64_gfx_host_gl_get_int(C64_GL_UNPACK_SKIP_ROWS, 0);
+	gl_shadow.unpack_img_h = c64_gfx_host_gl_get_int(C64_GL_UNPACK_IMAGE_HEIGHT, 0);
+	gl_shadow.unpack_skip_imgs = c64_gfx_host_gl_get_int(C64_GL_UNPACK_SKIP_IMAGES, 0);
+	gl_shadow.pack_align = c64_gfx_host_gl_get_int(C64_GL_PACK_ALIGNMENT, 4);
+	gl_shadow.pack_row_len = c64_gfx_host_gl_get_int(C64_GL_PACK_ROW_LENGTH, 0);
+	gl_shadow.pack_skip_px = c64_gfx_host_gl_get_int(C64_GL_PACK_SKIP_PIXELS, 0);
+	gl_shadow.pack_skip_rows = c64_gfx_host_gl_get_int(C64_GL_PACK_SKIP_ROWS, 0);
+	gl_shadow.valid = true;
+}
+
+static uint64_t thunk_gl_pixel_storei(c64_native_frame *f, void *host_sym) {
+	uint32_t pname = (uint32_t)f->ctx->x[0];
+	int32_t param = (int32_t)f->ctx->x[1];
+	void (*fn)(uint32_t, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(pname, param);
+	if (gl_shadow.valid) {
+		switch (pname) {
+		case C64_GL_UNPACK_ALIGNMENT:
+			if (param == 1 || param == 2 || param == 4 || param == 8)
+				gl_shadow.unpack_align = param;
+			break;
+		case C64_GL_UNPACK_ROW_LENGTH:
+			if (param >= 0)
+				gl_shadow.unpack_row_len = param;
+			break;
+		case C64_GL_UNPACK_SKIP_PIXELS:
+			if (param >= 0)
+				gl_shadow.unpack_skip_px = param;
+			break;
+		case C64_GL_UNPACK_SKIP_ROWS:
+			if (param >= 0)
+				gl_shadow.unpack_skip_rows = param;
+			break;
+		case C64_GL_UNPACK_IMAGE_HEIGHT:
+			if (param >= 0)
+				gl_shadow.unpack_img_h = param;
+			break;
+		case C64_GL_UNPACK_SKIP_IMAGES:
+			if (param >= 0)
+				gl_shadow.unpack_skip_imgs = param;
+			break;
+		case C64_GL_PACK_ALIGNMENT:
+			if (param == 1 || param == 2 || param == 4 || param == 8)
+				gl_shadow.pack_align = param;
+			break;
+		case C64_GL_PACK_ROW_LENGTH:
+			if (param >= 0)
+				gl_shadow.pack_row_len = param;
+			break;
+		case C64_GL_PACK_SKIP_PIXELS:
+			if (param >= 0)
+				gl_shadow.pack_skip_px = param;
+			break;
+		case C64_GL_PACK_SKIP_ROWS:
+			if (param >= 0)
+				gl_shadow.pack_skip_rows = param;
+			break;
+		default:
+			break;
+		}
+	}
+	return 1;
+}
+
+static uint64_t thunk_gl_bind_buffer(c64_native_frame *f, void *host_sym) {
+	uint32_t target = (uint32_t)f->ctx->x[0];
+	uint32_t buffer = (uint32_t)f->ctx->x[1];
+	void (*fn)(uint32_t, uint32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(target, buffer);
+	if (gl_shadow.valid) {
+		if (target == C64_GL_PIXEL_UNPACK_BUFFER)
+			gl_shadow.unpack_pbo = (int32_t)buffer;
+		else if (target == C64_GL_PIXEL_PACK_BUFFER)
+			gl_shadow.pack_pbo = (int32_t)buffer;
+	}
+	return 1;
+}
+
 /* --- GLES Pixel Size Calculator & High-VA Bounce Marshallers --- */
 
 static size_t gl_bytes_per_pixel(uint32_t format, uint32_t type) {
@@ -71,15 +199,16 @@ static size_t gl_image_byte_size(int32_t w, int32_t h, int32_t d, uint32_t forma
 								bool pack) {
 	if (w <= 0 || h <= 0 || d <= 0)
 		return 0;
+	gl_shadow_ensure();
 	size_t bpp = gl_bytes_per_pixel(format, type);
-	int32_t align = c64_gfx_host_gl_get_int(pack ? C64_GL_PACK_ALIGNMENT : C64_GL_UNPACK_ALIGNMENT, 4);
+	int32_t align = pack ? gl_shadow.pack_align : gl_shadow.unpack_align;
 	if (align != 1 && align != 2 && align != 4 && align != 8)
 		align = 4;
-	int32_t row_len = c64_gfx_host_gl_get_int(pack ? C64_GL_PACK_ROW_LENGTH : C64_GL_UNPACK_ROW_LENGTH, 0);
-	int32_t skip_px = c64_gfx_host_gl_get_int(pack ? C64_GL_PACK_SKIP_PIXELS : C64_GL_UNPACK_SKIP_PIXELS, 0);
-	int32_t skip_rows = c64_gfx_host_gl_get_int(pack ? C64_GL_PACK_SKIP_ROWS : C64_GL_UNPACK_SKIP_ROWS, 0);
-	int32_t img_h = pack ? 0 : c64_gfx_host_gl_get_int(C64_GL_UNPACK_IMAGE_HEIGHT, 0);
-	int32_t skip_imgs = pack ? 0 : c64_gfx_host_gl_get_int(C64_GL_UNPACK_SKIP_IMAGES, 0);
+	int32_t row_len = pack ? gl_shadow.pack_row_len : gl_shadow.unpack_row_len;
+	int32_t skip_px = pack ? gl_shadow.pack_skip_px : gl_shadow.unpack_skip_px;
+	int32_t skip_rows = pack ? gl_shadow.pack_skip_rows : gl_shadow.unpack_skip_rows;
+	int32_t img_h = pack ? 0 : gl_shadow.unpack_img_h;
+	int32_t skip_imgs = pack ? 0 : gl_shadow.unpack_skip_imgs;
 
 	size_t eff_w = row_len > 0 ? (size_t)row_len : (size_t)w;
 	size_t eff_h = img_h > 0 ? (size_t)img_h : (size_t)h;
@@ -144,7 +273,8 @@ static uint64_t thunk_gl_tex_image_2d(c64_native_frame *f, void *host_sym) {
 	void *owned = nullptr;
 	const void *px = nullptr;
 	if (px_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || px_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || px_g < 0x10000u) {
 			px = (const void *)(uintptr_t)px_g;
 		} else {
 			size_t bytes = gl_image_byte_size(w, h, 1, format, type, false);
@@ -174,7 +304,8 @@ static uint64_t thunk_gl_tex_sub_image_2d(c64_native_frame *f, void *host_sym) {
 	void *owned = nullptr;
 	const void *px = nullptr;
 	if (px_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || px_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || px_g < 0x10000u) {
 			px = (const void *)(uintptr_t)px_g;
 		} else {
 			size_t bytes = gl_image_byte_size(w, h, 1, format, type, false);
@@ -205,7 +336,8 @@ static uint64_t thunk_gl_tex_image_3d(c64_native_frame *f, void *host_sym) {
 	void *owned = nullptr;
 	const void *px = nullptr;
 	if (px_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || px_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || px_g < 0x10000u) {
 			px = (const void *)(uintptr_t)px_g;
 		} else {
 			size_t bytes = gl_image_byte_size(w, h, d, format, type, false);
@@ -237,7 +369,8 @@ static uint64_t thunk_gl_tex_sub_image_3d(c64_native_frame *f, void *host_sym) {
 	void *owned = nullptr;
 	const void *px = nullptr;
 	if (px_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || px_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || px_g < 0x10000u) {
 			px = (const void *)(uintptr_t)px_g;
 		} else {
 			size_t bytes = gl_image_byte_size(w, h, d, format, type, false);
@@ -266,7 +399,8 @@ static uint64_t thunk_gl_compressed_tex_2d(c64_native_frame *f, void *host_sym) 
 	void *owned = nullptr;
 	const void *data = nullptr;
 	if (data_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || data_g < 0x10000u)
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || data_g < 0x10000u)
 			data = (const void *)(uintptr_t)data_g;
 		else if (img_sz > 0) {
 			data = c64_gfx_read_buf(f, data_g, (size_t)img_sz, &owned);
@@ -294,7 +428,8 @@ static uint64_t thunk_gl_compressed_tex_sub_2d(c64_native_frame *f, void *host_s
 	void *owned = nullptr;
 	const void *data = nullptr;
 	if (data_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || data_g < 0x10000u)
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || data_g < 0x10000u)
 			data = (const void *)(uintptr_t)data_g;
 		else if (img_sz > 0) {
 			data = c64_gfx_read_buf(f, data_g, (size_t)img_sz, &owned);
@@ -323,7 +458,8 @@ static uint64_t thunk_gl_compressed_tex_3d(c64_native_frame *f, void *host_sym) 
 	void *owned = nullptr;
 	const void *data = nullptr;
 	if (data_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || data_g < 0x10000u)
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || data_g < 0x10000u)
 			data = (const void *)(uintptr_t)data_g;
 		else if (img_sz > 0) {
 			data = c64_gfx_read_buf(f, data_g, (size_t)img_sz, &owned);
@@ -354,7 +490,8 @@ static uint64_t thunk_gl_compressed_tex_sub_3d(c64_native_frame *f, void *host_s
 	void *owned = nullptr;
 	const void *data = nullptr;
 	if (data_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0) != 0 || data_g < 0x10000u)
+		gl_shadow_ensure();
+		if (gl_shadow.unpack_pbo != 0 || data_g < 0x10000u)
 			data = (const void *)(uintptr_t)data_g;
 		else if (img_sz > 0) {
 			data = c64_gfx_read_buf(f, data_g, (size_t)img_sz, &owned);
@@ -382,7 +519,8 @@ static uint64_t thunk_gl_read_pixels(c64_native_frame *f, void *host_sym) {
 	void *dst = nullptr;
 	size_t bytes = 0;
 	if (dst_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_PACK_BUFFER_BINDING, 0) != 0 || dst_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.pack_pbo != 0 || dst_g < 0x10000u) {
 			dst = (void *)(uintptr_t)dst_g;
 		} else {
 			bytes = gl_image_byte_size(w, h, 1, format, type, true);
@@ -413,7 +551,8 @@ static uint64_t thunk_gl_readn_pixels(c64_native_frame *f, void *host_sym) {
 	void *dst = nullptr;
 	size_t bytes = buf_sz > 0 ? (size_t)buf_sz : 0u;
 	if (dst_g) {
-		if (c64_gfx_host_gl_get_int(C64_GL_PIXEL_PACK_BUFFER_BINDING, 0) != 0 || dst_g < 0x10000u) {
+		gl_shadow_ensure();
+		if (gl_shadow.pack_pbo != 0 || dst_g < 0x10000u) {
 			dst = (void *)(uintptr_t)dst_g;
 			bytes = 0;
 		} else if (bytes) {
@@ -497,7 +636,6 @@ static uint64_t thunk_gl_map_buffer_range(c64_native_frame *f, void *host_sym) {
 	uint64_t gva = 0;
 	size_t mapped_sz = 0;
 	if (c64_thunk_vm_map_host(f->vm, hptr, (size_t)length, perm, &gva, &mapped_sz) != C64_OK) {
-		/* Unmap on host if we could not expose to guest VM. */
 		pthread_mutex_lock(&c64_gfx_lock);
 		c64_gfx_api_init_locked();
 		void *u = c64_gfx_gles_dlsym("glUnmapBuffer");
@@ -584,321 +722,327 @@ static uint64_t thunk_gl_get_buffer_pointerv(c64_native_frame *f, void *host_sym
 	return 1;
 }
 
-/* --- Common High-VA-Safe GLES Array/String/InfoLog Marshallers --- */
+/* --- High-VA-Safe Client-Side Vertex & Index Array Marshallers --- */
 
-static uint64_t thunk_gl_gen_objs(c64_native_frame *f, void *host_sym) {
-	int32_t n = (int32_t)f->ctx->x[0];
-	uint64_t dst_g = f->ctx->x[1];
-	if (n <= 0 || !dst_g)
+static size_t gl_type_size(uint32_t type) {
+	switch (type) {
+	case C64_GL_BYTE:
+	case C64_GL_UNSIGNED_BYTE:
 		return 1;
-	if (n > 65536)
-		return 0;
-	size_t bytes = (size_t)n * sizeof(uint32_t);
-	void *owned = nullptr;
-	uint32_t *dst = c64_gfx_write_begin(f, dst_g, bytes, &owned);
-	if (!dst)
-		return 0;
-	void (*fn)(int32_t, uint32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(n, dst);
-	c64_gfx_write_commit(f, dst_g, bytes, owned);
-	return 1;
-}
-
-static uint64_t thunk_gl_del_objs(c64_native_frame *f, void *host_sym) {
-	int32_t n = (int32_t)f->ctx->x[0];
-	uint64_t src_g = f->ctx->x[1];
-	if (n <= 0 || !src_g)
-		return 1;
-	if (n > 65536)
-		return 0;
-	size_t bytes = (size_t)n * sizeof(uint32_t);
-	void *owned = nullptr;
-	const uint32_t *src = c64_gfx_read_buf(f, src_g, bytes, &owned);
-	if (!src)
-		return 0;
-	void (*fn)(int32_t, const uint32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(n, src);
-	free(owned);
-	return 1;
-}
-
-static uint64_t thunk_gl_u_i_u32p(c64_native_frame *f, void *host_sym) {
-	uint32_t a0 = (uint32_t)f->ctx->x[0];
-	int32_t n = (int32_t)f->ctx->x[1];
-	uint64_t src_g = f->ctx->x[2];
-	if (n <= 0 || !src_g) {
-		void (*fn)(uint32_t, int32_t, const uint32_t *);
-		memcpy(&fn, &host_sym, sizeof(fn));
-		fn(a0, n, nullptr);
-		return 1;
+	case C64_GL_SHORT:
+	case C64_GL_UNSIGNED_SHORT:
+	case C64_GL_HALF_FLOAT:
+	case C64_GL_HALF_FLOAT_OES:
+		return 2;
+	case C64_GL_UNSIGNED_INT_2_10_10_10_REV:
+	case C64_GL_INT:
+	case C64_GL_UNSIGNED_INT:
+	case C64_GL_FLOAT:
+	default:
+		return 4;
 	}
-	if (n > 65536)
-		return 0;
-	void *owned = nullptr;
-	const uint32_t *src = c64_gfx_read_buf(f, src_g, (size_t)n * sizeof(uint32_t), &owned);
-	if (!src)
-		return 0;
-	void (*fn)(uint32_t, int32_t, const uint32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(a0, n, src);
-	free(owned);
-	return 1;
 }
 
-static uint64_t thunk_gl_get_i32_16(c64_native_frame *f, void *host_sym) {
-	uint32_t pname = (uint32_t)f->ctx->x[0];
-	uint64_t dst_g = f->ctx->x[1];
-	if (!dst_g)
-		return 1;
-	void *direct = c64_thunk_g2h(f, dst_g, 64, true);
-	void (*fn)(uint32_t, int32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	if (direct) {
-		fn(pname, direct);
-		return 1;
-	}
-	/* High-VA fallback: preserve untouched trailing words by pre-reading. */
-	int32_t tmp[16] = {0};
-	size_t readable = 64;
-	while (readable > 4 && c64_vm_read(f->vm, dst_g, tmp, readable, nullptr) != C64_OK)
-		readable /= 2;
-	if (readable == 4 && c64_vm_read(f->vm, dst_g, tmp, 4, nullptr) != C64_OK)
-		return 0;
-	fn(pname, tmp);
-	(void)c64_vm_write(f->vm, dst_g, tmp, readable, nullptr);
-	return 1;
-}
+static uint64_t gl_vertex_attrib_ptr_common(c64_native_frame *f, void *host_sym, bool is_int) {
+	uint32_t idx = (uint32_t)f->ctx->x[0];
+	int32_t size = (int32_t)f->ctx->x[1];
+	uint32_t type = (uint32_t)f->ctx->x[2];
+	uint8_t norm = is_int ? 0u : (uint8_t)f->ctx->x[3];
+	int32_t stride = (int32_t)(is_int ? f->ctx->x[3] : f->ctx->x[4]);
+	uint64_t ptr_g = is_int ? f->ctx->x[4] : f->ctx->x[5];
 
-static uint64_t thunk_gl_get_obj_iv(c64_native_frame *f, void *host_sym) {
-	uint32_t a0 = (uint32_t)f->ctx->x[0];
-	uint32_t a1 = (uint32_t)f->ctx->x[1];
-	uint64_t dst_g = f->ctx->x[2];
-	if (!dst_g)
-		return 1;
-	int32_t tmp[4] = {0};
-	void (*fn)(uint32_t, uint32_t, int32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(a0, a1, tmp);
-	(void)c64_vm_write(f->vm, dst_g, tmp, sizeof(int32_t), nullptr);
-	return 1;
-}
-
-static uint64_t thunk_gl_info_log(c64_native_frame *f, void *host_sym) {
-	uint32_t obj = (uint32_t)f->ctx->x[0];
-	int32_t max_len = (int32_t)f->ctx->x[1];
-	uint64_t len_g = f->ctx->x[2];
-	uint64_t log_g = f->ctx->x[3];
-	if (max_len < 0 || max_len > 1024 * 1024)
-		return 0;
-	void *owned = nullptr;
-	char *buf = (log_g && max_len > 0) ? c64_gfx_write_begin(f, log_g, (size_t)max_len, &owned) : nullptr;
-	if (log_g && max_len > 0 && !buf)
-		return 0;
-	int32_t out_len = 0;
-	void (*fn)(uint32_t, int32_t, int32_t *, char *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(obj, max_len, len_g ? &out_len : nullptr, buf);
-	if (owned)
-		c64_gfx_write_commit(f, log_g, (size_t)max_len, owned);
-	if (len_g)
-		(void)c64_vm_write(f->vm, len_g, &out_len, sizeof(out_len), nullptr);
-	return 1;
-}
-
-static uint64_t thunk_gl_get_loc(c64_native_frame *f, void *host_sym) {
-	uint32_t prog = (uint32_t)f->ctx->x[0];
-	char nbuf[512];
-	const char *name = nullptr;
-	if (!c64_gfx_read_cstr(f, f->ctx->x[1], nbuf, sizeof(nbuf), &name))
-		return 0;
-	int32_t (*fn)(uint32_t, const char *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	f->ctx->x[0] = (uint64_t)(int64_t)fn(prog, name);
-	return 1;
-}
-
-static uint64_t thunk_gl_get_u32_by_name(c64_native_frame *f, void *host_sym) {
-	uint32_t prog = (uint32_t)f->ctx->x[0];
-	char nbuf[512];
-	const char *name = nullptr;
-	if (!c64_gfx_read_cstr(f, f->ctx->x[1], nbuf, sizeof(nbuf), &name))
-		return 0;
-	uint32_t (*fn)(uint32_t, const char *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	f->ctx->x[0] = fn(prog, name);
-	return 1;
-}
-
-static uint64_t thunk_gl_bind_attrib_loc(c64_native_frame *f, void *host_sym) {
-	uint32_t prog = (uint32_t)f->ctx->x[0];
-	uint32_t idx = (uint32_t)f->ctx->x[1];
-	char nbuf[512];
-	const char *name = nullptr;
-	if (!c64_gfx_read_cstr(f, f->ctx->x[2], nbuf, sizeof(nbuf), &name))
-		return 0;
-	void (*fn)(uint32_t, uint32_t, const char *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(prog, idx, name);
-	return 1;
-}
-
-static uint64_t gl_uniform_vec_common(c64_native_frame *f, void *host_sym, size_t elem_count) {
-	int32_t loc = (int32_t)f->ctx->x[0];
-	int32_t count = (int32_t)f->ctx->x[1];
-	uint64_t val_g = f->ctx->x[2];
-	if (count <= 0 || !val_g)
-		return 1;
-	if (count > 65536)
-		return 0;
-	size_t bytes = (size_t)count * elem_count * 4u;
-	void *owned = nullptr;
-	const void *val = c64_gfx_read_buf(f, val_g, bytes, &owned);
-	if (!val)
-		return 0;
-	void (*fn)(int32_t, int32_t, const void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(loc, count, val);
-	free(owned);
-	return 1;
-}
-static uint64_t thunk_gl_uvec1(c64_native_frame *f, void *s) { return gl_uniform_vec_common(f, s, 1); }
-static uint64_t thunk_gl_uvec2(c64_native_frame *f, void *s) { return gl_uniform_vec_common(f, s, 2); }
-static uint64_t thunk_gl_uvec3(c64_native_frame *f, void *s) { return gl_uniform_vec_common(f, s, 3); }
-static uint64_t thunk_gl_uvec4(c64_native_frame *f, void *s) { return gl_uniform_vec_common(f, s, 4); }
-
-static uint64_t gl_uniform_mat_common(c64_native_frame *f, void *host_sym, size_t elems) {
-	int32_t loc = (int32_t)f->ctx->x[0];
-	int32_t count = (int32_t)f->ctx->x[1];
-	uint8_t transpose = (uint8_t)f->ctx->x[2];
-	uint64_t val_g = f->ctx->x[3];
-	if (count <= 0 || !val_g)
-		return 1;
-	if (count > 65536)
-		return 0;
-	size_t bytes = (size_t)count * elems * sizeof(float);
-	void *owned = nullptr;
-	const float *val = c64_gfx_read_buf(f, val_g, bytes, &owned);
-	if (!val)
-		return 0;
-	void (*fn)(int32_t, int32_t, uint8_t, const float *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(loc, count, transpose, val);
-	free(owned);
-	return 1;
-}
-static uint64_t thunk_gl_umat4(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 4); }
-static uint64_t thunk_gl_umat6(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 6); }
-static uint64_t thunk_gl_umat8(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 8); }
-static uint64_t thunk_gl_umat9(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 9); }
-static uint64_t thunk_gl_umat12(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 12); }
-static uint64_t thunk_gl_umat16(c64_native_frame *f, void *s) { return gl_uniform_mat_common(f, s, 16); }
-
-static uint64_t thunk_gl_clear_buffer_v(c64_native_frame *f, void *host_sym) {
-	uint32_t buf = (uint32_t)f->ctx->x[0];
-	int32_t drawbuf = (int32_t)f->ctx->x[1];
-	uint64_t val_g = f->ctx->x[2];
-	uint32_t tmp[4] = {0};
-	if (!val_g || c64_vm_read(f->vm, val_g, tmp, sizeof(tmp), nullptr) != C64_OK) {
-		if (!val_g || c64_vm_read(f->vm, val_g, tmp, sizeof(uint32_t), nullptr) != C64_OK)
-			return 0;
-	}
-	void (*fn)(uint32_t, int32_t, const void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(buf, drawbuf, tmp);
-	return 1;
-}
-
-static uint64_t thunk_gl_shader_source(c64_native_frame *f, void *host_sym) {
-	uint32_t shader = (uint32_t)f->ctx->x[0];
-	int32_t count = (int32_t)f->ctx->x[1];
-	uint64_t strings_g = f->ctx->x[2];
-	uint64_t lengths_g = f->ctx->x[3];
-	if (count < 0 || count > 1024)
-		return 0;
-	void *gptrs_owned = nullptr;
-	void *lens_owned = nullptr;
-	const uint64_t *gptrs =
-		count ? c64_gfx_read_buf(f, strings_g, (size_t)count * sizeof(uint64_t), &gptrs_owned) : nullptr;
-	if (count && !gptrs)
-		return 0;
-	const int32_t *lens =
-		(count && lengths_g)
-			? c64_gfx_read_buf(f, lengths_g, (size_t)count * sizeof(int32_t), &lens_owned)
-			: nullptr;
-	if (count && lengths_g && !lens) {
-		free(gptrs_owned);
-		return 0;
-	}
-	const char *hptrs[1024] = {0};
-	void *str_owned[1024] = {0};
-	for (int32_t i = 0; i < count; ++i) {
-		if (!gptrs[i]) {
-			hptrs[i] = nullptr;
-			continue;
-		}
-		if (lens && lens[i] >= 0) {
-			size_t slen = (size_t)lens[i];
-			hptrs[i] = slen ? c64_gfx_read_buf(f, gptrs[i], slen, &str_owned[i]) : "";
-			if (slen && !hptrs[i])
-				goto fail;
-		} else {
-			const char *direct = c64_thunk_g2h(f, gptrs[i], 0, false);
+	const void *hptr = (const void *)(uintptr_t)ptr_g;
+	bool defer_client = false;
+	if (ptr_g >= 0x10000u) {
+		int32_t vbo = c64_gfx_host_gl_get_int(C64_GL_ARRAY_BUFFER_BINDING, 0);
+		if (vbo == 0) {
+			const void *direct = c64_thunk_g2h(f, ptr_g, 0, false);
 			if (direct) {
-				hptrs[i] = direct;
-			} else {
-				size_t cap = 4096, len = 0;
-				char *buf = malloc(cap);
-				if (!buf)
-					goto fail;
-				for (;;) {
-					if (len + 1 >= cap) {
-						if (cap >= 4u * 1024u * 1024u) {
-							free(buf);
-							goto fail;
-						}
-						cap *= 2u;
-						char *nb = realloc(buf, cap);
-						if (!nb) {
-							free(buf);
-							goto fail;
-						}
-						buf = nb;
-					}
-					uint8_t b = 0;
-					if (c64_vm_read(f->vm, gptrs[i] + len, &b, 1, nullptr) != C64_OK) {
-						free(buf);
-						goto fail;
-					}
-					buf[len++] = (char)b;
-					if (!b)
-						break;
-				}
-				str_owned[i] = buf;
-				hptrs[i] = buf;
+				hptr = direct;
+			} else if (idx < 32u) {
+				int32_t vao = c64_gfx_host_gl_get_int(C64_GL_VERTEX_ARRAY_BINDING, 0);
+				gl_client_va[idx] = (gl_client_va_entry){
+					.active = true,
+					.is_int = is_int,
+					.vao = vao,
+					.size = size,
+					.type = type,
+					.norm = norm,
+					.stride = stride,
+					.guest_ptr = ptr_g,
+					.host_fn = host_sym,
+				};
+				gl_client_va_mask |= (1u << idx);
+				defer_client = true;
 			}
 		}
 	}
-	void (*fn)(uint32_t, int32_t, const char *const *, const int32_t *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(shader, count, hptrs, lens);
-	for (int32_t i = 0; i < count; ++i)
-		free(str_owned[i]);
-	free(gptrs_owned);
-	free(lens_owned);
+	if (!defer_client) {
+		if (idx < 32u && (gl_client_va_mask & (1u << idx))) {
+			gl_client_va[idx].active = false;
+			gl_client_va_mask &= ~(1u << idx);
+		}
+		if (is_int) {
+			void (*fn)(uint32_t, int32_t, uint32_t, int32_t, const void *);
+			memcpy(&fn, &host_sym, sizeof(fn));
+			fn(idx, size, type, stride, hptr);
+		} else {
+			void (*fn)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void *);
+			memcpy(&fn, &host_sym, sizeof(fn));
+			fn(idx, size, type, norm, stride, hptr);
+		}
+	}
 	return 1;
-fail:
-	for (int32_t i = 0; i < count; ++i)
-		free(str_owned[i]);
-	free(gptrs_owned);
-	free(lens_owned);
-	return 0;
 }
 
+static uint64_t thunk_gl_vertex_attrib_pointer(c64_native_frame *f, void *host_sym) {
+	return gl_vertex_attrib_ptr_common(f, host_sym, false);
+}
 
+static uint64_t thunk_gl_vertex_attrib_ipointer(c64_native_frame *f, void *host_sym) {
+	return gl_vertex_attrib_ptr_common(f, host_sym, true);
+}
 
-/* --- libGLESv2.so / libGLESv2.so.2 / libGL.so.1 Descriptor Table (GLES 2.0–3.2) --- */
+static void gl_stage_client_va(c64_native_frame *f, uint64_t max_verts, void *owned[32]) {
+	if (!gl_client_va_mask || !max_verts)
+		return;
+	int32_t cur_vao = c64_gfx_host_gl_get_int(C64_GL_VERTEX_ARRAY_BINDING, 0);
+	for (uint32_t idx = 0; idx < 32u; ++idx) {
+		if (!(gl_client_va_mask & (1u << idx)))
+			continue;
+		const gl_client_va_entry *va = &gl_client_va[idx];
+		if (!va->active || va->vao != cur_vao || !va->host_fn)
+			continue;
+		size_t elem_sz = gl_type_size(va->type);
+		size_t comps = (va->size > 0 && va->size <= 4) ? (size_t)va->size : 4u;
+		size_t attr_bytes = (va->type == C64_GL_UNSIGNED_INT_2_10_10_10_REV) ? 4u : comps * elem_sz;
+		size_t step = va->stride > 0 ? (size_t)va->stride : attr_bytes;
+		size_t total = (max_verts > 1u ? (size_t)(max_verts - 1u) * step : 0u) + attr_bytes;
+		if (!total || total > C64_GFX_BOUNCE_MAX)
+			continue;
+		const void *buf = c64_gfx_read_buf(f, va->guest_ptr, total, &owned[idx]);
+		if (!buf)
+			continue;
+		if (va->is_int) {
+			void (*fn)(uint32_t, int32_t, uint32_t, int32_t, const void *);
+			memcpy(&fn, &va->host_fn, sizeof(fn));
+			fn(idx, va->size, va->type, va->stride, buf);
+		} else {
+			void (*fn)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void *);
+			memcpy(&fn, &va->host_fn, sizeof(fn));
+			fn(idx, va->size, va->type, va->norm, va->stride, buf);
+		}
+	}
+}
+
+static void gl_free_client_va(void *owned[32]) {
+	if (!gl_client_va_mask)
+		return;
+	for (uint32_t idx = 0; idx < 32u; ++idx)
+		free(owned[idx]);
+}
+
+static const void *gl_stage_indices(c64_native_frame *f, int32_t count, uint32_t type,
+									uint64_t idx_g, void **owned_out, uint64_t *max_vert_out) {
+	*owned_out = nullptr;
+	if (max_vert_out)
+		*max_vert_out = 0;
+	if (!idx_g || idx_g < 0x10000u)
+		return (const void *)(uintptr_t)idx_g;
+	if (c64_gfx_host_gl_get_int(C64_GL_ELEMENT_ARRAY_BUFFER_BINDING, 0) != 0)
+		return (const void *)(uintptr_t)idx_g;
+	if (count <= 0)
+		return nullptr;
+	size_t isz = (type == C64_GL_UNSIGNED_BYTE) ? 1u : (type == C64_GL_UNSIGNED_SHORT ? 2u : 4u);
+	size_t bytes = (size_t)count * isz;
+	const void *buf = c64_gfx_read_buf(f, idx_g, bytes, owned_out);
+	if (buf && max_vert_out && gl_client_va_mask) {
+		uint64_t mx = 0;
+		if (isz == 1u) {
+			const uint8_t *p = buf;
+			for (int32_t i = 0; i < count; ++i)
+				if (p[i] > mx)
+					mx = p[i];
+		} else if (isz == 2u) {
+			const uint16_t *p = buf;
+			for (int32_t i = 0; i < count; ++i)
+				if (p[i] > mx)
+					mx = p[i];
+		} else {
+			const uint32_t *p = buf;
+			for (int32_t i = 0; i < count; ++i)
+				if (p[i] > mx)
+					mx = p[i];
+		}
+		*max_vert_out = mx + 1u;
+	}
+	return buf;
+}
+
+static uint64_t thunk_gl_draw_arrays(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t first = (int32_t)f->ctx->x[1];
+	int32_t count = (int32_t)f->ctx->x[2];
+	void *owned[32] = {0};
+	if (gl_client_va_mask && count > 0 && first >= 0)
+		gl_stage_client_va(f, (uint64_t)first + (uint64_t)count, owned);
+	void (*fn)(uint32_t, int32_t, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, first, count);
+	gl_free_client_va(owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_arrays_instanced(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t first = (int32_t)f->ctx->x[1];
+	int32_t count = (int32_t)f->ctx->x[2];
+	int32_t inst = (int32_t)f->ctx->x[3];
+	void *owned[32] = {0};
+	if (gl_client_va_mask && count > 0 && first >= 0) {
+		uint64_t nv = (uint64_t)first + (uint64_t)count;
+		if (inst > 0 && (uint64_t)inst > nv)
+			nv = (uint64_t)inst;
+		gl_stage_client_va(f, nv, owned);
+	}
+	void (*fn)(uint32_t, int32_t, int32_t, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, first, count, inst);
+	gl_free_client_va(owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_elements(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t count = (int32_t)f->ctx->x[1];
+	uint32_t type = (uint32_t)f->ctx->x[2];
+	uint64_t idx_g = f->ctx->x[3];
+	void *idx_owned = nullptr;
+	uint64_t max_v = 0;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, &max_v);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask) {
+		uint64_t nv = max_v ? max_v : (count > 0 ? (uint64_t)count : 0u);
+		if (nv)
+			gl_stage_client_va(f, nv, va_owned);
+	}
+	void (*fn)(uint32_t, int32_t, uint32_t, const void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, count, type, idx_p);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_elements_instanced(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t count = (int32_t)f->ctx->x[1];
+	uint32_t type = (uint32_t)f->ctx->x[2];
+	uint64_t idx_g = f->ctx->x[3];
+	int32_t inst = (int32_t)f->ctx->x[4];
+	void *idx_owned = nullptr;
+	uint64_t max_v = 0;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, &max_v);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask) {
+		uint64_t nv = max_v ? max_v : (count > 0 ? (uint64_t)count : 0u);
+		if (inst > 0 && (uint64_t)inst > nv)
+			nv = (uint64_t)inst;
+		if (nv)
+			gl_stage_client_va(f, nv, va_owned);
+	}
+	void (*fn)(uint32_t, int32_t, uint32_t, const void *, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, count, type, idx_p, inst);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_range_elements(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	uint32_t start = (uint32_t)f->ctx->x[1];
+	uint32_t end = (uint32_t)f->ctx->x[2];
+	int32_t count = (int32_t)f->ctx->x[3];
+	uint32_t type = (uint32_t)f->ctx->x[4];
+	uint64_t idx_g = f->ctx->x[5];
+	void *idx_owned = nullptr;
+	uint64_t max_v = (uint64_t)end + 1u;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, nullptr);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask && max_v)
+		gl_stage_client_va(f, max_v, va_owned);
+	void (*fn)(uint32_t, uint32_t, uint32_t, int32_t, uint32_t, const void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, start, end, count, type, idx_p);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_elements_base_vertex(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t count = (int32_t)f->ctx->x[1];
+	uint32_t type = (uint32_t)f->ctx->x[2];
+	uint64_t idx_g = f->ctx->x[3];
+	int32_t basev = (int32_t)f->ctx->x[4];
+	void *idx_owned = nullptr;
+	uint64_t max_v = 0;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, &max_v);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask && max_v && basev >= 0)
+		gl_stage_client_va(f, max_v + (uint64_t)basev, va_owned);
+	void (*fn)(uint32_t, int32_t, uint32_t, const void *, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, count, type, idx_p, basev);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_range_elements_bv(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	uint32_t start = (uint32_t)f->ctx->x[1];
+	uint32_t end = (uint32_t)f->ctx->x[2];
+	int32_t count = (int32_t)f->ctx->x[3];
+	uint32_t type = (uint32_t)f->ctx->x[4];
+	uint64_t idx_g = f->ctx->x[5];
+	int32_t basev = (int32_t)f->ctx->x[6];
+	void *idx_owned = nullptr;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, nullptr);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask && basev >= 0)
+		gl_stage_client_va(f, (uint64_t)end + 1u + (uint64_t)basev, va_owned);
+	void (*fn)(uint32_t, uint32_t, uint32_t, int32_t, uint32_t, const void *, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, start, end, count, type, idx_p, basev);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+static uint64_t thunk_gl_draw_elements_inst_bv(c64_native_frame *f, void *host_sym) {
+	uint32_t mode = (uint32_t)f->ctx->x[0];
+	int32_t count = (int32_t)f->ctx->x[1];
+	uint32_t type = (uint32_t)f->ctx->x[2];
+	uint64_t idx_g = f->ctx->x[3];
+	int32_t inst = (int32_t)f->ctx->x[4];
+	int32_t basev = (int32_t)f->ctx->x[5];
+	void *idx_owned = nullptr;
+	uint64_t max_v = 0;
+	const void *idx_p = gl_stage_indices(f, count, type, idx_g, &idx_owned, &max_v);
+	void *va_owned[32] = {0};
+	if (gl_client_va_mask && max_v && basev >= 0)
+		gl_stage_client_va(f, max_v + (uint64_t)basev, va_owned);
+	void (*fn)(uint32_t, int32_t, uint32_t, const void *, int32_t, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(mode, count, type, idx_p, inst, basev);
+	gl_free_client_va(va_owned);
+	free(idx_owned);
+	return 1;
+}
+
+/* --- libGLESv2.so.2 Descriptor Table (GLES 2.0–3.2) --- */
 
 static const c64_host_sym_desc gl_syms[] = {
 	/* Queries & State */
@@ -906,13 +1050,13 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glGetGraphicsResetStatus", "u:", nullptr, false},
 	{"glGetString", "s:u", nullptr, false},
 	{"glGetStringi", "s:uu", nullptr, false},
-	{"glGetIntegerv", nullptr, thunk_gl_get_i32_16, false},
-	{"glGetInteger64v", "v:uw", nullptr, false},
-	{"glGetIntegeri_v", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetInteger64i_v", "v:uuw", nullptr, false},
-	{"glGetFloatv", nullptr, thunk_gl_get_i32_16, false},
-	{"glGetBooleanv", nullptr, thunk_gl_get_i32_16, false},
-	{"glGetBooleani_v", "v:uuw", nullptr, false},
+	{"glGetIntegerv", nullptr, c64_thunk_gl_get_i32_16, false},
+	{"glGetInteger64v", nullptr, c64_thunk_gl_get_i64_4, false},
+	{"glGetIntegeri_v", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetInteger64i_v", nullptr, c64_thunk_gl_get_2u_i64, false},
+	{"glGetFloatv", nullptr, c64_thunk_gl_get_i32_16, false},
+	{"glGetBooleanv", nullptr, c64_thunk_gl_get_i32_16, false},
+	{"glGetBooleani_v", nullptr, c64_thunk_gl_get_2u_u8, false},
 	{"glEnable", "v:u", nullptr, false},
 	{"glDisable", "v:u", nullptr, false},
 	{"glIsEnabled", "u:u", nullptr, false},
@@ -926,9 +1070,9 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glClearDepthf", "v:f", nullptr, false},
 	{"glClearDepth", "v:d", nullptr, false},
 	{"glClearStencil", "v:i", nullptr, false},
-	{"glClearBufferiv", nullptr, thunk_gl_clear_buffer_v, false},
-	{"glClearBufferuiv", nullptr, thunk_gl_clear_buffer_v, false},
-	{"glClearBufferfv", nullptr, thunk_gl_clear_buffer_v, false},
+	{"glClearBufferiv", nullptr, c64_thunk_gl_clear_buffer_v, false},
+	{"glClearBufferuiv", nullptr, c64_thunk_gl_clear_buffer_v, false},
+	{"glClearBufferfv", nullptr, c64_thunk_gl_clear_buffer_v, false},
 	{"glClearBufferfi", "v:uifi", nullptr, false},
 	{"glColorMask", "v:uuuu", nullptr, false},
 	{"glColorMaski", "v:uuuuu", nullptr, false},
@@ -960,7 +1104,7 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glSampleMaski", "v:uu", nullptr, false},
 	{"glMinSampleShading", "v:f", nullptr, false},
 	{"glPrimitiveBoundingBox", "v:ffffffff", nullptr, false},
-	{"glPixelStorei", "v:ui", nullptr, false},
+	{"glPixelStorei", nullptr, thunk_gl_pixel_storei, false},
 	{"glHint", "v:uu", nullptr, false},
 	{"glFlush", "v:", nullptr, false},
 	{"glFinish", "v:", nullptr, false},
@@ -968,10 +1112,10 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glReadnPixels", nullptr, thunk_gl_readn_pixels, false},
 	{"glReadBuffer", "v:u", nullptr, false},
 	/* Buffers & Vertex Arrays (GLES 2.0–3.2) */
-	{"glGenBuffers", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteBuffers", nullptr, thunk_gl_del_objs, false},
+	{"glGenBuffers", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteBuffers", nullptr, c64_thunk_gl_del_buffers, false},
 	{"glIsBuffer", "u:u", nullptr, false},
-	{"glBindBuffer", "v:uu", nullptr, false},
+	{"glBindBuffer", nullptr, thunk_gl_bind_buffer, false},
 	{"glBindBufferBase", "v:uuu", nullptr, false},
 	{"glBindBufferRange", "v:uuull", nullptr, false},
 	{"glBufferData", nullptr, thunk_gl_buffer_data, false},
@@ -980,42 +1124,42 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glMapBufferRange", nullptr, thunk_gl_map_buffer_range, false},
 	{"glUnmapBuffer", nullptr, thunk_gl_unmap_buffer, false},
 	{"glFlushMappedBufferRange", "v:ull", nullptr, false},
-	{"glGetBufferParameteriv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetBufferParameteri64v", "v:uuw", nullptr, false},
+	{"glGetBufferParameteriv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetBufferParameteri64v", nullptr, c64_thunk_gl_get_2u_i64, false},
 	{"glGetBufferPointerv", nullptr, thunk_gl_get_buffer_pointerv, false},
-	{"glGenVertexArrays", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteVertexArrays", nullptr, thunk_gl_del_objs, false},
+	{"glGenVertexArrays", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteVertexArrays", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsVertexArray", "u:u", nullptr, false},
 	{"glBindVertexArray", "v:u", nullptr, false},
 	{"glEnableVertexAttribArray", "v:u", nullptr, false},
 	{"glDisableVertexAttribArray", "v:u", nullptr, false},
-	{"glVertexAttribPointer", "v:uiuuio", nullptr, false},
-	{"glVertexAttribIPointer", "v:uiuio", nullptr, false},
+	{"glVertexAttribPointer", nullptr, thunk_gl_vertex_attrib_pointer, false},
+	{"glVertexAttribIPointer", nullptr, thunk_gl_vertex_attrib_ipointer, false},
 	{"glVertexAttribDivisor", "v:uu", nullptr, false},
 	{"glVertexAttrib1f", "v:uf", nullptr, false},
 	{"glVertexAttrib2f", "v:uff", nullptr, false},
 	{"glVertexAttrib3f", "v:ufff", nullptr, false},
 	{"glVertexAttrib4f", "v:uffff", nullptr, false},
-	{"glVertexAttrib1fv", "v:up", nullptr, false},
-	{"glVertexAttrib2fv", "v:up", nullptr, false},
-	{"glVertexAttrib3fv", "v:up", nullptr, false},
-	{"glVertexAttrib4fv", "v:up", nullptr, false},
+	{"glVertexAttrib1fv", nullptr, c64_thunk_gl_set_1u_v4, false},
+	{"glVertexAttrib2fv", nullptr, c64_thunk_gl_set_1u_v4, false},
+	{"glVertexAttrib3fv", nullptr, c64_thunk_gl_set_1u_v4, false},
+	{"glVertexAttrib4fv", nullptr, c64_thunk_gl_set_1u_v4, false},
 	{"glVertexAttribI4i", "v:uiiii", nullptr, false},
 	{"glVertexAttribI4ui", "v:uuuuu", nullptr, false},
-	{"glVertexAttribI4iv", "v:up", nullptr, false},
-	{"glVertexAttribI4uiv", "v:up", nullptr, false},
-	{"glGetVertexAttribfv", "v:uuw", nullptr, false},
-	{"glGetVertexAttribiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetVertexAttribIiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetVertexAttribIuiv", nullptr, thunk_gl_get_obj_iv, false},
+	{"glVertexAttribI4iv", nullptr, c64_thunk_gl_set_1u_v4, false},
+	{"glVertexAttribI4uiv", nullptr, c64_thunk_gl_set_1u_v4, false},
+	{"glGetVertexAttribfv", nullptr, c64_thunk_gl_get_2u_v4, false},
+	{"glGetVertexAttribiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetVertexAttribIiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetVertexAttribIuiv", nullptr, c64_thunk_gl_get_obj_iv, false},
 	{"glBindVertexBuffer", "v:uuli", nullptr, false},
 	{"glVertexAttribFormat", "v:uiuuu", nullptr, false},
 	{"glVertexAttribIFormat", "v:uiuu", nullptr, false},
 	{"glVertexAttribBinding", "v:uu", nullptr, false},
 	{"glVertexBindingDivisor", "v:uu", nullptr, false},
 	/* Textures & Samplers (GLES 2.0–3.2) */
-	{"glGenTextures", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteTextures", nullptr, thunk_gl_del_objs, false},
+	{"glGenTextures", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteTextures", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsTexture", "u:u", nullptr, false},
 	{"glBindTexture", "v:uu", nullptr, false},
 	{"glActiveTexture", "v:u", nullptr, false},
@@ -1038,30 +1182,30 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glTexBufferRange", "v:uuull", nullptr, false},
 	{"glTexParameteri", "v:uui", nullptr, false},
 	{"glTexParameterf", "v:uuf", nullptr, false},
-	{"glTexParameteriv", "v:uup", nullptr, false},
-	{"glTexParameterfv", "v:uup", nullptr, false},
-	{"glTexParameterIiv", "v:uup", nullptr, false},
-	{"glTexParameterIuiv", "v:uup", nullptr, false},
-	{"glGetTexParameteriv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetTexParameterfv", "v:uuw", nullptr, false},
-	{"glGetTexLevelParameteriv", "v:uiuw", nullptr, false},
-	{"glGetTexLevelParameterfv", "v:uiuw", nullptr, false},
+	{"glTexParameteriv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glTexParameterfv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glTexParameterIiv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glTexParameterIuiv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glGetTexParameteriv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetTexParameterfv", nullptr, c64_thunk_gl_get_2u_v4, false},
+	{"glGetTexLevelParameteriv", nullptr, c64_thunk_gl_get_3u_i32, false},
+	{"glGetTexLevelParameterfv", nullptr, c64_thunk_gl_get_3u_i32, false},
 	{"glGenerateMipmap", "v:u", nullptr, false},
-	{"glGenSamplers", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteSamplers", nullptr, thunk_gl_del_objs, false},
+	{"glGenSamplers", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteSamplers", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsSampler", "u:u", nullptr, false},
 	{"glBindSampler", "v:uu", nullptr, false},
 	{"glSamplerParameteri", "v:uui", nullptr, false},
 	{"glSamplerParameterf", "v:uuf", nullptr, false},
-	{"glSamplerParameteriv", "v:uup", nullptr, false},
-	{"glSamplerParameterfv", "v:uup", nullptr, false},
-	{"glGetSamplerParameteriv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetSamplerParameterfv", "v:uuw", nullptr, false},
+	{"glSamplerParameteriv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glSamplerParameterfv", nullptr, c64_thunk_gl_set_2u_v4, false},
+	{"glGetSamplerParameteriv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetSamplerParameterfv", nullptr, c64_thunk_gl_get_2u_v4, false},
 	{"glEGLImageTargetTexture2DOES", "v:ul", nullptr, false},
 	{"glEGLImageTargetRenderbufferStorageOES", "v:ul", nullptr, false},
 	/* Framebuffers & Renderbuffers (GLES 2.0–3.2) */
-	{"glGenFramebuffers", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteFramebuffers", nullptr, thunk_gl_del_objs, false},
+	{"glGenFramebuffers", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteFramebuffers", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsFramebuffer", "u:u", nullptr, false},
 	{"glBindFramebuffer", "v:uu", nullptr, false},
 	{"glFramebufferTexture2D", "v:uuuui", nullptr, false},
@@ -1069,33 +1213,33 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glFramebufferTexture", "v:uuui", nullptr, false},
 	{"glFramebufferRenderbuffer", "v:uuuu", nullptr, false},
 	{"glFramebufferParameteri", "v:uui", nullptr, false},
-	{"glGetFramebufferParameteriv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetFramebufferAttachmentParameteriv", "v:uuuw", nullptr, false},
+	{"glGetFramebufferParameteriv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetFramebufferAttachmentParameteriv", nullptr, c64_thunk_gl_get_3u_i32, false},
 	{"glCheckFramebufferStatus", "u:u", nullptr, false},
 	{"glBlitFramebuffer", "v:iiiiiiiiuu", nullptr, false},
-	{"glDrawBuffers", nullptr, thunk_gl_del_objs, false},
-	{"glInvalidateFramebuffer", nullptr, thunk_gl_u_i_u32p, false},
-	{"glInvalidateSubFramebuffer", "v:uipiiii", nullptr, false},
-	{"glGenRenderbuffers", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteRenderbuffers", nullptr, thunk_gl_del_objs, false},
+	{"glDrawBuffers", nullptr, c64_thunk_gl_del_objs, false},
+	{"glInvalidateFramebuffer", nullptr, c64_thunk_gl_u_i_u32p, false},
+	{"glInvalidateSubFramebuffer", nullptr, c64_thunk_gl_invalidate_sub_fb, false},
+	{"glGenRenderbuffers", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteRenderbuffers", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsRenderbuffer", "u:u", nullptr, false},
 	{"glBindRenderbuffer", "v:uu", nullptr, false},
 	{"glRenderbufferStorage", "v:uuii", nullptr, false},
 	{"glRenderbufferStorageMultisample", "v:uiuii", nullptr, false},
-	{"glGetRenderbufferParameteriv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetInternalformativ", "v:uuuiw", nullptr, false},
-	{"glGetMultisamplefv", "v:uuw", nullptr, false},
+	{"glGetRenderbufferParameteriv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetInternalformativ", nullptr, c64_thunk_gl_get_internalformativ, false},
+	{"glGetMultisamplefv", nullptr, c64_thunk_gl_get_2u_v4, false},
 	/* Shaders, Programs, Pipelines & Compute (GLES 2.0–3.2) */
 	{"glCreateShader", "u:u", nullptr, false},
 	{"glDeleteShader", "v:u", nullptr, false},
 	{"glIsShader", "u:u", nullptr, false},
-	{"glShaderSource", nullptr, thunk_gl_shader_source, false},
+	{"glShaderSource", nullptr, c64_thunk_gl_shader_source, false},
 	{"glCompileShader", "v:u", nullptr, false},
 	{"glReleaseShaderCompiler", "v:", nullptr, false},
-	{"glGetShaderiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetShaderInfoLog", nullptr, thunk_gl_info_log, false},
-	{"glGetShaderSource", nullptr, thunk_gl_info_log, false},
-	{"glGetShaderPrecisionFormat", "v:uuww", nullptr, false},
+	{"glGetShaderiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetShaderInfoLog", nullptr, c64_thunk_gl_info_log, false},
+	{"glGetShaderSource", nullptr, c64_thunk_gl_info_log, false},
+	{"glGetShaderPrecisionFormat", nullptr, c64_thunk_gl_get_shader_precision, false},
 	{"glCreateProgram", "u:", nullptr, false},
 	{"glDeleteProgram", "v:u", nullptr, false},
 	{"glIsProgram", "u:u", nullptr, false},
@@ -1104,41 +1248,41 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glLinkProgram", "v:u", nullptr, false},
 	{"glValidateProgram", "v:u", nullptr, false},
 	{"glUseProgram", "v:u", nullptr, false},
-	{"glGetProgramiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetProgramInfoLog", nullptr, thunk_gl_info_log, false},
+	{"glGetProgramiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetProgramInfoLog", nullptr, c64_thunk_gl_info_log, false},
 	{"glGetAttachedShaders", "v:uiww", nullptr, false},
-	{"glGetActiveAttrib", "v:uuiwwww", nullptr, false},
-	{"glGetActiveUniform", "v:uuiwwww", nullptr, false},
-	{"glGetUniformLocation", nullptr, thunk_gl_get_loc, false},
-	{"glGetAttribLocation", nullptr, thunk_gl_get_loc, false},
-	{"glBindAttribLocation", nullptr, thunk_gl_bind_attrib_loc, false},
-	{"glGetUniformBlockIndex", nullptr, thunk_gl_get_u32_by_name, false},
+	{"glGetActiveAttrib", nullptr, c64_thunk_gl_get_active_var, false},
+	{"glGetActiveUniform", nullptr, c64_thunk_gl_get_active_var, false},
+	{"glGetUniformLocation", nullptr, c64_thunk_gl_get_loc, false},
+	{"glGetAttribLocation", nullptr, c64_thunk_gl_get_loc, false},
+	{"glBindAttribLocation", nullptr, c64_thunk_gl_bind_attrib_loc, false},
+	{"glGetUniformBlockIndex", nullptr, c64_thunk_gl_get_u32_by_name, false},
 	{"glUniformBlockBinding", "v:uuu", nullptr, false},
 	{"glGetUniformIndices", "v:uipw", nullptr, false},
-	{"glGetActiveUniformsiv", "v:uipuw", nullptr, false},
-	{"glGetActiveUniformBlockiv", "v:uuuw", nullptr, false},
-	{"glGetActiveUniformBlockName", "v:uuiww", nullptr, false},
-	{"glGetUniformfv", "v:uiw", nullptr, false},
-	{"glGetUniformiv", "v:uiw", nullptr, false},
-	{"glGetUniformuiv", "v:uiw", nullptr, false},
-	{"glGetProgramBinary", "v:uiwww", nullptr, false},
-	{"glProgramBinary", "v:uupi", nullptr, false},
+	{"glGetActiveUniformsiv", nullptr, c64_thunk_gl_get_active_uniformsiv, false},
+	{"glGetActiveUniformBlockiv", nullptr, c64_thunk_gl_get_3u_i32, false},
+	{"glGetActiveUniformBlockName", nullptr, c64_thunk_gl_get_active_ubo_name, false},
+	{"glGetUniformfv", nullptr, c64_thunk_gl_get_2u_v4, false},
+	{"glGetUniformiv", nullptr, c64_thunk_gl_get_2u_v4, false},
+	{"glGetUniformuiv", nullptr, c64_thunk_gl_get_2u_v4, false},
+	{"glGetProgramBinary", nullptr, c64_thunk_gl_get_prog_bin, false},
+	{"glProgramBinary", nullptr, c64_thunk_gl_prog_bin, false},
 	{"glProgramParameteri", "v:uui", nullptr, false},
 	{"glUseProgramStages", "v:uuu", nullptr, false},
 	{"glActiveShaderProgram", "v:uu", nullptr, false},
 	{"glBindProgramPipeline", "v:u", nullptr, false},
-	{"glDeleteProgramPipelines", nullptr, thunk_gl_del_objs, false},
-	{"glGenProgramPipelines", nullptr, thunk_gl_gen_objs, false},
+	{"glDeleteProgramPipelines", nullptr, c64_thunk_gl_del_objs, false},
+	{"glGenProgramPipelines", nullptr, c64_thunk_gl_gen_objs, false},
 	{"glIsProgramPipeline", "u:u", nullptr, false},
-	{"glGetProgramPipelineiv", nullptr, thunk_gl_get_obj_iv, false},
+	{"glGetProgramPipelineiv", nullptr, c64_thunk_gl_get_obj_iv, false},
 	{"glValidateProgramPipeline", "v:u", nullptr, false},
-	{"glGetProgramPipelineInfoLog", nullptr, thunk_gl_info_log, false},
+	{"glGetProgramPipelineInfoLog", nullptr, c64_thunk_gl_info_log, false},
 	{"glDispatchCompute", "v:uuu", nullptr, false},
 	{"glDispatchComputeIndirect", "v:l", nullptr, false},
 	{"glMemoryBarrier", "v:u", nullptr, false},
 	{"glMemoryBarrierByRegion", "v:u", nullptr, false},
 	{"glBindImageTexture", "v:uuiuiuu", nullptr, false},
-	{"glGetProgramInterfaceiv", "v:uuuw", nullptr, false},
+	{"glGetProgramInterfaceiv", nullptr, c64_thunk_gl_get_3u_i32, false},
 	{"glGetProgramResourceIndex", "u:uup", nullptr, false},
 	{"glGetProgramResourceName", "v:uuuiww", nullptr, false},
 	{"glGetProgramResourceiv", "v:uuuipiw", nullptr, false},
@@ -1156,60 +1300,60 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glUniform2f", "v:iff", nullptr, false},
 	{"glUniform3f", "v:ifff", nullptr, false},
 	{"glUniform4f", "v:iffff", nullptr, false},
-	{"glUniform1iv", nullptr, thunk_gl_uvec1, false},
-	{"glUniform2iv", nullptr, thunk_gl_uvec2, false},
-	{"glUniform3iv", nullptr, thunk_gl_uvec3, false},
-	{"glUniform4iv", nullptr, thunk_gl_uvec4, false},
-	{"glUniform1uiv", nullptr, thunk_gl_uvec1, false},
-	{"glUniform2uiv", nullptr, thunk_gl_uvec2, false},
-	{"glUniform3uiv", nullptr, thunk_gl_uvec3, false},
-	{"glUniform4uiv", nullptr, thunk_gl_uvec4, false},
-	{"glUniform1fv", nullptr, thunk_gl_uvec1, false},
-	{"glUniform2fv", nullptr, thunk_gl_uvec2, false},
-	{"glUniform3fv", nullptr, thunk_gl_uvec3, false},
-	{"glUniform4fv", nullptr, thunk_gl_uvec4, false},
-	{"glUniformMatrix2fv", nullptr, thunk_gl_umat4, false},
-	{"glUniformMatrix3fv", nullptr, thunk_gl_umat9, false},
-	{"glUniformMatrix4fv", nullptr, thunk_gl_umat16, false},
-	{"glUniformMatrix2x3fv", nullptr, thunk_gl_umat6, false},
-	{"glUniformMatrix3x2fv", nullptr, thunk_gl_umat6, false},
-	{"glUniformMatrix2x4fv", nullptr, thunk_gl_umat8, false},
-	{"glUniformMatrix4x2fv", nullptr, thunk_gl_umat8, false},
-	{"glUniformMatrix3x4fv", nullptr, thunk_gl_umat12, false},
-	{"glUniformMatrix4x3fv", nullptr, thunk_gl_umat12, false},
+	{"glUniform1iv", nullptr, c64_thunk_gl_uvec1, false},
+	{"glUniform2iv", nullptr, c64_thunk_gl_uvec2, false},
+	{"glUniform3iv", nullptr, c64_thunk_gl_uvec3, false},
+	{"glUniform4iv", nullptr, c64_thunk_gl_uvec4, false},
+	{"glUniform1uiv", nullptr, c64_thunk_gl_uvec1, false},
+	{"glUniform2uiv", nullptr, c64_thunk_gl_uvec2, false},
+	{"glUniform3uiv", nullptr, c64_thunk_gl_uvec3, false},
+	{"glUniform4uiv", nullptr, c64_thunk_gl_uvec4, false},
+	{"glUniform1fv", nullptr, c64_thunk_gl_uvec1, false},
+	{"glUniform2fv", nullptr, c64_thunk_gl_uvec2, false},
+	{"glUniform3fv", nullptr, c64_thunk_gl_uvec3, false},
+	{"glUniform4fv", nullptr, c64_thunk_gl_uvec4, false},
+	{"glUniformMatrix2fv", nullptr, c64_thunk_gl_umat4, false},
+	{"glUniformMatrix3fv", nullptr, c64_thunk_gl_umat9, false},
+	{"glUniformMatrix4fv", nullptr, c64_thunk_gl_umat16, false},
+	{"glUniformMatrix2x3fv", nullptr, c64_thunk_gl_umat6, false},
+	{"glUniformMatrix3x2fv", nullptr, c64_thunk_gl_umat6, false},
+	{"glUniformMatrix2x4fv", nullptr, c64_thunk_gl_umat8, false},
+	{"glUniformMatrix4x2fv", nullptr, c64_thunk_gl_umat8, false},
+	{"glUniformMatrix3x4fv", nullptr, c64_thunk_gl_umat12, false},
+	{"glUniformMatrix4x3fv", nullptr, c64_thunk_gl_umat12, false},
 	/* Drawing, Queries, Transform Feedback, Sync & Debug */
-	{"glDrawArrays", "v:uii", nullptr, false},
-	{"glDrawArraysInstanced", "v:uiii", nullptr, false},
+	{"glDrawArrays", nullptr, thunk_gl_draw_arrays, false},
+	{"glDrawArraysInstanced", nullptr, thunk_gl_draw_arrays_instanced, false},
 	{"glDrawArraysIndirect", "v:uo", nullptr, false},
-	{"glDrawElements", "v:uiuo", nullptr, false},
-	{"glDrawElementsInstanced", "v:uiuoi", nullptr, false},
-	{"glDrawRangeElements", "v:uuuiuo", nullptr, false},
+	{"glDrawElements", nullptr, thunk_gl_draw_elements, false},
+	{"glDrawElementsInstanced", nullptr, thunk_gl_draw_elements_instanced, false},
+	{"glDrawRangeElements", nullptr, thunk_gl_draw_range_elements, false},
 	{"glDrawElementsIndirect", "v:uuo", nullptr, false},
-	{"glDrawElementsBaseVertex", "v:uiuoi", nullptr, false},
-	{"glDrawRangeElementsBaseVertex", "v:uuuiuoi", nullptr, false},
-	{"glDrawElementsInstancedBaseVertex", "v:uiuoii", nullptr, false},
-	{"glGenQueries", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteQueries", nullptr, thunk_gl_del_objs, false},
+	{"glDrawElementsBaseVertex", nullptr, thunk_gl_draw_elements_base_vertex, false},
+	{"glDrawRangeElementsBaseVertex", nullptr, thunk_gl_draw_range_elements_bv, false},
+	{"glDrawElementsInstancedBaseVertex", nullptr, thunk_gl_draw_elements_inst_bv, false},
+	{"glGenQueries", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteQueries", nullptr, c64_thunk_gl_del_objs, false},
 	{"glIsQuery", "u:u", nullptr, false},
 	{"glBeginQuery", "v:uu", nullptr, false},
 	{"glEndQuery", "v:u", nullptr, false},
-	{"glGetQueryiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGetQueryObjectuiv", nullptr, thunk_gl_get_obj_iv, false},
-	{"glGenTransformFeedbacks", nullptr, thunk_gl_gen_objs, false},
-	{"glDeleteTransformFeedbacks", nullptr, thunk_gl_del_objs, false},
+	{"glGetQueryiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetQueryObjectuiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGenTransformFeedbacks", nullptr, c64_thunk_gl_gen_objs, false},
+	{"glDeleteTransformFeedbacks", nullptr, c64_thunk_gl_del_objs, false},
 	{"glBindTransformFeedback", "v:uu", nullptr, false},
 	{"glIsTransformFeedback", "u:u", nullptr, false},
 	{"glBeginTransformFeedback", "v:u", nullptr, false},
 	{"glEndTransformFeedback", "v:", nullptr, false},
 	{"glPauseTransformFeedback", "v:", nullptr, false},
 	{"glResumeTransformFeedback", "v:", nullptr, false},
-	{"glGetTransformFeedbackVarying", "v:uuiwwww", nullptr, false},
+	{"glGetTransformFeedbackVarying", nullptr, c64_thunk_gl_get_active_var, false},
 	{"glFenceSync", "l:uu", nullptr, false},
 	{"glIsSync", "u:l", nullptr, false},
 	{"glDeleteSync", "v:l", nullptr, false},
 	{"glClientWaitSync", "u:lul", nullptr, false},
 	{"glWaitSync", "v:lul", nullptr, false},
-	{"glGetSynciv", "v:luiww", nullptr, false},
+	{"glGetSynciv", nullptr, c64_thunk_gl_get_synciv, false},
 	{"glDebugMessageCallback", "v:cp", nullptr, false},
 	{"glDebugMessageCallbackKHR", "v:cp", nullptr, false},
 	{"glDebugMessageControl", "v:uuuipu", nullptr, false},
@@ -1221,7 +1365,6 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glXGetProcAddress", nullptr, c64_thunk_egl_get_proc_addr, false},
 	{"glXGetProcAddressARB", nullptr, c64_thunk_egl_get_proc_addr, false},
 };
-
 
 const c64_host_sym_desc *c64_graphics_gl_syms(size_t *count) {
 	if (count)

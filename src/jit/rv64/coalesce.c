@@ -356,7 +356,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 								!e->sel_fold[i].op));
 			if (p->a && !(low || mask || (p->tag == C64_IR_EXTEND && p->bits <= 32) ||
 							(p->tag == C64_IR_BITFIELD && p->mode != C64_FIELD_INSERT &&
-							(word || p->imm + p->bits <= 32)) ||
+							(word || p->bits < 32)) ||
 							(e->fused && i == e->flag_op && cmp32_sign_a)))
 				e->low_only[p->a - 1] = false;
 			if (p->b && !(low || (p->tag == C64_IR_STORE && p->size <= 4) ||

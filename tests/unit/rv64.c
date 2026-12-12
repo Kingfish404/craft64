@@ -773,6 +773,75 @@ static void helper_flag_before_edge_flags(void) {
 			c64_engine_destroy(jit);
 		}
 	}
+	/* Verify 64-bit SBFX/UBFX reading bit 32+ (imms >= 32) forces 32-bit producers
+		to zero-extend before the bitfield extract (e.g. ASR W followed by SBFX #0, #33). */
+	{
+		const uint32_t progs[2][3] = {
+			{
+				0x1ad3285du, /* asr w29, w2, w19 */
+				0x934083bdu, /* sbfx x29, x29, #0, #33 (immr=0, imms=32) */
+				0xd4200000u, /* brk #0 */
+			},
+			{
+				0x1ad3285du, /* asr w29, w2, w19 */
+				0xd34083bdu, /* ubfx x29, x29, #0, #33 (immr=0, imms=32) */
+				0xd4200000u, /* brk #0 */
+			},
+		};
+		for (unsigned p = 0; p < 2; ++p) {
+			c64_engine *ref = c64_test_chain_program(0x40000, progs[p], 3), *jit;
+			C64_REQUIRE(ref);
+			ref->context.x[2] = UINT64_C(0x00000000f6253fb6);
+			ref->context.x[19] = 0;
+			ref->context.x[29] = UINT64_C(0xffffffffffffffff);
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+			c64_run_config cfg = c64_run_config_default();
+			cfg.pretranslate = C64_PRETRANSLATE_OFF;
+			cfg.va_mode = C64_VA_PORTABLE;
+			cfg.engine = C64_ENGINE_JIT;
+			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+			C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+			C64_CHECK(ref->context.x[29] == UINT64_C(0x00000000f6253fb6));
+			C64_CHECK(jit->context.x[29] == ref->context.x[29]);
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
+	/* Verify a constant-elided B.cond side-exit does not let the next B.cond
+		skip loading the immediate RHS into t1 (stale movk mask in t1). */
+	{
+		const uint32_t prog[] = {
+			0x5042e75eu, /* adr x30, +0x85cea */
+			0xb116c3d0u, /* adds x16, x30, #0x5b0 */
+			0x7280d2a1u, /* movk w1, #0x695 (clobbers t1 with 0xffff0000) */
+			0x5400008du, /* b.le +16 (constant-elided: not taken) */
+			0x5400004cu, /* b.gt +8  (must reload -0x5b0 into t1 and branch!) */
+			0x6b836957u, /* subs w23, w10, w3, asr #26 (must be skipped) */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x4002c, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->context.x[1] = UINT64_C(0x12345678);
+		ref->context.x[3] = UINT64_C(0x80000000);
+		ref->context.x[10] = UINT64_C(0xc0dcf21b);
+		ref->context.x[23] = UINT64_C(0x1eeb14091535ed16);
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_PORTABLE;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(jit->context.x[23] == ref->context.x[23]);
+		C64_CHECK(jit->context.nzcv == ref->context.nzcv);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
 }
 
 void c64_test_rv64(void) {

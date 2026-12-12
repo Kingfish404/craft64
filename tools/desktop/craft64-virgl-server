@@ -10,6 +10,32 @@ STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 PID_FILE="$STATE_DIR/craft64-virgl-server.pid"
 LOG_FILE="$STATE_DIR/craft64-virgl-server.log"
 MODE="${CRAFT64_VIRGL_MODE:-gles}" # gles | venus | both
+FORK_MODE="${CRAFT64_VIRGL_FORK:-auto}" # auto | 0 | 1
+
+use_fork_mode() {
+	case "$FORK_MODE" in
+	1|yes|true) return 0 ;;
+	0|no|false) return 1 ;;
+	esac
+	# virglrenderer 1.0.x (libvirglrenderer.so.1.8.x) rejects vtest v3 clients
+	# under --no-fork --multi-clients with "protocol version too low (-22)".
+	# Default fork-per-client mode handles concurrent clients cleanly on 1.0.x.
+	local lib target minor
+	for lib in /usr/lib/*/libvirglrenderer.so.1 /usr/lib/libvirglrenderer.so.1; do
+		if [[ -L "$lib" ]]; then
+			target=$(readlink -f "$lib" 2>/dev/null || true)
+			target="${target##*/}"
+			if [[ "$target" =~ ^libvirglrenderer\.so\.1\.([0-9]+)\. ]]; then
+				minor="${BASH_REMATCH[1]}"
+				if (( minor < 9 )); then
+					return 0
+				fi
+				return 1
+			fi
+		fi
+	done
+	return 1
+}
 
 is_alive() {
 	if [[ -f "$PID_FILE" ]]; then
@@ -45,7 +71,11 @@ start)
 		exit 1
 	fi
 	rm -f "$SOCK" "$PID_FILE"
-	args=(--no-fork --multi-clients --use-egl-surfaceless --rendernode "$NODE" --socket-path "$SOCK")
+	args=()
+	if ! use_fork_mode; then
+		args+=(--no-fork --multi-clients)
+	fi
+	args+=(--use-egl-surfaceless --rendernode "$NODE" --socket-path "$SOCK")
 	case "$MODE" in
 	gles)  args+=(--use-gles) ;;
 	venus) args+=(--venus --no-virgl) ;;
@@ -55,7 +85,7 @@ start)
 	setsid -f virgl_test_server "${args[@]}" >"$LOG_FILE" 2>&1 </dev/null
 	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 		if [[ -S "$SOCK" ]]; then
-			pid=$(pgrep -f "[v]irgl_test_server.*--socket-path $SOCK" | head -n1 || true)
+			pid=$(pgrep -o -f "[v]irgl_test_server.*--socket-path $SOCK" || true)
 			[[ -n "$pid" ]] && printf '%s\n' "$pid" >"$PID_FILE"
 			echo "virgl_test_server started (pid=${pid:-?}, socket=$SOCK, mode=$MODE)"
 			exit 0
@@ -71,6 +101,7 @@ stop)
 		sleep 0.2
 		kill -9 "$pid" 2>/dev/null || true
 	fi
+	pkill -f "[v]irgl_test_server.*--socket-path $SOCK" 2>/dev/null || true
 	rm -f "$SOCK" "$PID_FILE"
 	echo "virgl_test_server stopped"
 	;;

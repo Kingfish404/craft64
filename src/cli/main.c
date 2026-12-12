@@ -10,6 +10,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/auxv.h>
@@ -103,6 +106,56 @@ static c64_binfmt_context detect_binfmt(void) {
 	return ctx;
 }
 
+static bool desktop_route1_gpu_active(void) {
+	const char *gt = getenv("CRAFT64_GRAPHICS_THUNKS");
+	if (gt && (!strcmp(gt, "0") || !strcmp(gt, "off") || !strcmp(gt, "false")))
+		return false;
+	const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
+	if (sw && !strcmp(sw, "1"))
+		return false;
+	const char *gal = getenv("GALLIUM_DRIVER");
+	if (gal && (!strcmp(gal, "virpipe") || !strcmp(gal, "llvmpipe") || !strcmp(gal, "softpipe")))
+		return false;
+	return access("/dev/dri/renderD128", R_OK | W_OK) == 0;
+}
+
+static void apply_desktop_env_defaults(c64_cli_options *options) {
+	if (!options || !options->run.desktop)
+		return;
+	bool changed = false;
+	if (!getenv("GSETTINGS_SCHEMA_DIR") && options->image.rootfs) {
+		char dir[4096], probe[4096];
+		struct stat st;
+		const char *sep = strcmp(options->image.rootfs, "/") == 0 ? "" : "/";
+		if (c64_format(dir, sizeof(dir), "%s%susr/share/glib-2.0/schemas", options->image.rootfs,
+						sep) &&
+			c64_format(probe, sizeof(probe), "%s/gschemas.compiled", dir) &&
+			stat(probe, &st) == 0 && S_ISREG(st.st_mode) &&
+			setenv("GSETTINGS_SCHEMA_DIR", dir, 0) == 0)
+			changed = true;
+	}
+	if (getenv("DISPLAY") && !getenv("XAUTHORITY")) {
+		const char *home = getenv("HOME");
+		char xauth[4096];
+		if (home && home[0] == '/' &&
+			c64_format(xauth, sizeof(xauth), "%s/.Xauthority", home) &&
+			access(xauth, R_OK) == 0 && setenv("XAUTHORITY", xauth, 0) == 0)
+			changed = true;
+	}
+	if (desktop_route1_gpu_active()) {
+		if (!getenv("QT_XCB_GL_INTEGRATION") &&
+			setenv("QT_XCB_GL_INTEGRATION", "xcb_egl", 0) == 0)
+			changed = true;
+		if (!getenv("QT_OPENGL") && setenv("QT_OPENGL", "es2", 0) == 0)
+			changed = true;
+		if (!getenv("ANGLE_DEFAULT_PLATFORM") &&
+			setenv("ANGLE_DEFAULT_PLATFORM", "opengles", 0) == 0)
+			changed = true;
+	}
+	if (changed && !options->guest_environment)
+		options->image.envp = environ;
+}
+
 int main(int argc, char **argv) {
 	c64_set_host_argv(argc, argv);
 	c64_cli_options options;
@@ -128,6 +181,7 @@ int main(int argc, char **argv) {
 	}
 	if (!options.image.rootfs && !options.rootfs_disabled)
 		(void)c64_cli_default_rootfs(&options, argv[0]);
+	apply_desktop_env_defaults(&options);
 	if (options.run.loader_repeat == 1 && !options.run.desktop)
 		options.run.services.output = stream_output;
 	if (options.image_fd >= 0)

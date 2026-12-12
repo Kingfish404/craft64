@@ -56,9 +56,66 @@ export GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"
 export LD_LIBRARY_PATH="$app_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ELECTRON_DISABLE_SANDBOX=1
 
-gpu_mode="${CRAFT64_GPU_MODE:-sw}"
+gpu_mode="${CRAFT64_GPU_MODE:-}"
+if [ -z "$gpu_mode" ]; then
+  if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+    gpu_mode="thunk"
+  elif [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
+    gpu_mode="virgl"
+  else
+    gpu_mode="sw"
+  fi
+fi
+
+# Feishu gates Linux GPU initialization on both Local State and Remote_Feature_Default
+# ("lark.linux_enable_gpu_by_default"); enable them automatically in hardware GPU modes.
+if [ "$gpu_mode" != "sw" ] && [ "${FEISHU_GPU:-1}" != "0" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - <<'PY' 2>/dev/null || true
+import json, os
+cfg = os.path.expanduser("~/.config/LarkShell")
+os.makedirs(cfg, exist_ok=True)
+ls_path = os.path.join(cfg, "Local State")
+ls = {}
+if os.path.exists(ls_path):
+  try:
+    with open(ls_path) as f:
+      ls = json.load(f)
+  except Exception:
+    ls = {}
+ls["hardware_acceleration_mode"] = {"enabled": True}
+with open(ls_path, "w") as f:
+  json.dump(ls, f)
+rf_path = os.path.join(cfg, "Remote_Feature_Default")
+rf = {"content": {"disabled": [], "enabled": []}, "header": "269485321,1797043596,2066528917"}
+if os.path.exists(rf_path):
+  try:
+    with open(rf_path) as f:
+      rf = json.load(f)
+  except Exception:
+    pass
+c = rf.setdefault("content", {})
+c["disabled"] = [x for x in c.get("disabled", []) if x != "lark.linux_enable_gpu_by_default"]
+en = list(c.get("enabled", []))
+if "lark.linux_enable_gpu_by_default" not in en:
+  en.append("lark.linux_enable_gpu_by_default")
+c["enabled"] = en
+with open(rf_path, "w") as f:
+  json.dump(rf, f)
+PY
+fi
+
 extra_flags=(--no-sandbox --disable-dev-shm-usage)
 case "$gpu_mode" in
+  thunk)
+    export CRAFT64_GRAPHICS_THUNKS=1
+    export LIBGL_ALWAYS_SOFTWARE=0
+    unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+    if [ "${FEISHU_GPU:-1}" = "0" ]; then
+      extra_flags+=(--disable-gpu)
+    else
+      extra_flags+=(--num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0)
+    fi
+    ;;
   virgl)
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=virpipe
@@ -117,6 +174,7 @@ ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feis
 
 ## 4. Runtime Notes & Configuration
 
+- **Zero-daemon Hardware GPU Acceleration (`CRAFT64_GPU_MODE=thunk`, launcher default)**: When `/dev/dri/renderD128` is accessible, `run-feishu.sh` automatically enables Feishu's Linux GPU gate (`hardware_acceleration_mode.enabled = true` in `~/.config/LarkShell/Local State` and `"lark.linux_enable_gpu_by_default"` in `~/.config/LarkShell/Remote_Feature_Default`) and lets `craft64 --desktop` automatically steer Feishu's `--type=gpu-process` child onto `--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist`. On SpacemiT K3 (`PowerVR BXM-4-64`), Feishu renders via native zero-copy X11 EGL (`surfaceless=0`); on SpacemiT K1 (`PowerVR BXE-2-32`), `craft64` automatically selects `surfaceless=1` + persistent `XShmPutImage` + `GL_BGRA` presentation. Set `CRAFT64_GPU_MODE=sw` or `FEISHU_GPU=0` to force CPU software compositing.
 - **Zero-disk `/dev/shm` shared cache (default)**: Feishu loads ~650 MiB of native `.so` code (`libframe.so` 322 MiB + `liblark.so` 94 MiB + helpers) across 7–8 processes. Leaving `--artifact-cache` unset uses `craft64`'s in-memory `/dev/shm` shared translation cache with **zero disk I/O** (safe on eMMC hosts) while sharing compiled code across all Feishu processes and relaunches. Avoid passing an explicit disk directory on eMMC boards; set `CRAFT64_ARTIFACT_CACHE=off` only on RAM-constrained hosts.
 - **CRITICAL — `--remote-debugging-port=9222` (`FEISHU_DEBUG_PORT=9222`, launcher default)**: Because `--no-sandbox` disables Chromium's zygote, cold-spawning Feishu's separate `renderer-messenger-standalone` process requires re-loading `libframe.so` (322 MiB), which exceeds Feishu's ~20 s browser watchdog and causes an infinite `SIGKILL` respawn loop after login on lower-clocked RV64 cores. Passing `--remote-debugging-port=9222` activates Feishu's `[DevtoolsMode]`, keeping Messenger inside the already-warm `profile_main` renderer with zero watchdog kills (production Feishu keeps `lark.pc.devtools.enable=0`, so no external debugging socket is exposed).
 - **CRITICAL — `--ipc-connection-timeout=120` (`FEISHU_IPC_TIMEOUT=120`, launcher default)**: Raises Chromium's `ChildThreadImpl::EnsureConnected()` IPC handshake timeout from 15 s to 120 s so `jsruntime_service` does not self-terminate with `exit(0)` during concurrent 7–8 process cold startup on 8-core RV64 boards.

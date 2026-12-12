@@ -8,13 +8,32 @@
 /* --- Host GL/EGL Constants (Zero External Header Dependencies) --- */
 
 enum {
+	C64_EGL_ALPHA_SIZE = 0x3021,
+	C64_EGL_NATIVE_VISUAL_ID = 0x302E,
+	C64_EGL_SAMPLES = 0x3031,
+	C64_EGL_SURFACE_TYPE = 0x3033,
+	C64_EGL_RENDERABLE_TYPE = 0x3040,
+	C64_EGL_PBUFFER_BIT = 0x0001,
+	C64_EGL_WINDOW_BIT = 0x0004,
+	C64_EGL_OPENGL_ES2_BIT = 0x0004,
+	C64_EGL_OPENGL_BIT = 0x0008,
+	C64_EGL_OPENGL_ES3_BIT = 0x0040,
+	C64_EGL_OPENGL_ES_API = 0x30A0,
+	C64_EGL_OPENGL_API = 0x30A2,
 	C64_EGL_NONE = 0x3038,
-	C64_EGL_WIDTH = 0x3057,
+	C64_EGL_VENDOR = 0x3053,
+	C64_EGL_EXTENSIONS = 0x3055,
 	C64_EGL_HEIGHT = 0x3056,
+	C64_EGL_WIDTH = 0x3057,
+	C64_EGL_DRAW = 0x3059,
+	C64_EGL_READ = 0x305A,
+	C64_EGL_BUFFER_AGE_KHR = 0x313D,
 	C64_EGL_BAD_MATCH = 0x3009,
 	C64_EGL_PLATFORM_X11_EXT = 0x31D5,
 	C64_EGL_PLATFORM_SURFACELESS_MESA = 0x31DD,
+	C64_EGL_PLATFORM_ANGLE_ANGLE = 0x3202,
 
+	C64_GL_EXTENSIONS = 0x1F03,
 	C64_GL_RGBA = 0x1908,
 	C64_GL_RGB = 0x1907,
 	C64_GL_BGRA = 0x80E1,
@@ -63,6 +82,7 @@ enum {
 	C64_GL_ELEMENT_ARRAY_BUFFER = 0x8893,
 	C64_GL_ARRAY_BUFFER_BINDING = 0x8894,
 	C64_GL_ELEMENT_ARRAY_BUFFER_BINDING = 0x8895,
+	C64_GL_VERTEX_ARRAY_BINDING = 0x85B5,
 	C64_GL_PIXEL_PACK_BUFFER = 0x88EB,
 	C64_GL_PIXEL_UNPACK_BUFFER = 0x88EC,
 	C64_GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED,
@@ -87,6 +107,8 @@ enum {
 	C64_GL_MAP_READ_BIT = 0x0001,
 	C64_GL_MAP_WRITE_BIT = 0x0002,
 	C64_GL_BUFFER_MAP_POINTER = 0x88BD,
+	C64_GL_READ_FRAMEBUFFER = 0x8CA8,
+	C64_GL_READ_FRAMEBUFFER_BINDING = 0x8CAA,
 
 	C64_GFX_BOUNCE_MAX = 64u * 1024u * 1024u,
 	C64_EGL_DPY_MAX = 32,
@@ -94,8 +116,114 @@ enum {
 	C64_GL_MAP_MAX = 64,
 };
 
-/* --- Bounce-Buffer Utilities (Zero-Copy Direct-VA + High-VA Fallback) --- */
+/* --- Host X11 / MIT-SHM / EGL / GLES Dynamic API (Zero Link Dependencies) --- */
 
+typedef struct {
+	int width, height;
+	int xoffset;
+	int format;
+	char *data;
+	int byte_order;
+	int bitmap_unit;
+	int bitmap_bit_order;
+	int bitmap_pad;
+	int depth;
+	int bytes_per_line;
+	int bits_per_pixel;
+	unsigned long red_mask, green_mask, blue_mask;
+	void *obdata;
+	struct {
+		void *create_image;
+		int (*destroy_image)(void *);
+	} f;
+} c64_host_ximage;
+
+typedef struct {
+	void *visual;
+	unsigned long visualid;
+	int screen;
+	int depth;
+	int c_class;
+	unsigned long red_mask, green_mask, blue_mask;
+	int colormap_size;
+	int bits_per_rgb;
+} c64_host_xvisual_info;
+
+typedef struct {
+	int x, y;
+	int width, height;
+	int border_width;
+	int depth;
+	void *visual;
+	unsigned char pad[224];
+} c64_host_xwin_attrs;
+
+typedef struct {
+	unsigned long shmseg;
+	int shmid;
+	char *shmaddr;
+	int read_only;
+} c64_host_xshm_info;
+
+typedef struct {
+	bool probed;
+	void *x11_handle;
+	void *(*x_open_display)(const char *);
+	int (*x_close_display)(void *);
+	int (*x_default_screen)(void *);
+	void *(*x_default_visual)(void *, int);
+	unsigned long (*x_visual_id_from_visual)(void *);
+	int (*x_match_visual_info)(void *, int, int, int, c64_host_xvisual_info *);
+	c64_host_xvisual_info *(*x_get_visual_info)(void *, long, c64_host_xvisual_info *, int *);
+	int (*x_free)(void *);
+	int (*x_default_depth)(void *, int);
+	int (*x_get_geometry)(void *, unsigned long, unsigned long *, int *, int *, unsigned int *,
+							unsigned int *, unsigned int *, unsigned int *);
+	int (*x_get_window_attributes)(void *, unsigned long, c64_host_xwin_attrs *);
+	void *(*x_create_gc)(void *, unsigned long, unsigned long, void *);
+	int (*x_free_gc)(void *, void *);
+	c64_host_ximage *(*x_create_image)(void *, void *, unsigned int, int, int, char *, unsigned int,
+										unsigned int, int, int);
+	int (*x_put_image)(void *, unsigned long, void *, c64_host_ximage *, int, int, int, int,
+						unsigned int, unsigned int);
+	int (*x_flush)(void *);
+	int (*x_sync)(void *, int);
+
+	void *xext_handle;
+	int (*xshm_query_ext)(void *);
+	c64_host_ximage *(*xshm_create_image)(void *, void *, unsigned int, int, char *,
+											c64_host_xshm_info *, unsigned int, unsigned int);
+	int (*xshm_attach)(void *, c64_host_xshm_info *);
+	int (*xshm_detach)(void *, c64_host_xshm_info *);
+	int (*xshm_put_image)(void *, unsigned long, void *, c64_host_ximage *, int, int, int, int,
+							unsigned int, unsigned int, int);
+
+	void *egl_handle;
+	int32_t (*egl_get_error)(void);
+	void *(*egl_get_platform_display)(uint32_t, void *, const intptr_t *);
+	uint32_t (*egl_initialize)(void *, int32_t *, int32_t *);
+	uint32_t (*egl_get_configs)(void *, void **, int32_t, int32_t *);
+	uint32_t (*egl_get_config_attrib)(void *, void *, int32_t, int32_t *);
+	const char *(*egl_query_string)(void *, int32_t);
+	void *(*egl_create_pbuffer)(void *, void *, const int32_t *);
+	uint32_t (*egl_destroy_surface)(void *, void *);
+	uint32_t (*egl_make_current)(void *, void *, void *, void *);
+	void *(*egl_get_current_context)(void);
+	void *(*egl_get_current_surface)(int32_t);
+	uint32_t (*egl_swap_buffers)(void *, void *);
+
+	void *gles_handle;
+	uint32_t (*gl_get_error)(void);
+	const char *(*gl_get_string)(uint32_t);
+	void (*gl_get_integerv)(uint32_t, int32_t *);
+	void (*gl_bind_buffer)(uint32_t, uint32_t);
+	void (*gl_bind_framebuffer)(uint32_t, uint32_t);
+	void (*gl_pixel_storei)(uint32_t, int32_t);
+	void (*gl_finish)(void);
+	void (*gl_read_pixels)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void *);
+} c64_gfx_host_api;
+
+/* --- Shared Bounce-Buffer, EGL Display & Surface Helpers --- */
 
 const void *c64_gfx_read_buf(c64_native_frame *f, uint64_t gaddr, size_t len, void **owned);
 void *c64_gfx_write_begin(c64_native_frame *f, uint64_t gaddr, size_t len, void **owned);
@@ -105,12 +233,74 @@ bool c64_gfx_read_cstr(c64_native_frame *f, uint64_t gaddr, char *buf, size_t ca
 int32_t c64_gfx_host_gl_get_int(uint32_t pname, int32_t fallback);
 void c64_gfx_api_init_locked(void);
 void *c64_gfx_gles_dlsym(const char *name);
+bool c64_gfx_trace_enabled(void);
+
+void *c64_gfx_find_host_x11_locked(void *egl_dpy);
+bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy);
+bool c64_gfx_cfg_needs_pbuffer_locked(void *egl_dpy, void *egl_cfg, unsigned int win_depth);
+
+/* --- Surface Bridge & Fast XShm/BGRA Presentation (present.c) --- */
+
+uint64_t c64_thunk_egl_create_window_surface(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_create_platform_window_surface(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_create_platform_window_surface_ext(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_make_current(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_swap_buffers(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_swap_buffers_damage(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_set_damage_region(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_destroy_surface(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_get_current_surface(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_egl_query_surface(c64_native_frame *f, void *host_sym);
+
+/* --- GL Shadow State & Query Marshallers (gl.c / gl_query.c) --- */
+
+void c64_gl_shadow_invalidate(void);
+uint64_t c64_thunk_gl_gen_objs(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_del_objs(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_del_buffers(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_u_i_u32p(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_invalidate_sub_fb(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_i32_16(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_obj_iv(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_i64_4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_2u_i64(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_2u_u8(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_2u_v4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_set_2u_v4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_set_1u_v4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_3u_i32(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_internalformativ(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_shader_precision(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_active_var(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_active_ubo_name(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_synciv(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_active_uniformsiv(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_prog_bin(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_prog_bin(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_info_log(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_loc(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_u32_by_name(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_bind_attrib_loc(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_uvec1(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_uvec2(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_uvec3(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_uvec4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat4(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat6(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat8(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat9(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat12(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_umat16(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_clear_buffer_v(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_shader_source(c64_native_frame *f, void *host_sym);
+
 extern pthread_mutex_t c64_gfx_lock;
-extern void *(*c64_host_gl_get_string)(uint32_t);
-extern void *(*c64_host_gl_get_stringi)(uint32_t, uint32_t);
-extern void (*c64_host_gl_get_integerv)(uint32_t, int32_t *);
-extern void (*c64_host_gl_read_pixels)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t,
-										void *);
+extern c64_gfx_host_api c64_gfx_api;
+
+bool c64_gfx_read_egl_int_attribs(c64_native_frame *f, uint64_t gaddr, int32_t *buf, size_t max_n,
+								const int32_t **out);
+bool c64_gfx_read_egl_ptr_attribs(c64_native_frame *f, uint64_t gaddr, intptr_t *buf, size_t max_n,
+								const intptr_t **out);
 
 uint64_t c64_thunk_egl_get_proc_addr(c64_native_frame *f, void *host_sym);
 const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name);

@@ -45,25 +45,29 @@ rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
 app_dir="$dir/current"
 
 export DISPLAY="${DISPLAY:-:0}"
-if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
-  export XAUTHORITY="$HOME/.Xauthority"
-fi
 export XDG_SESSION_TYPE="x11"
 unset WAYLAND_DISPLAY
-export GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"
 export LD_LIBRARY_PATH="$app_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ELECTRON_DISABLE_SANDBOX=1
 
 if [ -n "${CRAFT64_GPU_MODE:-}" ]; then
   gpu_mode="$CRAFT64_GPU_MODE"
-elif [ -S /tmp/.virgl_test ]; then
-  gpu_mode="virgl"
+elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  gpu_mode="thunk"
 else
   gpu_mode="sw"
 fi
 
 extra_flags=(--no-sandbox --no-zygote --disable-dev-shm-usage --gtk-version=3 --password-store=basic)
 case "$gpu_mode" in
+  thunk)
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+    if [ "${OBSIDIAN_GPU:-1}" = "0" ]; then
+      extra_flags+=(--disable-gpu)
+    else
+      extra_flags+=(--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist)
+    fi
+    ;;
   virgl)
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=virpipe
@@ -113,7 +117,7 @@ ln -sfn "$HOME/Applications/obsidian/run-obsidian.sh" "$HOME/.local/bin/craft64-
 
 - **`--password-store=basic` (mandatory on lightweight desktops)**: Prevents Electron `safeStorage` from opening a blocking modal `gnome-keyring` unlock dialog on LXQt/Openbox/Wayland sessions without an unlocked login keyring.
 - **Cross-process shared-memory JIT cache (default on)**: Omitting `--artifact-cache off` activates `craft64`'s `/dev/shm/craft64-<uid>/memo-*.shm` cache without touching disk/eMMC, sharing compiled blocks across Obsidian's 4–5 Electron processes and cutting warm startup times significantly (~2.15× faster on SpacemiT K3).
-- **Automatic GPU selection**: The launcher automatically selects `virgl` when `/tmp/.virgl_test` (`craft64-virgl-server`) is available and falls back to software rendering (`sw`, `--disable-gpu --disable-gpu-compositing`) on boards without a running `virgl` daemon. Override explicitly with `CRAFT64_GPU_MODE=sw` or `CRAFT64_GPU_MODE=virgl`.
+- **Automatic GPU selection (zero host daemons, zero EGL env vars)**: Because Electron 43 / Chromium 150 requires OpenGL ES 3.0+ (`GLES3 is unsupported and ES version fallback is disabled`, which `virglrenderer --use-gles` cannot satisfy), the launcher automatically selects **Route 1 direct PowerVR thunk (`thunk`)** with `--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist` whenever `/dev/dri/renderD128` is accessible, and falls back to software rendering (`sw`, `--disable-gpu --disable-gpu-compositing`) otherwise. `craft64` handles `GSETTINGS_SCHEMA_DIR`, `XAUTHORITY`, automatic K3/K1 PowerVR EGL selection, 32-bit X11 visual matching, and `XShmPutImage` + `GL_BGRA` hardware Pbuffer presentation internally. Override explicitly with `CRAFT64_GPU_MODE=sw`, `CRAFT64_GPU_MODE=thunk`, or `CRAFT64_GPU_MODE=virgl`.
 - **User Data & Vaults**: App config is stored under `$HOME/.config/obsidian/`; Markdown vaults can live anywhere under `$HOME` (for example `$HOME/Documents/`).
 
 ## 5. Desktop Registration
@@ -174,12 +178,13 @@ ln -sfn "$HOME/Applications/obsidian/run-obsidian.sh" "$HOME/.local/bin/craft64-
 
 ## 7. Verified RV64 Results
 
-- **SpacemiT K3 (16-core X100/A100, 32 GiB RAM, X11 TigerVNC, `virgl` GPU mode)**:
-  - Without shared cache (`--artifact-cache off`): window mapped in **~45.0 s**, full Markdown workspace ready in **~66.1–73.1 s**.
-  - With shared-memory JIT cache (default): **cold start** window mapped in **41.7 s**, workspace ready in **43.3 s**; **warm start** window mapped in **32.4 s**, workspace ready in **34.0 s** (**4 processes**, **~3.13 GiB total PSS** including ~602 MiB shared JIT cache, **~1.95 GiB steady workspace PSS**), **0 crashes** and **0 `SIGILL`**.
-- **SpacemiT K1 (8-core X60 1.6 GHz, 16 GiB RAM, LXQt Wayland `labwc` + `Xwayland :0` + `wayvnc`, `sw` mode)**:
-  - Without shared cache (`--artifact-cache off`): window mapped in **~118.7 s**, workspace ready in **~127.0 s**.
-  - With shared-memory JIT cache (default): **cold start** window mapped in **113.4 s**, workspace ready in **120.0 s**; **warm start** window mapped in **91.4 s**, workspace ready in **97.7 s** (**5 processes**, **~3.23 GiB total PSS** including ~596 MiB shared JIT cache, **~1.87 GiB steady workspace PSS**), full Chinese/English Markdown editing and vault picker verified, **0 crashes** and **0 `SIGILL`**.
+- **SpacemiT K3 (16-core X100/A100, Route 1 zero-daemon `thunk`, PowerVR B-Series BXM-4-64)**:
+  - True hardware GPU compositing (`gpu_compositing: enabled`, `rasterization: enabled`, `2d_canvas: enabled`, `webgl: enabled`, `webgpu: enabled`) via ANGLE OpenGL ES 3.2 + `XShmPutImage` + `GL_BGRA` with zero host daemons and zero EGL env vars: **60 WebGL2 frames (`800×600`) + `gl.finish()` in `2.6–3.4 ms`**, steady-state GPU process CPU **~53%** (vs **161%** software compositing), sustained `15.2 FPS` composited transform animation, pixel-perfect UI, toolbar SVG icons, and Chinese fonts, **0 crashes** and **0 `SIGILL`**.
+- **SpacemiT K1 (8-core X60 1.6 GHz, 16 GiB RAM, LXQt Wayland `labwc` + `Xwayland :0` + `wayvnc`, Route 1 `thunk` PowerVR B-Series BXE-2-32)**:
+  - Live CDP verification: page ready in **78 s** (vs **91–113 s** in `sw` mode), **4 processes / 3.46 GiB RSS** (**-42.2% RSS** vs `5.99 GiB` in `sw` mode), WebGL 2.0 reporting **`ANGLE (Imagination Technologies, PowerVR B-Series BXE-2-32, OpenGL ES 3.2)`**, executing **60 WebGL2 frames (`800×600 × 200 tris`) + `gl.finish()` in `17.0 ms`** (exact shader pixel `(51,204,128,255)`), **0 crashes** and **0 `SIGILL`**.
+- **SpacemiT K3 / K1 baseline (`sw` fallback)**:
+  - K3 without shared cache (`--artifact-cache off`): window mapped in **~45.0 s**, workspace ready in **~66.1–73.1 s**; with shared cache: cold **41.7 s** / warm **32.4 s** (**~1.95 GiB steady workspace PSS**).
+  - K1 without shared cache: **~118.7 s**; with shared cache: cold **113.4 s** / warm **91.4 s** (**~1.87 GiB steady workspace PSS**).
 - Key `craft64` fixes unlocked during bring-up:
   - Base ARMv8.0 AdvSIMD vector `FCVTAS` / `FCVTAU` (`C64_H_VFCVTA` in `src/aarch64/helper_forms.def`, `src/aarch64/fp.c`, `src/aarch64/neon.c`) with native RVV 1.0 lowering via `fsrmi rmm` + `vfcvt.x.f.v` / `vfcvt.xu.f.v` (`src/jit/rv64/rvv.c`), fixing an immediate `SIGILL` (`0x6e21c800`) in Electron 43 / Chromium 150 Skia rendering.
   - Sibling base ARMv8.0 AdvSIMD saturating helpers `SUQADD` / `USQADD` (`C64_H_SUQADD`) and `SQABS` / `SQNEG` (`C64_H_SQABS_NEG`) verified against the QEMU AArch64 oracle (`350/350` helper coverage).

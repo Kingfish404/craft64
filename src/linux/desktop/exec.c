@@ -872,6 +872,129 @@ static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char
 	return err;
 }
 
+static const char *env_find_val(const strings *env, const char *key) {
+	size_t klen = strlen(key);
+	for (size_t i = 0; i < env->count; ++i) {
+		const char *e = env->v[i];
+		if (e && !strncmp(e, key, klen) && e[klen] == '=')
+			return e + klen + 1;
+	}
+	return nullptr;
+}
+
+static bool env_is_off(const char *v) {
+	return v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false"));
+}
+
+static void strings_append_literal(strings *s, const char *lit) {
+	char *dup = strdup(lit);
+	if (!dup)
+		return;
+	char **nv = realloc(s->v, (s->count + 2u) * sizeof(*nv));
+	if (!nv) {
+		free(dup);
+		return;
+	}
+	s->v = nv;
+	s->v[s->count++] = dup;
+	s->v[s->count] = nullptr;
+}
+
+/* When Route 1 host EGL/GLES 3.2 thunks are active on an EGL/GLES-native RV64 host,
+	Chromium/Electron/CEF gpu-process children that did not specify an ANGLE backend
+	(or defaulted to desktop GL/GLX) fail without a guest Mesa DRM driver. Steer
+	them transparently onto ANGLE OpenGL ES over EGL while respecting explicit
+	--disable-gpu / --use-gl=disabled / software / virpipe selections. */
+static void maybe_inject_gpu_process_args(strings *args, const strings *env) {
+	bool is_gpu = false, has_use_gl = false, has_use_angle = false;
+	bool has_ignore_bl = false, has_no_sandbox = false;
+	bool has_disable_gpu_sb = false, has_disable_seccomp = false;
+	bool skip_gpu = false;
+	size_t gl_idx = SIZE_MAX, angle_idx = SIZE_MAX;
+	for (size_t i = 1; i < args->count; ++i) {
+		const char *a = args->v[i];
+		if (!a)
+			continue;
+		if (!strcmp(a, "--type=gpu-process"))
+			is_gpu = true;
+		else if (!strcmp(a, "--disable-gpu") || !strcmp(a, "--use-gl=disabled") ||
+				!strcmp(a, "--use-gl=swiftshader") || !strcmp(a, "--use-angle=swiftshader") ||
+				!strcmp(a, "--use-angle=swiftshader-webgl") || !strcmp(a, "--use-angle=vulkan"))
+			skip_gpu = true;
+		else if (!strncmp(a, "--use-gl=", 9)) {
+			has_use_gl = true;
+			if (!strcmp(a, "--use-gl=desktop") || !strcmp(a, "--use-gl=egl"))
+				gl_idx = i;
+		} else if (!strncmp(a, "--use-angle=", 12)) {
+			has_use_angle = true;
+			if (!strcmp(a, "--use-angle=gl") || !strcmp(a, "--use-angle=gl-egl") ||
+				!strcmp(a, "--use-angle=default"))
+				angle_idx = i;
+		} else if (!strcmp(a, "--ignore-gpu-blocklist"))
+			has_ignore_bl = true;
+		else if (!strcmp(a, "--no-sandbox"))
+			has_no_sandbox = true;
+		else if (!strcmp(a, "--disable-gpu-sandbox"))
+			has_disable_gpu_sb = true;
+		else if (!strcmp(a, "--disable-seccomp-filter-sandbox"))
+			has_disable_seccomp = true;
+	}
+	if (!is_gpu)
+		return;
+	const char *tr = env_find_val(env, "CRAFT64_GFX_TRACE");
+	bool trace = tr && !strcmp(tr, "1");
+	if (trace) {
+		fprintf(stderr, "[c64-gfx] gpu-process exec skip=%d gl=%d angle=%d:", (int)skip_gpu,
+				(int)has_use_gl, (int)has_use_angle);
+		for (size_t i = 1; i < args->count; ++i)
+			if (args->v[i] && (!strncmp(args->v[i], "--use-", 6) ||
+								!strncmp(args->v[i], "--disable-", 10) ||
+								!strncmp(args->v[i], "--ignore-", 9)))
+				fprintf(stderr, " %s", args->v[i]);
+		fprintf(stderr, "\n");
+	}
+	if (skip_gpu)
+		return;
+	if (env_is_off(env_find_val(env, "CRAFT64_AUTO_GLES_EGL")) ||
+		env_is_off(env_find_val(env, "CRAFT64_GRAPHICS_THUNKS")))
+		return;
+	const char *sw = env_find_val(env, "LIBGL_ALWAYS_SOFTWARE");
+	if (sw && !strcmp(sw, "1"))
+		return;
+	const char *gal = env_find_val(env, "GALLIUM_DRIVER");
+	if (gal && (!strcmp(gal, "virpipe") || !strcmp(gal, "llvmpipe") || !strcmp(gal, "softpipe")))
+		return;
+	if (access("/dev/dri/renderD128", R_OK | W_OK) != 0)
+		return;
+	if (gl_idx != SIZE_MAX) {
+		char *rep = strdup("--use-gl=angle");
+		if (rep) {
+			free(args->v[gl_idx]);
+			args->v[gl_idx] = rep;
+		}
+	} else if (!has_use_gl) {
+		strings_append_literal(args, "--use-gl=angle");
+	}
+	if (angle_idx != SIZE_MAX) {
+		char *rep = strdup("--use-angle=gles-egl");
+		if (rep) {
+			free(args->v[angle_idx]);
+			args->v[angle_idx] = rep;
+		}
+	} else if (!has_use_angle) {
+		strings_append_literal(args, "--use-angle=gles-egl");
+	}
+	if (!has_ignore_bl)
+		strings_append_literal(args, "--ignore-gpu-blocklist");
+	if (has_no_sandbox && !has_disable_gpu_sb)
+		strings_append_literal(args, "--disable-gpu-sandbox");
+	if (has_no_sandbox && !has_disable_seccomp)
+		strings_append_literal(args, "--disable-seccomp-filter-sandbox");
+	if (trace)
+		fprintf(stderr, "[c64-gfx] gpu-process steered to --use-gl=angle --use-angle=gles-egl (argc=%zu)\n",
+				args->count);
+}
+
 static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	c64_process *p = c->p;
 	unsigned i = at ? 1 : 0;
@@ -1048,6 +1171,8 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	}
 	if (interp_fd >= 0)
 		close(interp_fd);
+	if (!err && arm && !shebang_arm)
+		maybe_inject_gpu_process_args(&args, &env);
 	if (!err && arm && !shebang_arm) {
 		int inproc = exec_arm64_in_process(p, fd, path, &args, &env);
 		if (inproc <= 0) {

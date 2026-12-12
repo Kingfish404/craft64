@@ -44,16 +44,18 @@ rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
 app_dir="$dir/opt/QQ"
 
 export DISPLAY="${DISPLAY:-:0}"
-if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
-  export XAUTHORITY="$HOME/.Xauthority"
-fi
 export XDG_SESSION_TYPE="x11"
 unset WAYLAND_DISPLAY
-export GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"
 export LD_LIBRARY_PATH="$app_dir:$app_dir/resources/app${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ELECTRON_DISABLE_SANDBOX=1
 
-gpu_mode="${CRAFT64_GPU_MODE:-sw}"
+if [ -n "${CRAFT64_GPU_MODE:-}" ]; then
+  gpu_mode="$CRAFT64_GPU_MODE"
+elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  gpu_mode="thunk"
+else
+  gpu_mode="sw"
+fi
 extra_flags=(
   --no-sandbox
   --disable-gpu-sandbox
@@ -63,6 +65,14 @@ extra_flags=(
   --password-store=basic
 )
 case "$gpu_mode" in
+  thunk)
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+    if [ "${QQ_GPU:-1}" = "0" ]; then
+      extra_flags+=(--disable-gpu)
+    else
+      extra_flags+=(--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist)
+    fi
+    ;;
   virgl)
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=virpipe
@@ -176,7 +186,9 @@ ln -sfn "$HOME/Applications/qq/run-qq.sh" "$HOME/.local/bin/craft64-qq"
 
 ## 7. Verified RV64 Results
 
-- **SpacemiT K3 (16-core X100/A100, 32 GiB RAM, X11 TigerVNC, `sw` mode)**:
+- **SpacemiT K3 (16-core X100/A100, Route 1 zero-daemon `thunk`, native zero-copy X11 EGL on PowerVR B-Series BXM-4-64)**:
+  - Runs with zero host daemons and zero EGL env vars (`--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist`); QQ's 24-bit login window uses native zero-copy X11 EGL (`depth=24`), rendering the full login UI (`QQ` logo, `手机QQ扫码登录`, live QR code, `自动登录`, `账密登录`, `注册账号`, tray icon) pixel-perfect with ~35% GPU process CPU, **0 crashes**, and **0 `SIGILL`**.
+- **SpacemiT K3 (16-core X100/A100, 32 GiB RAM, X11 TigerVNC, `sw` fallback)**:
   - Main `320×460` login window mapped in **47.4–48.3 s**, full QQ login UI with live scannable QR code (`手机QQ扫码登录`), `自动登录` toggle, `账密登录` / `注册账号` links, and system-tray icon painted in **90.8–91.2 s** (vs. **95.3–98.4 s** with `--artifact-cache off`), **6–7 processes**, **~4.65–4.89 GiB total PSS**, ~0.5% idle CPU, **0 crashes** and **0 `SIGILL`**.
 - **SpacemiT K1 (8-core X60 1.6 GHz, 16 GiB RAM, LXQt Wayland `labwc` + `Xwayland :0` + `wayvnc`, `sw` mode)**:
   - Main `320×460` login window mapped in **126.9 s** (cold, shared cache) / **134.7 s** (`--artifact-cache off`), full QQ login UI (`QQ` logo, `手机QQ扫码登录`, `自动登录`, `账密登录`, `注册账号`, penguin tray icon) painted in **~276 s**, **7 processes**, **~3.45 GiB PSS** (`--artifact-cache off`) to **~5.07 GiB PSS** (with 908 MiB shared JIT cache), **0 crashes** and **0 `SIGILL`**.

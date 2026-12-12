@@ -277,6 +277,18 @@ static uint64_t thunk_vk_create_debug_messenger(c64_native_frame *f, void *host_
 }
 
 
+static uint64_t thunk_vk_enum_inst_version(c64_native_frame *f, void *host_sym) {
+	uint64_t ver_g = f->ctx->x[0];
+	uint32_t ver = 0;
+	int32_t (*fn)(uint32_t *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int32_t rc = fn(ver_g ? &ver : nullptr);
+	if (rc == 0 && ver_g)
+		(void)c64_vm_write(f->vm, ver_g, &ver, sizeof(ver), nullptr);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
 /* --- libvulkan.so.1 Descriptor Table --- */
 
 static const c64_host_sym_desc vk_syms[] = {
@@ -286,7 +298,7 @@ static const c64_host_sym_desc vk_syms[] = {
 	{"vkCreateDevice", nullptr, thunk_vk_create_device, true},
 	{"vkCreateDebugUtilsMessengerEXT", nullptr, thunk_vk_create_debug_messenger, true},
 	{"vkDestroyDebugUtilsMessengerEXT", "v:llp", nullptr, true},
-	{"vkEnumerateInstanceVersion", "i:w", nullptr, false},
+	{"vkEnumerateInstanceVersion", nullptr, thunk_vk_enum_inst_version, false},
 	{"vkEnumerateInstanceExtensionProperties", nullptr, thunk_vk_enum_inst_ext, false},
 	{"vkEnumerateInstanceLayerProperties", nullptr, thunk_vk_enum_inst_layer, false},
 	{"vkDestroyInstance", "v:lp", nullptr, true},

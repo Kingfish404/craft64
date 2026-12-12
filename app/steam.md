@@ -38,7 +38,7 @@ Valve distributes the native Linux AArch64 Steam client (`steamrtarm64`) via its
 
 ## 3. Launcher Script (`$HOME/Applications/steam/run-steam.sh`)
 
-Symlink `$HOME/.local/bin/craft64-steam` -> `$HOME/Applications/steam/run-steam.sh`. When `craft64-virgl-server` is running (`/tmp/.virgl_test`), `run-steam.sh` automatically selects `CRAFT64_GPU_MODE=virgl` so FEX x86-64 games (such as Stardew Valley) inherit `GALLIUM_DRIVER=virpipe` and render on the host GPU (set `CRAFT64_GPU_MODE=sw` to force software `llvmpipe`, or `STEAM_CEF_GPU=1` to also enable CEF GPU compositing):
+Symlink `$HOME/.local/bin/craft64-steam` -> `$HOME/Applications/steam/run-steam.sh`. When `craft64-virgl-server` is running (`/tmp/.virgl_test`), `run-steam.sh` automatically selects `CRAFT64_GPU_MODE=virgl` so x86-64 games (such as Stardew Valley) inherit `GALLIUM_DRIVER=virpipe` and render on the host GPU; otherwise when `/dev/dri/renderD128` is accessible it selects zero-daemon `CRAFT64_GPU_MODE=thunk` (set `CRAFT64_GPU_MODE=sw` to force software `llvmpipe`, or `STEAM_CEF_GPU=1` to also enable CEF GPU compositing via `craft64`'s automatic GLES-EGL steering):
 
 ```bash
 #!/usr/bin/env bash
@@ -78,6 +78,8 @@ gpu_mode="${CRAFT64_GPU_MODE:-}"
 if [ -z "$gpu_mode" ]; then
   if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
     gpu_mode="virgl"
+  elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+    gpu_mode="thunk"
   else
     gpu_mode="sw"
   fi

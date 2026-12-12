@@ -264,7 +264,7 @@ static void unlink_block(c64_jit *j, const c64_jit_block *b) {
 	all its direct-linked members together and compact only that bucket. */
 size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 	if (!b->rx.base) {
-		*b = (c64_jit_block){0};
+		c64_jit_clear_slot(j, b);
 		return 0;
 	}
 	clear_pics(j);
@@ -278,7 +278,7 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		unlink_block(j, b);
 		c64_fault_map_destroy(&b->faults);
 		c64_unpublish(&b->rx);
-		*b = (c64_jit_block){0};
+		c64_jit_clear_slot(j, b);
 		return 0;
 	}
 	c64_host_bucket *bk = &j->buckets[bi];
@@ -292,7 +292,7 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		unlink_block(j, member);
 		c64_fault_map_destroy(&member->faults);
 		c64_unpublish(&member->rx);
-		*member = (c64_jit_block){0};
+		c64_jit_clear_slot(j, member);
 	}
 	memmove(bk->blocks + first, bk->blocks + end, (bk->count - end) * sizeof(*bk->blocks));
 	bk->count -= end - first;
@@ -323,7 +323,7 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 				unlink_block(j, member);
 				c64_fault_map_destroy(&member->faults);
 				c64_unpublish(&member->rx);
-				*member = (c64_jit_block){0};
+				c64_jit_clear_slot(j, member);
 			}
 			j->host_count -= bk->count;
 			remove_bucket(j, bi);
@@ -339,7 +339,7 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 				unlink_block(j, member);
 				c64_fault_map_destroy(&member->faults);
 				c64_unpublish(&member->rx);
-				*member = (c64_jit_block){0};
+				c64_jit_clear_slot(j, member);
 			}
 			memmove(bk->blocks + first, bk->blocks + end, (bk->count - end) * sizeof(*bk->blocks));
 			bk->count -= end - first;
@@ -805,10 +805,14 @@ bool c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 }
 
 c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc) {
-	size_t index = ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) % j->set_count;
-	c64_jit_block *ways = &j->blocks[index * j->way_count];
+	size_t index = ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (j->set_count - 1u);
+	size_t base = index * j->way_count;
+	const uint64_t *tags = &j->set_tags[base];
+	uint64_t want = pc | UINT64_C(1);
 	for (unsigned i = 0; i < j->way_count; ++i) {
-		c64_jit_block *b = &ways[i];
+		if (tags[i] != want)
+			continue;
+		c64_jit_block *b = &j->blocks[base + i];
 		if (b->rx.base && b->key.pc.value == pc)
 			return b;
 	}

@@ -4,6 +4,7 @@
 #include "cpu/session.h"
 #include "linux/desktop.h"
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -171,7 +172,7 @@ static uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr) {
 	return (uint64_t)p;
 }
 
-static uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
+uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 	if (!vm || !host_str)
 		return 0;
 	size_t len = strlen(host_str) + 1;
@@ -507,6 +508,8 @@ static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const ch
 				iargs[ni++] = g;
 			} else {
 				void *h = c64_thunk_g2h(f, g, 0, false);
+				if (!h)
+					h = c64_thunk_g2h(f, g, 1, false);
 				iargs[ni++] = h ? (uintptr_t)h : g;
 			}
 			break;
@@ -1247,6 +1250,11 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 	const c64_host_lib_desc *lib = match_lib_desc(soname);
 	if (!lib)
 		return false;
+	if (!strncmp(lib->soname_prefix, "libvulkan.so", 12)) {
+		const char *vk_env = getenv("CRAFT64_VULKAN_THUNKS");
+		if (!vk_env || strcmp(vk_env, "1") != 0)
+			return false;
+	}
 	void *handle = open_host_lib(lib);
 	if (!handle)
 		return false;
@@ -1299,6 +1307,17 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 		ok = slot.desc->custom(f, slot.host_sym);
 	else
 		ok = c64_thunk_call_sig(f, slot.host_sym, slot.desc->sig, slot.desc->require_exact_va);
+	if (!ok && slot.desc->name) {
+		static int trace_fb = -1;
+		if (trace_fb < 0) {
+			const char *e = getenv("CRAFT64_GFX_TRACE");
+			trace_fb = (e && !strcmp(e, "1")) ? 1 : 0;
+		}
+		if (trace_fb)
+			fprintf(stderr, "[c64-gfx] THUNK_FALLBACK %s x0=0x%llx x1=0x%llx x2=0x%llx\n",
+					slot.desc->name, (unsigned long long)f->ctx->x[0],
+					(unsigned long long)f->ctx->x[1], (unsigned long long)f->ctx->x[2]);
+	}
 	active_thunk_engine = prev_eng;
 	return ok;
 }

@@ -93,6 +93,7 @@ static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
 	j->blocks = c64_jit_blocks_alloc(total);
 	j->set_next = calloc(sets, sizeof(*j->set_next));
 	j->set_ref = calloc(sets, sizeof(*j->set_ref));
+	j->set_tags = calloc(total, sizeof(*j->set_tags));
 	j->incoming = calloc(sets, sizeof(*j->incoming));
 	j->pic_log = malloc(C64_PIC_LOG_CAP * sizeof(*j->pic_log));
 	j->hi_tlb = malloc(C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
@@ -101,7 +102,8 @@ static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
 		j->hi_tlb_mapping_epoch = UINT64_MAX;
 		j->hi_tlb_code_epoch = UINT64_MAX;
 	}
-	return j->blocks && j->set_next && j->set_ref && j->incoming && j->pic_log && j->hi_tlb;
+	return j->blocks && j->set_next && j->set_ref && j->set_tags && j->incoming && j->pic_log &&
+		j->hi_tlb;
 }
 
 c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_digest *image) {
@@ -400,9 +402,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 						uint32_t word;
 						bool valid;
 						c64_helper h;
-					} hcache[64];
+					} hcache[256];
 					uint32_t w = (uint32_t)b->key.source_hash;
-					unsigned slot = (w ^ (w >> 16) ^ (w >> 24)) & 63u;
+					unsigned slot = (w ^ (w >> 11) ^ (w >> 21)) & 255u;
 					if (hcache[slot].valid && hcache[slot].word == w) {
 						dh = hcache[slot].h;
 						use_helper = true;
