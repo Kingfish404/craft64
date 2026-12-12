@@ -1,4 +1,5 @@
 #include "jit/frontend.h"
+#include "compiler/storage.h"
 
 static void cfg_finish_node(c64_cfg_node *n, const c64_decoded *last) {
 	c64_guest_pc next = {last->pc.value + 4};
@@ -141,6 +142,9 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	c64_guest_pc here = pc, visited[C64_BLOCK_INSNS];
 	uint64_t low = pc.value, high = pc.value, inline_lr = 0;
 	unsigned side_exits = 0, ext_exits = 0;
+	uint64_t last_target = 0;
+	bool shared_join = false, straight = true;
+	unsigned fp_index = 0;
 	bool open_chain = (k->flags & C64_CHAIN) && (k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES));
 	bool observed = false;
 	c64_decoded last_d = {0};
@@ -171,6 +175,8 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 		}
 		k->source[k->count++] = word;
 		last_d = d;
+		if (d.info->opcode == C64_OP_SIMD && (h.effects.write_state & C64_H_FPSR))
+			fp_index = i;
 		if (n) {
 			unsigned fx = d.info->effects;
 			if (fx & C64_EFFECT_WFLAGS)
@@ -196,17 +202,41 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			if (cond) {
 				for (unsigned j = 0; j <= i; ++j)
 					if (visited[j].value == tgt) {
+						/* Split straight-line setup from an FP loop. A single
+							self-loop can defer sticky flags across all iterations. */
+						if (open_chain && !k->exact && !r->libc_thunk && straight &&
+							j && fp_index >= j) {
+							k->count = j;
+							if (n) {
+								*n = (c64_cfg_node){.pc = pc};
+								c64_jit_discover(r, n);
+							}
+							return C64_OK;
+						}
 						internal_target = true;
 						break;
 					}
 			}
+			straight = false;
 			bool short_fwd = (k->flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) && cond && tgt > here.value &&
 							tgt - here.value <= 64 && !internal_target;
 			bool far_back = tgt < here.value && here.value - tgt >= 1024;
+			/* Split a repeated guard sequence at its join. Two edges alone
+				also occur in ordinary libc startup paths, where splitting
+				changes the placement of every subsequent hot block. */
+			uint32_t next_word;
+			bool ends_join = side_exits == 2 && shared_join && !inline_lr && cond &&
+							here.value + 4 == last_target &&
+							last_target / C64_PAGE_SIZE == pc.value / C64_PAGE_SIZE &&
+							c64_vm_fetch(e->vm, last_target, &next_word, nullptr) == C64_OK &&
+							next_word == k->source[0];
+			unsigned side_cap = ends_join ? 2u : 12u;
 			unsigned ext_cap = 6u;
 			bool side = open_chain && cond && !internal_target && !far_back &&
-						(short_fwd ? (side_exits < 12) : (ext_exits < ext_cap && side_exits < 12));
+						side_exits < side_cap && (short_fwd || ext_exits < ext_cap);
 			if (side) {
+				shared_join |= short_fwd && tgt == last_target;
+				last_target = tgt;
 				++side_exits;
 				if (!short_fwd)
 					++ext_exits;

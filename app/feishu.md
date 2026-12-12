@@ -1,6 +1,6 @@
 # Feishu / 飞书 (ARM64) Setup & Configuration Guide
 
-Runbook for obtaining, installing, configuring, registering, launching, and cleanly terminating Feishu Linux ARM64 (`bytedance-feishu-stable` `7.72.x`, Electron / Chromium multi-process architecture with `backend`, `monitor`, and `jsruntime_service`) under `craft64` on RISC-V.
+Runbook for obtaining, installing, configuring, registering, launching, and cleanly terminating Feishu Linux ARM64 (`bytedance-feishu-stable` `7.72.x / 8.4.23`, Electron / Chromium multi-process architecture with `backend`, `monitor`, and `jsruntime_service`) under `craft64` on RISC-V.
 
 ## 1. Binary Acquisition
 
@@ -67,40 +67,22 @@ if [ -z "$gpu_mode" ]; then
   fi
 fi
 
-# Feishu gates Linux GPU initialization on both Local State and Remote_Feature_Default
-# ("lark.linux_enable_gpu_by_default"); enable them automatically in hardware GPU modes.
+# Seed GPU settings only for a new profile. Preserve existing user and server choices.
 if [ "$gpu_mode" != "sw" ] && [ "${FEISHU_GPU:-1}" != "0" ] && command -v python3 >/dev/null 2>&1; then
-  python3 - <<'PY' 2>/dev/null || true
-import json, os
-cfg = os.path.expanduser("~/.config/LarkShell")
-os.makedirs(cfg, exist_ok=True)
-ls_path = os.path.join(cfg, "Local State")
-ls = {}
-if os.path.exists(ls_path):
-  try:
-    with open(ls_path) as f:
-      ls = json.load(f)
-  except Exception:
-    ls = {}
-ls["hardware_acceleration_mode"] = {"enabled": True}
-with open(ls_path, "w") as f:
-  json.dump(ls, f)
-rf_path = os.path.join(cfg, "Remote_Feature_Default")
-rf = {"content": {"disabled": [], "enabled": []}, "header": "269485321,1797043596,2066528917"}
-if os.path.exists(rf_path):
-  try:
-    with open(rf_path) as f:
-      rf = json.load(f)
-  except Exception:
-    pass
-c = rf.setdefault("content", {})
-c["disabled"] = [x for x in c.get("disabled", []) if x != "lark.linux_enable_gpu_by_default"]
-en = list(c.get("enabled", []))
-if "lark.linux_enable_gpu_by_default" not in en:
-  en.append("lark.linux_enable_gpu_by_default")
-c["enabled"] = en
-with open(rf_path, "w") as f:
-  json.dump(rf, f)
+	python3 - <<'PY'
+import json
+from pathlib import Path
+
+cfg = Path.home() / ".config" / "LarkShell"
+local = cfg / "Local State"
+remote = cfg / "Remote_Feature_Default"
+if not local.exists() and not remote.exists():
+	cfg.mkdir(parents=True, exist_ok=True)
+	with local.open("x") as f:
+		json.dump({"hardware_acceleration_mode": {"enabled": True}}, f)
+	with remote.open("x") as f:
+		json.dump({"content": {"disabled": [], "enabled": ["lark.linux_enable_gpu_by_default"]},
+			"header": "269485321,1797043596,2066528917"}, f)
 PY
 fi
 
@@ -174,9 +156,11 @@ ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feis
 
 ## 4. Runtime Notes & Configuration
 
-- **Zero-daemon Hardware GPU Acceleration (`CRAFT64_GPU_MODE=thunk`, launcher default)**: When `/dev/dri/renderD128` is accessible, `run-feishu.sh` automatically enables Feishu's Linux GPU gate (`hardware_acceleration_mode.enabled = true` in `~/.config/LarkShell/Local State` and `"lark.linux_enable_gpu_by_default"` in `~/.config/LarkShell/Remote_Feature_Default`) and lets `craft64 --desktop` automatically steer Feishu's `--type=gpu-process` child onto `--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist`. On SpacemiT K3 (`PowerVR BXM-4-64`), Feishu renders via native zero-copy X11 EGL (`surfaceless=0`); on SpacemiT K1 (`PowerVR BXE-2-32`), `craft64` automatically selects `surfaceless=1` + persistent `XShmPutImage` + `GL_BGRA` presentation. Set `CRAFT64_GPU_MODE=sw` or `FEISHU_GPU=0` to force CPU software compositing.
-- **Zero-disk `/dev/shm` shared cache (default)**: Feishu loads ~650 MiB of native `.so` code (`libframe.so` 322 MiB + `liblark.so` 94 MiB + helpers) across 7–8 processes. Leaving `--artifact-cache` unset uses `craft64`'s in-memory `/dev/shm` shared translation cache with **zero disk I/O** (safe on eMMC hosts) while sharing compiled code across all Feishu processes and relaunches. Avoid passing an explicit disk directory on eMMC boards; set `CRAFT64_ARTIFACT_CACHE=off` only on RAM-constrained hosts.
-- **CRITICAL — `--remote-debugging-port=9222` (`FEISHU_DEBUG_PORT=9222`, launcher default)**: Because `--no-sandbox` disables Chromium's zygote, cold-spawning Feishu's separate `renderer-messenger-standalone` process requires re-loading `libframe.so` (322 MiB), which exceeds Feishu's ~20 s browser watchdog and causes an infinite `SIGKILL` respawn loop after login on lower-clocked RV64 cores. Passing `--remote-debugging-port=9222` activates Feishu's `[DevtoolsMode]`, keeping Messenger inside the already-warm `profile_main` renderer with zero watchdog kills (production Feishu keeps `lark.pc.devtools.enable=0`, so no external debugging socket is exposed).
+- **GPU settings.** When the render node is accessible, the launcher defaults to `CRAFT64_GPU_MODE=thunk`. On an existing profile, inspect `hardware_acceleration_mode.enabled` in `Local State` and look for `lark.linux_enable_gpu_by_default` in both `content.enabled` and `content.disabled` in `Remote_Feature_Default`. They can disagree. Older launchers rewrite both files on every hardware launch. Test those launchers only with an isolated home. Verify the GPU process and Chromium's `gpu_compositing` status after startup. Use `FEISHU_GPU=0` to test software compositing.
+- **Presentation depends on the window.** Set `CRAFT64_GFX_TRACE=1` and correlate each `xid` with `xwininfo -id <xid>`. On K3 with PowerVR and X11, Feishu 8.4.23 used native EGL for the 24-bit main window (`native swap`, `pb=0`, `ok=1`). A 32-bit Apollo window on the same display required Pbuffer readback (`pb=1`, `shm=1`, `bgra=1`). The driver lacked a matching ARGB visual. Check the actual swap, dimensions, colors and alpha before attributing slow frames to a presentation path. A surfaceless flag alone cannot establish zero-copy presentation.
+- **Shared translations.** Keep the default shared translation cache for the multi-process launch. Use `CRAFT64_SHARED_CACHE=off` to isolate its effect. Chromium's `--disable-dev-shm-usage` and CRaft64's optional disk artifact cache are independent controls.
+- **Debug port.** Some versions use DevtoolsMode to keep Messenger in the warm renderer and avoid a cold-start watchdog. Feishu 8.4.23 exposed a working loopback CDP listener on port 9222 in an isolated profile. Set `FEISHU_DEBUG_PORT=off` when debugging is unnecessary. Keep the listener private and use an empty test home for measurements.
+- **Repeatable latency checks.** Keep the same window size, focus, warm-up, cache state and GPU mode. Check for a continuously redrawing notification before measuring idle CPU and XDamage. Compare one renderer switch at a time and confirm the effective value in the child process. Use 80 wheel events spaced 100 ms apart for input-to-FRAME_SWAP percentiles, 20 spaced 500 ms apart for first XDamage, and two 30-iteration runs updating 300 rows for layout and double-requestAnimationFrame timing. Record notification state separately. These synthetic results do not measure signed-in chat.
 - **CRITICAL — `--ipc-connection-timeout=120` (`FEISHU_IPC_TIMEOUT=120`, launcher default)**: Raises Chromium's `ChildThreadImpl::EnsureConnected()` IPC handshake timeout from 15 s to 120 s so `jsruntime_service` does not self-terminate with `exit(0)` during concurrent 7–8 process cold startup on 8-core RV64 boards.
 - **Memory requirement**: Feishu's 7–8 process tree (`browser`, `monitor`, `gpu-process`, `NetworkService`, `StorageService`, `backend`, `jsruntime_service`, `renderer`) settles at **~7.5–10.5 GiB RSS** (with adaptive worker JIT caches on 16 GiB hosts leaving >5 GiB available). Hosts should have at least 16 GiB RAM (32 GiB recommended for concurrent heavy apps).
 - **Software compositor anti-starvation flags (default in `sw` mode)**: In CPU software-compositing mode (`--disable-gpu`), Feishu's 60 FPS loading spinner sprite sheet (`7500x300`) can saturate 4 software rasterizer threads and starve the renderer main thread during `passport` / Messenger bootstrap on lower-clocked RV64 cores (e.g., SpacemiT K1 1.6 GHz). Passing `--num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0` cuts compositor overhead and prevents infinite loading.

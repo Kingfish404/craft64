@@ -5,6 +5,39 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void fork_arena(const c64_artifact *a, c64_frozen request) {
+	c64_test_begin("fork child cannot recycle an inherited worker arena over parent code");
+	c64_jit worker = {.is_worker = true, .arena_limit = C64_THREAD_ARENA_LIMIT};
+	c64_executable rx;
+	C64_REQUIRE(c64_publish_links(a, &worker, true, &rx) == C64_OK);
+	uint8_t saved[256];
+	size_t n = rx.size < sizeof(saved) ? rx.size : sizeof(saved);
+	memcpy(saved, rx.base, n);
+	request.key.source[0] = 0x91000800; /* add x0, x0, #2 */
+	c64_artifact replacement;
+	c64_guest_pc targets[2];
+	unsigned count;
+	C64_REQUIRE(c64_jit_compile(&request, &replacement, targets, &count) == C64_OK);
+	c64_jit_pool_prefork();
+	pid_t pid = fork();
+	c64_jit_pool_postfork(pid == 0);
+	C64_REQUIRE(pid >= 0);
+	if (!pid) {
+		c64_unpublish(&rx);
+		c64_jit_detach_arena(&worker);
+		c64_jit next = {.is_worker = true, .arena_limit = C64_THREAD_ARENA_LIMIT};
+		_exit(c64_publish_links(&replacement, &next, true, &rx) == C64_OK ? 0 : 1);
+	}
+	int status;
+	C64_REQUIRE(waitpid(pid, &status, 0) == pid);
+	C64_CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
+	C64_CHECK(!memcmp(saved, rx.base, n));
+	c64_unpublish(&rx);
+	c64_jit_detach_arena(&worker);
+}
 
 static void codec(void) {
 	c64_test_begin("bounded artifact wire and domain-separated identity");
@@ -141,6 +174,7 @@ static void codec(void) {
 	C64_CHECK(found);
 	c64_unpublish(&rx);
 	C64_CHECK(!rx.base && !rx.size);
+	fork_arena(&a, request);
 }
 
 static void atomic_and_vector_deopts(void) {
@@ -149,6 +183,7 @@ static void atomic_and_vector_deopts(void) {
 		0xd5033bbf, /* dmb ish */
 		0xd5033b9f, /* dsb ish */
 		0xd5033fdf, /* isb */
+		0x5e024020, /* sha256h q0, q1, v2.4s */
 		0x88dffc40, /* ldar w0, [x2] */
 		0xc8dffc40, /* ldar x0, [x2] */
 		0x889ffc41, /* stlr w1, [x2] */
@@ -172,6 +207,7 @@ static void atomic_and_vector_deopts(void) {
 								.flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_OPEN_BUDGET,
 								.count = 2,
 								.source = {atomics[i], scalar_store}}};
+		r.profile.features |= C64_FEATURE_NEON;
 		C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
 		c64_artifact a, decoded;
 		c64_guest_pc targets[2];
@@ -181,7 +217,7 @@ static void atomic_and_vector_deopts(void) {
 		C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
 		C64_REQUIRE(c64_artifact_encode(&a, wire, sizeof(wire), &used) == C64_OK);
 		C64_REQUIRE(c64_artifact_decode((c64_byte_span){wire, used}, &decoded) == C64_OK);
-		if (i >= 3) {
+		if (i >= 4) {
 			c64_artifact bad = a;
 			bad.deopts[0].access = bad.deopts[0].access == C64_ACCESS_READ ? C64_ACCESS_WRITE : C64_ACCESS_READ;
 			C64_REQUIRE(c64_artifact_seal(&bad) == C64_OK);
@@ -241,4 +277,13 @@ void c64_test_artifact(void) {
 	a.words[a.links[0].address / 4 + 1] = rv_i(RV_IMM, 0, 0, 0, 0);
 	C64_REQUIRE(c64_artifact_seal(&a) == C64_OK);
 	C64_CHECK(c64_artifact_validate(&a) == C64_ERR_FORMAT);
+
+	c64_test_begin("hinted conditional branches obey trace side-exit admission");
+	r.key.source[0] = 0x54000054; /* bc.mi .+8 */
+	r.key.source[1] = 0x91000400; /* add x0, x0, #1 */
+	r.key.count = 2;
+	C64_REQUIRE(c64_jit_compile(&r, &a, targets, &count) == C64_OK);
+	C64_CHECK(c64_artifact_validate(&a) == C64_OK);
+	r.key.flags = C64_CHAIN;
+	C64_CHECK(c64_jit_compile(&r, &a, targets, &count) == C64_ERR_FORMAT);
 }

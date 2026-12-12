@@ -805,6 +805,7 @@ static void scalar_advsimd_fcvt(void) {
 		0x5ea1b98bu, /* fcvtzs s11, s12 */
 		0x5ea1a9adu, /* fcvtps s13, s13 */
 		0x5e21b9ceu, /* fcvtms s14, s14 */
+		0x1e3801e3u, /* fcvtzs w3, s15 */
 		0xd4000001u, /* svc #0 */
 	};
 	for (unsigned pass = 0; pass < 2; ++pass) {
@@ -814,6 +815,7 @@ static void scalar_advsimd_fcvt(void) {
 		/* Pre-fill upper lanes with non-zero bits to verify scalar zero-extension. */
 		for (unsigned r = 0; r < 16; ++r)
 			ref->context.v[r] = (c64_vector128){UINT64_C(0xdeadbeef00000000), UINT64_C(0xfeedfacecafebeef)};
+		ref->context.v[15].lo = pass ? 0xcf000000u : 0x4effffffu; /* -2^31 or just below +2^31 */
 		if (pass == 0) {
 			/* In-range normal values: must execute with zero fallbacks. */
 			ref->context.v[0].lo = 0xdeadbeefc14c0000ULL; /* -12.75f */
@@ -848,6 +850,7 @@ static void scalar_advsimd_fcvt(void) {
 		c64_report_view actual = c64_engine_run(jit, (c64_budget){true, 32});
 		C64_CHECK(first.kind == actual.kind && actual.pc.value == first.pc.value);
 		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+		C64_CHECK(ref->context.x[3] == jit->context.x[3]);
 		C64_CHECK(ref->context.fpsr == jit->context.fpsr);
 		c64_jit_stats s = c64_engine_jit_stats(jit);
 		if (pass == 0)

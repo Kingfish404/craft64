@@ -201,6 +201,16 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 c64_status c64_vm_fetch(c64_vm *vm, uint64_t address, uint32_t *word, c64_fault *fault) {
 	if (!word)
 		return C64_ERR_ARGUMENT;
+	/* Aligned instructions occupy exactly one page. While the execution
+		gate holds the mapping stable, check the same Direct-VA permissions
+		as read_bytes without the variable-length probe and lock round trip. */
+	const unsigned mask = C64_PERM_READ | C64_PERM_EXEC;
+	if (vm && c64_vm_gate_held && !vm->remote && vm->direct.mapping && vm->direct.permissions &&
+		!(address & 3u) && address < C64_APERTURE &&
+		(vm->direct.permissions[address / C64_PAGE_SIZE] & mask) == mask) {
+		*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
+		return C64_OK;
+	}
 	uint8_t bytes[4];
 	c64_status st = read_bytes(vm, address, bytes, sizeof(bytes), C64_ACCESS_FETCH, 4, fault);
 	if (st == C64_OK)

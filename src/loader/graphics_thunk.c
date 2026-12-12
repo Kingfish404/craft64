@@ -187,12 +187,20 @@ void c64_gfx_api_init_locked(void) {
 		memcpy(&c64_gfx_api.x_put_image, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.x11_handle, "XFlush");
 		memcpy(&c64_gfx_api.x_flush, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XSelectInput");
+		memcpy(&c64_gfx_api.x_select_input, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XPending");
+		memcpy(&c64_gfx_api.x_pending, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XNextEvent");
+		memcpy(&c64_gfx_api.x_next_event, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.x11_handle, "XSync");
 		memcpy(&c64_gfx_api.x_sync, &s, sizeof(s));
 	}
 	c64_gfx_api.xext_handle = c64_dlopen("libXext.so.6");
 	if (c64_gfx_api.xext_handle) {
 		void *s;
+		s = c64_dlsym(c64_gfx_api.xext_handle, "XShmGetEventBase");
+		memcpy(&c64_gfx_api.xshm_event_base, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.xext_handle, "XShmQueryExtension");
 		memcpy(&c64_gfx_api.xshm_query_ext, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.xext_handle, "XShmCreateImage");
@@ -412,24 +420,45 @@ bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy) {
 	return false;
 }
 
-bool c64_gfx_cfg_needs_pbuffer_locked(void *egl_dpy, void *egl_cfg, unsigned int win_depth) {
-	egl_dpy_entry *d = find_egl_dpy_locked(egl_dpy);
-	if (!d)
-		return false;
-	if (d->surfaceless)
-		return true;
-	if (win_depth == 32u && egl_cfg && c64_gfx_api.egl_get_config_attrib) {
-		int32_t native_vis = 0;
-		if (c64_gfx_api.egl_get_config_attrib(egl_dpy, egl_cfg, C64_EGL_NATIVE_VISUAL_ID,
-												&native_vis)) {
-			void *hx = c64_gfx_find_host_x11_locked(egl_dpy);
-			if (hx)
-				probe_x11_vis32_locked(d, hx);
-			if (d->vis32_count > 0 && !is_vis32_locked(d, native_vis))
-				return true;
+/* Guest-visible visual IDs can be synthetic. Only use a real ARGB visual
+	with a window config compatible with the guest's existing EGL context. */
+void *c64_gfx_argb_config_locked(void *dpy, void *cfg, unsigned long visual) {
+	uint32_t (*get)(void *, void *, int32_t, int32_t *) = c64_gfx_api.egl_get_config_attrib;
+	if (!get || !visual || !cfg)
+		return nullptr;
+	int32_t id, alpha;
+	if (!get(dpy, cfg, C64_EGL_ALPHA_SIZE, &alpha) || alpha != 8 ||
+		!get(dpy, cfg, C64_EGL_NATIVE_VISUAL_ID, &id))
+		return nullptr;
+	if ((unsigned long)id == visual)
+		return cfg;
+	void *configs[256];
+	int32_t count = 0;
+	if (!c64_gfx_api.egl_get_configs || !c64_gfx_api.egl_get_configs(dpy, configs, 256, &count))
+		return nullptr;
+	static const int32_t attrs[] = {
+		0x303F, /* COLOR_BUFFER_TYPE */
+		0x3024, 0x3023, 0x3022, C64_EGL_ALPHA_SIZE, /* RGBA */
+		0x3025, 0x3026, /* DEPTH_SIZE, STENCIL_SIZE */
+		0x3032, C64_EGL_SAMPLES, C64_EGL_RENDERABLE_TYPE,
+	};
+	for (int32_t i = 0; i < count; ++i) {
+		int32_t type;
+		if (!get(dpy, configs[i], C64_EGL_NATIVE_VISUAL_ID, &id) || (unsigned long)id != visual ||
+			!get(dpy, configs[i], C64_EGL_SURFACE_TYPE, &type) || !(type & C64_EGL_WINDOW_BIT))
+			continue;
+		bool match = true;
+		for (size_t j = 0; j < sizeof(attrs) / sizeof(*attrs); ++j) {
+			int32_t a, b;
+			if (!get(dpy, cfg, attrs[j], &a) || !get(dpy, configs[i], attrs[j], &b) || a != b) {
+				match = false;
+				break;
+			}
 		}
+		if (match)
+			return configs[i];
 	}
-	return false;
+	return nullptr;
 }
 
 void *c64_gfx_find_host_x11_locked(void *egl_dpy) {

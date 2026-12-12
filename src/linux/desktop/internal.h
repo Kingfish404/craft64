@@ -84,6 +84,7 @@ void c64_fast_unpin_fd(c64_process *p, c64_thread *t, c64_file *f);
 bool c64_fast_prepare_iov(c64_vm *vm, uint64_t g_iov, uint64_t g_cnt, bool write,
 							struct iovec out[16], size_t *out_cnt);
 void c64_fast_yield_check(c64_process *p, c64_thread *t, c64_engine *e);
+bool c64_desktop_fast_recvmsg(c64_process *p, c64_thread *t, c64_engine *e);
 bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t nr);
 
 /* Procfs & path helpers shared between procfs.c, vfs.c and mount_sys.c. */

@@ -117,7 +117,7 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
 		c64_decoded decoded;
 		bool side_cond = false;
 		if (o->pc.value != expected.value ||
-			c64_decode(o->pc, o->word, &u->profile, &decoded) != C64_DECODED ||
+			c64_trace_decode(o->pc, o->word, &u->profile, &decoded) != C64_DECODED ||
 			decoded.info->opcode != o->opcode)
 			return C64_VERIFY_ORIGIN;
 		if (decoded.info->form == C64_FORM_CB19 || decoded.info->form == C64_FORM_TB14 ||

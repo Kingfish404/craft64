@@ -70,7 +70,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 				if (h.id != C64_H_DMB && h.id != C64_H_DSB && h.id != C64_H_ISB &&
 					h.id != C64_H_CLREX && h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
 					h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
-					h.id != C64_H_READ_CNTVCT && h.id != C64_H_HINT &&
+					h.id != C64_H_READ_CNTVCT && h.id != C64_H_HINT && !rv_crypto_form(h.id) &&
 					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
 					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
@@ -126,7 +126,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 				continue;
 			}
 		}
-		if (c64_decode(pc, a->key.source[i], &profile, &source) != C64_DECODED)
+		if (c64_trace_decode(pc, a->key.source[i], &profile, &source) != C64_DECODED)
 			return false;
 		unsigned effects = source.info->effects;
 		bool side_cond =

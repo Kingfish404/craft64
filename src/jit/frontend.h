@@ -89,6 +89,7 @@ typedef struct c64_jit {
 	uint64_t last_ivau_page;
 	void (*ic_ivau)(c64_native_frame *, uint64_t);
 	uint64_t (*cntvct)(c64_native_frame *);
+	void (*crypto)(c64_native_frame *, uint32_t, c64_helper_id);
 	c64_engine *engine;
 	c64_executable trampoline;
 	size_t exit_offset, ras_offset, slow_offset;
@@ -161,6 +162,8 @@ bool c64_slab_is_single(const c64_rx_slab *slab);
 bool c64_slab_arena_range(const c64_rx_slab *slab, uintptr_t *start, uintptr_t *limit);
 void c64_slab_touch(c64_jit *j, const c64_rx_slab *slab);
 void c64_jit_detach_arena(c64_jit *j);
+void c64_jit_pool_prefork(void);
+void c64_jit_pool_postfork(bool child);
 void c64_jit_arena_prefork(c64_jit *j);
 void c64_jit_prefork(c64_jit *j);
 void c64_jit_fork_child(c64_jit *j);

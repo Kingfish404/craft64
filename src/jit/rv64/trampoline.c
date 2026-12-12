@@ -95,76 +95,60 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
 		Exit:  a0=result, a4=f->status, t4=f->mutation+1. */
 	*slow_offset = rv_offset(&e);
 	const unsigned call_regs[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6,
-									R_A7, R_A1, R_A2, R_T1, R_T2, R_T0};
+									R_A7, R_A1, R_A2, R_T2, R_T1, R_T0};
 	static_assert(sizeof(call_regs) / sizeof(*call_regs) <=
 					sizeof(((c64_native_frame *)0)->saved) / sizeof(uint64_t));
-	for (unsigned i = 8; i < 12; ++i)
+	for (unsigned i = 8; i < 11; ++i)
 		rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, call_regs[i],
 						(int)offsetof(c64_native_frame, saved) + (int)i * 8));
 	uint32_t misses[16];
 	unsigned nmiss = 0;
 	uint32_t dones[8];
 	unsigned ndone = 0;
-	/* 1. Require active hi_tlb (null in exact/--jit-stats mode). */
+	/* Require active hi_tlb (null in exact/--jit-stats mode). */
 	rv_put(&e, rv_i(RV_LOAD, R_A1, 3, R_FRAME, offsetof(c64_native_frame, hi_tlb)));
 	misses[nmiss++] = rv_edge(&e, rv_b(0, R_A1, 0, 0));
-	/* 2. Page-cross check: (addr & 4095) + size <= 4096. */
-	rv_put(&e, rv_i(RV_IMM, R_T1, 7, R_A3, 255));
-	rv_shift_i(&e, R_T2, R_A0, 52, C64_SHIFT_LSL);
-	rv_shift_i(&e, R_T2, R_T2, 52, C64_SHIFT_LSR);
-	rv_alu(&e, R_T2, 0, R_T2, R_T1, 0);
-	rv_li(&e, R_A2, C64_PAGE_SIZE);
-	misses[nmiss++] = rv_edge(&e, rv_b(6, R_A2, R_T2, 0)); /* bltu 4096, off+size */
-	/* 3. Explicit alignment check: align != 0 && (addr & (align - 1)) == 0. */
-	rv_shift_i(&e, R_T2, R_A3, 8, C64_SHIFT_LSR);
-	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_T2, 255));
-	misses[nmiss++] = rv_edge(&e, rv_b(0, R_T2, 0, 0));
-	rv_addi(&e, R_T2, R_T2, -1);
-	rv_alu(&e, R_A2, 7, R_A0, R_T2, 0);
-	misses[nmiss++] = rv_edge(&e, rv_b(1, R_A2, 0, 0));
-	/* 4. Direct-mapped hi_tlb probe: entry = hi_tlb[(addr >> 12) & (SIZE - 1)]. */
+	/* All scalar widths fit if addr and addr+7 share a page. Let C handle
+		the last seven offsets (including wraparound) and stricter alignments.
+		Keep the VPN for the tag check. T1 stays live until a real miss. */
+	rv_addi(&e, R_T2, R_A0, 7);
 	rv_shift_i(&e, R_A2, R_A0, 12, C64_SHIFT_LSR);
+	rv_shift_i(&e, R_T2, R_T2, 12, C64_SHIFT_LSR);
+	misses[nmiss++] = rv_edge(&e, rv_b(1, R_A2, R_T2, 0));
 	rv_shift_i(&e, R_T2, R_A2, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
 	rv_shift_i(&e, R_T2, R_T2, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
 	rv_alu(&e, R_A1, 0, R_A1, R_T2, 0);
 	rv_put(&e, rv_i(RV_LOAD, R_T2, 3, R_A1, offsetof(c64_hi_tlb_entry, tag)));
 	rv_shift_i(&e, R_A2, R_A2, 2, C64_SHIFT_LSL);
 	rv_alu(&e, R_T2, 4, R_T2, R_A2, 0); /* t2 = flags if VPN matches, else upper bits != 0 */
-	rv_shift_i(&e, R_A2, R_T2, 2, C64_SHIFT_LSR);
-	misses[nmiss++] = rv_edge(&e, rv_b(1, R_A2, 0, 0));
-	/* 5. Split load (desc >> 16 == 0) vs store (desc >> 16 == 1). */
+	/* Match the entire descriptor for loads (alignment 1, no store bit).
+		Mask only FAST_WRITE in the tag, so the comparison also requires READ. */
 	rv_shift_i(&e, R_A2, R_A3, 16, C64_SHIFT_LSR);
 	uint32_t to_store = rv_edge(&e, rv_b(1, R_A2, 0, 0));
-	/* Fast load path: require READ (bit 0). */
-	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_T2, 1));
-	misses[nmiss++] = rv_edge(&e, rv_b(0, R_T2, 0, 0));
+	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_T2, -3));
+	rv_addi(&e, R_T2, R_T2, -1);
+	misses[nmiss++] = rv_edge(&e, rv_b(1, R_T2, 0, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_A2, 3, R_A1, offsetof(c64_hi_tlb_entry, host)));
 	rv_alu(&e, R_A1, 0, R_A2, R_A0, 0);
-	rv_addi(&e, R_A2, 0, 8);
-	uint32_t not_ld8 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_A0, 3, R_A1, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_ld8, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 4);
-	uint32_t not_ld4 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_A0, 6, R_A1, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_ld4, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 2);
-	uint32_t not_ld2 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_A0, 5, R_A1, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_ld2, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 1);
-	misses[nmiss++] = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_A0, 4, R_A1, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	/* Fast store path: require desc>>16==1, FAST_WRITE (bit 1), and no active reservation. */
+	for (unsigned width = 4; width-- > 0;) {
+		rv_addi(&e, R_A2, 0, 256 + (1 << width));
+		uint32_t next = rv_edge(&e, rv_b(1, R_A3, R_A2, 0));
+		rv_put(&e, rv_i(RV_LOAD, R_A0, width == 3 ? 3u : width + 4u, R_A1, 0));
+		dones[ndone++] = rv_edge(&e, rv_j(0, 0));
+		if (width)
+			rv_bind(&e, next, rv_offset(&e));
+		else
+			misses[nmiss++] = next;
+	}
+	/* Store descriptors have exactly one store bit and alignment 1.
+		Ignore READ, require FAST_WRITE and check both reservation fields. */
 	rv_bind(&e, to_store, rv_offset(&e));
-	rv_addi(&e, R_A2, R_A2, -1);
+	rv_shift_i(&e, R_A2, R_A3, 8, C64_SHIFT_LSR);
+	rv_addi(&e, R_A2, R_A2, -257);
 	misses[nmiss++] = rv_edge(&e, rv_b(1, R_A2, 0, 0));
-	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_T2, 2));
-	misses[nmiss++] = rv_edge(&e, rv_b(0, R_T2, 0, 0));
+	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_T2, -2));
+	rv_addi(&e, R_T2, R_T2, -2);
+	misses[nmiss++] = rv_edge(&e, rv_b(1, R_T2, 0, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, reservation)));
 	uint32_t no_res = rv_edge(&e, rv_b(0, R_A2, 0, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_A2, 6, R_A2, 16)); /* offsetof(c64_reservation, size) == 16 */
@@ -174,39 +158,31 @@ c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_of
 	rv_bind(&e, no_res, rv_offset(&e));
 	rv_put(&e, rv_i(RV_LOAD, R_A2, 3, R_A1, offsetof(c64_hi_tlb_entry, host)));
 	rv_alu(&e, R_A1, 0, R_A2, R_A0, 0);
-	rv_addi(&e, R_A2, 0, 8);
-	uint32_t not_st8 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_s(RV_STORE, 3, R_A1, R_A4, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_st8, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 4);
-	uint32_t not_st4 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_s(RV_STORE, 2, R_A1, R_A4, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_st4, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 2);
-	uint32_t not_st2 = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_s(RV_STORE, 1, R_A1, R_A4, 0));
-	dones[ndone++] = rv_edge(&e, rv_j(0, 0));
-	rv_bind(&e, not_st2, rv_offset(&e));
-	rv_addi(&e, R_A2, 0, 1);
-	misses[nmiss++] = rv_edge(&e, rv_b(1, R_T1, R_A2, 0));
-	rv_put(&e, rv_s(RV_STORE, 0, R_A1, R_A4, 0));
-	/* Fast completion: a4 = C64_OK (0), restore 4 scratch regs, return via t0. */
+	rv_put(&e, rv_i(RV_IMM, R_T2, 7, R_A3, 255));
+	for (unsigned width = 4; width-- > 0;) {
+		rv_addi(&e, R_A2, 0, 1 << width);
+		uint32_t next = rv_edge(&e, rv_b(1, R_T2, R_A2, 0));
+		rv_put(&e, rv_s(RV_STORE, width, R_A1, R_A4, 0));
+		if (width) {
+			dones[ndone++] = rv_edge(&e, rv_j(0, 0));
+			rv_bind(&e, next, rv_offset(&e));
+		} else
+			misses[nmiss++] = next;
+	}
 	uint32_t fast_done = rv_offset(&e);
 	for (unsigned i = 0; i < ndone; ++i)
 		rv_bind(&e, dones[i], fast_done);
 	rv_addi(&e, R_A4, 0, 0);
-	for (unsigned i = 8; i < 12; ++i)
+	for (unsigned i = 8; i < 11; ++i)
 		rv_put(&e, rv_i(RV_LOAD, call_regs[i], 3, R_FRAME,
 						(int)offsetof(c64_native_frame, saved) + (int)i * 8));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-	/* Full C slow path: call_regs[8..11] are already saved in f->saved[8..11]. */
+	/* Full C slow path: call_regs[8..10] are already saved. */
 	uint32_t slow_miss = rv_offset(&e);
 	for (unsigned i = 0; i < nmiss; ++i)
 		rv_bind(&e, misses[i], slow_miss);
 	for (unsigned i = 0; i < sizeof(call_regs) / sizeof(*call_regs); ++i)
-		if (i < 8 || i >= 12)
+		if (i < 8 || i >= 11)
 			rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, call_regs[i],
 							(int)offsetof(c64_native_frame, saved) + (int)i * 8));
 	for (unsigned i = RV_FLOAT_CALLEE; i < RV_FLOAT_SCRATCH; ++i)

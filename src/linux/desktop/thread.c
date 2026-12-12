@@ -397,6 +397,10 @@ static void *worker(void *opaque) {
 	c64_current_thread = t;
 	t->tid = (int)syscall(SYS_gettid);
 	t->host = pthread_self();
+	/* A pooled JIT can enter an existing chain without publishing a single
+		new block. Fence on the receiving hart before its first native call. */
+	if (t->engine->jit)
+		t->engine->jit->icache_dirty = true;
 	futex_thread_attach(p, t);
 	if (start->parent_tid)
 		(void)store_tid(p, start->parent_tid, t->tid, false);
@@ -602,10 +606,12 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		if (keep_parent_direct && cur->engine && cur->engine->jit)
 			c64_jit_prefork(cur->engine->jit);
 		c64_memo_prefork();
+		c64_jit_pool_prefork();
 		pid_t pid = ns_flags ? (pid_t)syscall(SYS_clone, ns_flags | (cl->exit_signal & 0xffu), 0,
 												nullptr, nullptr, 0)
 							: fork();
 		int fork_error = errno;
+		c64_jit_pool_postfork(pid == 0);
 		if (pid != 0)
 			c64_memo_postfork_parent();
 		if (pid == 0) {

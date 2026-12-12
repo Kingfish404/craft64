@@ -102,7 +102,7 @@ COMPILER := $(wildcard src/compiler/*.c src/ipc/*.c src/executor/*.c) src/host/l
 HOST := src/host/linux/hash.c src/host/linux/direct_va.c src/host/linux/executable.c src/host/linux/signals.c src/host/linux/caps.c src/host/linux/entropy.c src/host/portable/host.c
 ELF := src/elf/parse.c src/elf/image.c src/elf/stack.c src/elf/functions.c src/elf/unwind.c
 LINUX := $(wildcard src/linux/*.c src/linux/desktop/*.c)
-UNIT := tests/unit/ipc.c tests/unit/rvv.c tests/unit/compiler.c tests/unit/chain.c tests/unit/rv64.c tests/unit/artifact.c tests/unit/fault.c tests/unit/main.c tests/unit/base.c tests/unit/decode.c tests/unit/ir.c tests/unit/vm.c tests/unit/cpu.c tests/unit/elf.c tests/unit/linux.c tests/unit/binfmt.c \
+UNIT := tests/unit/ipc.c tests/unit/rvv.c tests/unit/compiler.c tests/unit/chain.c tests/unit/rv64.c tests/unit/artifact.c tests/unit/fault.c tests/unit/main.c tests/unit/base.c tests/unit/decode.c tests/unit/ir.c tests/unit/vm.c tests/unit/cpu.c tests/unit/elf.c tests/unit/graphics.c tests/unit/linux.c tests/unit/binfmt.c \
         tests/oracle/manifest.c tests/oracle/observe.c
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
 LIBOBJ := $(call objects,$(BASE) $(DECODER) $(IR) $(LIFTER) $(HELPERS) $(VM) $(CPU) $(ARTIFACT) $(JIT) $(COMPILER) $(HOST) $(ELF) $(LINUX) src/loader/warm.c src/loader/thunk.c src/loader/thunk_libc.c src/loader/host_thunk.c src/loader/graphics_thunk.c $(wildcard src/loader/graphics/*.c) src/loader/dl.c)

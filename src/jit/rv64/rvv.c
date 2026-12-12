@@ -6,7 +6,7 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	if (h->id == C64_H_DMB || h->id == C64_H_DSB || h->id == C64_H_ISB || h->id == C64_H_CLREX ||
 		h->id == C64_H_READ_TLS || h->id == C64_H_WRITE_TLS ||
 		h->id == C64_H_READ_NZCV || h->id == C64_H_WRITE_NZCV ||
-		h->id == C64_H_READ_CNTVCT ||
+		h->id == C64_H_READ_CNTVCT || rv_crypto_form(h->id) ||
 		h->id == C64_H_HINT ||
 		h->id == C64_H_PRFUM || h->id == C64_H_PRFM_REG ||
 		h->id == C64_H_ADC || h->id == C64_H_ADCS || h->id == C64_H_SBC || h->id == C64_H_SBCS)
@@ -169,6 +169,12 @@ void rv_v_config(rv_emitter *e, unsigned size) {
 	}
 }
 void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, unsigned m) {
+	/* On X100 a scalar FP writer can mask flags raised by the following
+		vector FP operation. Serialize at the transition, once per group. */
+	if (mode == FVV && e->scalar_fp_pending) {
+		rv_put(e, rv_csr(0, 2, 0, 1));
+		e->scalar_fp_pending = false;
+	}
 	rv_put(e, rv_vop(fn, mode, d, n, m));
 }
 void rv_v_context_mem(rv_emitter *e, bool store, unsigned q) {
@@ -197,6 +203,7 @@ void rv_v_flush_fflags_nx(rv_emitter *e) {
 	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
 	rv_bind(e, exact, rv_offset(e));
 	e->fflags_pending = false;
+	e->scalar_fp_pending = false;
 }
 void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
 							bool flush_fflags) {
@@ -715,8 +722,19 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 										(gpr_checked && (e->aligned_bases & rv_v_bit(h->rn)) &&
 										total <= e->alignment &&
 										(h->offset & ((uint64_t)total - 1)) == 0)));
-		if (gpr_checked && page_safe && !writeback(h) && !rv_has(e, C64_BIASED) &&
-			(h->load || skip_gen)) {
+		bool direct_off = page_safe && !writeback(h) && !rv_has(e, C64_BIASED) &&
+							(h->load || skip_gen);
+		if (!gpr_checked && direct_off && simple_off && h->size < 16 && !is_ldst &&
+			!h->lane && h->id != C64_H_LD1R && h->count == 1) {
+			/* Check the base, so adjacent scalar accesses can share the
+				aperture proof until the next write to this GPR. */
+			unsigned base = rv_v_gpr(e, h->rn, R_A0, true);
+			rv_shift_i(e, R_T0, base, C64_APERTURE_BITS, C64_SHIFT_LSR);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			e->checked_gpr |= rv_v_bit(h->rn);
+			gpr_checked = true;
+		}
+		if (gpr_checked && direct_off) {
 			unsigned base = rv_v_gpr(e, h->rn, R_A0, true);
 			if (h->size < 16 && !is_ldst && !h->lane && h->id != C64_H_LD1R && h->count <= 2 &&
 				h->offset + (uint64_t)total <= 2047) {

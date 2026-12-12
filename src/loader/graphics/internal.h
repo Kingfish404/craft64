@@ -188,8 +188,12 @@ typedef struct {
 						unsigned int, unsigned int);
 	int (*x_flush)(void *);
 	int (*x_sync)(void *, int);
+	int (*x_select_input)(void *, unsigned long, long);
+	int (*x_pending)(void *);
+	int (*x_next_event)(void *, void *);
 
 	void *xext_handle;
+	int (*xshm_event_base)(void *);
 	int (*xshm_query_ext)(void *);
 	c64_host_ximage *(*xshm_create_image)(void *, void *, unsigned int, int, char *,
 											c64_host_xshm_info *, unsigned int, unsigned int);
@@ -237,7 +241,7 @@ bool c64_gfx_trace_enabled(void);
 
 void *c64_gfx_find_host_x11_locked(void *egl_dpy);
 bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy);
-bool c64_gfx_cfg_needs_pbuffer_locked(void *egl_dpy, void *egl_cfg, unsigned int win_depth);
+void *c64_gfx_argb_config_locked(void *dpy, void *cfg, unsigned long visual);
 
 /* --- Surface Bridge & Fast XShm/BGRA Presentation (present.c) --- */
 

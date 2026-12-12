@@ -185,13 +185,9 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 	unsigned mask = rv_v_scratch(e, &reserved);
 	if (defer_check) {
 		rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
-		rv_v_op(e, 28, FVV, mask, result, result);
-		if (!e->fp_batch_written) {
-			rv_v_op(e, 16, MVV, R_A2, mask, 16);
-		} else {
-			rv_v_op(e, 16, MVV, R_T0, mask, 16);
-			rv_alu(e, R_A2, 6, R_A2, R_T0, 0);
-		}
+		/* Signaling self-compare folds even quiet NaNs into sticky NV.
+			The batch guard replays all non-NX exceptions in software. */
+		rv_v_op(e, 27, FVV, mask, result, result);
 		e->fp_batch_written |= rv_v_bit(h->rd);
 		if (needs_tiny) {
 			e->fp_batch_has_mul = true;
@@ -241,24 +237,15 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		rv_v_op(e, 23, VV, result, 0, h->rd);
 	rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
 	if (h->id == C64_H_VFP_MINMAX) {
-		rv_v_op(e, 28, FVV, mask, h->rn, h->rn); /* vmfne.vv rejects any NaN input for FMIN/FMAX */
-		rv_v_op(e, 16, MVV, R_A2, mask, 16);
-		rv_v_op(e, 28, FVV, mask, h->rm, h->rm);
-		rv_v_op(e, 16, MVV, R_T0, mask, 16);
-		rv_alu(e, R_A2, 6, R_A2, R_T0, 0);
+		/* FMIN/FMAX can return the numeric operand for a quiet NaN. */
+		rv_v_op(e, 27, FVV, mask, h->rn, h->rn);
+		rv_v_op(e, 27, FVV, mask, h->rm, h->rm);
 	} else {
-		rv_v_op(e, 28, FVV, mask, result, result); /* vmfne.vv rejects payload-bearing NaNs */
-		if (was_batch) {
-			rv_v_op(e, 16, MVV, R_T0, mask, 16);
-			rv_alu(e, R_A2, 6, R_A2, R_T0, 0);
-			e->fp_batch_active = false;
-		} else {
-			rv_v_op(e, 16, MVV, R_A2, mask, 16); /* vcpop.m */
-		}
+		rv_v_op(e, 27, FVV, mask, result, result);
+		e->fp_batch_active = false;
 	}
 	rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
-	rv_alu(e, R_T0, 6, R_T0, R_A2, 0);
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	if (has_mul) {
 		/* Guard before-rounding tininess (|result| == min_normal) only when NX == 1. */
@@ -409,8 +396,9 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	case C64_H_D_TO_X: {
 		bool dbl = h->id == C64_H_D_TO_X;
 		if (h->rn < 8 && (e->f_loaded & rv_v_bit(h->rn)) &&
-			((bool)(e->f_double & rv_v_bit(h->rn)) == dbl)) {
-			rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_A0, 10u + h->rn, 0));
+			(!dbl || (e->f_double & rv_v_bit(h->rn)))) {
+			unsigned fmt = (e->f_double & rv_v_bit(h->rn)) ? 1u : 0u;
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_A0, 10u + h->rn, 0));
 			if (!dbl)
 				rv_extend(e, R_A0, R_A0, 32, false);
 			if (h->rd < 31)
@@ -587,9 +575,10 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		}
 		unsigned dst = h->rd < 8 ? 10u + h->rd : F0;
 		rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, dst, src, kind));
-		rv_put(e, rv_csr(0, 2, 0, 1)); /* Serialize fflags: avoids RVV FP fflags drop after scalar FCVT. */
-		if (!(fmt == 1 && !is64))
-			e->fflags_pending = true;
+		/* Even exact W -> D conversions need a drain before RVV FP. The
+			normal block-exit NX check also covers chained successors. */
+		e->scalar_fp_pending = true;
+		e->fflags_pending = true;
 		store_scalar_fp(e, h->rd, h->size, dst);
 		return;
 	}
@@ -664,10 +653,22 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 			e->fpcr_checked = true;
 		}
-		rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
-		rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		if (!fmt && !is64 && !uns) {
+			/* Below 2^31 all binary32 values round into int32 for every
+				mode. Shift off the sign and compare sign-extended words
+				unsigned. This also rejects infinities and NaNs before FCVT. */
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, 0, 0, R_T0, fn, 0));
+			rv_put(e, rv_i(RV_IMMW, R_T0, 1, R_T0, 1));
+			rv_put(e, rv_u(RV_LUI, R_T1, 0x9e000));
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(7, R_T0, R_T1, 0));
+			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
+			e->scalar_fp_pending = true;
+		} else {
+			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
+			rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
 		e->fflags_pending = true;
 		if (vec_dst) {
 			if (h->rd < 8) {

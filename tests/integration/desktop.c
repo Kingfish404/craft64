@@ -98,6 +98,22 @@ static void ipc(void) {
 	h->cmsg_type = SCM_RIGHTS;
 	h->cmsg_len = CMSG_LEN(sizeof(mem));
 	memcpy(CMSG_DATA(h), &mem, sizeof(mem));
+	/* An empty read must leave the header, payload and pending SCM_RIGHTS
+		control buffer intact, including when O_NONBLOCK is set on the fd. */
+	for (int i = 0; i < 2; ++i) {
+		int fl = fcntl(pair[1], F_GETFL);
+		assert(fl >= 0);
+		if (i)
+			assert(fcntl(pair[1], F_SETFL, fl | O_NONBLOCK) == 0);
+		struct msghdr before;
+		memcpy(&before, &msg, sizeof(msg));
+		unsigned char saved[sizeof(control.buf)];
+		memcpy(saved, control.buf, sizeof(saved));
+		assert(recvmsg(pair[1], &msg, i ? 0 : MSG_DONTWAIT) == -1 && errno == EAGAIN);
+		assert(memcmp(&before, &msg, sizeof(msg)) == 0 && b == 'a');
+		assert(memcmp(saved, control.buf, sizeof(saved)) == 0);
+		assert(fcntl(pair[1], F_SETFL, fl) == 0);
+	}
 	assert(sendmsg(pair[0], &msg, 0) == 1);
 	assert(close(mem) == 0);
 	assert(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 1);

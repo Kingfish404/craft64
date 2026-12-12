@@ -125,6 +125,19 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		e->incoming_compare = false;
 		return;
 	}
+	if (rv_crypto_form(h->id)) {
+		static_assert(offsetof(c64_jit, crypto) < 2048);
+		rv_vector_flush(e);
+		rv_call_preserve(e, false);
+		rv_move(e, R_A0, R_FRAME);
+		rv_li(e, R_A1, h->word);
+		rv_li(e, R_A2, h->id);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_jit, crypto)));
+		rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
+		rv_call_preserve(e, true);
+		return;
+	}
 	if (h->id == C64_H_READ_CNTVCT) {
 		static_assert(offsetof(c64_jit, cntvct) < 2048);
 		rv_vector_flush(e);

@@ -273,6 +273,14 @@ static void c64_native_ivau(c64_native_frame *f, uint64_t addr) {
 		f->jit->last_ivau_page = pg;
 }
 
+/* Only register-only crypto forms validated at translation reach this
+	entry. Reconstruct their operands without another decoder pass. */
+static void native_crypto(c64_native_frame *f, uint32_t word, c64_helper_id id) {
+	c64_helper h = {.id = id, .word = word, .rd = word & 31u,
+					.rn = (word >> 5) & 31u, .rm = (word >> 16) & 31u};
+	(void)c64_crypto(f->jit->engine, &h, nullptr);
+}
+
 static uint64_t c64_native_cntvct(c64_native_frame *f) {
 	c64_engine *e = f->jit ? f->jit->engine : nullptr;
 	if (!e)
@@ -300,6 +308,7 @@ static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bo
 	j->engine = e;
 	j->ic_ivau = c64_native_ivau;
 	j->cntvct = c64_native_cntvct;
+	j->crypto = native_crypto;
 	j->last_ivau_page = UINT64_MAX;
 	f->exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
 	f->jit = j;

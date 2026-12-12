@@ -23,6 +23,7 @@ void c64_test_artifact(void);
 void c64_test_fault(void);
 void c64_test_cpu(void);
 void c64_test_elf(void);
+void c64_test_graphics(void);
 void c64_test_linux(void);
 void c64_test_binfmt(void);
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum);

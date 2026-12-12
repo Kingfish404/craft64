@@ -534,7 +534,10 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (!c64_helper_classify(u->origins[i].word, &h) ||
 			rv_atomic_form(&h, e->art->key.flags) || h.id == C64_H_ISB)
 			return;
-		if (h.effects.read_state & C64_H_FPSR)
+		/* Scalar integer conversions only accumulate sticky IXC. Keep NX
+			across the back edge until the loop exit or a cold recovery. */
+		if ((h.effects.read_state & C64_H_FPSR) && h.id != C64_H_SCVTF && h.id != C64_H_UCVTF &&
+			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF)
 			reads_fpsr = true;
 		bool is_128 = (h.count && h.size == 16) ||
 						(!h.count && h.length == 16 && rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
@@ -780,7 +783,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		}
 		for (uint32_t o = o_dst; !bad && written_in_skip && o < u->instructions; ++o) {
 			c64_decoded d;
-			if (c64_decode(u->origins[o].pc, u->origins[o].word, &u->profile, &d) != C64_DECODED) {
+			if (c64_trace_decode(u->origins[o].pc, u->origins[o].word, &u->profile, &d) != C64_DECODED) {
 				bad = true;
 				break;
 			}

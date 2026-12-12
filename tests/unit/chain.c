@@ -50,6 +50,27 @@ static bool native(c64_engine *e, bool counters, c64_va_mode va) {
 	cfg.va_mode = va;
 	return c64_engine_configure(e, &cfg) == C64_OK;
 }
+static void crypto_calls(void) {
+	c64_test_begin("register-only crypto calls preserve integer and vector state in a chain");
+	const uint32_t words[] = {
+		0x91000400, 0x4ee2e020, 0x5e020020, 0x5e282820, 0x5e024020,
+		0x5400005e, /* bc.al .+8 */
+		0x91001000, 0x91000400, 0xd4000001};
+	c64_engine *ref = c64_test_chain_program(0x40000, words, C64_COUNT(words)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	ref->context.v[1] = (c64_vector128){123, 456};
+	ref->context.v[2] = (c64_vector128){789, 1234};
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK && native(jit, true, C64_VA_AUTO));
+	c64_report_view a = c64_engine_run(ref, (c64_budget){0});
+	c64_report_view b = c64_engine_run(jit, (c64_budget){0});
+	C64_CHECK(oracle_same_boundary(ref, jit, a, b) && jit->context.x[0] == 2);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(jit->jit->stats.native_instructions >= 6);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 static void calls(void) {
 	for (unsigned changed = 0; changed < 2; ++changed) {
 		c64_test_begin(changed ? "BLR X30 with modified LR returns to the actual guest continuation"
@@ -523,6 +544,7 @@ void c64_test_chain(void) {
 	layout();
 	if (!c64_native_available())
 		return;
+	crypto_calls();
 	calls();
 	linked_smc();
 	rewritten_successor();

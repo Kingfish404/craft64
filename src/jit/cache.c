@@ -349,16 +349,19 @@ static c64_jit_block *install_slot(c64_engine *e, c64_jit_block *fresh) {
 	c64_jit_block *ways = &e->jit->blocks[idx * e->jit->way_count];
 	c64_jit_block *victim = nullptr;
 	unsigned victim_way = 0;
+	/* Probe the compact tag array before touching the much larger blocks. */
+	const uint64_t *tags = &e->jit->set_tags[idx * e->jit->way_count];
+	uint64_t want = fresh->key.pc.value | UINT64_C(1);
 	for (unsigned w = 0; w < e->jit->way_count; ++w) {
 		c64_jit_block *b = &ways[w];
-		if (b->key.count && b->key.pc.value == fresh->key.pc.value) {
+		if (tags[w] == want && b->key.pc.value == fresh->key.pc.value) {
 			victim = b;
 			victim_way = w;
 			if (e->jit->exact)
 				++e->jit->stats.invalidations;
 			break;
 		}
-		if (!victim && !b->key.count) {
+		if (!victim && !tags[w]) {
 			victim = b;
 			victim_way = w;
 		}
@@ -633,7 +636,8 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 	unsigned count = 1;
 	for (unsigned i = 0; i < count; ++i) {
 		c64_cfg_node *node = &nodes[i];
-		c64_jit_block *existing = find(e, node->pc);
+		/* The demand path has already missed this root in c64_jit_lookup. */
+		c64_jit_block *existing = (i || seed) ? find(e, node->pc) : nullptr;
 		if (existing) {
 			cached[i] = true;
 			node->kills_flags = existing->kills_flags;
@@ -690,11 +694,13 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 	for (unsigned i = 0; i < count; ++i)
 		if (status[i] == C64_OK && !cached[i])
 			++new_blocks;
+	/* With userspace fence.i, a demand fill is cheap. Avoid installing
+		untaken successors into every renderer thread's private cache. */
 	unsigned shm_cap = (!seed && limit == 1 && !e->jit->exact && !e->jit->region_diagnostics &&
 						!e->jit->mesh_diagnostics && e->jit->use_shm && c64_shm_active() &&
 						count == 1 && status[0] == C64_OK && !cached[0] &&
 						requests[0].static_code && !requests[0].libc_thunk)
-							? (c64_icache_fast() ? 4u : 8u)
+							? (c64_icache_fast() ? 1u : 8u)
 							: 0u;
 	e->jit->batching = true;
 	e->jit->batch_cap = shm_cap ? shm_cap : (new_blocks ? new_blocks : 1u);

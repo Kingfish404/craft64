@@ -12,6 +12,9 @@ typedef struct {
 	void *host_x11;
 	unsigned long xid;
 	bool pbuffer_bridge;
+	bool presenting, events, repaint, destroyed, check_size;
+	unsigned int pending, slot, swaps;
+	int completion;
 	void *pbuffer;
 	unsigned int width, height;
 	unsigned int win_depth;
@@ -28,6 +31,7 @@ typedef struct {
 } egl_surf_entry;
 
 static egl_surf_entry egl_surfs[C64_EGL_SURF_MAX];
+static pthread_cond_t present_done = PTHREAD_COND_INITIALIZER;
 static int gfx_bgra_read_state; /* 0=unknown, 1=supported, -1=unsupported */
 
 static bool xshm_disabled(void) {
@@ -56,6 +60,51 @@ static egl_surf_entry *find_surf_locked(void *guest_surf) {
 	return nullptr;
 }
 
+/* The bridge owns its event queue. Never consume events from EGL's Display
+	or change the event mask on a connection shared with a toolkit. */
+static void bridge_open(egl_surf_entry *s) {
+	if (!c64_gfx_api.x_open_display || !c64_gfx_api.x_close_display ||
+		!c64_gfx_api.x_select_input || !c64_gfx_api.x_pending || !c64_gfx_api.x_next_event ||
+		!c64_gfx_api.x_sync || !c64_gfx_api.xshm_event_base)
+		return;
+	void *display = c64_gfx_api.x_open_display(getenv("DISPLAY"));
+	if (!display)
+		return;
+	s->events = true;
+	s->check_size = true;
+	s->host_x11 = display;
+	s->win_visual = nullptr;
+	c64_gfx_api.x_select_input(display, s->xid, (1L << 17) | (1L << 15)); /* Structure, Exposure */
+	s->repaint = true;
+}
+
+/* XShm completion events arrive in submission order on this private connection.
+	A server round trip also retires all older puts, including during resize. */
+static void bridge_poll(egl_surf_entry *s) {
+	while (c64_gfx_api.x_pending(s->host_x11)) {
+		union {
+			long pad[24];
+			int type;
+		} event;
+		c64_gfx_api.x_next_event(s->host_x11, &event);
+		if (event.type == 22) /* ConfigureNotify */
+			s->check_size = true;
+		else if (event.type == 17) /* DestroyNotify */
+			s->destroyed = true;
+		else if (event.type == 12 || event.type == 19) /* Expose, MapNotify */
+			s->repaint = true;
+		else if (event.type == s->completion && s->pending)
+			--s->pending;
+	}
+}
+
+static egl_surf_entry *idle_surf_locked(void *surf) {
+	egl_surf_entry *s;
+	while ((s = find_surf_locked(surf)) && s->presenting)
+		pthread_cond_wait(&present_done, &c64_gfx_lock);
+	return s;
+}
+
 static void surf_destroy_shm_locked(egl_surf_entry *s) {
 	if (s->shm_attached && s->host_x11 && c64_gfx_api.xshm_detach) {
 		c64_gfx_api.xshm_detach(s->host_x11, &s->shm_info);
@@ -63,6 +112,9 @@ static void surf_destroy_shm_locked(egl_surf_entry *s) {
 			c64_gfx_api.x_sync(s->host_x11, 0);
 	}
 	s->shm_attached = false;
+	if (s->events && s->pending)
+		bridge_poll(s);
+	s->pending = s->slot = 0;
 	if (s->shm_ximg) {
 		s->shm_ximg->data = nullptr;
 		if (s->shm_ximg->f.destroy_image)
@@ -162,10 +214,10 @@ static bool surf_ensure_read_buf_locked(egl_surf_entry *s, unsigned int w, unsig
 }
 
 static bool surf_ensure_shm_locked(egl_surf_entry *s, unsigned int w, unsigned int h) {
-	if (xshm_disabled() || !s->host_x11 || !s->win_visual || !s->win_depth)
+	if (!w || !h || w > 16384u || h > 16384u || xshm_disabled() || !s->host_x11 || !s->win_visual || !s->win_depth)
 		return false;
 	if (!c64_gfx_api.xshm_query_ext || !c64_gfx_api.xshm_create_image ||
-		!c64_gfx_api.xshm_attach || !c64_gfx_api.xshm_put_image)
+		!c64_gfx_api.xshm_detach || !c64_gfx_api.x_sync || !c64_gfx_api.xshm_attach || !c64_gfx_api.xshm_put_image)
 		return false;
 	if (s->shm_attached && s->shm_w == w && s->shm_h == h && s->shm_ximg)
 		return true;
@@ -180,12 +232,17 @@ static bool surf_ensure_shm_locked(egl_surf_entry *s, unsigned int w, unsigned i
 		return false;
 	c64_host_ximage *ximg = c64_gfx_api.xshm_create_image(
 		s->host_x11, s->win_visual, s->win_depth, 2 /* ZPixmap */, nullptr, &s->shm_info, w, h);
-	if (!ximg || ximg->bytes_per_line <= 0 || ximg->height <= 0) {
+	if (!ximg || ximg->bits_per_pixel != 32 || ximg->bytes_per_line < (int)(w * 4u) ||
+		ximg->height != (int)h) {
 		if (ximg && ximg->f.destroy_image)
 			ximg->f.destroy_image(ximg);
 		return false;
 	}
 	size_t shm_bytes = (size_t)ximg->bytes_per_line * (size_t)ximg->height;
+	if (s->events)
+		s->completion = c64_gfx_api.xshm_event_base(s->host_x11);
+	if (s->completion > 0)
+		shm_bytes *= 2;
 	int shmid = shmget(IPC_PRIVATE, shm_bytes, IPC_CREAT | 0600);
 	if (shmid < 0) {
 		ximg->f.destroy_image(ximg);
@@ -219,18 +276,23 @@ static bool surf_ensure_shm_locked(egl_surf_entry *s, unsigned int w, unsigned i
 	return true;
 }
 
-static bool promote_surf_to_pbuffer_locked(egl_surf_entry *s) {
+static bool promote_surf_to_pbuffer_locked(egl_surf_entry *s, unsigned w, unsigned h) {
 	c64_gfx_api_init_locked();
 	if (!s || !c64_gfx_api.egl_create_pbuffer || !s->egl_dpy || !s->egl_cfg)
 		return false;
-	unsigned int w = 256, h = 256;
-	(void)query_x11_geom_locked(s->host_x11, s->xid, &w, &h, nullptr);
+	if (!w || !h)
+		(void)query_x11_geom_locked(s->host_x11, s->xid, &w, &h, nullptr);
 	int32_t pb_attr[] = {C64_EGL_WIDTH, (int32_t)w, C64_EGL_HEIGHT, (int32_t)h, C64_EGL_NONE};
 	void *pb = c64_gfx_api.egl_create_pbuffer(s->egl_dpy, s->egl_cfg, pb_attr);
 	if (!pb)
 		return false;
-	if (s->pbuffer && c64_gfx_api.egl_destroy_surface)
+	if (!s->pbuffer_bridge) {
+		bridge_open(s);
+		surf_cache_visual_locked(s);
+	}
+	if (s->pbuffer && s->pbuffer != s->guest_surf && c64_gfx_api.egl_destroy_surface)
 		c64_gfx_api.egl_destroy_surface(s->egl_dpy, s->pbuffer);
+	s->repaint = true;
 	s->pbuffer = pb;
 	s->width = w;
 	s->height = h;
@@ -271,12 +333,17 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 	bool dpy_surfaceless = c64_gfx_is_surfaceless_dpy_locked(edpy);
 	void *host_x11_pre = c64_gfx_find_host_x11_locked(edpy);
 	unsigned int pre_depth = 0;
+	void *window_cfg = cfg;
 	if (!dpy_surfaceless && host_x11_pre && xid && c64_gfx_api.x_get_window_attributes) {
 		c64_host_xwin_attrs wa = {0};
-		if (c64_gfx_api.x_get_window_attributes(host_x11_pre, xid, &wa) && wa.depth > 0)
+		if (c64_gfx_api.x_get_window_attributes(host_x11_pre, xid, &wa) && wa.depth > 0) {
 			pre_depth = (unsigned int)wa.depth;
+			if (pre_depth == 32u && wa.visual && c64_gfx_api.x_visual_id_from_visual)
+				window_cfg = c64_gfx_argb_config_locked(edpy, cfg,
+					c64_gfx_api.x_visual_id_from_visual(wa.visual));
+		}
 	}
-	bool use_pbuffer = dpy_surfaceless || c64_gfx_cfg_needs_pbuffer_locked(edpy, cfg, pre_depth);
+	bool use_pbuffer = dpy_surfaceless || !window_cfg;
 	pthread_mutex_unlock(&c64_gfx_lock);
 
 	void *surf = nullptr;
@@ -285,11 +352,11 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 			void *(*fn)(void *, void *, void *, const void *);
 			memcpy(&fn, &host_sym, sizeof(fn));
 			unsigned long xid_local = xid;
-			surf = fn(edpy, cfg, &xid_local, attrs);
+			surf = fn(edpy, window_cfg, &xid_local, attrs);
 		} else {
 			void *(*fn)(void *, void *, unsigned long, const void *);
 			memcpy(&fn, &host_sym, sizeof(fn));
-			surf = fn(edpy, cfg, xid, attrs);
+			surf = fn(edpy, window_cfg, xid, attrs);
 		}
 	}
 
@@ -302,6 +369,7 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 		int32_t pb_attr[] = {C64_EGL_WIDTH, (int32_t)w, C64_EGL_HEIGHT, (int32_t)h, C64_EGL_NONE};
 		surf = c64_gfx_api.egl_create_pbuffer(edpy, cfg, pb_attr);
 		if (surf) {
+			use_pbuffer = true;
 			for (unsigned i = 0; i < C64_EGL_SURF_MAX; ++i) {
 				if (!egl_surfs[i].in_use) {
 					egl_surfs[i] = (egl_surf_entry){
@@ -317,6 +385,7 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 						.height = h,
 						.shm_info = {.shmid = -1},
 					};
+					bridge_open(&egl_surfs[i]);
 					surf_cache_visual_locked(&egl_surfs[i]);
 					break;
 				}
@@ -384,7 +453,7 @@ uint64_t c64_thunk_egl_make_current(c64_native_frame *f, void *host_sym) {
 		int32_t err = c64_gfx_api.egl_get_error ? c64_gfx_api.egl_get_error() : C64_EGL_BAD_MATCH;
 		sd = find_surf_locked(draw);
 		if (err == C64_EGL_BAD_MATCH && sd && !sd->pbuffer_bridge &&
-			promote_surf_to_pbuffer_locked(sd)) {
+			promote_surf_to_pbuffer_locked(sd, 0, 0)) {
 			real_draw = sd->pbuffer;
 			real_read = (read == draw) ? sd->pbuffer : real_read;
 			pthread_mutex_unlock(&c64_gfx_lock);
@@ -407,6 +476,34 @@ uint64_t c64_thunk_egl_make_current(c64_native_frame *f, void *host_sym) {
 	}
 	f->ctx->x[0] = ok;
 	return 1;
+}
+
+typedef struct {
+	unsigned int x, y, w, h;
+} present_rect;
+
+/* EGL damage is bottom-left based. Take its bounding box to keep a single
+	readback, falling back to a full frame for absent or invalid hints. */
+static present_rect damage_bounds(const int32_t *rects, int32_t count, unsigned w, unsigned h) {
+	present_rect full = {0, 0, w, h};
+	if (!rects || count <= 0 || count > 256)
+		return full;
+	unsigned left = w, bottom = h, right = 0, top = 0;
+	for (int32_t i = 0; i < count; ++i, rects += 4) {
+		unsigned x = (unsigned)rects[0], y = (unsigned)rects[1];
+		unsigned rw = (unsigned)rects[2], rh = (unsigned)rects[3];
+		if (x >= w || y >= h || !rw || !rh || rw > w - x || rh > h - y)
+			return full;
+		if (x < left)
+			left = x;
+		if (y < bottom)
+			bottom = y;
+		if (x + rw > right)
+			right = x + rw;
+		if (y + rh > top)
+			top = y + rh;
+	}
+	return (present_rect){left, bottom, right - left, top - bottom};
 }
 
 static void copy_flip_rect(const uint8_t *src_buf, uint8_t *dst_base, size_t dst_stride,
@@ -447,36 +544,61 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 
 	pthread_mutex_lock(&c64_gfx_lock);
 	c64_gfx_api_init_locked();
-	egl_surf_entry *s = find_surf_locked(surf);
+	egl_surf_entry *s = idle_surf_locked(surf);
 	if (!s || !s->pbuffer_bridge) {
+		unsigned long xid = s && c64_gfx_trace_enabled() && s->swaps++ < 4 ? s->xid : 0;
 		pthread_mutex_unlock(&c64_gfx_lock);
 		if (with_damage) {
 			uint32_t (*fn)(void *, void *, const int32_t *, int32_t);
 			memcpy(&fn, &host_sym, sizeof(fn));
 			f->ctx->x[0] = fn(edpy, surf, rects, nrects);
-			free(rects_owned);
-			return 1;
+		} else {
+			uint32_t (*fn)(void *, void *);
+			memcpy(&fn, &host_sym, sizeof(fn));
+			f->ctx->x[0] = fn(edpy, surf);
 		}
+		if (xid)
+			fprintf(stderr, "[c64-gfx] native swap xid=0x%lx pb=0 ok=%u\n", xid, (unsigned)f->ctx->x[0]);
 		free(rects_owned);
-		uint32_t (*fn)(void *, void *);
-		memcpy(&fn, &host_sym, sizeof(fn));
-		f->ctx->x[0] = fn(edpy, surf);
 		return 1;
 	}
 
 	unsigned int w = s->width, h = s->height;
-	/* Single synchronous XGetGeometry round-trip: checks window resize AND guarantees
-		the previous frame's XShmPutImage has completed in X11 FIFO order. */
-	unsigned int nw = w, nh = h, win_depth = 0;
-	bool geom_ok = query_x11_geom_locked(s->host_x11, s->xid, &nw, &nh, &win_depth);
-	if (!s->win_visual || (win_depth && win_depth != s->win_depth))
+	if (s->events) {
+		bridge_poll(s);
+		if (s->shm_attached && (s->completion <= 0 || s->pending >= 2)) {
+			c64_gfx_api.x_sync(s->host_x11, 0);
+			bridge_poll(s);
+			s->pending = 0;
+		}
+	}
+	bool check = !s->events || s->check_size || !s->swaps;
+	unsigned int nw = w, nh = h;
+	bool geom_ok = check && !s->destroyed &&
+		query_x11_geom_locked(s->host_x11, s->xid, &nw, &nh, nullptr);
+	bool resize = geom_ok && (nw != w || nh != h);
+	if (!s->win_visual && !s->destroyed)
 		surf_cache_visual_locked(s);
-
+	if (geom_ok)
+		s->check_size = resize;
+	if (s->destroyed || (check && !geom_ok)) {
+		pthread_mutex_unlock(&c64_gfx_lock);
+		free(rects_owned);
+		f->ctx->x[0] = 0;
+		return 1;
+	}
+	present_rect area = damage_bounds(s->events && !s->repaint && !resize ? rects : nullptr,
+									nrects, w, h);
+	unsigned y = h - area.y - area.h;
 	if (c64_gfx_api.gl_read_pixels && s->host_x11 && s->xid && s->win_visual) {
 		if (!s->gc && c64_gfx_api.x_create_gc)
 			s->gc = c64_gfx_api.x_create_gc(s->host_x11, s->xid, 0, nullptr);
 		bool use_shm = s->gc && surf_ensure_shm_locked(s, w, h);
 		if (s->gc && surf_ensure_read_buf_locked(s, w, h, !use_shm)) {
+			/* Pin buffers across driver synchronization and the row copy. Other
+				surfaces remain usable. Resize and destruction serialize on this entry. */
+			s->presenting = true;
+			pthread_mutex_unlock(&c64_gfx_lock);
 			void *cur_ctx = c64_gfx_api.egl_get_current_context ? c64_gfx_api.egl_get_current_context()
 																: nullptr;
 			void *cur_draw = c64_gfx_api.egl_get_current_surface
@@ -515,8 +637,10 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 					c64_gfx_api.gl_pixel_storei(C64_GL_PACK_SKIP_PIXELS, 0);
 			}
 
+			pthread_mutex_lock(&c64_gfx_lock);
 			bool bgra = probe_bgra_read_locked();
-			c64_gfx_api.gl_read_pixels(0, 0, (int32_t)w, (int32_t)h,
+			pthread_mutex_unlock(&c64_gfx_lock);
+			c64_gfx_api.gl_read_pixels((int32_t)area.x, (int32_t)area.y, (int32_t)area.w, (int32_t)area.h,
 										bgra ? C64_GL_BGRA : C64_GL_RGBA, C64_GL_UNSIGNED_BYTE,
 										s->read_buf);
 			uint32_t gl_err = (c64_gfx_trace_enabled() && c64_gfx_api.gl_get_error)
@@ -540,52 +664,52 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			if (rebind_pb)
 				(void)c64_gfx_api.egl_make_current(edpy, cur_draw, cur_read, cur_ctx);
 
-			if (c64_gfx_trace_enabled()) {
-				static unsigned sw_cnt = 0;
-				if (sw_cnt < 12) {
-					++sw_cnt;
-					uint32_t px0 = 0, pxm = 0;
-					if (w && h) {
-						memcpy(&px0, s->read_buf, 4);
-						size_t mid = ((size_t)(h / 2u) * (size_t)w + (size_t)(w / 2u)) * 4u;
-						memcpy(&pxm, s->read_buf + mid, 4);
+			size_t stride = use_shm ? (size_t)s->shm_ximg->bytes_per_line : (size_t)w * 4u;
+			uint8_t *dst = use_shm ? (uint8_t *)s->shm_info.shmaddr + s->slot * stride * h
+									: s->ximg_buf;
+			copy_flip_rect(s->read_buf, dst, stride, area.x, y, area.w, area.h, bgra);
+			pthread_mutex_lock(&c64_gfx_lock);
+			if (c64_gfx_trace_enabled() && s->swaps < 12)
+				fprintf(stderr, "[c64-gfx] swap #%u pb=1 xid=0x%lx %ux%u read=%ux%u "
+						"shm=%d double=%d bgra=%d fbo=%d err=0x%x\n",
+						s->swaps + 1u, s->xid, w, h, area.w, area.h, (int)use_shm,
+						(int)(s->completion > 0), (int)bgra, prev_fbo, gl_err);
+			++s->swaps;
+			s->repaint = true;
+			if (use_shm) {
+				s->shm_ximg->data = (char *)dst;
+				bool async = s->completion > 0;
+				if (c64_gfx_api.xshm_put_image(s->host_x11, s->xid, s->gc, s->shm_ximg,
+							(int)area.x, (int)y, (int)area.x, (int)y, area.w, area.h, async)) {
+					if (async) {
+						s->slot ^= 1u;
+						++s->pending;
 					}
-					fprintf(stderr,
-							"[c64-gfx] swap #%u pb=%p cur=(%p,%p) rebind=%d xid=0x%lx %ux%u "
-							"shm=%d bgra=%d fbo=%d err=0x%x px0=0x%08x pxm=0x%08x\n",
-							sw_cnt, s->pbuffer, cur_draw, cur_read, (int)rebind_pb, s->xid, w, h,
-							(int)use_shm, (int)bgra, prev_fbo, gl_err, px0, pxm);
+					s->repaint = false;
 				}
-			}
-
-			if (use_shm && s->shm_ximg) {
-				copy_flip_rect(s->read_buf, (uint8_t *)s->shm_ximg->data,
-								(size_t)s->shm_ximg->bytes_per_line, 0, 0, w, h, bgra);
-				c64_gfx_api.xshm_put_image(s->host_x11, s->xid, s->gc, s->shm_ximg, 0, 0, 0, 0, w,
-											h, 0);
-				if (c64_gfx_api.x_flush)
-					c64_gfx_api.x_flush(s->host_x11);
-			} else if (c64_gfx_api.x_create_image && c64_gfx_api.x_put_image && s->ximg_buf) {
-				size_t stride = (size_t)w * 4u;
-				copy_flip_rect(s->read_buf, s->ximg_buf, stride, 0, 0, w, h, bgra);
+			} else if (c64_gfx_api.x_create_image && c64_gfx_api.x_put_image) {
 				c64_host_ximage *ximg = c64_gfx_api.x_create_image(
 					s->host_x11, s->win_visual, s->win_depth, 2 /* ZPixmap */, 0,
-					(char *)s->ximg_buf, w, h, 32, (int)stride);
+					(char *)dst, w, h, 32, (int)stride);
 				if (ximg) {
-					c64_gfx_api.x_put_image(s->host_x11, s->xid, s->gc, ximg, 0, 0, 0, 0, w, h);
+					c64_gfx_api.x_put_image(s->host_x11, s->xid, s->gc, ximg, (int)area.x,
+										(int)y, (int)area.x, (int)y, area.w, area.h);
 					ximg->data = nullptr;
 					if (ximg->f.destroy_image)
 						ximg->f.destroy_image(ximg);
-					if (c64_gfx_api.x_flush)
-						c64_gfx_api.x_flush(s->host_x11);
+					s->repaint = false;
 				}
 			}
+			if (c64_gfx_api.x_flush)
+				c64_gfx_api.x_flush(s->host_x11);
+			s->presenting = false;
+			pthread_cond_broadcast(&present_done);
 		}
 	}
 
-	if (geom_ok && (nw != w || nh != h)) {
+	if (resize) {
 		void *old_pb = s->pbuffer;
-		if (promote_surf_to_pbuffer_locked(s) && c64_gfx_api.egl_make_current && old_pb) {
+		if (promote_surf_to_pbuffer_locked(s, nw, nh) && c64_gfx_api.egl_make_current && old_pb) {
 			void *cur_ctx =
 				c64_gfx_api.egl_get_current_context ? c64_gfx_api.egl_get_current_context() : nullptr;
 			if (cur_ctx)
@@ -638,13 +762,15 @@ uint64_t c64_thunk_egl_destroy_surface(c64_native_frame *f, void *host_sym) {
 
 	void *extra_pb = nullptr;
 	pthread_mutex_lock(&c64_gfx_lock);
-	egl_surf_entry *s = find_surf_locked(surf);
+	egl_surf_entry *s = idle_surf_locked(surf);
 	if (s) {
 		if (s->pbuffer && s->pbuffer != s->guest_surf)
 			extra_pb = s->pbuffer;
 		if (s->gc && s->host_x11 && c64_gfx_api.x_free_gc)
 			c64_gfx_api.x_free_gc(s->host_x11, s->gc);
 		surf_free_buffers_locked(s);
+		if (s->events)
+			c64_gfx_api.x_close_display(s->host_x11);
 		*s = (egl_surf_entry){0};
 	}
 	pthread_mutex_unlock(&c64_gfx_lock);

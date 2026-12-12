@@ -1,6 +1,13 @@
 #include "jit/rv64/rvv/internal.h"
 
 static void reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t reserved) {
+	/* With tail-undisturbed vtype the zero seed is also the complete
+		scalar destination, including the inactive upper lanes. */
+	if (h->length == 16 && h->rd != h->rn && h->id != C64_H_UMINV) {
+		rv_v_op(e, 23, VI, h->rd, 0, 0);
+		rv_v_op(e, h->id == C64_H_UMAXV ? 6u : 0u, MVV, h->rd, h->rn, h->rd);
+		return;
+	}
 	unsigned tmp = rv_v_scratch(e, &reserved);
 	if (h->length == 8 && h->id != C64_H_ADDP_SCALAR) {
 		rv_put(e, rv_v_half_config(size));
@@ -20,9 +27,7 @@ static void pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned fn = h->id == C64_H_UMAXP ? 6 : h->id == C64_H_UMINP ? 4 : 0;
 	rv_v_op(e, 20, MVV, idx, 0, 17); /* vid.v */
 	rv_v_op(e, 37, VI, idx, idx, 1);
-	rv_li(e, R_A0, 1);
-	rv_v_op(e, 23, VX, odd, 0, R_A0);
-	rv_v_op(e, 0, VV, odd, odd, idx);
+	rv_v_op(e, 0, VI, odd, idx, 1);
 	rv_v_op(e, 12, VV, a, h->rn, idx);
 	rv_v_op(e, 12, VV, t, h->rn, odd);
 	rv_v_op(e, fn, VV, a, a, t);
@@ -451,28 +456,29 @@ static void shift_var_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved
 }
 
 
+static void read_low64(rv_emitter *e, unsigned q, unsigned dst) {
+	if (q < 8 && (e->f_loaded & rv_v_bit(q)) &&
+		((e->f_double | e->f_dirty) & rv_v_bit(q))) {
+		/* A scalar S write clears bits 63:32, a clean FLW cache fill
+			leaves those bits in the backing guest context. */
+		bool dbl = (e->f_double & rv_v_bit(q)) != 0;
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, dst, 10u + q, 0));
+		if (!dbl)
+			rv_extend(e, dst, dst, 32, false);
+	} else {
+		rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), rv_v_vec_offset(q)));
+	}
+}
+
 void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	unsigned d = h->rd, n = h->rn, m = h->rm;
 	if (h->length == 8 &&
 		(h->id == C64_H_VAND || h->id == C64_H_VBIC || h->id == C64_H_VORR ||
 		h->id == C64_H_VEOR || h->id == C64_H_VNOT) &&
 		!(e->q_loaded & (rv_v_bit(n) | (h->id == C64_H_VNOT ? 0u : rv_v_bit(m))))) {
-		if (n < 8 && (e->f_loaded & rv_v_bit(n)) && (e->f_double & rv_v_bit(n)))
-			rv_put(e, rv_float(RV_FMOVE_TO_INT, 1, 0, R_T0, 10u + n, 0));
-		else {
-			rv_v_flush_scalar_one(e, n);
-			rv_v_flush_one(e, n);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), rv_v_vec_offset(n)));
-		}
-		if (h->id != C64_H_VNOT) {
-			if (m < 8 && (e->f_loaded & rv_v_bit(m)) && (e->f_double & rv_v_bit(m)))
-				rv_put(e, rv_float(RV_FMOVE_TO_INT, 1, 0, R_T1, 10u + m, 0));
-			else {
-				rv_v_flush_scalar_one(e, m);
-				rv_v_flush_one(e, m);
-				rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), rv_v_vec_offset(m)));
-			}
-		}
+		read_low64(e, n, R_T0);
+		if (h->id != C64_H_VNOT)
+			read_low64(e, m, R_T1);
 		switch (h->id) {
 		case C64_H_VAND: rv_alu(e, R_A0, 7, R_T0, R_T1, 0); break;
 		case C64_H_VORR: rv_alu(e, R_A0, 6, R_T0, R_T1, 0); break;

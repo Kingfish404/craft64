@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
 		c64_test_artifact();
 		c64_test_fault();
 		c64_test_elf();
+		c64_test_graphics();
 		c64_test_linux();
 		c64_test_binfmt();
 	}

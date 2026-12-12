@@ -158,6 +158,16 @@ static inline c64_guest_pc c64_trace_next(c64_guest_pc pc, uint32_t word) {
 		pc.value += 4;
 	return pc;
 }
+/* BC.cond carries a branch consistency hint. Use the same control flow
+	as B.cond while keeping the original encoding for source validation. */
+static inline c64_decode_status c64_trace_decode(c64_guest_pc pc, uint32_t word,
+												const c64_guest_profile *profile, c64_decoded *out) {
+	uint32_t canonical = word >> 24 == 0x54u ? word & ~UINT32_C(16) : word;
+	c64_decode_status status = c64_decode(pc, canonical, profile, out);
+	out->word = word;
+	return status;
+}
+
 static inline c64_guest_pc c64_trace_step(c64_guest_pc pc, uint32_t word, uint64_t *lr) {
 	if ((word >> 26) == 5) {
 		pc.value += c64_sign_extend(word & 0x3ffffff, 26) << 2;

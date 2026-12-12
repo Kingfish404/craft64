@@ -211,9 +211,10 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		c64_fast_yield_check(p, t, e);
 		return true;
 	}
-	case 211: /* sendmsg (connected, no control/SCM_RIGHTS fast path) */
-	case 212: /* recvmsg (connected, no control/SCM_RIGHTS fast path) */ {
-		void *hdr_ptr = c64_fast_direct_ptr(vm, a[1], sizeof(struct msghdr), nr == 212);
+	case 212:
+		return c64_desktop_fast_recvmsg(p, t, e);
+	case 211: /* sendmsg (connected, no control/SCM_RIGHTS fast path) */ {
+		void *hdr_ptr = c64_fast_direct_ptr(vm, a[1], sizeof(struct msghdr), false);
 		if (!hdr_ptr)
 			return false;
 		struct msghdr g;
@@ -223,7 +224,7 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		struct iovec hiov[16];
 		size_t iovcnt = 0;
 		if (!c64_fast_prepare_iov(vm, (uint64_t)(uintptr_t)g.msg_iov, (uint64_t)g.msg_iovlen,
-								nr == 212, hiov, &iovcnt))
+								false, hiov, &iovcnt))
 			return false;
 		struct msghdr hmsg = {.msg_iov = hiov, .msg_iovlen = iovcnt};
 		c64_file *f = nullptr;
@@ -233,23 +234,10 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 		c64_gate_leave_shared(t);
 		int64_t rc;
-		if (nr == 211)
-			C64_RETRY_INTR(rc, p, sendmsg(host, &hmsg, (int)a[2]));
-		else
-			C64_RETRY_INTR(rc, p, recvmsg(host, &hmsg, (int)a[2] | MSG_CMSG_CLOEXEC));
+		C64_RETRY_INTR(rc, p, sendmsg(host, &hmsg, (int)a[2]));
 		c64_fast_unpin_fd(p, t, f);
 		c64_gate_enter_shared(p, t);
 		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-		if (nr == 212 && rc >= 0) {
-			g.msg_flags = (int)((unsigned)hmsg.msg_flags & (~(unsigned)MSG_CMSG_CLOEXEC | (unsigned)a[2]));
-			void *wptr = c64_fast_direct_ptr(vm, a[1], sizeof(g), true);
-			if (wptr) {
-				memcpy(wptr, &g, sizeof(g));
-				c64_fast_clear_reservation(vm);
-			} else if (c64_copyout(p, a[1], &g, sizeof(g))) {
-				rc = -EFAULT;
-			}
-		}
 		a[0] = (uint64_t)rc;
 		c64_fast_yield_check(p, t, e);
 		return true;

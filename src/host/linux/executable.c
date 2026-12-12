@@ -181,7 +181,9 @@ struct c64_rx_arena {
 	size_t used, cold_used, cold_hi_used, live_bytes;
 	unsigned cells, max_cells, references;
 	uint32_t last_seen_epoch;
+	uint64_t fork_generation;
 	uint8_t state;
+	bool recycled;
 };
 
 static size_t arena_hot_avail(const c64_rx_arena *a) {
@@ -219,6 +221,7 @@ struct c64_rx_slab {
 static pthread_mutex_t arena_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static c64_rx_arena *arena_pool[ARENA_POOL_CAP];
 static unsigned arena_pool_count;
+static uint64_t arena_fork_generation;
 static pthread_once_t arena_pool_exit_once = PTHREAD_ONCE_INIT;
 
 static void arena_free_unmap(c64_rx_arena *a) {
@@ -249,7 +252,8 @@ static bool arena_pool_push(c64_rx_arena *a) {
 	/* Recycle intact dual-mapped memfd arenas on kernels with fast userspace
 		I-cache ctx-switch support (Linux 6.10+) to avoid memfd munmap/mmap VA
 		churn; skip on QEMU user-mode where munmap invalidates TCG TBs. */
-	if (!a->rw || !c64_icache_fast())
+	if (!a->rw || a->fork_generation != arena_fork_generation || !c64_icache_fast() ||
+		__atomic_load_n(&icache_syscall_blocked, __ATOMIC_ACQUIRE))
 		return false;
 	pthread_once(&arena_pool_exit_once, arena_pool_register_exit);
 	unsigned dirty_cells = a->cells;
@@ -284,7 +288,7 @@ static c64_rx_arena *arena_pool_pop(size_t link_bytes, size_t code_bytes) {
 	}
 	pthread_mutex_unlock(&arena_pool_lock);
 	if (a)
-		(void)rv_flush_icache_global(a->rx, a->rx + a->code_bytes);
+		a->recycled = true;
 	return a;
 }
 
@@ -448,10 +452,8 @@ static void evict_arenas(c64_jit *j) {
 			drop_rw = true;
 		}
 		if (drop_rw) {
-			if (j->icache_dirty) {
-				(void)rv_flush_icache_thread();
+			if (j->icache_dirty && !rv_flush_icache_thread())
 				j->icache_dirty = false;
-			}
 			for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
 				if (!arena_pinned(j, cur) && cur->rw) {
 					munmap(cur->rw, cur->code_bytes);
@@ -503,6 +505,7 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 			munmap(base, total_bytes);
 			return nullptr;
 		}
+		a->fork_generation = arena_fork_generation;
 		a->base = base;
 		a->rx = base + link_bytes;
 		a->rw = rw;
@@ -615,6 +618,16 @@ static c64_status seal(c64_rx_slab *s) {
 	if (!s->used)
 		return C64_OK;
 	if (s->arena) {
+		/* The previous owner may have executed this VA on another hart.
+			Flush after writing the first replacement batch, before publishing
+			any entry. A local fence alone cannot complete this handoff. */
+		if (s->arena->recycled) {
+			uint8_t *base = s->arena->rx;
+			if (rv_flush_icache_global(base, base + s->arena->code_bytes) ||
+				__atomic_load_n(&icache_syscall_blocked, __ATOMIC_ACQUIRE))
+				return C64_ERR_INTERNAL;
+			s->arena->recycled = false;
+		}
 		if (s->arena->owner) {
 			s->arena->owner->icache_dirty = true;
 			return C64_OK;
@@ -796,12 +809,31 @@ void c64_jit_detach_arena(c64_jit *j) {
 #endif
 }
 
+void c64_jit_pool_prefork(void) {
+#if C64_NATIVE
+	pthread_mutex_lock(&arena_pool_lock);
+#endif
+}
+
+void c64_jit_pool_postfork(bool child) {
+#if C64_NATIVE
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (child) {
+		/* Other threads' arenas and free pool entries still alias the
+			parent's memfds. Never recycle either for child translations. */
+		++arena_fork_generation;
+		arena_pool_drain();
+	}
+#else
+	(void)child;
+#endif
+}
+
 /* Seal and make all existing RX arenas read-only before fork() so the child
 	can safely retain inherited CoW block/chain tables and RX mappings without
 	either process ever writing to a shared arena memfd. */
 void c64_jit_arena_prefork(c64_jit *j) {
 #if C64_NATIVE
-	arena_pool_drain();
 	if (!j)
 		return;
 	bool has_rw = j->arena != nullptr;
@@ -1158,7 +1190,8 @@ c64_status c64_publish_words(const uint32_t *words, size_t count, c64_executable
 uint64_t c64_native_call(const c64_executable *rx, c64_native_frame *frame, uint64_t limit) {
 #if C64_NATIVE
 	if (frame && frame->jit && frame->jit->icache_dirty) {
-		(void)rv_flush_icache_thread();
+		if (rv_flush_icache_thread())
+			return C64_EXIT_INTERNAL;
 		frame->jit->icache_dirty = false;
 	}
 	c64_native_fn entry;

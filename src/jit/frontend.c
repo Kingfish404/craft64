@@ -7,7 +7,7 @@ bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *pro
 }
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, unsigned flags,
 						c64_decoded *d, c64_helper *h) {
-	if (c64_helper_classify(word, h) && h->id != C64_H_HINT) {
+	if (c64_helper_classify(word, h) && h->id != C64_H_HINT && h->id != C64_H_BC_COND) {
 		bool atomic_ok = rv_atomic_form(h, flags);
 		bool vector_ok = (flags & (C64_CHAIN | C64_RVV)) == (C64_CHAIN | C64_RVV) && rv_vector_form(h);
 		if ((!atomic_ok && !vector_ok) || !c64_profile_supports(profile, h->features))
@@ -15,7 +15,18 @@ bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile
 		*d = (c64_decoded){.pc = pc, .word = word, .info = c64_opcode_metadata(C64_OP_SIMD)};
 		return true;
 	}
-	return c64_decode(pc, word, profile, d) == C64_DECODED;
+	return c64_trace_decode(pc, word, profile, d) == C64_DECODED;
+}
+
+/* A diamond needs a conditional branch and a join inside this trace.
+	Skip the extra decode pass for straight-line traces and loop latches. */
+static bool may_have_diamond(const c64_frozen *r) {
+	for (uint32_t i = 0; i + 2 < r->key.count; ++i) {
+		uint32_t w = r->key.source[i];
+		if ((w & 0x7c000000u) == 0x34000000u || (w >> 24) == 0x54u)
+			return true;
+	}
+	return false;
 }
 
 /* Stitch verified one-instruction units without exposing any executor memory
@@ -44,7 +55,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and
 		reused afterward so plan_diamonds sees their definition before the branch. */
 	if (unit.trace && !r->key.exact && (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) &&
-		r->key.count >= 4) {
+		r->key.count >= 4 && may_have_diamond(r)) {
 		c64_guest_pc pcs[C64_BLOCK_INSNS];
 		c64_guest_pc scan_pc = r->key.pc;
 		uint64_t scan_lr = 0;
@@ -126,6 +137,13 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 		builder.origin = i;
 		term = c64_lift_append(&builder, &decoded);
 		if (i + 1 < r->key.count && (term.tag == C64_COMPARE_ZERO || term.tag == C64_CONDITIONAL)) {
+			/* External frozen requests must obey the same side-exit rules
+				as the trace builder and artifact recovery validator. */
+			if (!unit.trace || !(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
+				return C64_ERR_FORMAT;
+			for (uint32_t k = 0; k <= i; ++k)
+				if (unit.origins[k].pc.value == term.target.value)
+					return C64_ERR_FORMAT;
 			/* If-convert short forward conditional skip over 1..4 pure ALU ops
 				(e.g. aha-mont64 modular reduction) into branchless Zicond SELECTs. */
 			bool if_converted = false;
@@ -255,6 +273,8 @@ bool c64_baseline_matches(const c64_artifact *a) {
 	unsigned count;
 	if (a->key.flags & C64_RVV)
 		request.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	else if (a->key.flags & C64_CHAIN)
+		request.profile.features |= C64_FEATURE_NEON; /* register-only crypto calls */
 	c64_artifact expected;
 	return c64_jit_compile(&request, &expected, successors, &count) == C64_OK &&
 			!memcmp(expected.digest.bytes, a->digest.bytes, sizeof(a->digest.bytes));

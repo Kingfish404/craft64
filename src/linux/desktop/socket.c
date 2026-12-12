@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "linux/desktop/internal.h"
+#include "cpu/session.h"
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/filter.h>
@@ -42,8 +43,8 @@ typedef struct {
 	uint32_t flags, reserved;
 } guest_msg;
 
-static int rights(c64_desktop_call *c, struct msghdr *msg, bool send, bool cloexec, int installed[253],
-					size_t *count) {
+static int rights(c64_process *p, c64_desktop_call *sender, struct msghdr *msg, bool cloexec,
+					int installed[253], size_t *count) {
 	int error = 0;
 	for (struct cmsghdr *h = CMSG_FIRSTHDR(msg); h; h = CMSG_NXTHDR(msg, h)) {
 		size_t left = msg->msg_controllen - (size_t)((char *)h - (char *)msg->msg_control);
@@ -54,8 +55,8 @@ static int rights(c64_desktop_call *c, struct msghdr *msg, bool send, bool cloex
 		size_t n = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
 		int *fds = (int *)(void *)CMSG_DATA(h);
 		for (size_t j = 0; j < n; ++j) {
-			if (send) {
-				fds[j] = c64_desktop_fd(c, (unsigned)fds[j]);
+			if (sender) {
+				fds[j] = c64_desktop_fd(sender, (unsigned)fds[j]);
 				if (fds[j] < 0)
 					return -EBADF;
 			} else if (error || *count >= 253) {
@@ -63,7 +64,7 @@ static int rights(c64_desktop_call *c, struct msghdr *msg, bool send, bool cloex
 				if (!error)
 					error = -EMFILE;
 			} else {
-				fds[j] = c64_desktop_install_locked(c->p, fds[j], cloexec, 0);
+				fds[j] = c64_desktop_install_locked(p, fds[j], cloexec, 0);
 				if (fds[j] < 0)
 					error = fds[j];
 				else
@@ -72,6 +73,84 @@ static int rights(c64_desktop_call *c, struct msghdr *msg, bool send, bool cloex
 		}
 	}
 	return error;
+}
+
+/* Connected IPC sockets often reserve space for SCM_RIGHTS on every read.
+	Keep control data private until the kernel returns it. An empty read needs
+	no allocation, descriptor installation, or guest writeback. */
+bool c64_desktop_fast_recvmsg(c64_process *p, c64_thread *t, c64_engine *e) {
+	uint64_t *a = e->context.x;
+	guest_msg g;
+	void *header = c64_fast_direct_ptr(p->vm, a[1], sizeof(g), true);
+	if (!header)
+		return false;
+	memcpy(&g, header, sizeof(g));
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(253 * sizeof(int))];
+	if (g.name || g.namelen || g.controllen > sizeof(control) ||
+		(g.controllen && !c64_fast_direct_ptr(p->vm, g.control, g.controllen, true)))
+		return false;
+	struct iovec iov[16];
+	size_t count;
+	if (!c64_fast_prepare_iov(p->vm, g.iov, g.iovlen, true, iov, &count))
+		return false;
+	c64_file *file = nullptr;
+	int fd = c64_fast_pin_fd(p, t, a[0], &file);
+	if (fd < 0)
+		return false;
+	struct msghdr msg = {.msg_iov = iov, .msg_iovlen = count};
+	if (g.controllen) {
+		memset(control, 0, g.controllen); /* Kernel may leave CMSG padding untouched. */
+		msg.msg_control = control;
+		msg.msg_controllen = g.controllen;
+	}
+	/* O_NONBLOCK can change through another descriptor. Only MSG_DONTWAIT
+		guarantees a nonblocking operation without consulting shared fd state. */
+	bool release = !(a[2] & MSG_DONTWAIT);
+	if (release) {
+		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+		c64_gate_leave_shared(t);
+	}
+	int64_t rc;
+	C64_RETRY_INTR(rc, p, recvmsg(fd, &msg, (int)a[2] | MSG_CMSG_CLOEXEC));
+	c64_fast_unpin_fd(p, t, file);
+	if (release) {
+		c64_gate_enter_shared(p, t);
+		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+	}
+	if (rc >= 0) {
+		g.flags = (unsigned)msg.msg_flags & (~(unsigned)MSG_CMSG_CLOEXEC | (unsigned)a[2]);
+		g.controllen = msg.msg_controllen;
+		if (release)
+			header = c64_fast_direct_ptr(p->vm, a[1], sizeof(g), true);
+		int installed[253];
+		size_t n = 0;
+		if (g.controllen) {
+			/* A concurrent remap can invalidate either destination. Validate
+				before taking fd_lock and roll back every received fd on error. */
+			void *dst = c64_fast_direct_ptr(p->vm, g.control, g.controllen, true);
+			pthread_mutex_lock(&p->fd_lock);
+			int err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &n);
+			if (err)
+				rc = err;
+			else if (!dst || !header)
+				rc = -EFAULT;
+			else
+				memcpy(dst, control, g.controllen);
+		}
+		if (rc >= 0 && header)
+			memcpy(header, &g, sizeof(g));
+		else if (rc >= 0 && !g.controllen && c64_copyout(p, a[1], &g, sizeof(g)))
+			rc = -EFAULT;
+		if (g.controllen) {
+			while (rc < 0 && n)
+				(void)c64_fd_close(p, (unsigned)installed[--n]);
+			pthread_mutex_unlock(&p->fd_lock);
+		}
+		c64_fast_clear_reservation(p->vm);
+	}
+	a[0] = (uint64_t)rc;
+	c64_fast_yield_check(p, t, e);
+	return true;
 }
 
 static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool send) {
@@ -125,7 +204,7 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 	else if (send && g.controllen && !c64_desktop_read(p, g.control, ctrl, g.controllen))
 		ret = -EFAULT;
 	else if (send) {
-		ret = g.controllen ? rights(c, &msg, true, false, installed, &count) : 0;
+		ret = g.controllen ? rights(p, c, &msg, false, installed, &count) : 0;
 		if (!ret)
 			C64_RETRY_INTR(ret, p, sendmsg(fd, &msg, (int)a[2]));
 	} else {
@@ -135,7 +214,7 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 			bool locked_fds = msg.msg_controllen > 0;
 			if (locked_fds) {
 				pthread_mutex_lock(&p->fd_lock);
-				err = rights(c, &msg, false, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &count);
+				err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &count);
 			}
 			size_t namebytes = msg.msg_namelen < namelen ? msg.msg_namelen : namelen;
 			g.namelen = msg.msg_namelen;

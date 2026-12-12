@@ -68,6 +68,45 @@ static void budgets(void) {
 	c64_engine_destroy(jit);
 }
 
+static void high_tlb_widths(void) {
+	c64_test_begin("high VA scalar TLB widths, final bytes, cross-page fault and read-only remap");
+	const uint64_t hi = C64_APERTURE + 0x20000;
+	const uint32_t words[] = {
+		0xf9400022, /* ldr x2,[x1] */
+		0x39000023, 0x39400024, /* strb/ldrb */
+		0x79000023, 0x79400025, /* strh/ldrh */
+		0xb9000023, 0xb9400026, /* str/ldr w */
+		0xf9000023, 0xf9400027, /* str/ldr x */
+		0x39400108, /* ldrb w8,[x8] */
+		0xf940012a, /* ldr x10,[x9] */
+	};
+	c64_engine *e = program(words, C64_COUNT(words));
+	C64_REQUIRE(e);
+	c64_guest_range page = {{hi}, {4096}};
+	C64_REQUIRE(c64_vm_map(e->vm, page, 3) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_NO_GUARD;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	e->context.x[1] = hi + 4088;
+	e->context.x[3] = UINT64_C(0x88776655fedcba98);
+	e->context.x[8] = hi + 4095;
+	e->context.x[9] = hi + 4089;
+	c64_report_view v = c64_engine_run(e, (c64_budget){false, 0});
+	C64_CHECK(v.kind == C64_EXIT_FAULT && v.pc.value == 0x1028 && v.fault.address.value == hi + 4096);
+	C64_CHECK(e->context.x[4] == 0x98 && e->context.x[5] == 0xba98 &&
+				e->context.x[6] == 0xfedcba98 && e->context.x[7] == e->context.x[3] &&
+				e->context.x[8] == 0x88);
+	C64_REQUIRE(c64_vm_protect(e->vm, page, C64_PERM_READ) == C64_OK);
+	e->context.pc.value = 0x1000;
+	e->context.x[3] = 0;
+	v = c64_engine_run(e, (c64_budget){false, 0});
+	C64_CHECK(v.kind == C64_EXIT_FAULT && v.pc.value == 0x1004 && v.fault.access == C64_ACCESS_WRITE);
+	C64_CHECK(e->context.x[2] == UINT64_C(0x88776655fedcba98));
+	c64_engine_destroy(e);
+}
+
 static void pair_faults(void) {
 	for (unsigned load = 0; load <= 1; ++load) {
 		c64_test_begin(load ? "native LDP successor faults after committing the first register"
@@ -418,6 +457,7 @@ void c64_test_fault(void) {
 		return;
 	budgets();
 	pair_faults();
+	high_tlb_widths();
 	invalidation();
 	tlb();
 	for (unsigned m = C64_VA_EXACT; m <= C64_VA_PORTABLE; ++m)

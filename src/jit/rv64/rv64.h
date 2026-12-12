@@ -266,7 +266,7 @@ typedef struct {
 		defer_mutation, f_ever_used, fflags_pending, stride_proven, fp_batch_active, hoist_t3;
 	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
 	uint8_t fp_batch_f_dirty, fp_batch_f_double;
-	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags;
+	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending;
 	uint32_t loop_q_pin;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;
@@ -372,6 +372,9 @@ static inline bool rv_no_budget_count(const rv_emitter *e) {
 }
 bool rv_vector_form(const c64_helper *h);
 bool rv_v_scalar_fp_form(const c64_helper *h);
+static inline bool rv_crypto_form(c64_helper_id id) {
+	return id == C64_H_PMULL_64 || id == C64_H_SHA256_3 || id == C64_H_SHA1_3 || id == C64_H_SHA_2;
+}
 bool rv_atomic_form(const c64_helper *h, unsigned flags);
 bool rv_vector_word(uint32_t word);
 uint32_t rv_vset(unsigned size);
