@@ -26,7 +26,7 @@ for flag in --rootfs --max-instructions --engine --jit-pretranslate --jit-stats 
 done
 test ! -s "$scratch/err"
 run 0 "$@" "$cli" --version
-printf 'craft64 0.1.0\n' | cmp - "$scratch/out"
+printf 'craft64 0.2.0\n' | cmp - "$scratch/out"
 test ! -s "$scratch/err"
 run 2 "$@" "$cli"
 grep -q 'error=usage' "$scratch/err"
