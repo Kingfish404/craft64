@@ -176,7 +176,7 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 		bool shared = e->jit->use_memo;
 		bool hit_shm = !candidate.libc_thunk && use_shm && c64_shm_get(&candidate, &art);
 		if (hit_shm || (!candidate.libc_thunk && shared && c64_memo_get(&candidate, &art))) {
-			st = c64_install_result(e, &candidate, &art, fresh, true);
+			st = c64_install_result(e, &candidate, &art, fresh, false);
 			if (st == C64_OK || st == C64_ERR_CAPACITY) {
 				if (ticket) {
 					c64_ticket_release(ticket);

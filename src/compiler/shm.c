@@ -667,6 +667,8 @@ bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 	}
 	r->key.count = e->built_count;
 	r->key.flags = e->built_flags;
+	if (c64_artifact_seal(a) != C64_OK)
+		return false;
 	if ((++shm_tls_hits & 255u) == 0u)
 		__atomic_fetch_add(&shm.hdr->hits, 256u, __ATOMIC_RELAXED);
 	if (shm_stats_enabled)

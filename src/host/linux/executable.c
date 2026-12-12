@@ -32,6 +32,8 @@
 static _Atomic bool icache_syscall_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
+static _Atomic uint64_t icache_epoch = 1;
+static thread_local uint64_t icache_seen_epoch;
 
 static void rv_icache_ctx_init(void) {
 	/* Linux 6.10+ guarantees fence.i on hart switches for tasks with
@@ -65,17 +67,28 @@ static int rv_flush_icache_global(void *start, void *end) {
 	return 0;
 }
 
-static int rv_flush_icache_thread(void) {
-	int state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
-	if (state == 0) {
-		pthread_once(&icache_ctx_once, rv_icache_ctx_init);
-		state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
-	}
-	if (state > 0) {
-		rv_local_icache_barrier();
+static int rv_flush_icache_global_strict(void *start, void *end) {
+	if (__atomic_load_n(&icache_syscall_blocked, __ATOMIC_RELAXED))
+		return -1;
+	if (__riscv_flush_icache(start, end, 0) == 0)
 		return 0;
-	}
-	return rv_flush_icache_global(nullptr, nullptr);
+	if (errno == EPERM || errno == ENOSYS)
+		__atomic_store_n(&icache_syscall_blocked, true, __ATOMIC_RELEASE);
+	return -1;
+}
+
+static void rv_icache_publish(void) {
+	(void)__atomic_fetch_add(&icache_epoch, 1u, __ATOMIC_RELEASE);
+}
+
+static int rv_flush_icache_for_epoch(void) {
+	uint64_t epoch = __atomic_load_n(&icache_epoch, __ATOMIC_ACQUIRE);
+	if (icache_seen_epoch == epoch)
+		return 0;
+	if (rv_flush_icache_global_strict(nullptr, nullptr))
+		return -1;
+	icache_seen_epoch = epoch;
+	return 0;
 }
 #else
 #define C64_NATIVE 0
@@ -461,8 +474,6 @@ static void evict_arenas(c64_jit *j) {
 			drop_rw = true;
 		}
 		if (drop_rw) {
-			if (j->icache_dirty && !rv_flush_icache_thread())
-				j->icache_dirty = false;
 			for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
 				if (!arena_pinned(j, cur) && cur->rw) {
 					munmap(cur->rw, cur->code_bytes);
@@ -627,26 +638,29 @@ static c64_status seal(c64_rx_slab *s) {
 	if (!s->used)
 		return C64_OK;
 	if (s->arena) {
-		/* The previous owner may have executed this VA on another hart.
-			Flush after writing the first replacement batch, before publishing
-			any entry. A local fence alone cannot complete this handoff. */
+		/* A recycled arena may retain stale lines on another hart. Keep the
+			recycled state sticky: every later replacement can reuse an old VA,
+			so a local fence alone cannot complete this handoff. */
 		if (s->arena->recycled) {
 			uint8_t *base = s->arena->rx;
-			if (rv_flush_icache_global(base, base + s->arena->code_bytes) ||
-				__atomic_load_n(&icache_syscall_blocked, __ATOMIC_ACQUIRE))
+			if (rv_flush_icache_global_strict(base, base + s->arena->code_bytes))
 				return C64_ERR_INTERNAL;
-			s->arena->recycled = false;
 		}
 		if (s->arena->owner) {
-			s->arena->owner->icache_dirty = true;
+			rv_icache_publish();
 			return C64_OK;
 		}
 		uint8_t *code = s->arena->rx;
-		return rv_flush_icache_global(code, code + s->arena->code_bytes) ? C64_ERR_INTERNAL : C64_OK;
+		if (rv_flush_icache_global_strict(code, code + s->arena->code_bytes))
+			return C64_ERR_INTERNAL;
+		rv_icache_publish();
+		return C64_OK;
 	}
 	uint8_t *code = (uint8_t *)s + s->header;
-	if (mprotect(code, s->used, PROT_READ | PROT_EXEC) || rv_flush_icache_global(code, code + s->used))
+	if (mprotect(code, s->used, PROT_READ | PROT_EXEC) ||
+		rv_flush_icache_global_strict(code, code + s->used))
 		return C64_ERR_INTERNAL;
+	rv_icache_publish();
 	size_t page = (size_t)sysconf(_SC_PAGESIZE);
 	size_t end = s->header + ((s->used + page - 1) & ~(page - 1));
 	if (end < s->length && !munmap((uint8_t *)s + end, s->length - end))
@@ -868,7 +882,6 @@ void c64_jit_arena_prefork(c64_jit *j) {
 	for (c64_rx_arena *a = j->arena_head; a; a = a->next)
 		if (a->rw)
 			(void)rv_flush_icache_global(a->rx, a->rx + a->code_bytes);
-	j->icache_dirty = false;
 	if (j->arena) {
 		j->arena->state = ARENA_SEALED;
 		j->arena->last_seen_epoch = j->gc_epoch;
@@ -899,10 +912,10 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 			uint32_t w = rv_j(rd, (int)delta);
 			if (w) {
 				__atomic_store_n(l->rw_jump, w, __ATOMIC_RELEASE);
-				if (j)
-					j->icache_dirty = true;
-				else
-					(void)rv_flush_icache_global(l->jump, l->jump + 1);
+				if (!j) {
+					(void)rv_flush_icache_global_strict(l->jump, l->jump + 1);
+				}
+				rv_icache_publish();
 				l->patched = true;
 				return;
 			}
@@ -910,10 +923,10 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 	}
 	if (l->patched) {
 		__atomic_store_n(l->rw_jump, l->orig_word, __ATOMIC_RELEASE);
-		if (j)
-			j->icache_dirty = true;
-		else
-			(void)rv_flush_icache_global(l->jump, l->jump + 1);
+		if (!j) {
+			(void)rv_flush_icache_global_strict(l->jump, l->jump + 1);
+		}
+		rv_icache_publish();
 		l->patched = false;
 	}
 #else
@@ -1182,10 +1195,11 @@ c64_status c64_publish_words(const uint32_t *words, size_t count, c64_executable
 		return C64_ERR_NOMEM;
 	for (size_t i = 0; i < count; ++i)
 		c64_store_le32(p + 4 * i, words[i]);
-	if (mprotect(p, n, PROT_READ | PROT_EXEC) || rv_flush_icache_global(p, p + n)) {
+	if (mprotect(p, n, PROT_READ | PROT_EXEC) || rv_flush_icache_global_strict(p, p + n)) {
 		munmap(p, n);
 		return C64_ERR_INTERNAL;
 	}
+	rv_icache_publish();
 	*out = (c64_executable){.base = p, .size = (uint32_t)n};
 	return C64_OK;
 #else
@@ -1198,10 +1212,9 @@ c64_status c64_publish_words(const uint32_t *words, size_t count, c64_executable
 
 uint64_t c64_native_call(const c64_executable *rx, c64_native_frame *frame, uint64_t limit) {
 #if C64_NATIVE
-	if (frame && frame->jit && frame->jit->icache_dirty) {
-		if (rv_flush_icache_thread())
+	if (frame && frame->jit) {
+		if (rv_flush_icache_for_epoch())
 			return C64_EXIT_INTERNAL;
-		frame->jit->icache_dirty = false;
 	}
 	c64_native_fn entry;
 	static_assert(sizeof(entry) == sizeof(rx->base));

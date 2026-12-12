@@ -397,10 +397,6 @@ static void *worker(void *opaque) {
 	c64_current_thread = t;
 	t->tid = (int)syscall(SYS_gettid);
 	t->host = pthread_self();
-	/* A pooled JIT can enter an existing chain without publishing a single
-		new block. Fence on the receiving hart before its first native call. */
-	if (t->engine->jit)
-		t->engine->jit->icache_dirty = true;
 	futex_thread_attach(p, t);
 	if (start->parent_tid)
 		(void)store_tid(p, start->parent_tid, t->tid, false);
