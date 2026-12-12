@@ -558,6 +558,8 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 	for (uint32_t i = 0; i < n; ++i)
 		rv_bind(e, slow[i], rv_offset(e));
 	point->slow = rv_offset(e);
+	bool flush_fflags = e->fflags_pending || e->loop_defers_fflags;
+	rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double, flush_fflags);
 	rv_call_preserve(e, false);
 	rv_move(e, R_A0, R_FRAME);
 	rv_li(e, R_A3, (uint64_t)p->size | (uint64_t)p->alignment << 8 | (uint64_t)store << 16);
@@ -573,6 +575,16 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 	else
 		rv_leave(e);
 	rv_bind(e, ok, rv_offset(e));
+	if (e->q_loaded)
+		rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
+	else if (e->q_size)
+		rv_put(e, rv_vset(e->q_size));
+	for (unsigned q = 0; q < 8; ++q)
+		if (e->f_loaded & (1u << q)) {
+			bool dbl = (e->f_double & (1u << q)) != 0;
+			rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
+						(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
+		}
 	if (sign)
 		rv_extend(e, output, R_A0, 8u * p->size, true);
 	else if (!store)

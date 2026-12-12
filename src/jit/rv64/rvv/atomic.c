@@ -380,6 +380,7 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T1, offsetof(c64_jit, last_ivau_page)));
 		uint32_t same = rv_edge(e, rv_b(0, R_T0, R_T1, 0));
 		rv_move(e, R_T2, R_A1);
+		rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double, false);
 		rv_call_preserve(e, false);
 		rv_move(e, R_A0, R_FRAME);
 		rv_move(e, R_A1, R_T2);
@@ -387,6 +388,16 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_jit, ic_ivau)));
 		rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
 		rv_call_preserve(e, true);
+		if (e->q_loaded)
+			rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
+		else if (e->q_size)
+			rv_put(e, rv_vset(e->q_size));
+		for (unsigned q = 0; q < 8; ++q)
+			if (e->f_loaded & (1u << q)) {
+				bool dbl = (e->f_double & (1u << q)) != 0;
+				rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
+							(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
+			}
 		rv_bind(e, same, rv_offset(e));
 		return;
 	}

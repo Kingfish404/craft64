@@ -91,7 +91,7 @@ static void on_host_crash(int sig, siginfo_t *info, void *opaque) {
 	const char *path = getenv("CRAFT64_TRACE_CRASH");
 	int fd = (path && path[0]) ? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : 2;
 	if (fd >= 0) {
-		char buf[768];
+		char buf[1024];
 		size_t n = 0;
 		n = crash_put_str(buf, sizeof(buf), n, "HOST_CRASH sig=");
 		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)sig);
@@ -110,10 +110,24 @@ static void on_host_crash(int sig, siginfo_t *info, void *opaque) {
 		if (u) {
 			n = crash_put_str(buf, sizeof(buf), n, " ra=");
 			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[1]);
+			n = crash_put_str(buf, sizeof(buf), n, " sp=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[2]);
+			n = crash_put_str(buf, sizeof(buf), n, " t0=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[5]);
 			n = crash_put_str(buf, sizeof(buf), n, " s0=");
 			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[8]);
+			n = crash_put_str(buf, sizeof(buf), n, " a0=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[10]);
+			n = crash_put_str(buf, sizeof(buf), n, " a1=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[11]);
 			n = crash_put_str(buf, sizeof(buf), n, " t3=");
 			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[28]);
+			n = crash_put_str(buf, sizeof(buf), n, " t4=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[29]);
+			n = crash_put_str(buf, sizeof(buf), n, " t5=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[30]);
+			n = crash_put_str(buf, sizeof(buf), n, " t6=");
+			n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)u->uc_mcontext.__gregs[31]);
 		}
 		n = crash_put_str(buf, sizeof(buf), n, " cpu=");
 		n = crash_put_hex(buf, sizeof(buf), n, (uint64_t)(uint32_t)sched_getcpu());

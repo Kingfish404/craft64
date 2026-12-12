@@ -844,6 +844,75 @@ static void helper_flag_before_edge_flags(void) {
 	}
 }
 
+static void vector_across_portable_slow_and_ivau(void) {
+	c64_test_begin("live RVV vectors survive portable slow-path memory and IC IVAU helpers");
+	if (!c64_native_available() || !c64_host_capabilities().vlenb)
+		return;
+	/* 1. Live RVV vector across portable cross-page slow-path load. */
+	{
+		const uint32_t prog[] = {
+			0x4ea18400u, /* add v0.4s, v0.4s, v1.4s */
+			0xf9400002u, /* ldr x2, [x0] (cross-page unaligned -> portable f->slow) */
+			0x4ea18402u, /* add v2.4s, v0.4s, v1.4s */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		const uint64_t page = 0x50000;
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{page}, {2 * C64_PAGE_SIZE}}, 3) == C64_OK);
+		uint64_t val = UINT64_C(0x1122334455667788);
+		C64_REQUIRE(c64_vm_write(ref->vm, page + C64_PAGE_SIZE - 4, &val, sizeof(val), nullptr) == C64_OK);
+		ref->context.x[0] = page + C64_PAGE_SIZE - 4;
+		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000200000001), UINT64_C(0x0000000400000003)};
+		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000001000000010), UINT64_C(0x0000001000000010)};
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_PORTABLE;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(jit->context.x[2] == ref->context.x[2]);
+		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
+		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* 2. Live RVV vector across IC IVAU helper call in Direct-VA mode. */
+	{
+		const uint32_t prog[] = {
+			0x4ea18400u, /* add v0.4s, v0.4s, v1.4s */
+			0xd50b7520u, /* ic ivau, x0 */
+			0x4ea18402u, /* add v2.4s, v0.4s, v1.4s */
+			0xd4200000u, /* brk #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		const uint64_t page = 0x52000;
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{page}, {C64_PAGE_SIZE}}, 5) == C64_OK);
+		ref->context.x[0] = page;
+		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000500000006), UINT64_C(0x0000000700000008)};
+		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000002000000020), UINT64_C(0x0000002000000020)};
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_BIASED;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
+		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -856,4 +925,5 @@ void c64_test_rv64(void) {
 	spill_across_call();
 	inventory();
 	helper_flag_before_edge_flags();
+	vector_across_portable_slow_and_ivau();
 }

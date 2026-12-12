@@ -44,6 +44,15 @@ static void rv_icache_ctx_init(void) {
 	__atomic_store_n(&icache_sw_fencei, state, __ATOMIC_RELEASE);
 }
 
+static inline void rv_local_icache_barrier(void) {
+	/* Drain prior stores and serialize instruction fetch with back-to-back
+		fence.i. On some RV64 OoO cores under SMP coherency traffic, a single
+		userspace fence.i followed closely by an indirect jump can still fetch
+		a stale L1I line; the second fence.i ensures the first completes before
+		entering newly published JIT code. */
+	__asm__ volatile("fence rw, rw\n\tfence.i\n\tfence.i" ::: "memory");
+}
+
 static int rv_flush_icache_global(void *start, void *end) {
 	if (!__atomic_load_n(&icache_syscall_blocked, __ATOMIC_RELAXED)) {
 		if (__riscv_flush_icache(start, end, 0) == 0)
@@ -52,7 +61,7 @@ static int rv_flush_icache_global(void *start, void *end) {
 			return -1;
 		__atomic_store_n(&icache_syscall_blocked, true, __ATOMIC_RELEASE);
 	}
-	__asm__ volatile("fence.i" ::: "memory");
+	rv_local_icache_barrier();
 	return 0;
 }
 
@@ -63,7 +72,7 @@ static int rv_flush_icache_thread(void) {
 		state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
 	}
 	if (state > 0) {
-		__asm__ volatile("fence.i" ::: "memory");
+		rv_local_icache_barrier();
 		return 0;
 	}
 	return rv_flush_icache_global(nullptr, nullptr);
