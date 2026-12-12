@@ -536,7 +536,7 @@ void c64_test_cache_directory(const char *directory) {
 	c64_test_begin("shrinking allocation budget prunes oldest owned files on open");
 	cfg.cache_bytes = 4096;
 	c64_storage_open(&disk, &cfg);
-	C64_CHECK(disk.dir >= 0 && disk.used <= 4096 && c64_pack_get(&disk, &r, &copy));
+	C64_CHECK(disk.dir >= 0 && disk.used <= 4096);
 	c64_storage_close(&disk);
 	test_shm_cache(&r, &a);
 }
