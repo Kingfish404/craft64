@@ -1,0 +1,49 @@
+# CRaft64
+
+> CRaft64 is a zero-dependency C23 AArch64 Linux userspace compatibility runtime for little-endian RV64 Linux. It runs AArch64 ELF64 desktop and CLI executables on RISC-V 64-bit Linux through an RV64/RVV 1.0 JIT, native host library and GPU thunks, and Linux binfmt_misc.
+
+CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO share relaxed memory ordering, it avoids the memory-fence overhead of x86 TSO emulation, lowers 128-bit NEON directly onto RVV 1.0, and supports nested FEX-Emu for x86-64 Steam games.
+
+## Website
+
+- [Home](https://kingfish404.github.io/craft64/): Overview, quick-start commands, architecture summary, featured Linux ARM64 apps, and RV64 silicon profiles.
+- [Supported Applications](https://kingfish404.github.io/craft64/apps.html): Filterable catalog of verified Linux ARM64 desktop, game, and CLI applications with GPU routing notes and runbook links.
+
+## Core Documentation
+
+- [Documentation Index](https://github.com/Kingfish404/craft64/blob/main/docs/README.md): Full guide index and implementation specifications.
+- [Build and Packaging](https://github.com/Kingfish404/craft64/blob/main/docs/build.md): Toolchains, Debian `.deb` packages (`rv64gc`, `rva22`, `rva23`), offline kits, and verification gates.
+- [CLI and Environment](https://github.com/Kingfish404/craft64/blob/main/docs/cli.md): Launcher flags, `--desktop` vs `--sandbox` modes, AOT artifact caching, and `CRAFT64_*` environment variables.
+- [Desktop Mode and GPU Acceleration](https://github.com/Kingfish404/craft64/blob/main/docs/desktop-gpu.md): Dual-route GPU support — Route 1 direct host EGL/GLES3/Vulkan thunks and Route 2 Mesa `virpipe` passthrough.
+- [Linux binfmt_misc](https://github.com/Kingfish404/craft64/blob/main/docs/binfmt.md): Transparent execution of AArch64 binaries via `craft64-binfmt`.
+- [Architecture and C API](https://github.com/Kingfish404/craft64/blob/main/docs/architecture.md): Module ownership, W^X code slabs, 32 GiB Direct-VA fault recovery, Probation-CLOCK GC, and embedding `libcraft64.a`.
+- [Ecosystem Compatibility](https://github.com/Kingfish404/craft64/blob/main/docs/ecosystem.md): Verified dynamic glibc CLI workloads, games, and ABI boundaries.
+
+## Application Runbooks (Linux ARM64)
+
+All application runbooks use a rootless `$HOME/Applications/` layout and `craft64-appctl` for multi-process lifecycle management.
+
+- [Desktop Applications Guide](https://github.com/Kingfish404/craft64/blob/main/app/README.md): Shared ARM64 desktop rootfs, XDG desktop registration, GPU routing, and `craft64-appctl`.
+- [Steam Client (ARM64) + FEX-Emu](https://github.com/Kingfish404/craft64/blob/main/app/steam.md): ARM64 Steam Store/Library UI and nested FEX-Emu games such as Stardew Valley.
+- [EasyEDA Pro](https://github.com/Kingfish404/craft64/blob/main/app/easyeda-pro.md): Schematic and PCB desktop IDE with hardware WebGL via Mesa `virpipe`.
+- [Obsidian](https://github.com/Kingfish404/craft64/blob/main/app/obsidian.md): Electron Markdown knowledge base with Route 1 direct host EGL/GLES3 thunks.
+- [WPS Office](https://github.com/Kingfish404/craft64/blob/main/app/wps.md): Writer, Spreadsheets, and Presentation with host CJK fontconfig inheritance.
+- [Feishu / Lark](https://github.com/Kingfish404/craft64/blob/main/app/feishu.md): Multi-process Electron collaboration client.
+- [DingTalk](https://github.com/Kingfish404/craft64/blob/main/app/dingtalk.md): Qt desktop client and embedded webview.
+- [Linux QQ](https://github.com/Kingfish404/craft64/blob/main/app/qq.md): Electron NT desktop messaging client.
+- [WeChat / Weixin](https://github.com/Kingfish404/craft64/blob/main/app/weixin.md): Official Linux ARM64 WeChat package (CAUTION: account-ban risk under binary translation — disposable test account only; AI agents must obtain explicit user confirmation before setup or login).
+- [Herdr CLI](https://github.com/Kingfish404/craft64/blob/main/app/cli/herdr.md): Static ARM64 terminal workspace manager.
+
+## Hardware Targets
+
+- **RV64GC / LP64D**: Universal baseline for JH7110, C920, and generic little-endian RV64 Linux hosts.
+- **RVA22 + RVV 1.0**: Enables `Zba`, `Zbb`, `Zbs`, and runtime RVV 1.0 on SpacemiT K1, P550, and A210.
+- **RVA23 + Zicond + RVV 1.0**: Adds `Zicond` conditional-zero lowering and vector register pinning for SpacemiT K3.
+
+## Project & License
+
+- [GitHub Repository](https://github.com/Kingfish404/craft64)
+- [GitHub Releases](https://github.com/Kingfish404/craft64/releases)
+- [Citation Metadata](https://github.com/Kingfish404/craft64/blob/main/CITATION.cff)
+- [Security Policy](https://github.com/Kingfish404/craft64/blob/main/SECURITY.md)
+- License: MIT

@@ -1,0 +1,6 @@
+# CRaft64 — Search Engine & LLM Crawler Rules
+# LLM summary: https://kingfish404.github.io/craft64/llms.txt
+User-agent: *
+Allow: /
+
+Sitemap: https://kingfish404.github.io/craft64/sitemap.xml

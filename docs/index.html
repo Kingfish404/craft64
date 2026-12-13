@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+	<meta name="page-type" content="software">
+	<meta name="site-kind" content="software">
+	<title>CRaft64 — AArch64 Compatibility Runtime for RISC-V Linux</title>
+	<meta name="description" content="Zero-dependency C23 AArch64-to-RV64/RVV 1.0 userspace compatibility runtime for RISC-V Linux.">
+	<link rel="canonical" href="https://kingfish404.github.io/craft64/">
+	<link rel="alternate" type="text/plain" href="llms.txt" title="LLM summary">
+	<meta property="og:type" content="website">
+	<meta property="og:site_name" content="CRaft64">
+	<meta property="og:url" content="https://kingfish404.github.io/craft64/">
+	<meta property="og:title" content="CRaft64 — AArch64 Compatibility Runtime for RISC-V Linux">
+	<meta property="og:description" content="Run AArch64 Linux desktop and CLI applications on RV64 Linux with RVV 1.0 and hardware GPU acceleration.">
+	<meta property="og:image" content="https://kingfish404.github.io/craft64/assets/desktop-steam.png">
+	<meta name="twitter:card" content="summary_large_image">
+	<meta name="twitter:title" content="CRaft64 — AArch64 Compatibility Runtime for RISC-V Linux">
+	<meta name="twitter:description" content="Zero-dependency C23 AArch64-to-RV64/RVV 1.0 userspace compatibility runtime for RISC-V Linux.">
+	<meta name="twitter:image" content="https://kingfish404.github.io/craft64/assets/desktop-steam.png">
+	<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+	<link rel="stylesheet" href="site/style.css">
+	<script type="application/ld+json">
+	{
+		"@context": "https://schema.org",
+		"@graph": [
+			{
+				"@type": "WebSite",
+				"@id": "https://kingfish404.github.io/craft64/#website",
+				"name": "CRaft64",
+				"url": "https://kingfish404.github.io/craft64/",
+				"description": "Zero-dependency C23 AArch64 Linux userspace compatibility runtime for RV64 Linux.",
+				"inLanguage": ["en", "zh-CN"]
+			},
+			{
+				"@type": ["SoftwareApplication", "SoftwareSourceCode"],
+				"@id": "https://kingfish404.github.io/craft64/#software",
+				"name": "CRaft64",
+				"alternateName": "craft64",
+				"description": "Runs AArch64 Linux desktop and CLI executables on little-endian RV64 Linux through an RV64/RVV 1.0 JIT, native host library and GPU thunks, and binfmt_misc.",
+				"url": "https://kingfish404.github.io/craft64/",
+				"codeRepository": "https://github.com/Kingfish404/craft64",
+				"downloadUrl": "https://github.com/Kingfish404/craft64/releases",
+				"applicationCategory": "DeveloperApplication",
+				"applicationSubCategory": "Binary Translator / Compatibility Runtime",
+				"operatingSystem": "Linux (RV64 / RISC-V 64-bit)",
+				"programmingLanguage": "C23",
+				"license": "https://opensource.org/license/mit",
+				"isAccessibleForFree": true,
+				"image": "https://kingfish404.github.io/craft64/assets/desktop-steam.png",
+				"logo": "https://kingfish404.github.io/craft64/assets/logo.svg",
+				"featureList": [
+					"Direct AArch64 to RV64/RVV 1.0 JIT translation",
+					"ARMv8 and RVWMO weak memory ordering symmetry",
+					"128-bit NEON lowering to RVV 1.0",
+					"Runtime dlopen host library thunks and Route 1 EGL/GLES3/Vulkan thunks",
+					"Route 2 Mesa virpipe hardware GPU passthrough",
+					"32 GiB Direct-VA and shared /dev/shm translation cache",
+					"Linux binfmt_misc transparent execution and embeddable libcraft64.a"
+				],
+				"offers": {
+					"@type": "Offer",
+					"price": "0",
+					"priceCurrency": "USD"
+				}
+			}
+		]
+	}
+	</script>
+</head>
+<body data-page="home">
+	<header id="site-header"></header>
+
+	<main id="main">
+		<section class="hero" data-enter>
+			<div class="wrap hero-grid">
+				<div>
+					<p class="notice" data-i18n="hero_notice">Zero-dependency C23 · AArch64 to RV64 / RVV 1.0</p>
+					<h1 data-i18n="hero_title">AArch64 compatibility runtime for RISC-V Linux</h1>
+					<p class="hero-lead" data-i18n="hero_lead">
+						Runs AArch64 Linux desktop and CLI executables on RV64 Linux through an RV64/RVV 1.0 JIT, native host thunks, and binfmt_misc.
+					</p>
+					<div class="btn-row">
+						<a class="btn btn-primary" href="apps.html" data-i18n="hero_cta_apps">View supported apps</a>
+						<a class="btn btn-secondary" href="https://github.com/Kingfish404/craft64/blob/main/docs/README.md" target="_blank" rel="noopener" data-i18n="hero_cta_docs">Read documentation</a>
+					</div>
+
+					<div class="terminal-box" aria-label="Quick start commands">
+						<div class="terminal-tabs" role="tablist">
+							<button type="button" class="terminal-tab active" data-qs-tab="deb">Debian .deb</button>
+							<button type="button" class="terminal-tab" data-qs-tab="source">From source</button>
+							<button type="button" class="terminal-tab" data-qs-tab="deploy">RV64 deploy</button>
+						</div>
+						<div class="terminal-body">
+							<pre><code id="quickstart-code"></code></pre>
+							<button type="button" class="copy-btn" data-copy-target="quickstart-code" data-i18n="copy">Copy</button>
+						</div>
+					</div>
+				</div>
+
+				<div class="hero-visual">
+					<img src="assets/desktop-steam.png" alt="CRaft64 running ARM64 Steam, WPS Office, and Obsidian on an RV64 Linux desktop" loading="eager">
+				</div>
+			</div>
+		</section>
+
+		<section class="section section-alt" id="features">
+			<div class="wrap">
+				<div class="section-head">
+					<div>
+						<h2 data-i18n="why_title">Why ARM64 to RISC-V</h2>
+						<p data-i18n="why_sub">Translating AArch64 directly to RV64 avoids x86 memory-model overhead and maps 128-bit SIMD onto RVV 1.0.</p>
+					</div>
+				</div>
+
+				<div class="grid-3">
+					<article class="card">
+						<span class="meta-label">Memory</span>
+						<h3 data-i18n="f1_title">Matches weak memory ordering</h3>
+						<p data-i18n="f1_desc">ARMv8 and RVWMO share relaxed memory semantics, avoiding the fence tax of x86 TSO emulation.</p>
+					</article>
+					<article class="card">
+						<span class="meta-label">Vector</span>
+						<h3 data-i18n="f2_title">Lowers NEON directly to RVV 1.0</h3>
+						<p data-i18n="f2_desc">Maps 128-bit AArch64 vector operations onto RVV 1.0 with loop register pinning.</p>
+					</article>
+					<article class="card">
+						<span class="meta-label">Thunks</span>
+						<h3 data-i18n="f3_title">Forwards host libraries and GPU</h3>
+						<p data-i18n="f3_desc">Intercepts libc, libm, crypto, and EGL/GLES3/Vulkan via runtime dlopen, alongside Mesa virpipe passthrough.</p>
+					</article>
+					<article class="card">
+						<span class="meta-label">Desktop</span>
+						<h3 data-i18n="f4_title">Runs multi-process desktop workloads</h3>
+						<p data-i18n="f4_desc">Combines 32 GiB Direct-VA, a shared /dev/shm translation cache, strict W^X slabs, and binfmt_misc.</p>
+					</article>
+					<article class="card">
+						<span class="meta-label">Library</span>
+						<h3 data-i18n="f5_title">Embeds as a C library</h3>
+						<p data-i18n="f5_desc">Ships as a CLI launcher, static binfmt_misc interpreter, compiler worker, and embeddable libcraft64.a.</p>
+					</article>
+					<article class="card">
+						<span class="meta-label">Verification</span>
+						<h3 data-i18n="f6_title">Verifies behavior against QEMU</h3>
+						<p data-i18n="f6_desc">Zero external runtime dependencies in C23, tested with QEMU oracle replay, formal checks, and sanitizers.</p>
+					</article>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="apps">
+			<div class="wrap">
+				<div class="section-head">
+					<div>
+						<h2 data-i18n="apps_home_title">Desktop, game, and CLI applications</h2>
+						<p data-i18n="apps_home_sub">Each application ships with a rootless runbook under app/ covering setup, desktop integration, and cleanup.</p>
+					</div>
+					<a class="text-link" href="apps.html" data-i18n="apps_view_all">View all applications</a>
+				</div>
+				<div class="grid-3" id="home-apps-grid"></div>
+			</div>
+		</section>
+
+		<section class="section section-alt" id="docs">
+			<div class="wrap">
+				<div class="section-head">
+					<div>
+						<h2 data-i18n="docs_title">Documentation and hardware targets</h2>
+						<p data-i18n="docs_sub">Installation guides, CLI flags, GPU routing, and supported RV64 silicon profiles.</p>
+					</div>
+				</div>
+
+				<div class="grid-4">
+					<a class="card" href="https://github.com/Kingfish404/craft64/blob/main/docs/build.md" target="_blank" rel="noopener">
+						<span class="meta-label">Build</span>
+						<h3>Build and packaging</h3>
+						<p>Debian packages, offline kits, PGO builds, and verification gates.</p>
+					</a>
+					<a class="card" href="https://github.com/Kingfish404/craft64/blob/main/docs/cli.md" target="_blank" rel="noopener">
+						<span class="meta-label">CLI</span>
+						<h3>CLI and environment</h3>
+						<p>Launcher flags, desktop and sandbox modes, AOT caching, and variables.</p>
+					</a>
+					<a class="card" href="https://github.com/Kingfish404/craft64/blob/main/docs/desktop-gpu.md" target="_blank" rel="noopener">
+						<span class="meta-label">Graphics</span>
+						<h3>Desktop and GPU</h3>
+						<p>Route 1 direct host EGL/GLES3/Vulkan thunks and Route 2 Mesa virpipe.</p>
+					</a>
+					<a class="card" href="https://github.com/Kingfish404/craft64/blob/main/docs/architecture.md" target="_blank" rel="noopener">
+						<span class="meta-label">Internals</span>
+						<h3>Architecture and C API</h3>
+						<p>W^X slabs, Direct-VA fault recovery, GC, and embedding libcraft64.a.</p>
+					</a>
+				</div>
+
+				<div class="grid-3" style="margin-top:24px">
+					<div class="card">
+						<span class="meta-label">RV64GC / LP64D</span>
+						<h3>Universal baseline</h3>
+						<p>Targets JH7110, C920, and generic little-endian RV64 Linux hosts.</p>
+					</div>
+					<div class="card">
+						<span class="meta-label">RVA22 + RVV 1.0</span>
+						<h3>Bitmanip and vector</h3>
+						<p>Enables Zba, Zbb, Zbs, and runtime RVV 1.0 on SpacemiT K1, P550, and A210.</p>
+					</div>
+					<div class="card">
+						<span class="meta-label">RVA23 + Zicond + RVV 1.0</span>
+						<h3>Conditional and vector</h3>
+						<p>Adds Zicond conditional-zero lowering and register pinning for SpacemiT K3.</p>
+					</div>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<footer id="site-footer"></footer>
+
+	<script src="site/i18n.js"></script>
+	<script src="site/common.js"></script>
+	<script src="site/data/apps.js"></script>
+	<script src="site/pages/home.js"></script>
+</body>
+</html>

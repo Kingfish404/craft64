@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+	<meta name="page-type" content="software">
+	<meta name="site-kind" content="software">
+	<title>Supported Applications — CRaft64</title>
+	<meta name="description" content="Rootless runbooks and compatibility status for Linux ARM64 desktop apps, games, and CLI tools under CRaft64 on RV64 Linux.">
+	<link rel="canonical" href="https://kingfish404.github.io/craft64/apps.html">
+	<link rel="alternate" type="text/plain" href="llms.txt" title="LLM summary">
+	<meta property="og:type" content="website">
+	<meta property="og:site_name" content="CRaft64">
+	<meta property="og:url" content="https://kingfish404.github.io/craft64/apps.html">
+	<meta property="og:title" content="Supported Applications — CRaft64">
+	<meta property="og:description" content="Rootless runbooks and compatibility catalog for Linux ARM64 desktop apps, games, and CLI tools under CRaft64 on RV64 Linux.">
+	<meta property="og:image" content="https://kingfish404.github.io/craft64/assets/desktop-steam.png">
+	<meta name="twitter:card" content="summary_large_image">
+	<meta name="twitter:title" content="Supported Applications — CRaft64">
+	<meta name="twitter:description" content="Linux ARM64 desktop apps, games, and CLI tools running on RV64 Linux via CRaft64.">
+	<meta name="twitter:image" content="https://kingfish404.github.io/craft64/assets/desktop-steam.png">
+	<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+	<link rel="stylesheet" href="site/style.css">
+	<script type="application/ld+json">
+	{
+		"@context": "https://schema.org",
+		"@graph": [
+			{
+				"@type": "CollectionPage",
+				"@id": "https://kingfish404.github.io/craft64/apps.html#webpage",
+				"name": "Supported Applications — CRaft64",
+				"url": "https://kingfish404.github.io/craft64/apps.html",
+				"description": "Rootless runbooks and compatibility status for Linux ARM64 desktop apps, games, and CLI tools under CRaft64 on RV64 Linux.",
+				"isPartOf": {
+					"@id": "https://kingfish404.github.io/craft64/#website"
+				}
+			},
+			{
+				"@type": "BreadcrumbList",
+				"itemListElement": [
+					{
+						"@type": "ListItem",
+						"position": 1,
+						"name": "CRaft64",
+						"item": "https://kingfish404.github.io/craft64/"
+					},
+					{
+						"@type": "ListItem",
+						"position": 2,
+						"name": "Supported applications",
+						"item": "https://kingfish404.github.io/craft64/apps.html"
+					}
+				]
+			},
+			{
+				"@type": "ItemList",
+				"name": "Verified Linux ARM64 Applications under CRaft64",
+				"itemListElement": [
+					{ "@type": "ListItem", "position": 1, "name": "Steam Client", "url": "https://github.com/Kingfish404/craft64/blob/main/app/steam.md" },
+					{ "@type": "ListItem", "position": 2, "name": "Stardew Valley (via FEX-Emu)", "url": "https://github.com/Kingfish404/craft64/blob/main/app/steam.md" },
+					{ "@type": "ListItem", "position": 3, "name": "EasyEDA Pro", "url": "https://github.com/Kingfish404/craft64/blob/main/app/easyeda-pro.md" },
+					{ "@type": "ListItem", "position": 4, "name": "Obsidian", "url": "https://github.com/Kingfish404/craft64/blob/main/app/obsidian.md" },
+					{ "@type": "ListItem", "position": 5, "name": "WPS Office", "url": "https://github.com/Kingfish404/craft64/blob/main/app/wps.md" },
+					{ "@type": "ListItem", "position": 6, "name": "Feishu / Lark", "url": "https://github.com/Kingfish404/craft64/blob/main/app/feishu.md" },
+					{ "@type": "ListItem", "position": 7, "name": "DingTalk", "url": "https://github.com/Kingfish404/craft64/blob/main/app/dingtalk.md" },
+					{ "@type": "ListItem", "position": 8, "name": "Linux QQ", "url": "https://github.com/Kingfish404/craft64/blob/main/app/qq.md" },
+					{ "@type": "ListItem", "position": 9, "name": "WeChat / Weixin", "url": "https://github.com/Kingfish404/craft64/blob/main/app/weixin.md" },
+					{ "@type": "ListItem", "position": 10, "name": "Herdr CLI", "url": "https://github.com/Kingfish404/craft64/blob/main/app/cli/herdr.md" }
+				]
+			}
+		]
+	}
+	</script>
+</head>
+<body data-page="apps">
+	<header id="site-header"></header>
+
+	<main id="main">
+		<section class="page-hero" data-enter>
+			<div class="wrap">
+				<p class="notice">app/ runbooks · Linux ARM64 desktop, games, and CLI</p>
+				<h1 data-i18n="apps_page_title">Supported applications</h1>
+				<p data-i18n="apps_page_sub">Every entry links to its rootless setup runbook under app/ or its automated parity test suite.</p>
+			</div>
+		</section>
+
+		<section class="section">
+			<div class="wrap">
+				<div class="toolbar">
+					<div class="tab-group" role="group" aria-label="Filter applications by category">
+						<button type="button" class="tab-btn active" data-app-cat="all" data-i18n="cat_all">All</button>
+						<button type="button" class="tab-btn" data-app-cat="desktop" data-i18n="cat_desktop">Linux desktop</button>
+						<button type="button" class="tab-btn" data-app-cat="games" data-i18n="cat_games">Games</button>
+						<button type="button" class="tab-btn" data-app-cat="cli" data-i18n="cat_cli">CLI</button>
+					</div>
+					<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+						<input type="search" id="apps-search" class="search-input" placeholder="Filter by name, GPU mode, or command..." data-i18n-placeholder="apps_search_ph" aria-label="Filter applications">
+						<span class="meta-label" id="apps-count"></span>
+					</div>
+				</div>
+
+				<div class="grid-3" id="apps-directory-grid"></div>
+			</div>
+		</section>
+
+		<section class="section section-alt">
+			<div class="wrap">
+				<div class="section-head">
+					<div>
+						<h2 data-i18n="gpu_section_title">GPU routing and process lifecycle</h2>
+						<p data-i18n="gpu_section_sub">Select Route 1 host thunks or Route 2 Mesa virpipe via CRAFT64_GPU_MODE, and manage multi-process trees with craft64-appctl.</p>
+					</div>
+					<a class="text-link" href="https://github.com/Kingfish404/craft64/blob/main/app/README.md" target="_blank" rel="noopener">Read app/README.md</a>
+				</div>
+
+				<div class="grid-3">
+					<div class="card">
+						<span class="meta-label">Route 1 · Default</span>
+						<h3>Direct host EGL/GLES3/Vulkan thunks</h3>
+						<p>Zero host daemons. Intercepts guest graphics libraries via runtime dlopen for Chromium, Electron, and Qt apps.</p>
+					</div>
+					<div class="card">
+						<span class="meta-label">Route 2 · OpenGL 3.3</span>
+						<h3>Mesa virpipe passthrough</h3>
+						<p>Streams desktop OpenGL and GLES commands over craft64-virgl-server for WebGL IDEs and nested FEX-Emu games.</p>
+					</div>
+					<div class="card">
+						<span class="meta-label">Operations</span>
+						<h3>Rootless layout and craft64-appctl</h3>
+						<p>Keeps ARM64 payloads inside $HOME/Applications/ and cleanly stops background CEF or Qt helpers.</p>
+					</div>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<footer id="site-footer"></footer>
+
+	<script src="site/i18n.js"></script>
+	<script src="site/common.js"></script>
+	<script src="site/data/apps.js"></script>
+	<script src="site/pages/apps.js"></script>
+</body>
+</html>
