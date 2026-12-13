@@ -15,6 +15,9 @@ grep -qxF "$line" "$pkgdir/craft64-aarch64.conf"
 grep -q '^preserve yes$' "$pkgdir/craft64-aarch64.binfmt"
 grep -q '^credentials yes$' "$pkgdir/craft64-aarch64.binfmt"
 grep -q '^fix_binary yes$' "$pkgdir/craft64-aarch64.binfmt"
+static_line=$("$tool" print --static --interpreter /usr/bin/craft64-static --flags POCF)
+"$tool" systemd-conf --static --interpreter /usr/bin/craft64-static --flags POCF | grep -qxF "$static_line"
+printf '%s\n' "$static_line" | grep -q ':/usr/bin/craft64-static:POCF$'
 
 # 2. Reject malformed flags, names and non-absolute interpreter paths.
 ! "$tool" print --flags XYZ >/dev/null 2>&1

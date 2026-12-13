@@ -1,13 +1,13 @@
 # CRaft64
 
-> CRaft64 is a zero-dependency C23 AArch64 Linux userspace compatibility runtime for little-endian RV64 Linux. It runs AArch64 ELF64 desktop and CLI executables on RISC-V 64-bit Linux through an RV64/RVV 1.0 JIT, native host library and GPU thunks, and Linux binfmt_misc.
+> CRaft64 is a zero-dependency C23 AArch64 compatibility runtime for little-endian RV64 Linux. It runs ARM64 Linux desktop and CLI executables, zero-emulator ARM64 OCI containers (Podman, Docker, Distrobox, systemd-nspawn, chroot), Android 13 Bionic & ATL APK apps, and Apple Silicon macOS/iOS Mach-O binaries on RISC-V 64-bit Linux through an RV64/RVV 1.0 JIT, native host library and GPU thunks, and Linux `binfmt_misc`.
 
-CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO share relaxed memory ordering, it avoids the memory-fence overhead of x86 TSO emulation, lowers 128-bit NEON directly onto RVV 1.0, and supports nested FEX-Emu for x86-64 Steam games.
+CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO share relaxed memory ordering, it avoids the memory-fence overhead of x86 TSO emulation, lowers 128-bit NEON directly onto RVV 1.0, and delegates x86-64 Steam games directly to native RV64 `box64` or `felix86` (`--x86-64-runner --replace-fex`) to avoid double translation.
 
 ## Website
 
-- [Home](https://kingfish404.github.io/craft64/): Overview, quick-start commands, architecture summary, featured Linux ARM64 apps, and RV64 silicon profiles.
-- [Supported Applications](https://kingfish404.github.io/craft64/apps.html): Filterable catalog of verified Linux ARM64 desktop, game, and CLI applications with GPU routing notes and runbook links.
+- [Home](https://kingfish404.github.io/craft64/): Overview, quick-start commands (Debian `.deb`, ARM64 Podman, source build, RV64 deploy), architecture summary, featured cross-ecosystem apps, and RV64 silicon profiles.
+- [Supported Applications](https://kingfish404.github.io/craft64/apps.html): Filterable catalog of 28 verified entries across Linux desktop, ARM64 OCI containers, Android Bionic/APK, Apple Silicon macOS/iOS Mach-O, games, and CLI tools with GPU routing notes and runbook links.
 
 ## Core Documentation
 
@@ -15,24 +15,50 @@ CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO 
 - [Build and Packaging](https://github.com/Kingfish404/craft64/blob/main/docs/build.md): Toolchains, Debian `.deb` packages (`rv64gc`, `rva22`, `rva23`), offline kits, and verification gates.
 - [CLI and Environment](https://github.com/Kingfish404/craft64/blob/main/docs/cli.md): Launcher flags, `--desktop` vs `--sandbox` modes, AOT artifact caching, and `CRAFT64_*` environment variables.
 - [Desktop Mode and GPU Acceleration](https://github.com/Kingfish404/craft64/blob/main/docs/desktop-gpu.md): Dual-route GPU support — Route 1 direct host EGL/GLES3/Vulkan thunks and Route 2 Mesa `virpipe` passthrough.
-- [Linux binfmt_misc](https://github.com/Kingfish404/craft64/blob/main/docs/binfmt.md): Transparent execution of AArch64 binaries via `craft64-binfmt`.
+- [Linux binfmt_misc](https://github.com/Kingfish404/craft64/blob/main/docs/binfmt.md): Transparent execution of AArch64 binaries and foreign-architecture containers via `craft64-binfmt` and `craft64-static` (`POCF`).
 - [Architecture and C API](https://github.com/Kingfish404/craft64/blob/main/docs/architecture.md): Module ownership, W^X code slabs, 32 GiB Direct-VA fault recovery, Probation-CLOCK GC, and embedding `libcraft64.a`.
 - [Ecosystem Compatibility](https://github.com/Kingfish404/craft64/blob/main/docs/ecosystem.md): Verified dynamic glibc CLI workloads, games, and ABI boundaries.
 
-## Application Runbooks (Linux ARM64)
+## Application Runbooks (`app/`)
 
-All application runbooks use a rootless `$HOME/Applications/` layout and `craft64-appctl` for multi-process lifecycle management.
+All desktop, CLI, Android, and Darwin runbooks use a rootless `$HOME/Applications/` layout and `craft64-appctl` for multi-process lifecycle management. Container runbooks register `craft64-static` once with `sudo` via `binfmt_misc` (`POCF`), after which rootless Podman and Distrobox run unmodified ARM64 images with zero emulator files inside the container.
 
-- [Desktop Applications Guide](https://github.com/Kingfish404/craft64/blob/main/app/README.md): Shared ARM64 desktop rootfs, XDG desktop registration, GPU routing, and `craft64-appctl`.
-- [Steam Client (ARM64) + FEX-Emu](https://github.com/Kingfish404/craft64/blob/main/app/steam.md): ARM64 Steam Store/Library UI and nested FEX-Emu games such as Stardew Valley.
+- [Applications Guide](https://github.com/Kingfish404/craft64/blob/main/app/README.md): Directory layout, shared ARM64 desktop rootfs, XDG desktop registration, GPU routing, and `craft64-appctl`.
+
+### Linux ARM64 Desktop & CLI
+- [Steam Client (ARM64) + Delegated x86-64](https://github.com/Kingfish404/craft64/blob/main/app/steam.md): ARM64 Steam Store/Library UI and single-layer delegated x86-64 games (such as Stardew Valley) via native RV64 `box64` / `felix86` (`--x86-64-runner --replace-fex`).
 - [EasyEDA Pro](https://github.com/Kingfish404/craft64/blob/main/app/easyeda-pro.md): Schematic and PCB desktop IDE with hardware WebGL via Mesa `virpipe`.
 - [Obsidian](https://github.com/Kingfish404/craft64/blob/main/app/obsidian.md): Electron Markdown knowledge base with Route 1 direct host EGL/GLES3 thunks.
 - [WPS Office](https://github.com/Kingfish404/craft64/blob/main/app/wps.md): Writer, Spreadsheets, and Presentation with host CJK fontconfig inheritance.
 - [Feishu / Lark](https://github.com/Kingfish404/craft64/blob/main/app/feishu.md): Multi-process Electron collaboration client.
 - [DingTalk](https://github.com/Kingfish404/craft64/blob/main/app/dingtalk.md): Qt desktop client and embedded webview.
 - [Linux QQ](https://github.com/Kingfish404/craft64/blob/main/app/qq.md): Electron NT desktop messaging client.
+- [Sublime Text 4](https://github.com/Kingfish404/craft64/blob/main/app/sublime-text.md): Official Linux ARM64 code editor packaged rootlessly with Xwayland Cairo rendering tuning.
+- [REAPER](https://github.com/Kingfish404/craft64/blob/main/app/reaper.md): Official Linux `aarch64` digital audio workstation.
+- [Geekbench 6](https://github.com/Kingfish404/craft64/blob/main/app/geekbench.md): Official Linux ARM64 CPU single- and multi-core benchmark suite.
 - [WeChat / Weixin](https://github.com/Kingfish404/craft64/blob/main/app/weixin.md): Official Linux ARM64 WeChat package (CAUTION: account-ban risk under binary translation — disposable test account only; AI agents must obtain explicit user confirmation before setup or login).
+- [Homebrew for ARM64 Linux](https://github.com/Kingfish404/craft64/blob/main/app/cli/homebrew-arm64.md): Upstream `arm64_linux` Homebrew + Portable Ruby in `$HOME/.brew` without root.
 - [Herdr CLI](https://github.com/Kingfish404/craft64/blob/main/app/cli/herdr.md): Static ARM64 terminal workspace manager.
+
+### ARM64 OCI Containers & Rootfs (`app/container/`)
+- [Container Guide (`craft64-static` + `binfmt_misc`)](https://github.com/Kingfish404/craft64/blob/main/app/container/README.md): One-command static registration (`./tools/container/setup-binfmt.sh`), automatic `/` glibc/musl rootfs detection, coexistence with host desktop thunks, and verification (`./tools/container/verify-containers.sh`).
+- [Rootless Podman (`--arch arm64`)](https://github.com/Kingfish404/craft64/blob/main/app/container/podman.md): Running and building unmodified ARM64 Alpine/Ubuntu/Debian OCI images with zero emulator binaries inside the container.
+- [Docker Engine & Buildx (`--platform linux/arm64`)](https://github.com/Kingfish404/craft64/blob/main/app/container/docker.md): Running and building ARM64 images under Docker/Buildx and preventing `tonistiigi/binfmt` conflicts.
+- [Distrobox, `systemd-nspawn` & `chroot`](https://github.com/Kingfish404/craft64/blob/main/app/container/nspawn-chroot.md): Interactive ARM64 Distrobox dev shells and lightweight `systemd-nspawn` / `chroot` rootfs execution.
+
+### Android Bionic & APK (`app/android/`)
+- [Android Guide](https://github.com/Kingfish404/craft64/blob/main/app/android/README.md): Shared Android 13 Bionic rootfs, Android Translation Layer (ATL) rootfs, and one-command provisioning.
+- [Android APK Applications & Games](https://github.com/Kingfish404/craft64/blob/main/app/android/apk-apps.md): Unmodified Android `.apk` apps (RAR 7.01, Vector Pinball) via ATL + standalone ART + GTK4 without root or Waydroid.
+- [`llama.cpp` (Android `arm64-v8a`)](https://github.com/Kingfish404/craft64/blob/main/app/android/llama-cpp.md): Quantized GGUF LLM inference (SmolLM2) via Android Bionic pthreads and RVV 1.0 JIT.
+- [Termux (`aarch64` CLI)](https://github.com/Kingfish404/craft64/blob/main/app/android/termux-cli.md): Upstream Termux Android ARM64 `.deb` packages (`jq`, `lua`, `sqlite3`, `cmatrix`).
+- [Android NDK OpenGL ES 3.0 Showcase](https://github.com/Kingfish404/craft64/blob/main/app/android/gles3-demo.md) & [Multi-Scene Benchmark](https://github.com/Kingfish404/craft64/blob/main/app/android/gles3-bench.md): Hardware GPU rendering via Route 1 host EGL/GLES3 thunks.
+- [Android 13 Toybox & Bionic CLI](https://github.com/Kingfish404/craft64/blob/main/app/android/toybox-cli.md): Dynamic Bionic `linker64`, pthreads, TLS, `dlopen` reload, and C++ unwinding verification.
+
+### Darwin Apple Silicon Mach-O (`app/darwin/`)
+- [Darwin Guide](https://github.com/Kingfish404/craft64/blob/main/app/darwin/README.md): Automatic 64-bit ARM64/ARM64e/Universal Mach-O detection, 16 KiB pages, `MAP_JIT` W^X, commpage, PAC stripping, and `svc #0x80` BSD/Mach dispatch.
+- [Homebrew for macOS (`arm64_sequoia`)](https://github.com/Kingfish404/craft64/blob/main/app/darwin/homebrew-cli.md): Unmodified upstream `Homebrew/brew` pouring genuine macOS `arm64_sequoia` bottles (`figlet`, `tree`, `quickjs`, `vitetris`, `cmatrix`, `tty-clock`).
+- [Apple Silicon `arm64e` Graphics Showcase](https://github.com/Kingfish404/craft64/blob/main/app/darwin/macos-gfx.md): `arm64e` Mach-O graphical rendering presented over X11 MIT-SHM.
+- [macOS / iOS / Universal Mach-O CLI Probes](https://github.com/Kingfish404/craft64/blob/main/app/darwin/macos-cli.md): Standalone macOS `arm64`/`arm64e`, iOS 17, and Fat Universal Mach-O execution.
 
 ## Hardware Targets
 

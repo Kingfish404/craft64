@@ -10,8 +10,8 @@
 		if (status === "caution") {
 			return { cls: "tag-warn", text: t("status_caution") };
 		}
-		if (status === "nested") {
-			return { cls: "tag-accent", text: t("status_nested") };
+		if (status === "delegated") {
+			return { cls: "tag-accent", text: t("status_delegated") };
 		}
 		return { cls: "tag-ok", text: t("status_verified") };
 	}

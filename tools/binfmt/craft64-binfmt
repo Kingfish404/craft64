@@ -5,6 +5,7 @@ set -eu
 NAME="craft64-aarch64"
 FLAGS="POCF"
 INTERPRETER=""
+STATIC=0
 SYSTEMD=0
 BINFMT_DIR="${CRAFT64_BINFMT_PROC:-/proc/sys/fs/binfmt_misc}"
 SYSTEMD_DIR="${CRAFT64_BINFMT_D:-/etc/binfmt.d}"
@@ -26,7 +27,8 @@ Commands:
   verify       Execute an AArch64 ELF directly to verify kernel dispatch
 
 Options:
-  --interpreter PATH   Absolute path to craft64 (or craft64-static for chroots)
+  --interpreter PATH   Absolute path to craft64 (or craft64-static for containers/chroots)
+  --static             Prefer craft64-static and verify no PT_INTERP (for OCI containers)
   --flags FLAGS        Subset of POCF (default: POCF)
   --name NAME          Registration entry name (default: craft64-aarch64)
   --systemd            Also install or remove /etc/binfmt.d/<name>.conf
@@ -39,8 +41,29 @@ die() {
 	exit 1
 }
 
+is_dynamic_elf() {
+	if command -v readelf >/dev/null 2>&1; then
+		readelf -Wl "$1" 2>/dev/null | grep -q 'Requesting program interpreter'
+		return $?
+	fi
+	return 1
+}
+
 resolve_default_interpreter() {
 	self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+	if [ "$STATIC" -eq 1 ]; then
+		for cand in \
+			"$self_dir/craft64-static" \
+			/usr/bin/craft64-static \
+			/usr/local/bin/craft64-static; do
+			if [ -x "$cand" ]; then
+				printf '%s\n' "$cand"
+				return 0
+			fi
+		done
+		printf '/usr/bin/craft64-static\n'
+		return 0
+	fi
 	for cand in \
 		"$self_dir/craft64" \
 		/usr/bin/craft64 \
@@ -104,6 +127,14 @@ cmd_status() {
 	if [ -f "$BINFMT_DIR/$NAME" ]; then
 		printf 'entry %s: registered\n' "$NAME"
 		sed 's/^/  /' "$BINFMT_DIR/$NAME"
+		reg_interp=$(awk '/^interpreter / {print $2; exit}' "$BINFMT_DIR/$NAME")
+		if [ -n "$reg_interp" ] && [ -x "$reg_interp" ] && command -v readelf >/dev/null 2>&1; then
+			if is_dynamic_elf "$reg_interp"; then
+				printf '  linkage: dynamic (host-only; register craft64-static for OCI containers)\n'
+			else
+				printf '  linkage: static (container-ready)\n'
+			fi
+		fi
 	else
 		printf 'entry %s: not registered\n' "$NAME"
 	fi
@@ -130,6 +161,9 @@ cmd_register() {
 	validate_options
 	ensure_root
 	[ -x "$INTERPRETER" ] || die "interpreter is not executable: $INTERPRETER"
+	if [ "$STATIC" -eq 1 ] && is_dynamic_elf "$INTERPRETER"; then
+		die "interpreter is dynamically linked (PT_INTERP present): $INTERPRETER (build and install craft64-static for containers)"
+	fi
 	if [ ! -e "$BINFMT_DIR/register" ]; then
 		mkdir -p "$BINFMT_DIR"
 		mount -t binfmt_misc none "$BINFMT_DIR" || die "failed to mount binfmt_misc at $BINFMT_DIR"
@@ -185,6 +219,8 @@ while [ $# -gt 0 ]; do
 		--interpreter)
 			[ $# -ge 2 ] || die "missing argument for --interpreter"
 			INTERPRETER=$2; shift 2 ;;
+		--static)
+			STATIC=1; shift ;;
 		--flags)
 			[ $# -ge 2 ] || die "missing argument for --flags"
 			FLAGS=$2; shift 2 ;;

@@ -1,6 +1,6 @@
 # Applications Guide (for Agents & Operators)
 
-This directory standardizes how ARM64 applications (Linux desktop/CLI, Android Bionic/APK, and Apple Silicon Darwin Mach-O) are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated on RV64 Linux hosts (e.g., SiFive P550, SpacemiT K1/K3, XuanTie C920).
+This directory standardizes how ARM64 applications (Linux desktop/CLI, OCI containers, Android Bionic/APK, and Apple Silicon Darwin Mach-O) are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated on RV64 Linux hosts (e.g., SiFive P550, SpacemiT K1/K3, XuanTie C920).
 
 ## Directory Organization
 
@@ -8,6 +8,7 @@ Per-application runbooks live directly in this tree rather than in a centrally d
 
 - `app/*.md` — ARM64 Linux desktop application runbooks (each file documents acquisition, dependencies, launcher, desktop registration, verification, and cleanup).
 - `app/cli/*.md` — ARM64 Linux CLI tools and package managers.
+- [container/README.md](container/README.md) (`app/container/*.md`) — Zero-emulator ARM64 OCI containers and rootfs environments via `craft64-static` + `binfmt_misc` (`POCF`) for rootless Podman, Docker/Buildx, Distrobox, `systemd-nspawn`, and `chroot`.
 - [android/README.md](android/README.md) (`app/android/*.md`) — Shared Android 13 Bionic rootfs, Android Translation Layer (ATL) APK runtime, and Android application runbooks.
 - [darwin/README.md](darwin/README.md) (`app/darwin/*.md`) — Shared Apple Silicon macOS/iOS Mach-O environment, Homebrew macOS prefix, and Darwin application runbooks.
 

@@ -180,10 +180,12 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 	if (!ret) {
 		if (program) {
 			execve(program, argv, env);
-			if (launcher_fd >= 0 && (errno == ENOENT || errno == EACCES))
+			if (launcher_fd >= 0 &&
+				(errno == ENOENT || errno == EACCES || errno == ENOTDIR))
 				(void)syscall(SYS_execveat, launcher_fd, "", argv, env, AT_EMPTY_PATH);
 #if defined(__riscv) && __riscv_xlen == 64
-			if (launcher_fd >= 0 && (errno == ENOENT || errno == EACCES)) {
+			if (launcher_fd >= 0 &&
+				(errno == ENOENT || errno == EACCES || errno == ENOTDIR)) {
 				const char *ldso = nullptr;
 				if (access("/run/host/lib/ld-linux-riscv64-lp64d.so.1", X_OK) == 0)
 					ldso = "/run/host/lib/ld-linux-riscv64-lp64d.so.1";
@@ -228,8 +230,13 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 				}
 			}
 #endif
-		} else if (fcntl(extra, F_SETFD, FD_CLOEXEC) == 0)
+		} else if (is_craft64_launcher && launcher_fd >= 0) {
+			(void)syscall(SYS_execveat, launcher_fd, "", argv, env, AT_EMPTY_PATH);
+		} else if (extra >= 0 && fcntl(extra, F_SETFD, FD_CLOEXEC) == 0) {
 			(void)syscall(SYS_execveat, extra, "", argv, env, AT_EMPTY_PATH);
+		} else {
+			errno = ENOENT;
+		}
 		ret = -errno;
 	}
 	for (unsigned i = 0; i < C64_FD_LIMIT; ++i) {

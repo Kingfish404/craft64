@@ -8,6 +8,11 @@
 			"sudo apt install ./craft64*_riscv64.deb",
 			"craft64-binfmt status"
 		].join("\n"),
+		container: [
+			"# Register craft64-static (POCF) once, then run rootless ARM64 containers",
+			"./tools/container/setup-binfmt.sh --disable-competing",
+			"podman run --rm --arch arm64 alpine uname -m"
+		].join("\n"),
 		source: [
 			"# Build from source and run an AArch64 fixture",
 			"make -j\"$(nproc)\" all fixtures",
@@ -53,6 +58,7 @@
 		});
 		grid.innerHTML = featured.map(function (app) {
 			const url = window.C64_APPS_DATA.repoBlob + app.runbook;
+			const tagCls = app.status === "delegated" ? "tag-accent" : "tag-ok";
 			return [
 				'<article class="card card-link">',
 				'	<div class="app-top">',
@@ -60,7 +66,7 @@
 				'			<h3>' + esc(pick(app.name)) + '</h3>',
 				'			<div class="meta-label">' + esc(app.platform) + '</div>',
 				'		</div>',
-				'		<span class="tag tag-ok">' + esc(app.status === "nested" ? t("status_nested") : t("status_verified")) + '</span>',
+				'		<span class="tag ' + tagCls + '">' + esc(app.status === "delegated" ? t("status_delegated") : t("status_verified")) + '</span>',
 				'	</div>',
 				'	<p class="app-desc">' + esc(pick(app.summary)) + '</p>',
 				'	<div class="app-foot">',

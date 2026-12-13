@@ -29,7 +29,9 @@ RV64_PROFILE=${RV64_PROFILE:-auto}
 RV64_CFLAGS=${RV64_CFLAGS:-${K3_CFLAGS:-}}
 RV64_LTO=${RV64_LTO:-${K3_LTO:-1}}
 # Default to runtime-only install (no tests synced/run). Pass RV64_VERIFY=1 for developer verification.
+# Pass RV64_STATIC=1 to also build and deploy craft64-static and craft64-binfmt (for OCI containers).
 RV64_VERIFY=${RV64_VERIFY:-${K3_VERIFY:-0}}
+RV64_STATIC=${RV64_STATIC:-0}
 RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
 
 # Resolve the target ISA flags from the remote host when not explicitly overridden.
@@ -55,7 +57,7 @@ remote() {
 	{
 		printf 'set -euo pipefail\n'
 		local key
-		for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY RV64_EXPECT_VLEN; do
+		for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY RV64_STATIC RV64_EXPECT_VLEN; do
 			printf '%s=%q\n' "$key" "${!key}"
 		done
 		cat
@@ -67,9 +69,11 @@ if [[ $RV64_CROSS == 1 ]] && command -v "$RV64_CROSS_CC" >/dev/null; then
 	flags=("BUILD_DIR=$out" "CC=$RV64_CROSS_CC" "AR=$RV64_CROSS_AR"
 			'CFLAGS=-O3 -g -DNDEBUG' "ARCH_FLAGS=$RV64_CFLAGS" "LTO=$RV64_LTO")
 	targets=(all)
+	if [[ $RV64_STATIC == 1 ]]; then targets+=(static-cli); fi
 	if [[ $RV64_VERIFY == 1 ]]; then targets+=(unit); fi
 	make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
 	bins=("$out/craft64" "$out/craft64-compiler-worker")
+	if [[ $RV64_STATIC == 1 ]]; then bins+=("$out/craft64-static" "tools/binfmt/craft64-binfmt"); fi
 	if [[ $RV64_VERIFY == 1 ]]; then bins+=("$out/unit-tests"); fi
 	remote_tmp=$(ssh -- "$RV64_HOST" mktemp -d /tmp/craft64-install.XXXXXXXX)
 	scp -q "${bins[@]}" "$RV64_HOST:$remote_tmp/"
@@ -98,6 +102,12 @@ install -m 755 "$remote_tmp/craft64" "\$prefix/bin/craft64.new"
 install -m 755 "$remote_tmp/craft64-compiler-worker" "\$prefix/bin/craft64-compiler-worker.new"
 mv -f "\$prefix/bin/craft64.new" "\$prefix/bin/craft64"
 mv -f "\$prefix/bin/craft64-compiler-worker.new" "\$prefix/bin/craft64-compiler-worker"
+if [[ \$RV64_STATIC == 1 ]]; then
+	install -m 755 "$remote_tmp/craft64-static" "\$prefix/bin/craft64-static.new"
+	install -m 755 "$remote_tmp/craft64-binfmt" "\$prefix/bin/craft64-binfmt.new"
+	mv -f "\$prefix/bin/craft64-static.new" "\$prefix/bin/craft64-static"
+	mv -f "\$prefix/bin/craft64-binfmt.new" "\$prefix/bin/craft64-binfmt"
+fi
 export PATH="\$prefix/bin:\$PATH"
 craft64 --version
 installed=\$(which craft64)
@@ -155,6 +165,7 @@ out=$(mktemp -d build/rv64-install.XXXXXXXX)
 trap 'rm -rf -- "$out"' EXIT
 flags=("BUILD_DIR=$out" "CC=$cc" 'CFLAGS=-O3 -g -DNDEBUG' "ARCH_FLAGS=$RV64_CFLAGS" "LTO=$RV64_LTO")
 targets=(all)
+if [[ $RV64_STATIC == 1 ]]; then targets+=(static-cli); fi
 if [[ $RV64_VERIFY == 1 ]]; then targets+=(unit); fi
 make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
 if [[ $RV64_VERIFY == 1 ]]; then
