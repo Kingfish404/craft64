@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "jit/frontend.h"
 #include "test.h"
 #include "executor/executor.h"
 #include "base/digest.h"
@@ -54,7 +55,7 @@ static void scheduler(void) {
 	c64_run_config cfg = c64_run_config_default();
 	cfg.compiler_workers = 2;
 	c64_pool *p;
-	C64_REQUIRE(c64_pool_create(&cfg, gated, &g, &p) == C64_OK);
+	C64_REQUIRE(c64_pool_create(&cfg, C64_POOL_MIXED, gated, &g, &p) == C64_OK);
 	c64_frozen r = example();
 	c64_ticket *first, *low, *urgent, *joined;
 	const c64_artifact *a;
@@ -101,6 +102,29 @@ static void scheduler(void) {
 	c64_ticket_release(joined);
 	c64_ticket_release(low);
 	c64_ticket_release(urgent);
+	/* A dedicated planner must be able to start both P3 jobs before either
+		completes, even with only two workers. Keep the wait bounded. */
+	g.entered = 0;
+	g.release = false;
+	C64_REQUIRE(c64_pool_create(&cfg, C64_POOL_PLANNER, gated, &g, &p) == C64_OK);
+	C64_REQUIRE(c64_submit(p, &r, C64_P3, &first) == C64_OK);
+	r.key.pc.value += 8;
+	C64_REQUIRE(c64_submit(p, &r, C64_P3, &low) == C64_OK);
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 5;
+	pthread_mutex_lock(&g.lock);
+	while (g.entered < 2 && !pthread_cond_timedwait(&g.ready, &g.lock, &until)) {
+	}
+	C64_CHECK(g.entered == 2);
+	g.release = true;
+	pthread_cond_broadcast(&g.ready);
+	pthread_mutex_unlock(&g.lock);
+	C64_CHECK(c64_ticket_wait(first, -1, &a) == C64_OK);
+	C64_CHECK(c64_ticket_wait(low, -1, &a) == C64_OK);
+	c64_ticket_release(first);
+	c64_ticket_release(low);
+	c64_pool_close(p);
 	pthread_cond_destroy(&g.ready);
 	pthread_mutex_destroy(&g.lock);
 }
@@ -240,6 +264,18 @@ static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a)
 	C64_REQUIRE(c64_shm_open_dir(shm_dir, UINT64_C(8) << 20));
 	C64_CHECK(c64_shm_active());
 
+	c64_frozen trace = example();
+	trace.key.flags = C64_CHAIN | C64_OPEN_BUDGET;
+	trace.key.source[1] = 0xf9400064; /* ldr x4,[x3] after a write to x0 */
+	c64_artifact compiled, loaded;
+	C64_REQUIRE(c64_compile_local(&trace, &compiled) == C64_OK);
+	C64_REQUIRE(c64_shm_put(&trace.key, &compiled) && c64_shm_get(&trace, &loaded));
+	C64_CHECK(!memcmp(loaded.host, compiled.host, sizeof(loaded.host)));
+	c64_fault_map map;
+	C64_REQUIRE(c64_fault_map_build(&loaded, 0x80000, &map) == C64_OK && map.count == 1);
+	C64_CHECK(!memcmp(map.host, compiled.host, sizeof(map.host)));
+	c64_fault_map_destroy(&map);
+
 	c64_frozen r1 = *base_r;
 	c64_artifact a1 = *base_a;
 	r1.key.pc.value = 0x40001000u;
@@ -314,11 +350,80 @@ static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a)
 	(void)rmdir(shm_dir);
 }
 
+static void memory_bundle(void) {
+	c64_test_begin("only permanently invalid members are skipped on later bundle lookups");
+	c64_frozen r = example();
+	c64_record records[2];
+	uint8_t wire[2][C64_ART_WIRE_MAX];
+	c64_artifact a;
+	for (unsigned i = 0; i < 2; ++i) {
+		r.key.pc.value = 0x40000 + 4 * i;
+		records[i] = (c64_record){.pc = r.key.pc.value, .data = wire[i]};
+		C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK);
+		C64_REQUIRE(c64_artifact_encode(&a, wire[i], sizeof(wire[i]), &records[i].size) == C64_OK);
+	}
+	wire[1][0] ^= 1;
+	c64_storage disk = {.dir = -1};
+	c64_bundle b;
+	C64_REQUIRE(c64_bundle_build(&b, &disk, &r.key.image, records, 2) && b.heap);
+	C64_CHECK(c64_bundle_get(&b, &disk, &r, &a) == C64_CACHE_REJECT);
+	C64_CHECK(!c64_bundle_find(&b, r.key.pc.value).size);
+	C64_CHECK(c64_bundle_get(&b, &disk, &r, &a) == C64_CACHE_MISS);
+	r.key.pc.value = records[0].pc;
+	r.key.source[0] ^= 1;
+	C64_CHECK(c64_bundle_get(&b, &disk, &r, &a) == C64_CACHE_REJECT);
+	r.key.source[0] ^= 1;
+	++r.key.mapping_epoch;
+	C64_CHECK(c64_bundle_get(&b, &disk, &r, &a) == C64_CACHE_HIT &&
+				a.key.mapping_epoch == r.key.mapping_epoch);
+	c64_bundle_close(&b);
+}
+
+static void aot_executor(void) {
+	c64_test_begin("forked AOT executors start with no threads and open external workers on demand");
+	const uint32_t svc = 0xd4000001;
+	c64_engine *e = c64_test_chain_program(0x40000, &svc, 1);
+	C64_REQUIRE(e);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.pretranslate = C64_PRETRANSLATE_AOT;
+	cfg.executor = C64_EXECUTOR_PROCESS;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.compiler_workers = 4;
+	c64_digest image = {0};
+	C64_REQUIRE(c64_jit_enable(e, &cfg, &image) == C64_OK);
+	C64_CHECK(!e->jit->backend->pool && !e->jit->backend->demand_worker.path);
+	cfg.compiler = C64_COMPILER_PROCESS;
+	C64_REQUIRE(c64_jit_enable(e, &cfg, &image) == C64_OK);
+	C64_CHECK(!e->jit->backend->pool && e->jit->backend->demand_worker.path &&
+				e->jit->backend->demand_worker.fd < 0);
+	c64_engine_destroy(e);
+}
+
+static void worker_counters(void) {
+	c64_test_begin("returning a JIT to the pool drains deltas once and keeps residency separate");
+	c64_jit worker = {.stats = {.compile_requests = 3, .pack_hits = 1, .resident_blocks = 9}};
+	worker.cache_stats.source[C64_MEMO] = (c64_cache_counts){4, 0, 1};
+	c64_jit_totals sum = {.jit = {.resident_blocks = 2}};
+	c64_jit_drain_counters(&sum, &worker);
+	c64_jit_drain_counters(&sum, &worker);
+	C64_CHECK(sum.jit.compile_requests == 3 && sum.jit.pack_hits == 1 && sum.jit.resident_blocks == 2);
+	C64_CHECK(sum.cache.source[C64_MEMO].lookups == 4 && !worker.cache_stats.source[C64_MEMO].installs);
+	worker.stats.pack_hits = 2;
+	worker.cache_stats.source[C64_SHM] = (c64_cache_counts){3, 1, 2};
+	c64_jit_drain_counters(&sum, &worker);
+	C64_CHECK(sum.jit.pack_hits == 3 && sum.cache.source[C64_SHM].rejects == 1 &&
+				sum.cache.source[C64_SHM].installs == 2 && sum.cache.source[C64_MEMO].installs == 1);
+}
+
 void c64_test_compiler(void) {
+	worker_counters();
+	memory_bundle();
 	scheduler();
 	concurrent();
-	if (c64_native_available())
+	if (c64_native_available()) {
+		aot_executor();
 		stale();
+	}
 }
 
 void c64_test_worker(const char *path, const char *wrapper, const char *self) {

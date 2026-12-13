@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "executor/executor.h"
-#include <time.h>
+#include "base/monotonic.h"
 #include "cli/options.h"
 #include "base/format.h"
 #include "loader/warm.h"
@@ -80,15 +80,16 @@ static void print_stats(const c64_jit_stats *s) {
 					JIT_COUNTERS(ARG, ALIAS_ARG), (unsigned)C64_NATIVE_ABI);
 }
 
-static void print_loader_run(uint64_t run, uint64_t ns, const c64_jit_stats *s) {
-	c64_diagnostic("loader_run=%" PRIu64 " run_ns=%" PRIu64 LOADER_COUNTERS(LABEL),
-					run, ns LOADER_COUNTERS(ARG));
-}
-
-static uint64_t elapsed_ns(void) {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+#define CACHE_LABEL(name) \
+	" " #name "_lookups=%" PRIu64 " " #name "_rejects=%" PRIu64 " " #name "_installs=%" PRIu64
+#define CACHE_ARG(id) c[id].lookups, c[id].rejects, c[id].installs
+static void print_loader_run(uint64_t run, uint64_t ns, const c64_jit_totals *totals) {
+	const c64_jit_stats *s = &totals->jit;
+	const c64_cache_counts *c = totals->cache.source;
+	c64_diagnostic("loader_run=%" PRIu64 " run_ns=%" PRIu64 LOADER_COUNTERS(LABEL)
+					CACHE_LABEL(shm) CACHE_LABEL(memo) CACHE_LABEL(bundle) CACHE_LABEL(pack),
+					run, ns LOADER_COUNTERS(ARG), CACHE_ARG(C64_SHM), CACHE_ARG(C64_MEMO),
+					CACHE_ARG(C64_BUNDLE), CACHE_ARG(C64_PACK));
 }
 
 static c64_binfmt_context detect_binfmt(void) {
@@ -187,7 +188,7 @@ int main(int argc, char **argv) {
 	if (options.image_fd >= 0)
 		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
 	c64_loader *loader = nullptr;
-	uint64_t started = elapsed_ns();
+	uint64_t started = c64_monotonic_ns();
 	c64_status st =
 		options.executor_fd >= 0 && !c64_exec_boot(options.executor_fd, options.executor_generation)
 			? C64_ERR_UNSUPPORTED
@@ -205,10 +206,10 @@ int main(int argc, char **argv) {
 		c64_diagnostic("error=%s detail=%s", code == 126 ? "load" : "launch", c64_status_string(st));
 	} else {
 		if (options.run.loader_timing)
-			c64_diagnostic("loader_prepare_ns=%" PRIu64, elapsed_ns() - started);
+			c64_diagnostic("loader_prepare_ns=%" PRIu64, c64_monotonic_ns() - started);
 		for (uint64_t remaining = options.run.loader_repeat; remaining; --remaining) {
 			c64_run_report *report;
-			started = elapsed_ns();
+			started = c64_monotonic_ns();
 			st = remaining == 1 ? c64_loader_finish(&loader, &report) : c64_loader_run(loader, &report);
 			if (st != C64_OK) {
 				c64_diagnostic("error=run detail=%s", c64_status_string(st));
@@ -218,11 +219,11 @@ int main(int argc, char **argv) {
 			c64_report_view v = c64_run_report_view(report);
 			if (remaining == 1 || v.kind != C64_EXIT_PROCESS)
 				code = outcome(v);
-			c64_jit_stats stats = c64_run_report_jit_stats(report);
+			const c64_jit_totals *stats = c64_report_totals(report);
 			if (options.run.jit_stats)
-				print_stats(&stats);
+				print_stats(&stats->jit);
 			if (options.run.jit_stats || options.run.loader_timing)
-				print_loader_run(options.run.loader_repeat - remaining + 1, elapsed_ns() - started, &stats);
+				print_loader_run(options.run.loader_repeat - remaining + 1, c64_monotonic_ns() - started, stats);
 			c64_run_report_destroy(report);
 			if (v.kind != C64_EXIT_PROCESS)
 				break;

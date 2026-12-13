@@ -5,9 +5,10 @@
 #include <string.h>
 
 /* The sorted fixed-width index can be searched directly in the file mapping. */
-enum { HEADER = 80, ENTRY = 48 };
+enum { HEADER = 80, ENTRY = 48, BUNDLE_VERSION = 4 };
 static bool index_valid(c64_byte_span file, const c64_digest *plan, unsigned *count) {
-	if (file.size < HEADER || memcmp(file.data, "C64AOT01", 8) || c64_load_le32(file.data + 8) != 3 ||
+	if (file.size < HEADER || memcmp(file.data, "C64AOT01", 8) ||
+		c64_load_le32(file.data + 8) != BUNDLE_VERSION ||
 		memcmp(file.data + 16, plan->bytes, 32))
 		return false;
 	unsigned n = c64_load_le32(file.data + 12);
@@ -71,7 +72,7 @@ bool c64_bundle_build(c64_bundle *b, c64_storage *s, const c64_digest *plan, c64
 	if (!file)
 		return false;
 	memcpy(file, "C64AOT01", 8);
-	c64_store_le32(file + 8, 3);
+	c64_store_le32(file + 8, BUNDLE_VERSION);
 	c64_store_le32(file + 12, n);
 	memcpy(file + 16, plan->bytes, 32);
 	unsigned pos = HEADER + n * ENTRY;
@@ -104,8 +105,17 @@ static int match_pc(const void *key, const void *record) {
 	uint64_t pc = *(const uint64_t *)key, found = c64_load_le64(record);
 	return (pc > found) - (pc < found);
 }
+static unsigned entry_index(const c64_bundle *b, const uint8_t *p) {
+	return (unsigned)(p - (b->file.data + HEADER)) / ENTRY;
+}
 static const uint8_t *entry(const c64_bundle *b, uint64_t pc) {
-	return b->count ? bsearch(&pc, b->file.data + HEADER, b->count, ENTRY, match_pc) : nullptr;
+	if (!b->count)
+		return nullptr;
+	const uint8_t *p = bsearch(&pc, b->file.data + HEADER, b->count, ENTRY, match_pc);
+	if (!p)
+		return nullptr;
+	unsigned i = entry_index(b, p);
+	return (b->rejected[i / 64] & (UINT64_C(1) << (i % 64))) ? nullptr : p;
 }
 static c64_byte_span member(const c64_bundle *b, const uint8_t *p) {
 	return (c64_byte_span){b->file.data + c64_load_le32(p + 8), c64_load_le32(p + 12)};
@@ -114,15 +124,20 @@ c64_byte_span c64_bundle_find(const c64_bundle *b, uint64_t pc) {
 	const uint8_t *p = entry(b, pc);
 	return p ? member(b, p) : (c64_byte_span){0};
 }
-bool c64_bundle_get(const c64_bundle *b, c64_storage *s, c64_frozen *r, c64_artifact *a) {
+c64_cache_lookup c64_bundle_get(c64_bundle *b, c64_storage *s, c64_frozen *r, c64_artifact *a) {
 	const uint8_t *p = entry(b, r->key.pc.value);
 	if (!p)
-		return false;
+		return C64_CACHE_MISS;
 	c64_byte_span bytes = member(b, p);
 	if (!memcmp(p + 16, bytes.data + bytes.size - 32, 32) && c64_artifact_decode(bytes, a) == C64_OK)
-		return c64_rebind_artifact(r, a);
+		return c64_rebind_artifact(r, a) ? C64_CACHE_HIT : C64_CACHE_REJECT;
+	/* A mismatched request can change on the next lookup. Corrupt bytes cannot. */
+	unsigned i = entry_index(b, p);
+	b->rejected[i / 64] |= UINT64_C(1) << (i % 64);
+	if (b->heap)
+		return C64_CACHE_REJECT;
 	c64_digest plan;
 	memcpy(plan.bytes, b->file.data + 16, 32);
 	c64_storage_discard_bundle(s, &plan, b->inode);
-	return false;
+	return C64_CACHE_REJECT;
 }

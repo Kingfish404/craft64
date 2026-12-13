@@ -149,7 +149,7 @@ void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool w
 			return nullptr;
 		if (write) {
 			if ((p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE ||
-				c64_page_aliased(p))
+				c64_page_aliased(p) || !c64_page_materialize(vm, p))
 				return nullptr;
 		} else if (!(p->permissions & C64_PERM_READ)) {
 			return nullptr;

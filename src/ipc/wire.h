@@ -1,6 +1,7 @@
 #ifndef C64_WIRE_H
 #define C64_WIRE_H
 #include "craft64/engine.h"
+#include "jit/stats.h"
 #include <sys/types.h>
 
 enum { C64_PACKET_MAX = 65536, C64_CONTROL_BYTES = 48, C64_IPC_TIMEOUT = 30000 };
@@ -29,6 +30,6 @@ bool c64_event_encode(c64_report_view event, const c64_guest_context *ctx, uint8
 bool c64_event_decode(c64_byte_span bytes, c64_report_view *event, c64_guest_context *ctx);
 bool c64_run_encode(c64_budget budget, const c64_guest_context *ctx, uint8_t *data);
 bool c64_run_decode(c64_byte_span bytes, c64_budget *budget, c64_guest_context *ctx);
-size_t c64_stats_encode(const c64_jit_stats *stats, uint8_t *data);
-bool c64_stats_decode(c64_byte_span bytes, c64_jit_stats *stats);
+size_t c64_stats_encode(const c64_jit_totals *stats, uint8_t *data);
+bool c64_stats_decode(c64_byte_span bytes, c64_jit_totals *stats);
 #endif

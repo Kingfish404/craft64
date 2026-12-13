@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 #include <string.h>
 
 /* Guest W writes always zero the high word. On a self edge the final W
@@ -150,6 +150,13 @@ static bool produces_sign32(const rv_emitter *e, const c64_ir *u, c64_value v) {
 			(d->tag == C64_IR_ADD || d->tag == C64_IR_SUB || d->tag == C64_IR_MUL ||
 			d->tag == C64_IR_LSL || d->tag == C64_IR_ASR ||
 			(d->tag == C64_IR_ROR && rv_has(e, C64_ZBB)));
+}
+
+/* A later instruction's sign extension cannot change the unsigned result
+	visible at an intervening fault or budget exit. */
+static bool signed_transfer(const c64_ir_op *load, const c64_ir_op *ext) {
+	return load->tag == C64_IR_LOAD && ext->tag == C64_IR_EXTEND && ext->mode &&
+			load->dst == ext->a && load->origin == ext->origin && ext->bits == 8u * load->size;
 }
 
 /* Record safe aliases before linear scan. An import may span an architectural
@@ -526,8 +533,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			continue;
 		if (p->tag == C64_IR_EXTEND && p->mode && p->a) {
 			uint32_t ldef = u->definitions[p->a - 1];
-			if (u->ops[ldef].tag == C64_IR_LOAD && e->uses[p->a - 1] == 1 &&
-				p->bits == 8u * u->ops[ldef].size)
+			if (e->uses[p->a - 1] == 1 && signed_transfer(&u->ops[ldef], p))
 				e->signed_load[ldef] = true;
 		}
 		if (p->tag != C64_IR_WRITE && p->tag != C64_IR_IMPORT)
@@ -564,10 +570,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			/* LDPSW and the signed single loads canonicalize each successful
 				transfer before the next fault point. The hardware preserves rd
 				on fault, so the load can target the same architectural slot. */
-			if (def && value->tag == C64_IR_EXTEND && value->mode &&
-				u->ops[def - 1].origin == value->origin &&
-				u->ops[def - 1].tag == C64_IR_LOAD && u->ops[def - 1].dst == value->a &&
-				e->last[value->a - 1] == def && value->bits == 8 * u->ops[def - 1].size) {
+			if (def && signed_transfer(&u->ops[def - 1], value) && e->last[value->a - 1] == def) {
 				e->locations[value->a - 1] = (int)r;
 				e->signed_load[def - 1] = true;
 			}

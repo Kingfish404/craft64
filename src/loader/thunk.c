@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "craft64/thunk.h"
 #include "executor/executor.h"
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/abi.h"
 #include "loader/host_thunk.h"
 #include "vm/vm.h"
 #include <errno.h>

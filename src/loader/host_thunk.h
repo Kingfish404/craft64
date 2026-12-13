@@ -1,6 +1,6 @@
 #ifndef C64_HOST_THUNK_H
 #define C64_HOST_THUNK_H
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/abi.h"
 #include "vm/vm.h"
 #include <stdbool.h>
 #include <stddef.h>

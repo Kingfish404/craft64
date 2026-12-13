@@ -1,6 +1,7 @@
 #include "test.h"
 #include "../oracle/oracle.h"
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include "loader/host_thunk.h"
 #include "host/linux/host.h"
 #include <stdio.h>
@@ -492,6 +493,13 @@ static void phase2_hot_lowerings(void) {
 		0x1e2d2180, /* fcmp s12, s13 */
 		0x1e2dc584, /* fccmp s12, s13, #0x4, gt */
 		0x1e6fb5c9, /* fccmp d14, d15, #0x9, lt */
+		0x4eadbd8a, /* addp v10.4s, v12.4s, v13.4s */
+		0x6e2dad8c, /* uminp v12.16b, v12.16b, v13.16b */
+		0x6e6da58d, /* umaxp v13.8h, v12.8h, v13.8h */
+		0x4eeebdce, /* addp v14.2d, v14.2d, v14.2d */
+		0x0e2fbdef, /* addp v15.8b, v15.8b, v15.8b */
+		0x0e6cbd94, /* addp v20.4h, v12.4h, v12.4h */
+		0x6e2ca595, /* umaxp v21.16b, v12.16b, v12.16b */
 		0x14000000, /* b . */
 	};
 	uint8_t mem[256];
@@ -744,6 +752,7 @@ static void atomic_cold_exit_preserves_deferred_flags(void) {
 	c64_report_view actual = c64_engine_run(jit, (c64_budget){true, 16});
 	C64_CHECK(first.kind == actual.kind && actual.pc.value == first.pc.value);
 	C64_CHECK(jit->context.x[2] == init);
+	C64_CHECK(jit->jit->hi_tlb && jit->jit->hi_tlb_dirty);
 	C64_CHECK(jit->context.x[4] == 0);
 	C64_CHECK(ref->context.nzcv == jit->context.nzcv);
 	c64_engine_destroy(ref);

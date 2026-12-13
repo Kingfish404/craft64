@@ -6,7 +6,7 @@
 typedef struct c64_page {
 	uint64_t number, generation;
 	unsigned permissions;
-	uint8_t *shared_host; /* Host MAP_SHARED backing page, when present. */
+	uint8_t *shared_host; /* Out-of-line mapping, borrowed host buffer or lazy heap payload. */
 	uint64_t device, inode, file_page;
 	struct c64_page *alias_next;
 	unsigned refs;
@@ -14,8 +14,8 @@ typedef struct c64_page {
 	bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */
 	bool heap_data;     /* Lazy heap-allocated 4 KiB payload in shared_host; free() on release. */
 	bool private_file; /* Read-only demand-paged host MAP_PRIVATE file page. */
-	bool direct_only;  /* Payload lives solely in Direct-VA alias; struct has no trailing data[]. */
-	bool zero_clean;   /* Anonymous page whose data[] is still all-zero (skip Direct-VA copy). */
+	bool direct_only;  /* No trailing data[]. Backed by a Direct-VA alias or lazy storage. */
+	bool zero_clean;   /* Anonymous page known to be zero (skip Direct-VA copy). */
 	bool translated; /* At least one JIT block was frozen from this page since last code write. */
 	bool static_code; /* Immutable read-only ELF or private-file executable page (cross-process shareable). */
 	uint64_t shm_base; /* Guest attachment address for System V shared memory. */
@@ -229,6 +229,7 @@ void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page)
 
 #define C64_APERTURE_BITS 35u
 #define C64_APERTURE (UINT64_C(1) << C64_APERTURE_BITS)
+#define C64_APERTURE_HEAD 65536u
 void c64_direct_open(c64_vm *vm, c64_va_mode mode);
 void c64_direct_close(c64_vm *vm, bool preserve);
 void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions);
@@ -239,9 +240,20 @@ void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissio
 void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset);
 void c64_direct_zero(c64_vm *vm, c64_guest_range range);
-bool c64_direct_fork_child(c64_vm *vm);
+typedef struct {
+	uint64_t bytes, remaps;
+} c64_fork_copy;
+bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy);
 bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm);
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range);
+static inline bool c64_page_shared(const c64_page *p) {
+	return !p->direct_only && !p->private_file && p->shared_host;
+}
+/* A waiter may release its pin outside the execution gate. Never change
+	the address of an inline or lazy payload while that pin is held. */
+static inline bool c64_page_can_promote(const c64_page *p) {
+	return (!p->shared_host || p->heap_data) && __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1;
+}
 /* A file page mapped at more than one guest address. Writes through any member
 	must publish a new version to all of them. */
 static inline bool c64_page_aliased(const c64_page *p) {
@@ -262,13 +274,25 @@ static inline bool c64_in_aperture(uint64_t page_number) {
 	return page_number < C64_APERTURE / C64_PAGE_SIZE;
 }
 extern const uint8_t c64_zero_page[C64_PAGE_SIZE];
+/* Slim pages outside the aperture have no inline storage. Readers can use
+	the shared zero page, but writers and futex waiters need a stable address. */
+static inline bool c64_page_needs_backing(const c64_vm *vm, const c64_page *p) {
+	return p->direct_only && !(vm->direct.alias && c64_in_aperture(p->number)) &&
+			!__atomic_load_n(&p->shared_host, __ATOMIC_ACQUIRE);
+}
+static inline void c64_page_mark_dirty(c64_page *p) {
+	if (__atomic_load_n(&p->zero_clean, __ATOMIC_RELAXED))
+		__atomic_store_n(&p->zero_clean, false, __ATOMIC_RELAXED);
+}
 static inline uint8_t *c64_page_data(const c64_vm *vm, c64_page *p) {
+	if (p->direct_only && !(vm->direct.alias && c64_in_aperture(p->number))) {
+		uint8_t *data = __atomic_load_n(&p->shared_host, __ATOMIC_ACQUIRE);
+		return data ? data : (uint8_t *)(uintptr_t)c64_zero_page;
+	}
 	if (p->shared_host)
 		return p->shared_host;
 	if (vm->direct.alias && c64_in_aperture(p->number))
 		return vm->direct.alias + p->number * C64_PAGE_SIZE;
-	if (p->direct_only)
-		return (uint8_t *)(uintptr_t)c64_zero_page;
 	return p->data;
 }
 bool c64_page_materialize(c64_vm *vm, c64_page *p);
@@ -319,6 +343,7 @@ static inline unsigned c64_shared_ino_slot(uint64_t device, uint64_t inode) {
 	return (unsigned)((h ^ (h >> 32)) & 2047u);
 }
 void c64_page_free(c64_page *p);
+void c64_pages_free(c64_page *const *pages, size_t count);
 void c64_page_unlink(c64_vm *vm, c64_page *p);
 bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);

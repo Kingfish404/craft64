@@ -3,6 +3,9 @@
 #include "linux/desktop_memory.h"
 #ifdef __linux__
 #include "base/endian.h"
+#include "base/format.h"
+#include "base/monotonic.h"
+#include <inttypes.h>
 #include "elf/elf.h"
 #include "jit/frontend.h"
 #include <dirent.h>
@@ -526,22 +529,33 @@ static size_t format_host_cmdline(char *dst, size_t cap, const c64_process *p, c
 	return pos;
 }
 
+static int exec_fallback(const c64_process *p, const char *reason) {
+	if (p->run.loader_timing)
+		c64_diagnostic("desktop_exec=%d fallback=%s", (int)getpid(), reason);
+	return 1;
+}
+
 /* Fast in-process ARM64 ELF execve: skips host fork/execve of the launcher,
 	ld-linux-riscv64 startup, and JIT recompilation (retaining CoW c64_memo).
 	Returns 0 on success, 1 to fall back to host launcher exec, or <0 errno. */
 static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const strings *args,
 								const strings *env) {
+	bool timing = p->run.loader_timing;
+	uint64_t started = timing ? c64_monotonic_ns() : 0;
 	c64_thread *cur = c64_current_thread;
-	if (!cur || cur->engine != p->engine || cur->engine->shared_vm || p->vm->remote ||
-		p->run.budget.present || p->run.engine == C64_ENGINE_INTERP || !host_arg_start)
-		return 1;
+	if (!cur || cur->engine != p->engine || cur->engine->shared_vm || p->vm->remote)
+		return exec_fallback(p, "engine");
+	if (p->run.budget.present || p->run.engine == C64_ENGINE_INTERP)
+		return exec_fallback(p, "run_mode");
+	if (!host_arg_start)
+		return exec_fallback(p, "host_argv");
 	pthread_mutex_lock(&p->thread_lock);
 	bool single = __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) == 1;
 	pthread_mutex_unlock(&p->thread_lock);
 	if (!single)
-		return 1;
+		return exec_fallback(p, "threads");
 	if (args->count > C64_STACK_ARGS / 8 || env->count > C64_STACK_ARGS / 8)
-		return 1;
+		return exec_fallback(p, "arguments");
 	char *cmdline_buf = malloc(host_arg_len);
 	if (!cmdline_buf)
 		return -ENOMEM;
@@ -556,7 +570,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		if (!full_used) {
 			free(full_buf);
 			free(cmdline_buf);
-			return 1;
+			return exec_fallback(p, "cmdline");
 		}
 		int mfd = memfd_create("c64-cmdline", MFD_CLOEXEC);
 		if (mfd >= 0) {
@@ -613,7 +627,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 			if (new_cmdline_fd >= 0)
 				close(new_cmdline_fd);
 			free(cmdline_buf);
-			return 1;
+			return exec_fallback(p, "cmdline_fd");
 		}
 	}
 	uint8_t *main_bytes = nullptr;
@@ -707,6 +721,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		err = -ENOMEM;
 		goto fail;
 	}
+	uint64_t staged = timing ? c64_monotonic_ns() : 0;
 	/* Point of no return: commit the new guest image in place. */
 	if (p->cmdline_fd >= 0)
 		close(p->cmdline_fd);
@@ -773,12 +788,16 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		}
 		p->jit_pool_count = 0;
 		p->fork_pool_stale = false;
+		(void)c64_arena_pool_trim(0);
 	}
 	c64_jit *j = cur->engine->jit;
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;
 	bool try_rebind = j && !j->exact && p->vm->direct.mapping;
+	uint64_t transfer_start = timing ? c64_monotonic_ns() : 0;
+	bool rebound = false;
 	bool transferred = try_rebind && c64_direct_transfer_exec(p->vm, new_vm);
+	uint64_t transfer_end = timing ? c64_monotonic_ns() : 0;
 	if (j && !try_rebind)
 		c64_jit_reset_exec(j);
 	c64_vm *old_vm = p->vm;
@@ -786,6 +805,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	p->vm = new_vm;
 	cur->engine->vm = new_vm;
 	c64_vm_destroy(old_vm);
+	uint64_t released = timing ? c64_monotonic_ns() : 0;
 	memset(cur->engine->cache, 0, sizeof(cur->engine->cache));
 	cur->engine->context = (c64_guest_context){.pc = {img.pc}, .sp = new_sp};
 	c64_clear_monitor(cur->engine);
@@ -796,6 +816,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 			if (new_vm->direct.mapping && new_vm->direct.flags == old_va_flags &&
 				new_vm->direct.bias == old_va_bias) {
 				c64_jit_rebind_exec(cur->engine, j);
+				rebound = true;
 			} else {
 				c64_jit_reset_exec(j);
 				c64_chain_sync(cur->engine);
@@ -803,6 +824,16 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		} else {
 			c64_chain_sync(cur->engine);
 		}
+	}
+	if (timing) {
+		uint64_t ready = c64_monotonic_ns();
+		if (j)
+			j->exec_ready_time = ready;
+		c64_diagnostic("desktop_exec=%d image_ns=%" PRIu64 " transfer_ns=%" PRIu64
+						" release_ns=%" PRIu64 " transferred=%u rebound=%u exec_ready_ns=%" PRIu64,
+						(int)getpid(), staged - started, transfer_end - transfer_start,
+						released - transfer_end, (unsigned)transferred, (unsigned)rebound,
+						ready - started);
 	}
 	return 0;
 fail:
@@ -820,7 +851,7 @@ fail:
 		munmap(main_bytes, main_size);
 	else
 		free(main_bytes);
-	return err;
+	return err == 1 ? exec_fallback(p, "stack") : err;
 }
 
 static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char *target_path,

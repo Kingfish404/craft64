@@ -21,7 +21,7 @@ c64_status c64_remote_poison(c64_remote *r);
 c64_status c64_exchange(c64_remote *r, c64_channel channel, unsigned op, c64_byte_span request,
 						uint8_t *reply, size_t capacity, size_t *length);
 c64_report_view c64_remote_run(c64_remote *r, c64_engine *e, c64_budget budget);
-c64_status c64_remote_finalize(c64_remote *r, c64_jit_stats *stats);
+c64_status c64_remote_finalize(c64_remote *r, c64_jit_totals *stats);
 c64_status c64_remote_map(c64_remote *r, unsigned op, c64_guest_range range, unsigned perms,
 							uint64_t epoch);
 c64_status c64_remote_buffer(c64_remote *r, unsigned op, uint64_t addr, void *data, size_t size,

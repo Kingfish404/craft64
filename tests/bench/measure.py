@@ -47,6 +47,8 @@ def execute(command, env):
 def loader_stats(stderr):
 	result = []
 	for line in stderr.decode().splitlines():
+		if line.startswith("craft64: desktop_"):
+			continue
 		if not line.startswith("craft64: loader_"):
 			raise ValueError(f"unexpected diagnostic: {line}")
 		result.append({key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)})

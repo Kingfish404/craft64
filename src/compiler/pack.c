@@ -9,6 +9,9 @@
 #include <sys/mman.h>
 #endif
 
+/* Older packs and bundles may contain a cross-instruction signed LW. */
+enum { PACK_VERSION = 3 };
+
 bool c64_pack_id(const c64_block_key *k, c64_digest *out) {
 	c64_block_key normalized = *k;
 	normalized.image = (c64_digest){0};
@@ -48,34 +51,35 @@ static bool rebind_artifact_impl(c64_frozen *r, c64_artifact *a, bool reseal) {
 bool c64_rebind_artifact(c64_frozen *r, c64_artifact *a) {
 	return rebind_artifact_impl(r, a, true);
 }
-static bool pack_get_impl(c64_storage *s, c64_frozen *r, c64_artifact *a, bool reseal,
-							c64_digest *out_id, bool *have_id) {
-	if (have_id)
-		*have_id = false;
+static c64_cache_lookup pack_get_impl(c64_storage *s, c64_frozen *r, c64_artifact *a, bool reseal,
+										c64_pack_probe *probe) {
+	if (probe)
+		probe->known = false;
 	c64_digest id;
 	if (s->dir < 0 || !c64_pack_id(&r->key, &id))
-		return false;
-	if (out_id && have_id) {
-		*out_id = id;
-		*have_id = true;
-	}
+		return C64_CACHE_MISS;
+	if (probe)
+		*probe = (c64_pack_probe){.id = id, .known = true};
 	uint8_t buf[80 + C64_ART_WIRE_MAX];
 	size_t sz = c64_storage_read_pack(s, &id, buf, sizeof(buf));
+	if (!sz)
+		return C64_CACHE_MISS;
 	c64_digest tag;
-	return sz >= 80 + 32 && !memcmp(buf, "C64PACK1", 8) &&
-			c64_load_le32(buf + 8) == 2 && c64_load_le32(buf + 12) == sz - 80 &&
+	bool valid = sz >= 80 + 32 && !memcmp(buf, "C64PACK1", 8) &&
+			c64_load_le32(buf + 8) == PACK_VERSION && c64_load_le32(buf + 12) == sz - 80 &&
 			!memcmp(buf + 16, id.bytes, 32) &&
 			c64_storage_tag(s, "pack.tag", &id, buf + sz - 32, &tag) &&
 			!memcmp(tag.bytes, buf + 48, 32) &&
 			c64_artifact_decode((c64_byte_span){buf + 80, sz - 80}, a) == C64_OK &&
 			rebind_artifact_impl(r, a, reseal);
+	return valid ? C64_CACHE_HIT : C64_CACHE_REJECT;
 }
 bool c64_pack_get(c64_storage *s, c64_frozen *r, c64_artifact *a) {
-	return pack_get_impl(s, r, a, true, nullptr, nullptr);
+	return pack_get_impl(s, r, a, true, nullptr) == C64_CACHE_HIT;
 }
-bool c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a, c64_digest *out_id,
-						bool *have_id) {
-	return pack_get_impl(s, r, a, false, out_id, have_id);
+c64_cache_lookup c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a,
+									c64_pack_probe *probe) {
+	return pack_get_impl(s, r, a, false, probe);
 }
 bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_artifact *a,
 					const c64_digest *known_id) {
@@ -94,7 +98,7 @@ bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_art
 	if (!c64_storage_tag(s, "pack.tag", &id, a->digest.bytes, &tag))
 		return false;
 	memcpy(bytes + 48, tag.bytes, 32);
-	c64_store_le32(bytes + 8, 2);
+	c64_store_le32(bytes + 8, PACK_VERSION);
 	c64_store_le32(bytes + 12, (uint32_t)n);
 	memcpy(bytes + 16, id.bytes, 32);
 	return c64_storage_write(s, &id, false, (c64_byte_span){bytes, n + 80});
@@ -173,6 +177,15 @@ static void *memo_alloc_locked(size_t total) {
 	s->used += total;
 	memo_bytes += total;
 	return out;
+}
+
+void c64_memo_stats(size_t *entries, size_t *bytes) {
+	pthread_mutex_lock(&memo_lock);
+	if (entries)
+		*entries = __atomic_load_n(&memo_entries, __ATOMIC_RELAXED);
+	if (bytes)
+		*bytes = memo_bytes;
+	pthread_mutex_unlock(&memo_lock);
 }
 
 void c64_memo_prefork(void) {
@@ -297,7 +310,7 @@ bool c64_memo_get(c64_frozen *r, c64_artifact *a) {
 	return true;
 }
 
-void c64_memo_put(const c64_block_key *request, c64_artifact *a) {
+void c64_memo_put(const c64_block_key *request, const c64_artifact *a) {
 	if (!c64_prefix_matches(request, &a->key))
 		return;
 	uint64_t h = c64_memo_hash(request);

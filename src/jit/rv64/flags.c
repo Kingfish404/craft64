@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 
 static void bit(rv_emitter *e, unsigned dst, unsigned src, unsigned index) {
 	if (rv_has(e, C64_ZBS)) {

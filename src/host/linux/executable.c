@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include "host/linux/host.h"
 #include "base/endian.h"
 #include <string.h>
@@ -241,16 +242,7 @@ static void arena_free_unmap(c64_rx_arena *a) {
 }
 
 static void arena_pool_drain(void) {
-	c64_rx_arena *local[ARENA_POOL_CAP];
-	unsigned n = 0;
-	pthread_mutex_lock(&arena_pool_lock);
-	n = arena_pool_count;
-	for (unsigned i = 0; i < n; ++i)
-		local[i] = arena_pool[i];
-	arena_pool_count = 0;
-	pthread_mutex_unlock(&arena_pool_lock);
-	for (unsigned i = 0; i < n; ++i)
-		arena_free_unmap(local[i]);
+	(void)c64_arena_pool_trim(0);
 }
 
 static void arena_pool_register_exit(void) {
@@ -835,6 +827,60 @@ void c64_jit_pool_postfork(bool child) {
 	}
 #else
 	(void)child;
+#endif
+}
+
+void c64_arena_pool_stats(size_t *count, size_t *bytes) {
+#if C64_NATIVE
+	size_t n = 0, total = 0;
+	pthread_mutex_lock(&arena_pool_lock);
+	n = arena_pool_count;
+	for (unsigned i = 0; i < arena_pool_count; ++i)
+		total += arena_pool[i]->link_bytes + arena_pool[i]->code_bytes;
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (count)
+		*count = n;
+	if (bytes)
+		*bytes = total;
+#else
+	if (count)
+		*count = 0;
+	if (bytes)
+		*bytes = 0;
+#endif
+}
+
+size_t c64_arena_pool_trim(unsigned keep) {
+#if C64_NATIVE
+	c64_rx_arena *local[ARENA_POOL_CAP];
+	unsigned n = 0;
+	pthread_mutex_lock(&arena_pool_lock);
+	while (arena_pool_count > keep)
+		local[n++] = arena_pool[--arena_pool_count];
+	pthread_mutex_unlock(&arena_pool_lock);
+	size_t freed = 0;
+	for (unsigned i = 0; i < n; ++i) {
+		freed += local[i]->link_bytes + local[i]->code_bytes;
+		arena_free_unmap(local[i]);
+	}
+	return freed;
+#else
+	(void)keep;
+	return 0;
+#endif
+}
+
+size_t c64_jit_arena_bytes(const c64_jit *j) {
+#if C64_NATIVE
+	if (!j)
+		return 0;
+	size_t total = 0;
+	for (const c64_rx_arena *a = j->arena_head; a; a = a->next)
+		total += a->link_bytes + a->code_bytes;
+	return total;
+#else
+	(void)j;
+	return 0;
 #endif
 }
 

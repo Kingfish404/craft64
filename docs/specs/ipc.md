@@ -13,9 +13,11 @@ Each message begins with 48 bytes. The zero-padded eight-byte channel magic is f
 | `C64VMAP` | 32-byte mapping request with range, permissions and expected mapping epoch. Operations include stage, commit and abort. |
 | `C64VBUF` | 24-byte header and bounded data chunks for read, write, fetch, staged write or probe. Complete each chunk before advancing. |
 | `C64VRUN` | Budget and canonical context go to the child. A 64-byte event plus the 848-byte context returns the exit, PC, retired count, access fault or syscall state. |
-| `C64VFIN` | `C64LFIN` version 2 with field count and little-endian 64-bit counters. Finalization includes resident code and AOT/cache statistics. |
+| `C64VFIN` | `C64LFIN` version 3 with 63 little-endian 64-bit fields. The 51 JIT fields are followed by lookup, rejection and installation counts for SHM, memo, bundle and pack, in that order. |
 
 A received artifact fd must have the expected size and seals against writes, growth and shrinkage. The client maps it read-only, validates the digest and artifact identity, then closes the fd and releases the mapping after use. On hosts without the sealed-fd path the compiler protocol also has an inline record form. [Worker protocol](../../src/compiler/worker.c) · [Frozen request codec](../../src/compiler/compile.c)
+
+The [finalization codec](../../src/ipc/finalize.c) checks the version, field count and exact length. The additional fields are internal to execution reports and leave the public `c64_jit_stats` layout unchanged.
 
 The execution child starts from the prepared image. It owns live code and guest memory while the supervisor handles guest Linux operations. Staged mappings commit as a unit. A protocol or epoch mismatch poisons the session and closes its fd. Normal finalization allows orderly reaping. Worker deadlines and unexpected disconnects cause worker replacement. Private launcher control options must be paired, and recursive process launches are rejected. [Remote execution](../../src/executor/remote.c) · [Mapping facade](../../src/executor/local.c) · [Protocol tests](../../tests/unit/ipc.c)
 

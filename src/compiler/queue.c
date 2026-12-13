@@ -99,10 +99,8 @@ static void *work(void *opaque) {
 		c64_artifact *a = malloc(sizeof(*a));
 		c64_status st = !a                ? C64_ERR_NOMEM
 						: p->compile      ? p->compile(p->opaque, &j->request, a)
-						: w->process.path ? c64_worker_compile(&w->process, &j->request, a)
+						: w->process.path ? c64_worker_compile_retry(&w->process, &j->request, a)
 											: c64_compile_local(&j->request, a);
-		if (w->process.path && !p->compile && (st == C64_ERR_INTERNAL || st == C64_ERR_TIMEOUT))
-			st = c64_worker_compile(&w->process, &j->request, a);
 		pthread_mutex_lock(&p->lock);
 		j->artifact = a;
 		finish(p, j, st);
@@ -121,11 +119,12 @@ static void dispose(c64_pool *p) {
 }
 
 c64_status c64_pool_open(const c64_run_config *cfg, c64_pool **out) {
-	return c64_pool_create(cfg, nullptr, nullptr, out);
+	return c64_pool_create(cfg, C64_POOL_MIXED, nullptr, nullptr, out);
 }
-c64_status c64_pool_create(const c64_run_config *cfg, c64_compile_fn compile, void *opaque,
-							c64_pool **out) {
-	if (!out || c64_run_config_validate(cfg) != C64_OK)
+c64_status c64_pool_create(const c64_run_config *cfg, c64_pool_role role, c64_compile_fn compile,
+							void *opaque, c64_pool **out) {
+	if (!out || (role != C64_POOL_MIXED && role != C64_POOL_PLANNER) ||
+		c64_run_config_validate(cfg) != C64_OK)
 		return C64_ERR_ARGUMENT;
 	*out = nullptr;
 	unsigned n = cfg->compiler_workers;
@@ -159,7 +158,7 @@ c64_status c64_pool_create(const c64_run_config *cfg, c64_compile_fn compile, vo
 	for (unsigned i = 0; i < n; ++i) {
 		worker_slot *w = &p->workers[i];
 		w->pool = p;
-		w->demand = n > 1 && !i;
+		w->demand = role == C64_POOL_MIXED && n > 1 && !i;
 		w->process = (c64_worker){.fd = -1, .path = p->path};
 		if (pthread_create(&w->thread, nullptr, work, w)) {
 			c64_pool_close(p);
@@ -206,6 +205,7 @@ c64_status c64_submit(c64_pool *p, const c64_frozen *r, c64_priority priority, c
 		j = j->hash;
 	c64_status st = C64_ERR_CAPACITY;
 	if (!p->stopping && p->tickets < C64_COMPILER_TICKETS && (j || p->keys < C64_COMPILER_KEYS)) {
+		bool wake = !j || (!j->running && (unsigned)priority < j->priority);
 		c64_ticket *t = malloc(sizeof(*t));
 		if (t && !j) {
 			j = calloc(1, sizeof(*j));
@@ -226,7 +226,12 @@ c64_status c64_submit(c64_pool *p, const c64_frozen *r, c64_priority priority, c
 			++p->tickets;
 			*t = (c64_ticket){p, j};
 			*out = t;
-			pthread_cond_broadcast(&p->ready);
+			/* In a mixed pool a low-priority signal could wake only the
+				reserved demand worker. A planner can wake any one worker. */
+			if (wake && p->workers[0].demand)
+				pthread_cond_broadcast(&p->ready);
+			else if (wake)
+				pthread_cond_signal(&p->ready);
 			st = C64_OK;
 		} else {
 			free(t);

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "cpu/session.h"
 #include "test.h"
 #include "executor/executor.h"
 #include <fcntl.h>
@@ -85,11 +86,20 @@ static void codecs(void) {
 	C64_CHECK(v.instructions == 17 && v.kind == event.kind && v.svc_immediate == 3 && v.has_instruction);
 	bytes[55] = 1;
 	C64_CHECK(!c64_event_decode((c64_byte_span){bytes, sizeof(bytes)}, &v, &decoded));
-	c64_jit_stats stats = {.aot_installs = 17, .cache_hits = 19, .vector_configs = 3, .compiled_blocks = 9},
+	c64_jit_totals stats = {.jit = {.aot_installs = 17, .cache_hits = 19, .resident_blocks = 10}},
 					after;
+	for (unsigned i = 0; i < C64_CACHE_SOURCES; ++i)
+		stats.cache.source[i] = (c64_cache_counts){i + 8, i + 1, 3};
 	size_t n = c64_stats_encode(&stats, bytes);
 	C64_REQUIRE(c64_stats_decode((c64_byte_span){bytes, n}, &after));
 	C64_CHECK(!memcmp(&stats, &after, sizeof(stats)));
+	c64_jit_add_counters(&after, &stats);
+	C64_CHECK(after.jit.cache_hits == 38 && after.jit.resident_blocks == 10 &&
+				after.cache.source[C64_SHM].installs == 6 && after.cache.source[C64_PACK].lookups == 22);
+	C64_CHECK(!c64_stats_decode((c64_byte_span){bytes, n - 1}, &after));
+	bytes[8] = 2;
+	C64_CHECK(!c64_stats_decode((c64_byte_span){bytes, n}, &after));
+	bytes[8] = 3;
 	bytes[12]++;
 	C64_CHECK(!c64_stats_decode((c64_byte_span){bytes, n}, &after));
 }
@@ -119,7 +129,7 @@ static void poison(unsigned variant) {
 	C64_CHECK(c64_remote_run(&r, e, (c64_budget){true, 2}).kind == C64_EXIT_INTERNAL && r.poisoned &&
 				r.fd < 0);
 	C64_CHECK(!memcmp(&before, &e->context, sizeof(before)));
-	c64_jit_stats stats;
+	c64_jit_totals stats;
 	C64_CHECK(c64_remote_finalize(&r, &stats) != C64_OK && r.poisoned);
 	if (variant != 3)
 		close(pair[1]);
@@ -148,8 +158,8 @@ static void session(bool stale) {
 					result == data);
 		c64_report_view v = c64_remote_run(&r, e, (c64_budget){true, 3});
 		C64_CHECK(v.kind == C64_EXIT_SYSCALL && v.instructions == 2 && e->context.x[0] == 1);
-		c64_jit_stats stats;
-		C64_CHECK(c64_remote_finalize(&r, &stats) == C64_OK && r.finalized && !stats.compiled_blocks);
+		c64_jit_totals stats;
+		C64_CHECK(c64_remote_finalize(&r, &stats) == C64_OK && r.finalized && !stats.jit.compiled_blocks);
 	}
 	c64_remote_close(&r);
 	c64_engine_destroy(e);

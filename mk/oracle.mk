@@ -5,7 +5,7 @@ AARCH64_LINK ?= aarch64-linux-gnu-gcc
 AARCH64_CC ?= clang --target=aarch64-linux-gnu
 QEMU_AARCH64 ?= qemu-aarch64
 ORACLE_DIR := $(BUILD_DIR)/tests/oracle
-ORACLE_OBJ := $(call objects,tests/oracle/main.c tests/oracle/manifest.c tests/oracle/observe.c tests/oracle/replay.c)
+ORACLE_OBJ := $(call objects,$(filter-out tests/oracle/guest.c,$(shell find tests/oracle -type f -name '*.c' | LC_ALL=C sort)))
 
 $(ORACLE_DIR)/oracle: $(ORACLE_OBJ) $(LIB)
 	$(LINK) -o $@ $^ $(LDLIBS)
@@ -30,7 +30,8 @@ $(ORACLE_DIR)/corpus.bin: $(ORACLE_DIR)/corpus.S
 	$(AARCH64_LD) -Ttext=0 -e 0 -o $(ORACLE_DIR)/corpus.elf $(ORACLE_DIR)/corpus.o
 	$(AARCH64_OBJCOPY) -j .text -O binary $(ORACLE_DIR)/corpus.elf $@
 
-oracle: $(ORACLE_DIR)/oracle $(ORACLE_DIR)/guest $(ORACLE_DIR)/corpus.bin
+##@ Test & Verification
+oracle: $(ORACLE_DIR)/oracle $(ORACLE_DIR)/guest $(ORACLE_DIR)/corpus.bin ## Assemble and replay the AArch64 observation corpus
 	@$(QEMU_AARCH64) --version | head -1
 	@$(ORACLE_DIR)/oracle tests/oracle/corpus.tsv $(ORACLE_DIR)/corpus.bin $(QEMU_AARCH64) $(ORACLE_DIR)/guest $(CASE)
 

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "jit/frontend.h"
 #include "loader/warm.h"
 #include "compiler/storage.h"
 #include "executor/executor.h"
@@ -307,7 +308,7 @@ static c64_status prepare_bundle(c64_loader *loader) {
 	if (st == C64_OK)
 		st = c64_jit_enable(template, &loader->run, &loader->identity);
 	if (st == C64_OK)
-		st = c64_aot_prepare(template, loader->functions, loader->function_count);
+		st = c64_aot_prepare(template, &loader->run, loader->functions, loader->function_count);
 	if (st == C64_OK && template->jit) {
 		loader->cache->bundle = template->jit->backend->bundle;
 		template->jit->backend->bundle = (c64_bundle){0};
@@ -459,7 +460,7 @@ static c64_status run_engine(const c64_loader *loader, c64_engine *engine, c64_r
 	c64_remote_close(&remote);
 	if (st == C64_OK && *out && loader->run.pretranslate == C64_PRETRANSLATE_AOT) {
 		pthread_mutex_lock(&loader->cache->lock);
-		c64_jit_stats *stats = &(*out)->stats, *prep = &loader->cache->preparation;
+		c64_jit_stats *stats = &(*out)->stats.jit, *prep = &loader->cache->preparation;
 		stats->compile_requests += prep->compile_requests;
 		stats->aot_requests += prep->aot_requests;
 		stats->aot_index_hits += prep->aot_index_hits;

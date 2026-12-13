@@ -1,10 +1,13 @@
 #include "test.h"
 #include "../oracle/oracle.h"
-#include "jit/frontend.h"
+#include "jit/hi_tlb.h"
+#include "jit/rv64/rv64.h"
 #include "base/endian.h"
+#include <stdio.h>
 #include <string.h>
 #include <threads.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 
 static c64_engine *program(const uint32_t *words, unsigned n) {
 	c64_engine *e = nullptr;
@@ -68,6 +71,77 @@ static void budgets(void) {
 	c64_engine_destroy(jit);
 }
 
+static void unsigned_load_boundaries(void) {
+	c64_test_begin("unsigned load remains observable before signed add on fault and budget exits");
+	const uint32_t loads[] = {0x39400041, 0x79400041, 0xb9400041}; /* ldr{b,h,} w1,[x2] */
+	const uint32_t adds[] = {0x8b218801, 0x8b21a801, 0x8b21c801}; /* add x1,x0,w1,sxt{b,h,w} #2 */
+	enum { FIRST_FAULT, BUDGET, SECOND_FAULT, SUCCESS };
+	for (unsigned i = 0; i < C64_COUNT(loads); ++i) {
+		uint32_t sign = UINT32_C(1) << ((8u << i) - 1);
+		const uint32_t words[] = {loads[i], 0xf9400064, adds[i], 0xd4000001};
+		for (uint32_t value = sign - 1; value <= sign; ++value) {
+			for (unsigned stop = FIRST_FAULT; stop <= SUCCESS; ++stop) {
+				c64_engine *interp = program(words, C64_COUNT(words)), *jit;
+				C64_REQUIRE(interp);
+				interp->context.x[0] = 0x1234;
+				interp->context.x[1] = UINT64_MAX;
+				interp->context.x[2] = stop == FIRST_FAULT ? 0x3000 : 0x2000;
+				interp->context.x[3] = stop == SECOND_FAULT ? 0x3000 : 0x2008;
+				uint8_t bytes[4];
+				c64_store_le32(bytes, value);
+				C64_REQUIRE(c64_vm_write(interp->vm, 0x2000, bytes, sizeof(bytes), nullptr) == C64_OK);
+				C64_REQUIRE(c64_engine_clone(interp, &jit) == C64_OK);
+				C64_REQUIRE(enable(jit, false, C64_PRETRANSLATE_OFF));
+				c64_budget budget = {stop == BUDGET, 1};
+				c64_report_view a = c64_engine_run(interp, budget), b = c64_engine_run(jit, budget);
+				C64_CHECK(oracle_same_boundary(interp, jit, a, b));
+				if (stop == SECOND_FAULT || stop == BUDGET)
+					C64_CHECK(jit->context.x[1] == value && b.pc.value == 0x1004);
+				c64_engine_destroy(interp);
+				c64_engine_destroy(jit);
+			}
+		}
+	}
+}
+
+static void high_tlb_lifetime(void) {
+	c64_test_begin("lazy TLB allocation, access mode changes and same-address remapping");
+	const uint32_t svc = 0xd4000001;
+	c64_engine *e = program(&svc, 1);
+	C64_REQUIRE(e);
+	const uint64_t hi = C64_APERTURE + (C64_HI_TLB_SIZE - 1u) * C64_PAGE_SIZE;
+	c64_guest_range page = {{hi}, {C64_PAGE_SIZE}};
+	C64_REQUIRE(c64_vm_map(e->vm, page, 3) == C64_OK);
+	c64_jit j = {.flags = C64_FAST_STORES};
+	c64_native_frame f = {.vm = e->vm, .jit = &j};
+	const unsigned load = 8 | (1u << 8);
+	C64_CHECK(!c64_native_memory(&f, 0x2000, 0, load) && !j.hi_tlb);
+	j.exact = true;
+	f.exact = 1;
+	C64_CHECK(!c64_native_memory(&f, hi, 0, load) && !j.hi_tlb);
+	j.exact = false;
+	f.exact = 0;
+	C64_REQUIRE(c64_native_vector_address(&f, hi, 16) && f.hi_tlb && f.hi_tlb == j.hi_tlb);
+	c64_hi_tlb_entry *entry = &j.hi_tlb[C64_HI_TLB_SIZE - 1];
+	C64_CHECK((entry->tag & 3) == 3 && j.hi_tlb_dirty == (UINT64_C(1) << 63));
+	j.flags = 0;
+	c64_hi_tlb_sync(&j, e->vm->mapping_epoch, false);
+	C64_CHECK(!entry->tag && !j.hi_tlb_dirty);
+	C64_CHECK(!c64_native_memory(&f, hi, 0, load) && (entry->tag & 3) == 1);
+	C64_REQUIRE(c64_vm_unmap(e->vm, page) == C64_OK && c64_vm_map(e->vm, page, 3) == C64_OK);
+	uint8_t byte = 73;
+	C64_REQUIRE(c64_vm_write(e->vm, hi, &byte, 1, nullptr) == C64_OK);
+	C64_CHECK(c64_native_memory(&f, hi, 0, load) == byte && j.hi_tlb_mapping_epoch == e->vm->mapping_epoch);
+	C64_CHECK(*(const uint8_t *)(entry->host + hi) == byte);
+	c64_hi_tlb_reset(&j, UINT64_MAX, false);
+	C64_REQUIRE(c64_vm_protect(e->vm, page, C64_PERM_READ) == C64_OK);
+	c64_hi_tlb_sync(&j, e->vm->mapping_epoch, false);
+	C64_CHECK(!j.hi_tlb_dirty && !entry->tag && j.hi_tlb_mapping_epoch == e->vm->mapping_epoch);
+	C64_CHECK(!c64_native_vector_address(&f, hi, 256 | 16));
+	free(j.hi_tlb);
+	c64_engine_destroy(e);
+}
+
 static void high_tlb_widths(void) {
 	c64_test_begin("high VA scalar TLB widths, final bytes, cross-page fault and read-only remap");
 	const uint64_t hi = C64_APERTURE + 0x20000;
@@ -89,12 +163,14 @@ static void high_tlb_widths(void) {
 	cfg.va_mode = C64_VA_NO_GUARD;
 	cfg.pretranslate = C64_PRETRANSLATE_OFF;
 	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	C64_CHECK(!e->jit->hi_tlb);
 	e->context.x[1] = hi + 4088;
 	e->context.x[3] = UINT64_C(0x88776655fedcba98);
 	e->context.x[8] = hi + 4095;
 	e->context.x[9] = hi + 4089;
 	c64_report_view v = c64_engine_run(e, (c64_budget){false, 0});
 	C64_CHECK(v.kind == C64_EXIT_FAULT && v.pc.value == 0x1028 && v.fault.address.value == hi + 4096);
+	C64_CHECK(e->jit->hi_tlb && e->jit->hi_tlb_dirty);
 	C64_CHECK(e->context.x[4] == 0x98 && e->context.x[5] == 0xba98 &&
 				e->context.x[6] == 0xfedcba98 && e->context.x[7] == e->context.x[3] &&
 				e->context.x[8] == 0x88);
@@ -104,6 +180,59 @@ static void high_tlb_widths(void) {
 	v = c64_engine_run(e, (c64_budget){false, 0});
 	C64_CHECK(v.kind == C64_EXIT_FAULT && v.pc.value == 0x1004 && v.fault.access == C64_ACCESS_WRITE);
 	C64_CHECK(e->context.x[2] == UINT64_C(0x88776655fedcba98));
+	c64_engine_destroy(e);
+}
+
+static void high_tlb_signed_and_reservation(void) {
+	c64_test_begin("high VA inline TLB signed loads and active reservation clearing");
+	const uint64_t hi = C64_APERTURE + 0x30000;
+	const uint64_t lo = 0x20000;
+	const uint32_t words[] = {
+		0x39800024, /* ldrsb x4, [x1] */
+		0x39c00025, /* ldrsb w5, [x1] */
+		0x79800026, /* ldrsh x6, [x1] */
+		0x79c00027, /* ldrsh w7, [x1] */
+		0xb9800028, /* ldrsw x8, [x1] */
+		0x885f7c49, /* ldxr w9, [x2] */
+		0xb9000823, /* str w3, [x1, #8] */
+		0x880a7c43, /* stxr w10, w3, [x2] */
+		0xd4000001, /* svc #0 */
+	};
+	c64_engine *e = program(words, C64_COUNT(words));
+	C64_REQUIRE(e);
+	C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{hi}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{lo}, {4096}}, 3) == C64_OK);
+	uint8_t init_hi[16] = {0x98, 0xba, 0xdc, 0xfe, 0x55, 0x66, 0x77, 0x88};
+	uint8_t init_lo[8] = {0x2a, 0x00, 0x00, 0x00};
+	const uint64_t hi_off = 0x308; /* Non-zero bits [11:8] exercise hi_tlb index masking. */
+	C64_REQUIRE(c64_vm_write(e->vm, hi + hi_off, init_hi, sizeof(init_hi), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(e->vm, lo, init_lo, sizeof(init_lo), nullptr) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_NO_GUARD;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	/* Run twice: pass 0 fills hi_tlb, pass 1 exercises inline hi_tlb hits. */
+	for (unsigned pass = 0; pass < 2; ++pass) {
+		e->context.pc.value = 0x1000;
+		e->context.x[1] = hi + hi_off;
+		e->context.x[2] = lo;
+		e->context.x[3] = 0x12345678u + pass;
+		e->context.x[10] = 0;
+		c64_report_view v = c64_engine_run(e, (c64_budget){false, 0});
+		C64_CHECK(v.kind == C64_EXIT_SYSCALL);
+		C64_CHECK(e->context.x[4] == UINT64_C(0xffffffffffffff98));
+		C64_CHECK(e->context.x[5] == UINT64_C(0x00000000ffffff98));
+		C64_CHECK(e->context.x[6] == UINT64_C(0xffffffffffffba98));
+		C64_CHECK(e->context.x[7] == UINT64_C(0x00000000ffffba98));
+		C64_CHECK(e->context.x[8] == UINT64_C(0xfffffffffedcba98));
+		C64_CHECK(e->context.x[9] == 0x2a);
+		/* The high-VA store cleared the active reservation so stxr must fail (1). */
+		C64_CHECK(e->context.x[10] == 1);
+		uint8_t got[4] = {0};
+		C64_REQUIRE(c64_vm_read(e->vm, hi + hi_off + 8, got, sizeof(got), nullptr) == C64_OK);
+		C64_CHECK(c64_load_le32(got) == 0x12345678u + pass);
+	}
 	c64_engine_destroy(e);
 }
 
@@ -242,11 +371,24 @@ static void tlb(void) {
 	C64_CHECK(c64_engine_step(e).fault.kind == C64_FAULT_PROTECTION);
 	c64_engine_destroy(e);
 }
-static void aperture(c64_va_mode mode) {
+
+/* The exact aperture leaves the first 64 KiB unmapped. A host that permits
+	mappings there cannot guarantee the guard, even when the range is free. */
+static bool host_guards_low_addresses(void) {
+	FILE *f = fopen("/proc/sys/vm/mmap_min_addr", "r");
+	if (!f)
+		return false;
+	unsigned long minimum;
+	bool guarded = fscanf(f, "%lu", &minimum) == 1 && minimum >= C64_APERTURE_HEAD;
+	fclose(f);
+	return guarded;
+}
+
+static void aperture(c64_va_mode mode, bool map_low) {
 	const char *names[] = {"auto", "exact VA pair fault with dirty fixed and borrowed registers",
 							"biased VA pair fault with dirty fixed and borrowed registers",
 							"unguarded VA pair fault", "portable pair fault with resident state"};
-	c64_test_begin(names[mode]);
+	c64_test_begin(map_low ? "exact VA fallback preserves pair faults with a low guest page" : names[mode]);
 	uint32_t words[20];
 	const unsigned core[] = {0, 1, 2, 3, 4, 31, 19, 20, 21, 22, 23, 30};
 	unsigned n = 0;
@@ -261,6 +403,8 @@ static void aperture(c64_va_mode mode) {
 	words[n++] = 0x17fffffb;
 	c64_engine *ref = c64_test_chain_program(0x41000 - 13 * 4, words, n), *jit;
 	C64_REQUIRE(ref);
+	if (map_low)
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{4096}, {4096}}, C64_PERM_READ) == C64_OK);
 	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {8192}}, 3) == C64_OK);
 	uint8_t data[8];
 	c64_store_le64(data, 0xfeedbeef);
@@ -277,7 +421,9 @@ static void aperture(c64_va_mode mode) {
 	cfg.engine = C64_ENGINE_JIT;
 	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
 	unsigned flags = jit->jit->flags;
-	if (mode == C64_VA_PORTABLE)
+	bool portable = mode == C64_VA_PORTABLE ||
+					(mode == C64_VA_EXACT && (map_low || !host_guards_low_addresses()));
+	if (portable)
 		C64_CHECK(!(flags & C64_DIRECT_VA));
 	else {
 		C64_REQUIRE(flags & C64_DIRECT_VA);
@@ -299,7 +445,7 @@ static void aperture(c64_va_mode mode) {
 				b.fault.address.value == 0x51000 && b.instructions == 17 &&
 				jit->context.x[0] == 0xfeedbeef && jit->context.x[2] == 0x50ff8);
 	C64_CHECK(jit->jit->stats.chain_hits &&
-				jit->jit->stats.direct_faults == (mode == C64_VA_PORTABLE ? 0u : 1u));
+				jit->jit->stats.direct_faults == (portable ? 0u : 1u));
 	c64_engine_destroy(ref);
 	c64_engine_destroy(jit);
 }
@@ -453,15 +599,19 @@ static void concurrent_faults(void) {
 		c64_engine_destroy(args[i].e);
 }
 void c64_test_fault(void) {
+	high_tlb_lifetime();
 	if (!c64_native_available())
 		return;
 	budgets();
+	unsigned_load_boundaries();
 	pair_faults();
 	high_tlb_widths();
+	high_tlb_signed_and_reservation();
 	invalidation();
 	tlb();
 	for (unsigned m = C64_VA_EXACT; m <= C64_VA_PORTABLE; ++m)
-		aperture((c64_va_mode)m);
+		aperture((c64_va_mode)m, false);
+	aperture(C64_VA_EXACT, true);
 	stale_base();
 	signed_pair();
 	indexed_bounds();

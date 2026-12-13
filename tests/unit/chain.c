@@ -1,5 +1,7 @@
 #include "test.h"
+#include "compiler/storage.h"
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include "loader/host_thunk.h"
 #include "base/endian.h"
 #include "../oracle/oracle.h"
@@ -160,6 +162,51 @@ static void rewritten_successor(void) {
 					e->context.x[0] == 9 && e->jit->stats.invalidations);
 		c64_engine_destroy(e);
 	}
+}
+
+static void invalidation_ranges(void) {
+	c64_test_begin("merged invalidations preserve gaps and discard stale cross-page links");
+	const uint32_t words[] = {0x14000001, 0x91000400, 0xd4000001};
+	c64_engine *e = c64_test_chain_program(0x40ffc, words, 3);
+	C64_REQUIRE(e && c64_vm_map(e->vm, (c64_guest_range){{0x42000}, {20 * 4096}}, 7) == C64_OK);
+	uint8_t bytes[4];
+	c64_store_le32(bytes, words[2]);
+	for (unsigned i = 0; i < 20; ++i)
+		C64_REQUIRE(c64_vm_write(e->vm, 0x42000 + i * 4096, bytes, 4, nullptr) == C64_OK);
+	C64_REQUIRE(native(e, true, C64_VA_PORTABLE));
+	C64_REQUIRE(c64_engine_run(e, (c64_budget){true, 3}).kind == C64_EXIT_SYSCALL);
+	c64_jit_block *block;
+	for (unsigned i = 0; i < 20; ++i)
+		C64_REQUIRE(c64_jit_lookup(e, (c64_guest_pc){0x42000 + i * 4096}, false, &block) == C64_OK);
+	C64_REQUIRE(e->jit->host_count >= 16);
+	c64_vm_bump_code_epoch(e->vm, 0x48, 0x49);
+	c64_vm_bump_code_epoch(e->vm, 0x46, 0x47);
+	c64_vm_bump_code_epoch(e->vm, 0x47, 0x48);
+	c64_vm_bump_code_epoch(e->vm, 0x42, 0x42);
+	c64_vm_bump_code_epoch(e->vm, 0x46, 0x47);
+	c64_store_le32(bytes, 0x91002000); /* add x0,x0,#8 */
+	C64_REQUIRE(c64_vm_write(e->vm, 0x41000, bytes, 4, nullptr) == C64_OK);
+	uint64_t removed = e->jit->stats.invalidations, hits = e->jit->stats.cache_hits;
+	c64_chain_sync(e);
+	C64_CHECK(e->jit->stats.invalidations - removed == 6);
+	C64_REQUIRE(c64_jit_lookup(e, (c64_guest_pc){0x43000}, false, &block) == C64_OK);
+	C64_CHECK(e->jit->stats.cache_hits == hits + 1);
+	e->context.pc.value = 0x40ffc;
+	C64_CHECK(c64_engine_run(e, (c64_budget){true, 3}).kind == C64_EXIT_SYSCALL && e->context.x[0] == 9);
+	c64_test_begin("missing and overrun invalidation records still force a full link refresh");
+	for (unsigned overrun = 0; overrun < 2; ++overrun) {
+		c64_store_le32(bytes, overrun ? 0x91001000 : 0x91000800);
+		C64_REQUIRE(c64_vm_write(e->vm, 0x41000, bytes, 4, nullptr) == C64_OK);
+		if (overrun) {
+			for (unsigned i = 0; i < C64_CODE_INVAL_SLOTS; ++i)
+				c64_vm_bump_code_epoch(e->vm, 0x48, 0x49);
+		} else
+			e->vm->code_inval[e->vm->code_epoch % C64_CODE_INVAL_SLOTS].epoch = 0;
+		e->context.pc.value = 0x40ffc;
+		C64_CHECK(c64_engine_run(e, (c64_budget){true, 3}).kind == C64_EXIT_SYSCALL &&
+					e->context.x[0] == (overrun ? 15u : 11u));
+	}
+	c64_engine_destroy(e);
 }
 
 static void helper_clobbers(void) {
@@ -540,6 +587,96 @@ static void thunk_and_callback_paths(void) {
 	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 142);
 	c64_engine_destroy(e);
 }
+
+static void rebind_exec_attribution_and_memory_stats(void) {
+	c64_test_begin("in-process exec rebind reactivates code, attributes recompiles, and accounts memory");
+	const uint32_t prog1[] = {
+		0xd2800160, /* mov x0, #11 */
+		0xd4000001, /* svc #0 */
+	};
+	const uint32_t prog2[] = {
+		0xd28002c0, /* mov x0, #22 */
+		0xd4000001, /* svc #0 */
+	};
+	const uint32_t prog3[] = {
+		0xd2800420, /* mov x0, #33 */
+		0xd4000001, /* svc #0 */
+	};
+	c64_engine *e = c64_test_chain_program(0x40000, prog1, C64_COUNT(prog1));
+	C64_REQUIRE(e);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	c64_jit *j = e->jit;
+	C64_REQUIRE(j);
+	c64_report_view r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 11);
+	C64_CHECK(j->stats.compile_requests ==
+				j->recompile_cold + j->recompile_source + j->recompile_epoch);
+	C64_CHECK(j->recompile_cold >= 1 && !j->recompile_source && !j->recompile_epoch);
+	size_t jit_bytes = c64_jit_memory_bytes(j);
+	C64_CHECK(jit_bytes > sizeof(*j));
+	size_t memo_entries = 0, memo_bytes = 0;
+	c64_memo_stats(&memo_entries, &memo_bytes);
+	size_t pool_count = 0, pool_bytes = 0;
+	c64_arena_pool_stats(&pool_count, &pool_bytes);
+	C64_CHECK((pool_count == 0) == (pool_bytes == 0));
+
+	/* 1. Rebind onto a new VM with identical code at 0x40000: reactivates without recompiling. */
+	c64_engine *e2 = c64_test_chain_program(0x40000, prog1, C64_COUNT(prog1));
+	C64_REQUIRE(e2);
+	j->stats = (c64_jit_stats){0};
+	j->reactivated_blocks = j->recompile_cold = j->recompile_source = j->recompile_epoch = 0;
+	c64_jit_rebind_exec(e2, j);
+	e->jit = nullptr;
+	r = c64_engine_run(e2, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e2->context.x[0] == 11);
+	C64_CHECK(j->reactivated_blocks >= 1 && j->stats.compile_requests == 0);
+
+	/* 2. Rebind exec onto a new VM with different code at 0x40000 and new code at 0x40020. */
+	c64_engine *e3 = c64_test_chain_program(0x40000, prog2, C64_COUNT(prog2));
+	C64_REQUIRE(e3);
+	C64_REQUIRE(c64_vm_write(e3->vm, 0x40020, prog3, sizeof(prog3), nullptr) == C64_OK);
+	j->stats = (c64_jit_stats){0};
+	j->reactivated_blocks = j->recompile_cold = j->recompile_source = j->recompile_epoch = 0;
+	c64_jit_rebind_exec(e3, j);
+	e2->jit = nullptr;
+	r = c64_engine_run(e3, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e3->context.x[0] == 22);
+	C64_CHECK(j->recompile_source == 1 && j->recompile_cold == 0 && j->recompile_epoch == 0);
+	e3->context.pc.value = 0x40020;
+	r = c64_engine_run(e3, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e3->context.x[0] == 33);
+	C64_CHECK(j->recompile_cold == 1 && j->recompile_source == 1);
+	C64_CHECK(j->stats.compile_requests ==
+				j->recompile_cold + j->recompile_source + j->recompile_epoch);
+
+	/* 3. Mode mismatch across rebind_exec attributes to recompile_epoch. */
+	c64_engine *e4 = c64_test_chain_program(0x40000, prog2, C64_COUNT(prog2));
+	C64_REQUIRE(e4);
+	__atomic_store_n(&e4->vm->threaded, true, __ATOMIC_RELEASE);
+	c64_jit_rebind(e4, j);
+	e3->jit = nullptr;
+	/* Force a flags mismatch against the previously compiled single-thread open-budget block. */
+	j->open_budget = false;
+	j->flags &= ~(unsigned)C64_OPEN_BUDGET;
+	r = c64_engine_run(e4, (c64_budget){true, 16});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e4->context.x[0] == 22);
+	C64_CHECK(j->recompile_epoch >= 1);
+	C64_CHECK(j->stats.compile_requests ==
+				j->recompile_cold + j->recompile_source + j->recompile_epoch);
+
+	c64_engine_destroy(e4);
+	c64_engine_destroy(e3);
+	c64_engine_destroy(e2);
+	c64_engine_destroy(e);
+	(void)c64_arena_pool_trim(0);
+	c64_arena_pool_stats(&pool_count, &pool_bytes);
+	C64_CHECK(pool_count == 0 && pool_bytes == 0);
+}
 void c64_test_chain(void) {
 	layout();
 	if (!c64_native_available())
@@ -548,6 +685,7 @@ void c64_test_chain(void) {
 	calls();
 	linked_smc();
 	rewritten_successor();
+	invalidation_ranges();
 	helper_clobbers();
 	direct_edges();
 	budget_modes();
@@ -557,4 +695,5 @@ void c64_test_chain(void) {
 	flag_fusion_and_unguard();
 	exclusive_mixed_paths();
 	thunk_and_callback_paths();
+	rebind_exec_attribution_and_memory_stats();
 }

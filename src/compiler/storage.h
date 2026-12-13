@@ -4,6 +4,7 @@
 #include <time.h>
 
 enum { C64_AOT_LIMIT = 4096, C64_AOT_BYTES = 64 * 1024 * 1024 };
+typedef enum { C64_CACHE_MISS, C64_CACHE_HIT, C64_CACHE_REJECT } c64_cache_lookup;
 typedef struct {
 	int dir;
 	uint64_t budget, used;
@@ -17,14 +18,19 @@ void c64_storage_close(c64_storage *s);
 c64_byte_span c64_storage_read(const c64_storage *s, const c64_digest *id, bool bundle, size_t max,
 								ino_t *inode);
 size_t c64_storage_read_pack(const c64_storage *s, const c64_digest *id, uint8_t *buf, size_t max);
+/* A miss can still supply the normalized key for the matching write-back. */
+typedef struct {
+	c64_digest id;
+	bool known;
+} c64_pack_probe;
 bool c64_pack_exists(const c64_storage *s, const c64_block_key *key);
 void c64_storage_discard_bundle(c64_storage *s, const c64_digest *id, ino_t inode);
 void c64_storage_unmap(c64_byte_span span);
 bool c64_storage_write(c64_storage *s, const c64_digest *id, bool bundle, c64_byte_span bytes);
 bool c64_pack_id(const c64_block_key *key, c64_digest *out);
 bool c64_pack_get(c64_storage *s, c64_frozen *r, c64_artifact *a);
-bool c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a, c64_digest *out_id,
-						bool *have_id);
+c64_cache_lookup c64_pack_get_fast(c64_storage *s, c64_frozen *r, c64_artifact *a,
+									c64_pack_probe *probe);
 bool c64_pack_put(c64_storage *s, const c64_block_key *request, const c64_artifact *a);
 bool c64_pack_put_id(c64_storage *s, const c64_block_key *request, const c64_artifact *a,
 					const c64_digest *known_id);
@@ -34,7 +40,8 @@ bool c64_prefix_matches(const c64_block_key *request, const c64_block_key *built
 uint64_t c64_memo_hash(const c64_block_key *k);
 bool c64_memo_exists(const c64_block_key *key);
 bool c64_memo_get(c64_frozen *r, c64_artifact *a);
-void c64_memo_put(const c64_block_key *request, c64_artifact *a);
+void c64_memo_put(const c64_block_key *request, const c64_artifact *a);
+void c64_memo_stats(size_t *entries, size_t *bytes);
 void c64_memo_prefork(void);
 void c64_memo_postfork_parent(void);
 void c64_memo_fork_child(void);
@@ -45,7 +52,10 @@ bool c64_shm_open_dir(const char *dir, uint64_t max_bytes);
 void c64_shm_close(void);
 bool c64_shm_active(void);
 bool c64_shm_exists(const c64_block_key *key);
-bool c64_shm_get(c64_frozen *r, c64_artifact *a);
+c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a);
+static inline bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
+	return c64_shm_lookup(r, a) == C64_CACHE_HIT;
+}
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a);
 void c64_shm_prefork(void);
 void c64_shm_postfork_parent(void);
@@ -58,6 +68,8 @@ typedef struct {
 	uint32_t count;
 	bool heap, borrowed;
 	ino_t inode;
+	/* Private to this executor, even when the bytes belong to the loader. */
+	uint64_t rejected[(C64_AOT_LIMIT + 63) / 64];
 } c64_bundle;
 typedef struct {
 	uint64_t pc;
@@ -69,13 +81,16 @@ bool c64_bundle_build(c64_bundle *b, c64_storage *s, const c64_digest *plan, c64
 						unsigned count);
 void c64_bundle_close(c64_bundle *b);
 c64_byte_span c64_bundle_find(const c64_bundle *b, uint64_t pc);
-bool c64_bundle_get(const c64_bundle *b, c64_storage *s, c64_frozen *r, c64_artifact *a);
+c64_cache_lookup c64_bundle_get(c64_bundle *b, c64_storage *s, c64_frozen *r, c64_artifact *a);
 typedef struct c64_backend {
+	/* Without a pool, demand compilation runs synchronously. A forked AOT
+		executor can still use a single external compiler via demand_worker. */
 	c64_pool *pool;
+	c64_worker demand_worker;
+	char *demand_worker_path;
 	c64_storage disk;
 	c64_bundle bundle;
-	bool process, aot, inline_demand;
+	bool process;
 } c64_backend;
-c64_status c64_aot_prepare(c64_engine *e, const uint64_t *roots, size_t count);
-void c64_jit_discover(const c64_frozen *r, c64_cfg_node *node);
+c64_status c64_aot_prepare(c64_engine *e, const c64_run_config *run, const uint64_t *roots, size_t count);
 #endif

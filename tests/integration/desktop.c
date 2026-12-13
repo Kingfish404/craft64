@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
 #include <linux/openat2.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -475,6 +476,19 @@ static void proc_identity(const char *argv0) {
 	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 29);
 }
 
+static void futex_permissions(void) {
+	int *word = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(word != MAP_FAILED);
+	int first = 0;
+	int op = FUTEX_OP(FUTEX_OP_SET, 7, FUTEX_OP_CMP_EQ, 0);
+	assert(syscall(SYS_futex, &first, FUTEX_WAKE_OP_PRIVATE, 1, 1, word, op) == -1 && errno == EFAULT);
+	assert(syscall(SYS_futex, word, FUTEX_TRYLOCK_PI_PRIVATE, 0, 0, NULL, 0) == -1 && errno == EFAULT);
+	assert(*word == 0);
+	assert(mprotect(word, 4096, PROT_READ | PROT_WRITE) == 0);
+	assert(syscall(SYS_futex, &first, FUTEX_WAKE_OP_PRIVATE, 1, 1, word, op) == 0 && *word == 7);
+	assert(munmap(word, 4096) == 0);
+}
+
 static void demand_private_and_vdso(void) {
 	/* Verify AArch64 vDSO ELF is advertised via AT_SYSINFO_EHDR and listed in /proc/self/maps. */
 	unsigned long ehdr = getauxval(AT_SYSINFO_EHDR);
@@ -559,6 +573,7 @@ int main(int argc, char **argv) {
 	assert(after - before >= 1000000);
 	proc_descriptors();
 	proc_identity(argv[0]);
+	futex_permissions();
 	demand_private_and_vdso();
 	sparse_memory();
 	notifications();

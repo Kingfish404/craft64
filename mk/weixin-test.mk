@@ -5,7 +5,8 @@ weixin-fetch:
 	@$(MAKE) --no-print-directory -C tests/weixin OUT="$(WEIXIN_DIR)" WEIXIN_URL="$(WEIXIN_URL)" \
 	    AARCH64_CC="$(AARCH64_FIXTURE_CC)" QEMU_AARCH64="$(QEMU_AARCH64)" prepare
 
-weixin-test: all cross-build rootfs weixin-fetch
+##@ Cross & Workloads
+weixin-test: all cross-build rootfs weixin-fetch ## Verify WeChat Linux ARM64 AppImage parity across four tiers
 	@AARCH64_CC="$(AARCH64_FIXTURE_CC)" sh tests/integration/desktop.sh "$(CLI)"
 	@python3 -B tests/weixin/parity.py --weixin "$(WEIXIN_DIR)" --rootfs "$(abspath $(AARCH64_ROOTFS))" \
 	    --host "$(abspath $(CLI))" --rv64 "$(abspath $(BUILD_ROOT)/rv64/craft64)" \

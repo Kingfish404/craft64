@@ -1,3 +1,4 @@
+#include "jit/hi_tlb.h"
 #include "jit/rv64/rvv/internal.h"
 
 bool rv_atomic_form(const c64_helper *h, unsigned flags) {
@@ -169,11 +170,14 @@ void rv_v_config(rv_emitter *e, unsigned size) {
 	}
 }
 void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, unsigned m) {
-	/* On X100 a scalar FP writer can mask flags raised by the following
-		vector FP operation. Serialize at the transition, once per group. */
-	if (mode == FVV && e->scalar_fp_pending) {
-		rv_put(e, rv_csr(0, 2, 0, 1));
-		e->scalar_fp_pending = false;
+	/* On X100 a scalar FP writer can mask flags raised by a following vector FP
+		operation (and vice versa). Serialize at the transition, once per group. */
+	if (mode == FVV) {
+		if (e->scalar_fp_pending) {
+			rv_put(e, rv_csr(0, 2, 0, 1));
+			e->scalar_fp_pending = false;
+		}
+		e->rvv_fp_pending = true;
 	}
 	rv_put(e, rv_vop(fn, mode, d, n, m));
 }
@@ -204,6 +208,7 @@ void rv_v_flush_fflags_nx(rv_emitter *e) {
 	rv_bind(e, exact, rv_offset(e));
 	e->fflags_pending = false;
 	e->scalar_fp_pending = false;
+	e->rvv_fp_pending = false;
 }
 void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
 							bool flush_fflags) {
@@ -280,8 +285,13 @@ void rv_vector_loop_sync(rv_emitter *e) {
 			if (reload_q & rv_v_bit(q))
 				rv_v_context_mem(e, false, q);
 	}
-	if (!e->loop_defers_fflags)
+	if (!e->loop_defers_fflags) {
 		rv_v_flush_fflags_nx(e);
+	} else if (e->scalar_fp_pending || e->rvv_fp_pending) {
+		rv_put(e, rv_csr(0, 2, 0, 1));
+		e->scalar_fp_pending = false;
+		e->rvv_fp_pending = false;
+	}
 	e->q_loaded = e->loop_q_pin;
 	e->q_dirty = e->loop_q_pin;
 	e->q_size = 0;
@@ -401,11 +411,11 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 	c64_page *p = c64_translate_page(vm, addr / C64_PAGE_SIZE);
 	if (!p || !(p->permissions & (store ? C64_PERM_WRITE : C64_PERM_READ)))
 		return nullptr;
-	if (store) {
-		if (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC))
-			return nullptr;
-		if (!(f->exact & 1u) && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
-			return c64_page_data(vm, p) + addr % C64_PAGE_SIZE;
+	if (store && (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC) ||
+				!c64_page_materialize(vm, p)))
+		return nullptr;
+	bool threaded = !(f->exact & 1u) && __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+	if (store && !threaded) {
 		if (vm->direct.mapping)
 			c64_native_commit_stores(f);
 		if (__atomic_load_n(&vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX)
@@ -417,19 +427,9 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 		if (vm->direct.generations && c64_in_aperture(p->number))
 			__atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELAXED);
 	}
-	if (!(f->exact & 1u) && f->hi_tlb && !c64_in_aperture(p->number)) {
-		uint64_t vpn = p->number;
-		uint64_t tlb_flags = (p->permissions & C64_PERM_READ) ? 1u : 0u;
-		bool fast_stores = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) ||
-							(f->jit && (f->jit->flags & C64_FAST_STORES));
-		if (fast_stores && (p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE &&
-			!c64_page_aliased(p))
-			tlb_flags |= 2u;
-		if (tlb_flags) {
-			c64_hi_tlb_entry *te = &f->hi_tlb[vpn & (C64_HI_TLB_SIZE - 1u)];
-			te->tag = (vpn << 2) | tlb_flags;
-			te->host = (uintptr_t)c64_page_data(vm, p) - (uintptr_t)(vpn << 12);
-		}
+	if (!(f->exact & 1u) && f->jit && !c64_in_aperture(p->number)) {
+		c64_hi_tlb_access(f->jit, vm, p, threaded);
+		f->hi_tlb = f->jit->hi_tlb;
 	}
 	return c64_page_data(vm, p) + addr % C64_PAGE_SIZE;
 }

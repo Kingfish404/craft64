@@ -39,7 +39,8 @@ bench-inputs: fixtures
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar" > "$(abspath $(BUILD_ROOT)/neon)/expected"
 	@"$(abspath $(BUILD_ROOT)/neon)/scalar-long" > "$(abspath $(BUILD_ROOT)/neon)/expected-long"
 
-bench: rv64-release-rva23 bench-inputs
+##@ Cross & Workloads
+bench: rv64-release-rva23 bench-inputs ## Record standalone RVA23 release benchmark measurements
 	@env CRAFT64_BIN="$(RVA23_RELEASE)/craft64" QEMU_RISCV64="$(QEMU_RISCV64)" \
 		BENCH_CPU_MODEL="$(QEMU_VECTOR_CPU),vlen=256" QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" \
 		RESULTS_DIR="$(RESULTS_DIR)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" \
@@ -47,8 +48,9 @@ bench: rv64-release-rva23 bench-inputs
 		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" EMBENCH_GSF="$(EMBENCH_GSF)" \
 		BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" tests/bench/record.sh
 
+##@ Install & Packaging
 # End-user runtime tarballs (no tests, fixtures, benchmarks or source trees).
-package: rv64-release-gc rv64-release-rva22 rv64-release-rva23
+package: rv64-release-gc rv64-release-rva22 rv64-release-rva23 ## Build end-user runtime tarballs (rv64gc, rva22, rva23)
 	@PACKAGE_KIND=release BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
 		RV64_CC="$(RV64_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
@@ -57,7 +59,7 @@ package: rv64-release-gc rv64-release-rva22 rv64-release-rva23
 		tools/cross/package.sh
 
 # Developer offline qualification and benchmark kits (separate from end-user releases).
-dev-kit: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs
+dev-kit: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs ## Build developer offline qualification and benchmark kits
 	@PACKAGE_KIND=devkit BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" RV64_SYSROOT="$(QEMU_LD_PREFIX)" \
 		RV64_CC="$(RV64_CC)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" RV64_CFLAGS="$(RV64_CFLAGS)" \
@@ -66,11 +68,11 @@ dev-kit: rv64-release-gc rv64-release-rva22 rv64-release-rva23 bench-inputs
 		tools/cross/package.sh --devkit
 
 # End-user Debian/Ubuntu packages (no tests, fixtures or benchmarks).
-deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23
+deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23 ## Build reproducible Debian packages (.deb)
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" tools/cross/deb.sh
 
-release-bundle: package deb
+release-bundle: package deb ## Build kits, .deb packages, source archive and SHA256SUMS
 	@set -eu; version=$$(awk '/^#define C64_VERSION / {gsub(/"/,"",$$3); print $$3}' include/craft64/types.h); \
 		src="craft64-$$version-src.tar.gz"; \
 		tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
@@ -85,14 +87,14 @@ release-bundle: package deb
 		           craft64-rva23_"$$version"_riscv64.deb > SHA256SUMS); \
 		echo "Release bundle ready in $(PACKAGE_DIR) (version $$version)"
 
-package-test: package deb fixtures
+package-test: package deb fixtures ## Verify offline kits and Debian packages in isolation
 	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" \
 		RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
 		RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \
 		GUEST_FIXTURE="$(abspath $(BUILD_ROOT)/cross/aarch64-linux/hello-stdio)" \
 		tests/integration/package.sh "$(PACKAGE_DIR)"
 
-devkit-test: dev-kit
+devkit-test: dev-kit ## Verify developer offline kits in isolation
 	@QEMU_RISCV64="$(QEMU_RISCV64)" GC_CPU="$(QEMU_CPU)" \
 		RVA22_CPU="$(QEMU_RVA22_VECTOR_CPU),vlen=256" \
 		RVA23_CPU="$(QEMU_VECTOR_CPU),vlen=256" \

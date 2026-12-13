@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 
 /* Inputs are live SSA locations or t0/t1. a0 is the result. Scratch
 	arguments a3..a7 are free at all integer and predicate operations. */

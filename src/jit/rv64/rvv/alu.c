@@ -23,19 +23,30 @@ static void reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_
 }
 static void pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned idx = rv_v_scratch(e, &reserved), odd = rv_v_scratch(e, &reserved);
-	unsigned a = rv_v_scratch(e, &reserved), b = rv_v_scratch(e, &reserved), t = rv_v_scratch(e, &reserved);
+	unsigned a = rv_v_scratch(e, &reserved), b = rv_v_scratch(e, &reserved);
 	unsigned fn = h->id == C64_H_UMAXP ? 6 : h->id == C64_H_UMINP ? 4 : 0;
+	unsigned lanes = h->length / h->size;
 	rv_v_op(e, 20, MVV, idx, 0, 17); /* vid.v */
 	rv_v_op(e, 37, VI, idx, idx, 1);
+	/* Repeated input needs two identical halves. Wrap the gather indices
+		at the guest width, independent of the host vector length. */
+	if (h->rn == h->rm)
+		rv_v_op(e, 9, VI, idx, idx, lanes - 1);
 	rv_v_op(e, 0, VI, odd, idx, 1);
 	rv_v_op(e, 12, VV, a, h->rn, idx);
-	rv_v_op(e, 12, VV, t, h->rn, odd);
-	rv_v_op(e, fn, VV, a, a, t);
-	rv_v_op(e, 12, VV, b, h->rm, idx);
-	rv_v_op(e, 12, VV, t, h->rm, odd);
-	rv_v_op(e, fn, VV, b, b, t);
-	rv_v_op(e, 14, VI, a, b, h->length / (2u * h->size));
-	rv_v_op(e, 23, VV, h->rd, 0, a);
+	rv_v_op(e, 12, VV, b, h->rn, odd);
+	if (h->rn == h->rm) {
+		rv_v_op(e, fn, VV, h->rd, a, b);
+		return;
+	}
+	unsigned high = rv_v_scratch(e, &reserved);
+	/* The last gather can reuse the dead even index. Both inputs are
+		consumed before writing rd, and the two halves are independent. */
+	rv_v_op(e, 12, VV, high, h->rm, idx);
+	rv_v_op(e, 12, VV, idx, h->rm, odd);
+	rv_v_op(e, fn, VV, h->rd, a, b);
+	rv_v_op(e, fn, VV, high, high, idx);
+	rv_v_op(e, 14, VI, h->rd, high, lanes / 2);
 }
 static void unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned index = rv_v_scratch(e, &reserved), first = rv_v_scratch(e, &reserved), second = rv_v_scratch(e, &reserved);
@@ -907,6 +918,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_v_op(e, eq ? 25u : 27u, FVV, 0, z, n);
 		}
 		rv_put(e, rv_csr(R_A0, 2, 0, 1));
+		e->rvv_fp_pending = false;
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		rv_put(e, rv_vop(23, VI, out, z, 31) & ~rv_v_bit(25)); /* vmerge.vim out, z, -1, v0 */
@@ -964,6 +976,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		if (frm)
 			rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
 		rv_put(e, rv_csr(R_A0, 2, 0, 1));
+		e->rvv_fp_pending = false;
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		e->fflags_pending = true;

@@ -94,6 +94,13 @@ c64_status c64_worker_compile(c64_worker *w, const c64_frozen *r, c64_artifact *
 	return C64_ERR_FORMAT;
 }
 
+c64_status c64_worker_compile_retry(c64_worker *w, const c64_frozen *r, c64_artifact *out) {
+	c64_status st = c64_worker_compile(w, r, out);
+	if (st == C64_ERR_INTERNAL || st == C64_ERR_TIMEOUT)
+		return c64_worker_compile(w, r, out);
+	return st;
+}
+
 int c64_worker_serve(int fd) {
 	uint64_t id = 0;
 	for (;;) {

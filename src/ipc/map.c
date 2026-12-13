@@ -1,3 +1,4 @@
+#include "cpu/session.h"
 #include "executor/executor.h"
 #include "base/endian.h"
 

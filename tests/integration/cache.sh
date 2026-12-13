@@ -23,10 +23,12 @@ grep 'pack_writes=[1-9]' "$work/stats"
 test "$(stat -c %a "$cache")" = 700
 run "$@"
 grep 'compile_requests=0 pack_hits=[1-9]' "$work/stats"
+grep -Eq 'pack_rejects=0 pack_installs=[1-9]' "$work/stats"
 # Corrupt published headers between independent invocations.
 for f in "$cache"/*.c64pack; do printf 'BAD!' | dd of="$f" conv=notrunc status=none; done
 run "$@"
 grep 'pack_writes=[1-9]' "$work/stats"
+grep -Eq 'pack_rejects=[1-9]' "$work/stats"
 run "$@"
 grep 'compile_requests=0 pack_hits=[1-9]' "$work/stats"
 export CRAFT64_ARTIFACT_CACHE=off

@@ -54,20 +54,24 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) {
 			has_rel_timeout = true;
 		}
 	}
+	bool pi = cmd == FUTEX_LOCK_PI || cmd == FUTEX_LOCK_PI2 || cmd == FUTEX_TRYLOCK_PI ||
+				cmd == FUTEX_UNLOCK_PI;
+	bool writes_second = cmd == FUTEX_WAKE_OP || cmd == FUTEX_WAIT_REQUEUE_PI ||
+						cmd == FUTEX_CMP_REQUEUE_PI;
 	int64_t result = 0;
 	for (;;) {
 		if (!gated)
 			c64_vm_rdlock(p->vm);
 		bool had_direct = p->vm->direct.alias != nullptr;
-		c64_page *first_page = c64_translate_page(p->vm, a[0] / C64_PAGE_SIZE);
+		c64_page *first_page = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, pi ? C64_PERM_WRITE : C64_PERM_READ);
 		c64_page *second_page = nullptr;
 		void *u = nullptr, *v = nullptr;
-		if (first_page && (first_page->permissions & C64_PERM_READ)) {
+		if (first_page) {
 			u = c64_page_data(p->vm, first_page) + (a[0] % C64_PAGE_SIZE);
 			if (second) {
-				unsigned vperm = cmd == FUTEX_WAKE_OP ? C64_PERM_WRITE : C64_PERM_READ;
-				second_page = c64_translate_page(p->vm, a[4] / C64_PAGE_SIZE);
-				if (second_page && (second_page->permissions & vperm))
+				unsigned vperm = writes_second ? C64_PERM_WRITE : C64_PERM_READ;
+				second_page = c64_futex_page(p->vm, a[4] / C64_PAGE_SIZE, vperm);
+				if (second_page)
 					v = c64_page_data(p->vm, second_page) + (a[4] % C64_PAGE_SIZE);
 				else
 					first_page = nullptr;
@@ -79,8 +83,6 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) {
 				if (blocking && had_direct)
 					c64_desktop_futex_wait_register(p, t, (uintptr_t)u);
 			}
-		} else {
-			first_page = nullptr;
 		}
 		if (gated && t)
 			c64_gate_leave_shared(t);
@@ -428,8 +430,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				err = -EINVAL;
 				break;
 			}
-			c64_page *pg = c64_translate_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE);
-			if (!pg || !(pg->permissions & C64_PERM_READ)) {
+			c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
+			if (!pg) {
 				err = -EFAULT;
 				break;
 			}
@@ -472,13 +474,11 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			c64_gate_enter_shared(p, t);
 		else
 			c64_vm_rdlock(p->vm);
-		c64_page *pg = c64_translate_page(p->vm, a[0] / C64_PAGE_SIZE);
+		c64_page *pg = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, C64_PERM_READ);
 		void *u = nullptr;
-		if (pg && (pg->permissions & C64_PERM_READ)) {
+		if (pg) {
 			__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 			u = c64_page_data(p->vm, pg) + (a[0] % C64_PAGE_SIZE);
-		} else {
-			pg = nullptr;
 		}
 		if (gated && t)
 			c64_gate_leave_shared(t);
@@ -521,8 +521,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				err = -EINVAL;
 				break;
 			}
-			c64_page *pg = c64_translate_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE);
-			if (!pg || !(pg->permissions & C64_PERM_READ)) {
+			c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
+			if (!pg) {
 				err = -EFAULT;
 				break;
 			}

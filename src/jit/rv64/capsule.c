@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 #include <string.h>
 
 const uint8_t rv_core[32] = {[0] = 9,   [1] = 18,  [2] = 19,  [3] = 20,  [4] = 21,  [5] = 15,

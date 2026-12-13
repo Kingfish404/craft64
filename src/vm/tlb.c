@@ -47,8 +47,11 @@ c64_page *c64_translate_page(c64_vm *vm, uint64_t number) {
 	c64_page *page = index < vm->count ? vm->pages[index] : nullptr;
 	if (page && page->number != number)
 		page = nullptr;
-	/* Native portable hits address the inline page bytes directly. */
-	if (!page || !page->shared_host) {
+	/* Portable hits address the inline bytes directly and can write without
+		calling c64_vm_write. A slim descriptor never has inline bytes. */
+	if (!page || (!page->direct_only && !page->shared_host)) {
+		if (page && (page->permissions & C64_PERM_WRITE))
+			c64_page_mark_dirty(page);
 		__atomic_store_n(&entry->epoch, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&entry->page, page, __ATOMIC_RELEASE);
 		__atomic_store_n(&entry->epoch, epoch, __ATOMIC_RELEASE);

@@ -1,4 +1,5 @@
 #include "jit/frontend.h"
+#include "jit/rv64/emitter.h"
 #include <string.h>
 
 void c64_jit_metrics(c64_jit_stats *s, const c64_artifact *a) {

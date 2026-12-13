@@ -1,3 +1,4 @@
+#include "jit/frontend.h"
 #include "executor/executor.h"
 #include "compiler/storage.h"
 #include "base/endian.h"
@@ -89,7 +90,7 @@ c64_report_view c64_remote_run(c64_remote *r, c64_engine *e, c64_budget budget) 
 	c64_remote_poison(r);
 	return c64_boundary(e, C64_EXIT_INTERNAL, 0);
 }
-c64_status c64_remote_finalize(c64_remote *r, c64_jit_stats *stats) {
+c64_status c64_remote_finalize(c64_remote *r, c64_jit_totals *stats) {
 	uint8_t bytes[4096];
 	size_t n;
 	if (c64_exchange(r, C64_FINALIZE, 1, (c64_byte_span){0}, bytes, sizeof(bytes), &n) != C64_OK ||

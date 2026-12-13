@@ -13,7 +13,7 @@
 #include <malloc.h>
 #endif
 
-enum { HEAD = 65536 };
+enum { HEAD = C64_APERTURE_HEAD };
 static pthread_once_t low_hole_once = PTHREAD_ONCE_INIT;
 static bool low_hole_cached;
 
@@ -213,7 +213,7 @@ static bool pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t off) {
 	return true;
 }
 
-bool c64_direct_fork_child(c64_vm *vm) {
+bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 	c64_direct_va *d = &vm->direct;
 	if (!d->mapping || d->fd < 0 || !d->alias)
 		return false;
@@ -252,6 +252,8 @@ bool c64_direct_fork_child(c64_vm *vm) {
 					close(new_fd);
 					return false;
 				}
+				if (copy)
+					copy->bytes += run_end - pos;
 				break;
 			}
 			if ((uint64_t)d_start >= run_end)
@@ -264,6 +266,8 @@ bool c64_direct_fork_child(c64_vm *vm) {
 				close(new_fd);
 				return false;
 			}
+			if (copy)
+				copy->bytes += chunk_end - (uint64_t)d_start;
 			pos = chunk_end;
 		}
 		if (mmap((void *)(d->bias + addr), run_bytes, host_protection(p->permissions),
@@ -271,6 +275,8 @@ bool c64_direct_fork_child(c64_vm *vm) {
 			close(new_fd);
 			return false;
 		}
+		if (copy)
+			++copy->remaps;
 		i = j;
 	}
 	void *old_alias = d->alias;
@@ -385,7 +391,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 		return;
 	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
 		c64_page *p = vm->pages[i];
-		if (p->shared_host && !p->private_file)
+		if (!p->private_file && !c64_page_can_promote(p))
 			return;
 	}
 	c64_direct_va *d = &vm->direct;
@@ -476,7 +482,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 		return false;
 	for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number); ++i) {
 		c64_page *p = new_vm->pages[i];
-		if (p->shared_host && !p->private_file)
+		if (!p->private_file && !c64_page_can_promote(p))
 			return false;
 	}
 	c64_direct_va *d = &old_vm->direct;
@@ -584,7 +590,8 @@ void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissi
 void c64_direct_zero(c64_vm *vm, c64_guest_range range) {
 	(void)vm; (void)range;
 }
-bool c64_direct_fork_child(c64_vm *vm) {
+bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
+	(void)copy;
 	(void)vm;
 	return false;
 }

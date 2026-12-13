@@ -1,7 +1,9 @@
 #ifndef C64_JIT_FRONTEND_H
 #define C64_JIT_FRONTEND_H
+#include "compiler/request.h"
 #include "cpu/session.h"
-#include "jit/rv64/rv64.h"
+#include "jit/stats.h"
+#include "jit/rv64/abi.h"
 
 enum {
 	C64_JIT_BATCH = 1,
@@ -14,14 +16,6 @@ enum {
 	C64_ARENA_LIMIT = 1024,
 	C64_THREAD_ARENA_LIMIT = 32
 };
-typedef struct {
-	c64_block_key key;
-	c64_guest_profile profile;
-	uint16_t libc_thunk;
-	bool libc_thunk_mops;
-	bool unguarded;
-	bool static_code;
-} c64_frozen;
 typedef struct {
 	c64_guest_pc pc;
 	uint64_t mapping_epoch, generation;
@@ -85,7 +79,8 @@ typedef struct c64_jit {
 	c64_va_mode va_mode;
 	uint64_t mapping_epoch, code_epoch, exec_map_epoch, rebind_epoch, incoming_epoch;
 	c64_hi_tlb_entry *hi_tlb;
-	uint64_t hi_tlb_mapping_epoch, hi_tlb_code_epoch;
+	uint64_t hi_tlb_mapping_epoch, hi_tlb_dirty;
+	bool hi_tlb_fast_stores;
 	uint64_t last_ivau_page;
 	void (*ic_ivau)(c64_native_frame *, uint64_t);
 	uint64_t (*cntvct)(c64_native_frame *);
@@ -115,6 +110,9 @@ typedef struct c64_jit {
 	int perf_fd;
 	c64_rx_slab *profiled_slabs;
 	c64_jit_stats stats;
+	c64_cache_stats cache_stats;
+	uint64_t exec_ready_time, exec_dispatch_ns;
+	uint64_t reactivated_blocks, recompile_cold, recompile_source, recompile_epoch;
 	uint8_t *set_next;
 	uint8_t *set_ref;
 	uint64_t *set_tags;
@@ -148,8 +146,13 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_destroy(c64_jit *j);
+typedef enum { C64_REACT_OK, C64_REACT_SOURCE, C64_REACT_EPOCH } c64_reactivate_status;
 void c64_chain_sync(c64_engine *e);
-bool c64_chain_reactivate(c64_engine *e, c64_jit_block *b);
+c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b);
+size_t c64_jit_arena_bytes(const c64_jit *j);
+size_t c64_jit_memory_bytes(const c64_jit *j);
+void c64_arena_pool_stats(size_t *count, size_t *bytes);
+size_t c64_arena_pool_trim(unsigned keep);
 c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc);
 c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *block, unsigned count, c64_jit_block **out);
 c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count);
@@ -182,14 +185,14 @@ void c64_jit_destroy_detached(c64_jit *jit);
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile,
 						unsigned flags, c64_decoded *d, c64_helper *helper);
 bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, c64_decoded *d);
+void c64_jit_discover(const c64_frozen *r, c64_cfg_node *node);
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *request);
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
 									c64_cfg_node *node);
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *request);
+bool c64_baseline_matches(const c64_artifact *a);
 c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc successors[2],
 						unsigned *count, bool seal);
-c64_status c64_jit_compile(const c64_frozen *request, c64_artifact *out, c64_guest_pc successors[2],
-							unsigned *count);
 c64_status c64_jit_install(c64_engine *e, const c64_frozen *request, const c64_artifact *a,
 							c64_jit_block *block);
 c64_status c64_install_cached(c64_engine *e, const c64_frozen *r, const c64_artifact *a, c64_jit_block *b);
@@ -206,6 +209,7 @@ void c64_jit_project(c64_guest_context *ctx, const c64_fault_map *map, const c64
 c64_report_view c64_jit_recover(c64_engine *e, const c64_jit_block *block, const c64_native_frame *f,
 								uint64_t result);
 void c64_jit_metrics(c64_jit_stats *stats, const c64_artifact *a);
+void c64_jit_drain_counters(c64_jit_totals *sum, c64_jit *j);
 void c64_profile_block(c64_jit *j, const c64_jit_block *block);
 void c64_profile_close(c64_jit *j);
 void c64_jit_reset_exec(c64_jit *j);

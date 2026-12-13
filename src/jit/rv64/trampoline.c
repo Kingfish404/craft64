@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 
 c64_status rv_trampoline(c64_executable *rx, size_t *exit_offset, size_t *ras_offset,
 						size_t *slow_offset) {

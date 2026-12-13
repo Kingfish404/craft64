@@ -1,7 +1,7 @@
 #ifndef C64_JIT_RV64_RVV_INTERNAL_H
 #define C64_JIT_RV64_RVV_INTERNAL_H
 #include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 #include "vm/vm.h"
 #include <string.h>
 

@@ -1,3 +1,4 @@
+#include "vm/vm.h"
 #include "executor/executor.h"
 #include "base/checked.h"
 #include "base/endian.h"

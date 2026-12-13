@@ -1,3 +1,4 @@
+#include "cpu/session.h"
 #include "executor/executor.h"
 
 int c64_executor_serve(int fd, uint64_t generation, c64_engine *e) {
@@ -27,7 +28,7 @@ int c64_executor_serve(int fd, uint64_t generation, c64_engine *e) {
 			valid = c64_event_encode(v, &e->context, reply);
 			size = C64_RUN_BYTES;
 		} else if (c.channel == C64_FINALIZE && !n) {
-			c64_jit_stats stats = c64_engine_jit_stats(e);
+			c64_jit_totals stats = c64_engine_totals(e);
 			size = c64_stats_encode(&stats, reply);
 		} else
 			break;

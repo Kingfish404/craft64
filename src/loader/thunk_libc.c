@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "craft64/thunk.h"
 #include "executor/executor.h"
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/abi.h"
 #include "loader/host_thunk.h"
 #include "vm/vm.h"
 #include <errno.h>
@@ -74,7 +74,7 @@ static bool validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint
 			return false;
 		if (write) {
 			if ((p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE ||
-				c64_page_aliased(p))
+				c64_page_aliased(p) || !c64_page_materialize(vm, p))
 				return false;
 		} else if (!(p->permissions & C64_PERM_READ)) {
 			return false;

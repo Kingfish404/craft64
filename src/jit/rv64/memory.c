@@ -1,5 +1,5 @@
-#include "jit/rv64/rv64.h"
-#include "jit/frontend.h"
+#include "jit/rv64/emitter.h"
+#include "jit/hi_tlb.h"
 #include "vm/vm.h"
 #include "base/endian.h"
 #include "base/checked.h"
@@ -171,23 +171,13 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
 		uint64_t vpn = address >> 12;
 		c64_page *page = c64_translate_page(f->vm, vpn);
 		if (page) {
+			unsigned tlb_flags = c64_hi_tlb_access(f->jit, f->vm, page, threaded);
 			uint8_t *host_page = c64_page_data(f->vm, page);
-			uint64_t tlb_flags = 0;
-			if (page->permissions & C64_PERM_READ)
-				tlb_flags |= 1u;
-			bool fast_stores = threaded || (f->jit && (f->jit->flags & C64_FAST_STORES));
-			if (fast_stores &&
-				(page->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE &&
-				!c64_page_aliased(page))
-				tlb_flags |= 2u;
-			if (f->hi_tlb && tlb_flags) {
-				c64_hi_tlb_entry *te = &f->hi_tlb[vpn & (C64_HI_TLB_SIZE - 1u)];
-				te->tag = (vpn << 2) | tlb_flags;
-				te->host = (uintptr_t)host_page - (uintptr_t)(vpn << 12);
-			}
-			if (!store && (tlb_flags & 1u))
+			if (f->jit)
+				f->hi_tlb = f->jit->hi_tlb;
+			if (!store && (tlb_flags & C64_HI_READ))
 				return load_le_sized(host_page + off, size);
-			if (store && (tlb_flags & 2u)) {
+			if (store && (tlb_flags & C64_HI_FAST_WRITE)) {
 				store_le_sized(host_page + off, value, size);
 				if (!threaded) {
 					c64_reservation *r = (c64_reservation *)f->reservation;
@@ -361,6 +351,114 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 	c->resume = rv_offset(e);
 }
 
+static bool reg_live_at(const rv_emitter *e, uint32_t op_idx, unsigned reg) {
+	if (reg == e->generation_reg || reg == e->loop_flag_sreg || reg == e->page_base_reg)
+		return true;
+	const c64_ir *u = e->unit;
+	for (uint32_t v = 0; v < u->values; ++v) {
+		if (e->locations[v] != (int)reg || e->omit[v])
+			continue;
+		if (u->definitions[v] < op_idx && e->last[v] >= op_idx)
+			return true;
+	}
+	return false;
+}
+
+/* Inline per-thread hi_tlb fast path for high-VA scalar accesses. Specializes
+	load/store direction, width, signedness and register bindings at compile
+	time, avoiding indirect trampoline calls and frame spills on hit. */
+static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bool save_a4) {
+	const c64_ir_op *p = &e->unit->ops[c->op];
+	if (!e->chain || e->art->key.exact || e->stride_proven || p->alignment != 1 ||
+		e->cold_count > 32 || e->art->word_count >= C64_CODE_WORDS - 256 ||
+		e->art->reloc_count >= C64_RELOCS - 32)
+		return false;
+	bool store = p->tag == C64_IR_STORE;
+	unsigned width = p->size == 8 ? 3u : p->size == 4 ? 2u : p->size == 2 ? 1u : 0u;
+	bool save_a3 = reg_live_at(e, c->op, R_A3);
+	c64_value base = e->address_base[c->op];
+	c64_value addr_val = base ? base : p->a;
+	int aloc = e->locations[addr_val - 1];
+	int disp = e->displacement[c->op];
+	unsigned addr_reg = R_A0;
+	if (aloc > 0 && !disp && aloc != (int)R_A0 && aloc != (int)R_A3 && aloc != (int)R_A4 &&
+		aloc != (int)R_T0) {
+		addr_reg = (unsigned)aloc;
+	} else {
+		unsigned a = rv_input(e, addr_val, R_A0);
+		if (a != R_A0 || disp)
+			rv_addi(e, R_A0, a, disp);
+	}
+	if (save_a3)
+		store64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
+	uint32_t miss[8];
+	unsigned nm = 0;
+	if (p->size > 1 && !e->aligned[c->op]) {
+		rv_addi(e, R_T0, addr_reg, (int)p->size - 1);
+		rv_alu(e, R_T0, 4, R_T0, addr_reg, 0);
+		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+		miss[nm++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, hi_tlb));
+	miss[nm++] = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_shift_i(e, R_A3, addr_reg, 12, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T0, R_A3, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T0, R_T0, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
+	rv_alu(e, R_A4, 0, R_A4, R_T0, 0);
+	load64(e, R_T0, R_A4, offsetof(c64_hi_tlb_entry, tag));
+	rv_shift_i(e, R_A3, R_A3, 2, C64_SHIFT_LSL);
+	rv_put(e, rv_i(RV_IMM, R_A3, 6, R_A3, 3));
+	rv_put(e, rv_i(RV_IMM, R_T0, 6, R_T0, store ? 1 : 2));
+	miss[nm++] = rv_edge(e, rv_b(1, R_T0, R_A3, 0));
+	if (store) {
+		load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, reservation));
+		uint32_t no_res = rv_edge(e, rv_b(0, R_T0, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 6, R_T0, (int)offsetof(c64_reservation, size)));
+		miss[nm++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		load64(e, R_T0, rv_ctx(e), offsetof(c64_guest_context, exclusive_address));
+		miss[nm++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		rv_bind(e, no_res, rv_offset(e));
+	}
+	load64(e, R_T0, R_A4, offsetof(c64_hi_tlb_entry, host));
+	rv_alu(e, R_T0, 0, R_T0, addr_reg, 0);
+	if (store) {
+		int bloc = e->locations[p->b - 1];
+		unsigned val_reg;
+		if (save_a4 && bloc == (int)R_A4) {
+			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
+			val_reg = R_A4;
+		} else if (save_a3 && bloc == (int)R_A3) {
+			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
+			val_reg = R_A3;
+		} else if (bloc <= 0) {
+			val_reg = rv_input(e, p->b, R_A4);
+		} else {
+			val_reg = (unsigned)bloc;
+		}
+		rv_put(e, rv_s(RV_STORE, width, R_T0, val_reg, 0));
+		if (save_a3 && val_reg != R_A3)
+			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
+		if (save_a4 && val_reg != R_A4)
+			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
+	} else {
+		unsigned rd = e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;
+		rv_put(e, rv_i(RV_LOAD, rd, width == 3 || e->signed_load[c->op] ? width : width + 4, R_T0, 0));
+		if (save_a3 && rd != R_A3)
+			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
+		if (save_a4 && rd != R_A4)
+			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
+	}
+	rv_bind(e, rv_edge(e, rv_j(0, 0)), c->resume);
+	uint32_t slow = rv_offset(e);
+	for (unsigned k = 0; k < nm; ++k)
+		rv_bind(e, miss[k], slow);
+	if (save_a3)
+		load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
+	if (save_a4)
+		load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
+	return true;
+}
+
 static void emit_slow_call(rv_emitter *e, uint32_t op_idx) {
 	const c64_ir_op *p = &e->unit->ops[op_idx];
 	store64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
@@ -385,9 +483,11 @@ void rv_memory_cold(rv_emitter *e) {
 		point->slow = rv_offset(e);
 		for (unsigned j = 0; j < c->count; ++j)
 			rv_bind(e, c->slow[j], point->slow);
-		if (!e->unit->vector_prefix)
+		bool save_a4 = !e->unit->vector_prefix && reg_live_at(e, c->op, R_A4);
+		if (save_a4)
 			store64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		bool store = p->tag == C64_IR_STORE;
+		(void)emit_inline_hi_tlb(e, c, save_a4);
 		uint32_t out_of_aperture = UINT32_MAX;
 		if (e->stride_proven) {
 			c64_value base = e->address_base[c->op];
@@ -401,7 +501,7 @@ void rv_memory_cold(rv_emitter *e) {
 			rv_vector_cold_store(e, c->q_dirty);
 		emit_slow_call(e, c->op);
 		uint32_t ok = rv_edge(e, rv_b(0, R_A4, 0, 0));
-		if (!e->unit->vector_prefix)
+		if (save_a4)
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		point->recovery = rv_offset(e);
 		rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p->origin << 8 | (uint64_t)c->fault << 16);
@@ -412,7 +512,7 @@ void rv_memory_cold(rv_emitter *e) {
 				base writeback on an executable-page write before refetching. */
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, stop));
 			uint32_t clean = rv_edge(e, rv_b(0, R_A4, 0, 0));
-			if (!e->unit->vector_prefix)
+			if (save_a4)
 				load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 			uint32_t wb_start = c->resume;
 			if (c->pair_second) {
@@ -420,12 +520,12 @@ void rv_memory_cold(rv_emitter *e) {
 				const c64_ir_op *p2 = &e->unit->ops[c2->op];
 				emit_slow_call(e, c2->op);
 				uint32_t ok2 = rv_edge(e, rv_b(0, R_A4, 0, 0));
-				if (!e->unit->vector_prefix)
+				if (save_a4)
 					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 				rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p2->origin << 8 | (uint64_t)c2->fault << 16);
 				rv_chain_fault(e, p2, 0, c2->f_dirty, c2->f_double, c2->flush_fflags);
 				rv_bind(e, ok2, rv_offset(e));
-				if (!e->unit->vector_prefix)
+				if (save_a4)
 					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 				wb_start = c2->resume;
 			}
@@ -451,7 +551,7 @@ void rv_memory_cold(rv_emitter *e) {
 			rv_vector_cold_reload(e, c->q_loaded, c->q_size);
 		else if (c->q_size)
 			rv_put(e, rv_vset(c->q_size));
-		if (!e->unit->vector_prefix)
+		if (save_a4)
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		if (!store) {
 			unsigned rd = e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;

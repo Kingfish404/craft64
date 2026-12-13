@@ -58,13 +58,45 @@ static void body(const c64_artifact *a, uint8_t *p) {
 	}
 }
 
+static c64_status digest_body(const uint8_t *bytes, size_t n, c64_digest *out) {
+	return c64_identity("relocatable.artifact", C64_ART_SCHEMA, (c64_byte_span){bytes, n}, out);
+}
+
 c64_status c64_artifact_digest(const c64_artifact *a, c64_digest *out) {
 	size_t n = a ? body_size(a) : 0;
 	if (!n || !out)
 		return C64_ERR_FORMAT;
 	uint8_t bytes[C64_ART_WIRE_MAX];
 	body(a, bytes);
-	return c64_identity("relocatable.artifact", C64_ART_SCHEMA, (c64_byte_span){bytes, n}, out);
+	return digest_body(bytes, n, out);
+}
+
+/* Only for fresh, unsealed compiler output. Validate before encoding, then
+	hash the actual wire bytes once. Imports must verify their supplied seals. */
+c64_status c64_artifact_encode_local(c64_artifact *a, uint8_t **out, size_t *used) {
+	if (!out || !used)
+		return C64_ERR_ARGUMENT;
+	*out = nullptr;
+	*used = 0;
+	c64_status st = c64_artifact_check_layout(a);
+	if (st != C64_OK)
+		return st;
+	size_t n = body_size(a);
+	if (!n || c64_block_identity(&a->key, &a->identity) != C64_OK)
+		return C64_ERR_FORMAT;
+	uint8_t *bytes = malloc(n + TRAILER);
+	if (!bytes)
+		return C64_ERR_NOMEM;
+	body(a, bytes);
+	st = digest_body(bytes, n, &a->digest);
+	if (st != C64_OK) {
+		free(bytes);
+		return st;
+	}
+	memcpy(bytes + n, a->digest.bytes, TRAILER);
+	*out = bytes;
+	*used = n + TRAILER;
+	return C64_OK;
 }
 
 c64_status c64_artifact_encode(const c64_artifact *a, uint8_t *out, size_t capacity, size_t *used) {

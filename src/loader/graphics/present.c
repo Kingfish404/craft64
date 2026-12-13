@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "loader/graphics/internal.h"
+#include "base/monotonic.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
@@ -28,6 +30,8 @@ typedef struct {
 	uint8_t *read_buf;
 	uint8_t *ximg_buf;
 	size_t buf_cap;
+	c64_gfx_present_stats present_stats;
+	unsigned int traced_swaps;
 } egl_surf_entry;
 
 static egl_surf_entry egl_surfs[C64_EGL_SURF_MAX];
@@ -564,13 +568,18 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 	}
 
 	unsigned int w = s->width, h = s->height;
+	bool trace = c64_gfx_trace_enabled();
+	uint64_t wait_ns = 0, read_ns = 0, flip_ns = 0, put_ns = 0;
 	if (s->events) {
+		uint64_t t_wait = trace ? c64_monotonic_ns() : 0;
 		bridge_poll(s);
 		if (s->shm_attached && (s->completion <= 0 || s->pending >= 2)) {
 			c64_gfx_api.x_sync(s->host_x11, 0);
 			bridge_poll(s);
 			s->pending = 0;
 		}
+		if (trace)
+			wait_ns = c64_monotonic_ns() - t_wait;
 	}
 	bool check = !s->events || s->check_size || !s->swaps;
 	unsigned int nw = w, nh = h;
@@ -640,10 +649,13 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			pthread_mutex_lock(&c64_gfx_lock);
 			bool bgra = probe_bgra_read_locked();
 			pthread_mutex_unlock(&c64_gfx_lock);
+			uint64_t t_read = trace ? c64_monotonic_ns() : 0;
 			c64_gfx_api.gl_read_pixels((int32_t)area.x, (int32_t)area.y, (int32_t)area.w, (int32_t)area.h,
 										bgra ? C64_GL_BGRA : C64_GL_RGBA, C64_GL_UNSIGNED_BYTE,
 										s->read_buf);
-			uint32_t gl_err = (c64_gfx_trace_enabled() && c64_gfx_api.gl_get_error)
+			if (trace)
+				read_ns = c64_monotonic_ns() - t_read;
+			uint32_t gl_err = (trace && c64_gfx_api.gl_get_error)
 								? c64_gfx_api.gl_get_error()
 								: 0u;
 
@@ -667,15 +679,14 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			size_t stride = use_shm ? (size_t)s->shm_ximg->bytes_per_line : (size_t)w * 4u;
 			uint8_t *dst = use_shm ? (uint8_t *)s->shm_info.shmaddr + s->slot * stride * h
 									: s->ximg_buf;
+			uint64_t t_flip = trace ? c64_monotonic_ns() : 0;
 			copy_flip_rect(s->read_buf, dst, stride, area.x, y, area.w, area.h, bgra);
+			if (trace)
+				flip_ns = c64_monotonic_ns() - t_flip;
 			pthread_mutex_lock(&c64_gfx_lock);
-			if (c64_gfx_trace_enabled() && s->swaps < 12)
-				fprintf(stderr, "[c64-gfx] swap #%u pb=1 xid=0x%lx %ux%u read=%ux%u "
-						"shm=%d double=%d bgra=%d fbo=%d err=0x%x\n",
-						s->swaps + 1u, s->xid, w, h, area.w, area.h, (int)use_shm,
-						(int)(s->completion > 0), (int)bgra, prev_fbo, gl_err);
 			++s->swaps;
 			s->repaint = true;
+			uint64_t t_put = trace ? c64_monotonic_ns() : 0;
 			if (use_shm) {
 				s->shm_ximg->data = (char *)dst;
 				bool async = s->completion > 0;
@@ -702,6 +713,32 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			}
 			if (c64_gfx_api.x_flush)
 				c64_gfx_api.x_flush(s->host_x11);
+			if (trace)
+				put_ns = c64_monotonic_ns() - t_put;
+			uint64_t total_px = (uint64_t)w * (uint64_t)h;
+			uint64_t damage_px = (uint64_t)area.w * (uint64_t)area.h;
+			++s->present_stats.swaps;
+			s->present_stats.damage_px += damage_px;
+			s->present_stats.total_px += total_px;
+			if (trace) {
+				s->present_stats.wait_ns += wait_ns;
+				s->present_stats.read_ns += read_ns;
+				s->present_stats.flip_ns += flip_ns;
+				s->present_stats.put_ns += put_ns;
+				++s->traced_swaps;
+				if (s->swaps <= 12 || c64_gfx_trace_all()) {
+					unsigned damage_pct =
+						total_px ? (unsigned)((damage_px * 100u + total_px / 2u) / total_px) : 100u;
+					fprintf(stderr,
+							"[c64-gfx] swap #%u pb=1 xid=0x%lx %ux%u read=%ux%u"
+							" damage_px=%" PRIu64 " damage_pct=%u shm=%d double=%d bgra=%d"
+							" fbo=%d err=0x%x wait_ns=%" PRIu64 " read_ns=%" PRIu64
+							" flip_ns=%" PRIu64 " put_ns=%" PRIu64 "\n",
+							s->swaps, s->xid, w, h, area.w, area.h, damage_px, damage_pct,
+							(int)use_shm, (int)(s->completion > 0), (int)bgra, prev_fbo, gl_err,
+							wait_ns, read_ns, flip_ns, put_ns);
+				}
+			}
 			s->presenting = false;
 			pthread_cond_broadcast(&present_done);
 		}
@@ -754,6 +791,18 @@ uint64_t c64_thunk_egl_set_damage_region(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 
+bool c64_gfx_present_stats_get(void *guest_surf, c64_gfx_present_stats *out) {
+	if (!guest_surf || !out)
+		return false;
+	pthread_mutex_lock(&c64_gfx_lock);
+	egl_surf_entry *s = find_surf_locked(guest_surf);
+	bool found = s != nullptr;
+	if (found)
+		*out = s->present_stats;
+	pthread_mutex_unlock(&c64_gfx_lock);
+	return found;
+}
+
 uint64_t c64_thunk_egl_destroy_surface(c64_native_frame *f, void *host_sym) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
 	void *surf = (void *)(uintptr_t)f->ctx->x[1];
@@ -764,6 +813,20 @@ uint64_t c64_thunk_egl_destroy_surface(c64_native_frame *f, void *host_sym) {
 	pthread_mutex_lock(&c64_gfx_lock);
 	egl_surf_entry *s = idle_surf_locked(surf);
 	if (s) {
+		if (s->traced_swaps) {
+			uint64_t n = s->traced_swaps;
+			unsigned avg_damage = s->present_stats.total_px
+									? (unsigned)((s->present_stats.damage_px * 100u +
+												s->present_stats.total_px / 2u) /
+												s->present_stats.total_px)
+									: 100u;
+			fprintf(stderr,
+					"[c64-gfx] present-summary xid=0x%lx swaps=%" PRIu64 " avg_wait_ns=%" PRIu64
+					" avg_read_ns=%" PRIu64 " avg_flip_ns=%" PRIu64 " avg_put_ns=%" PRIu64
+					" avg_damage_pct=%u\n",
+					s->xid, n, s->present_stats.wait_ns / n, s->present_stats.read_ns / n,
+					s->present_stats.flip_ns / n, s->present_stats.put_ns / n, avg_damage);
+		}
 		if (s->pbuffer && s->pbuffer != s->guest_surf)
 			extra_pb = s->pbuffer;
 		if (s->gc && s->host_x11 && c64_gfx_api.x_free_gc)

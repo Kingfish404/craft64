@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <signal.h>

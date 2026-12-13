@@ -115,11 +115,11 @@ static int guest_maps(c64_process *p) {
 			continue;
 		}
 		const c64_page *first = vm->pages[i];
-		bool shared = first->shared_host != nullptr && !first->private_file;
+		bool shared = c64_page_shared(first);
 		size_t j = i + 1;
 		while (j < vm->count && vm->pages[j]->number == first->number + (j - i) &&
 				vm->pages[j]->permissions == first->permissions &&
-				(vm->pages[j]->shared_host != nullptr && !vm->pages[j]->private_file) == shared)
+				c64_page_shared(vm->pages[j]) == shared)
 			++j;
 		uint64_t start = page, end = (first->number + (j - i)) * C64_PAGE_SIZE;
 		const char *name = nullptr;

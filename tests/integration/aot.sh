@@ -88,12 +88,45 @@ with open(sys.argv[1], 'r+b') as f:
 PY
 run "$cache" local 1 local 1 "$@"
 grep -Eq 'compile_requests=[1-9]' "$work/timing"
+grep -Eq 'bundle_rejects=[1-9]' "$work/timing"
 run "$cache" local 2 local 1 "$@"
 grep -Eq 'aot_requests=[1-9]' "$work/timing"
 cmp "$work/expected" "$bundle"
-run off local 2 process 3 "$@"
-test "$(grep -c 'aot_requests=0 ' "$work/timing")" -eq 2
+# Every executed block is planned. A forked executor must install from the
+# inherited memory bundle on each run. The local executor keeps its RX code.
+for executor in local process; do
+	CRAFT64_SHARED_CACHE=off run off local 2 "$executor" 3 "$@"
+	awk -v executor="$executor" '/loader_run=/ {
+		for (i=1;i<=NF;++i) {
+			split($i,a,"=")
+			field[a[1]]=a[2]
+		}
+		if (field["loader_run"] != ++runs || field["pack_hits"] != 0 || field["pack_writes"] != 0 ||
+			field["pack_lookups"] != 0 || field["bundle_rejects"] != 0 ||
+			field["bundle_installs"] != field["aot_installs"] ||
+			field["bundle_lookups"] != field["bundle_installs"] ||
+			field["compile_requests"] != field["aot_requests"] ||
+			(runs == 1 ? field["aot_requests"] <= 0 : field["aot_requests"] != 0) ||
+			((runs == 1 || executor == "process") && field["aot_installs"] <= 0)) exit 1
+		delete field
+	} END { if (runs != 3) exit 1 }' "$work/timing" || { cat "$work/timing" >&2; exit 1; }
+done
+printf 'Hello, World!\n' >"$work/hello.out"
+for hello in hello-stdio-static hello-stdio-static-pie; do
+	CRAFT64_SHARED_CACHE=off "$@" "$cli" --sandbox --engine jit --compiler local --compiler-workers 4 \
+		--artifact-cache off --jit-pretranslate aot --rootfs "$rootfs" -- "$(dirname "$dynamic")/$hello" \
+		>"$work/stdout"
+	cmp "$work/hello.out" "$work/stdout"
+done
 printf 'abi ok\n' >"$work/abi.out"
+# Dynamic libraries need additional demand work. Keep both compilation and
+# execution in child processes while borrowing the same in-memory bundle.
+CRAFT64_SHARED_CACHE=off "$@" "$cli" --sandbox --engine jit --compiler process --compiler-worker "$worker" \
+	--compiler-workers 4 --executor process --artifact-cache off --jit-pretranslate aot --loader-repeat 2 \
+	--loader-timing --rootfs "$rootfs" -- "$dynamic" >"$work/stdout" 2>"$work/timing" ||
+	{ cat "$work/timing" >&2; exit 1; }
+cmp "$work/abi.out" "$work/stdout"
+grep -Eq 'loader_run=2 .*compile_requests=[1-9].*aot_requests=0 .*aot_installs=[1-9]' "$work/timing"
 for pass in cold fresh; do
 	"$@" "$cli" --engine jit --compiler-workers 4 --artifact-cache "$work/dynamic" --jit-pretranslate aot \
 		--loader-timing --max-instructions 2000000 --rootfs "$rootfs" -- "$dynamic" \
@@ -106,6 +139,7 @@ for pass in cold fresh; do
 		grep -Eq 'aot_requests=[1-9][0-9]* aot_index_hits=0 aot_installs=[1-9]' "$work/timing"
 	else
 		grep -Eq 'compile_requests=0 pack_hits=[1-9][0-9]* pack_writes=0 aot_requests=0 aot_index_hits=1 aot_installs=[1-9]' "$work/timing"
+		grep -Eq 'pack_rejects=0 pack_installs=[1-9]' "$work/timing"
 	fi
 done
 echo "AOT: 6 byte-identical bundles, lazy installation, repaired corruption, isolated repeats and dynamic cache hits passed"

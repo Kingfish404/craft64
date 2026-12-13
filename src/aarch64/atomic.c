@@ -1,23 +1,18 @@
 #include "cpu/session.h"
-#include "jit/frontend.h"
+#include "jit/hi_tlb.h"
 #include "base/endian.h"
 
-static void atomic_hi_tlb_fill(c64_engine *e, uint64_t addr, c64_page *page, bool threaded) {
-	if (!e->jit || !e->jit->hi_tlb || addr < C64_APERTURE || !page)
+static void warm_atomic_page(c64_engine *e, uint64_t addr, unsigned size, bool threaded) {
+	if (!e->jit || e->jit->exact || addr < C64_APERTURE ||
+		(addr & (C64_PAGE_SIZE - 1)) + size > C64_PAGE_SIZE)
 		return;
-	uint64_t vpn = addr >> 12;
-	uint64_t tlb_flags = 0;
-	if (page->permissions & C64_PERM_READ)
-		tlb_flags |= 1u;
-	bool fast_stores = threaded || (e->jit->flags & C64_FAST_STORES);
-	if (fast_stores && (page->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE &&
-		!c64_page_aliased(page))
-		tlb_flags |= 2u;
-	if (!tlb_flags)
-		return;
-	c64_hi_tlb_entry *te = &e->jit->hi_tlb[vpn & (C64_HI_TLB_SIZE - 1u)];
-	te->tag = (vpn << 2) | tlb_flags;
-	te->host = (uintptr_t)c64_page_data(e->vm, page) - (uintptr_t)(vpn << 12);
+	if (threaded)
+		c64_vm_rdlock(e->vm);
+	c64_page *page = c64_translate_page(e->vm, addr / C64_PAGE_SIZE);
+	if (page)
+		c64_hi_tlb_access(e->jit, e->vm, page, threaded);
+	if (threaded)
+		c64_vm_rdunlock(e->vm);
 }
 
 /* Perform a real host atomic operation on an aligned guest backing address when
@@ -155,11 +150,7 @@ static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			c64_clear_monitor(e);
 		}
-		if ((addr & (C64_PAGE_SIZE - 1)) + size <= C64_PAGE_SIZE) {
-			c64_vm_rdlock(vm);
-			atomic_hi_tlb_fill(e, addr, c64_translate_page(vm, addr >> 12), true);
-			c64_vm_rdunlock(vm);
-		}
+		warm_atomic_page(e, addr, size, true);
 		return C64_EXIT_BLOCK;
 	}
 	c64_vm_rdlock(vm);
@@ -169,7 +160,12 @@ static c64_exit_kind atomic_threaded(c64_engine *e, const c64_helper *h, uint64_
 		return C64_EXIT_FAULT;
 	}
 	c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
-	atomic_hi_tlb_fill(e, addr, page, true);
+	if (!load && !c64_page_materialize(vm, page)) {
+		c64_vm_rdunlock(vm);
+		return c64_memory_exit(C64_ERR_NOMEM);
+	}
+	if (addr >= C64_APERTURE)
+		c64_hi_tlb_access(e->jit, vm, page, true);
 	uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 	uint64_t old = 0;
 	bool ok = true;
@@ -222,6 +218,10 @@ static c64_exit_kind casp_exec(c64_engine *e, const c64_helper *h, uint64_t addr
 			return C64_EXIT_FAULT;
 		}
 		c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
+		if (!c64_page_materialize(vm, page)) {
+			c64_vm_rdunlock(vm);
+			return c64_memory_exit(C64_ERR_NOMEM);
+		}
 		uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 		bool stored = false;
 		uint64_t old0 = 0, old1 = 0;
@@ -366,6 +366,10 @@ static c64_exit_kind pair_excl_exec(c64_engine *e, const c64_helper *h, uint64_t
 			return C64_EXIT_FAULT;
 		}
 		c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
+		if (!c64_page_materialize(vm, page)) {
+			c64_vm_rdunlock(vm);
+			return c64_memory_exit(C64_ERR_NOMEM);
+		}
 		uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 		bool ok = false;
 		if (size == 8) {
@@ -447,8 +451,7 @@ c64_exit_kind c64_atomic(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 			: size;
 	if (c64_vm_probe(e->vm, addr, size, access, align, fault) != C64_OK)
 		return C64_EXIT_FAULT;
-	if ((addr & (C64_PAGE_SIZE - 1)) + size <= C64_PAGE_SIZE)
-		atomic_hi_tlb_fill(e, addr, c64_translate_page(e->vm, addr >> 12), false);
+	warm_atomic_page(e, addr, size, false);
 	bool rmw = h->id == C64_H_CAS || h->id == C64_H_LDADD || h->id == C64_H_LDCLR ||
 				h->id == C64_H_LDEOR || h->id == C64_H_LDSET || h->id == C64_H_SWP ||
 				h->id == C64_H_LDSMAX || h->id == C64_H_LDSMIN || h->id == C64_H_LDUMAX ||

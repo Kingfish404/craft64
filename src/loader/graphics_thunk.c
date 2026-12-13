@@ -136,16 +136,29 @@ bool c64_gfx_read_egl_ptr_attribs(c64_native_frame *f, uint64_t gaddr, intptr_t 
 pthread_mutex_t c64_gfx_lock = PTHREAD_MUTEX_INITIALIZER;
 c64_gfx_host_api c64_gfx_api;
 static bool gfx_api_ready;
-static int gfx_trace_state; /* 0=unchecked, 1=on, -1=off */
+static int gfx_trace_state; /* 0=unchecked, 1=on, 2=all, -1=off */
 
-bool c64_gfx_trace_enabled(void) {
+static int gfx_trace_level(void) {
 	int s = __atomic_load_n(&gfx_trace_state, __ATOMIC_RELAXED);
 	if (s == 0) {
 		const char *v = getenv("CRAFT64_GFX_TRACE");
-		s = (v && (!strcmp(v, "1") || !strcmp(v, "true"))) ? 1 : -1;
+		if (v && (!strcmp(v, "2") || !strcmp(v, "all")))
+			s = 2;
+		else if (v && (!strcmp(v, "1") || !strcmp(v, "true")))
+			s = 1;
+		else
+			s = -1;
 		__atomic_store_n(&gfx_trace_state, s, __ATOMIC_RELAXED);
 	}
-	return s > 0;
+	return s;
+}
+
+bool c64_gfx_trace_enabled(void) {
+	return gfx_trace_level() > 0;
+}
+
+bool c64_gfx_trace_all(void) {
+	return gfx_trace_level() >= 2;
 }
 
 void c64_gfx_api_init_locked(void) {

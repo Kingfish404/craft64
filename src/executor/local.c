@@ -1,3 +1,4 @@
+#include "vm/vm.h"
 #include "executor/executor.h"
 
 c64_status c64_exec_read(c64_vm *vm, uint64_t addr, void *data, size_t size, c64_fault *fault) {

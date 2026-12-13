@@ -8,30 +8,54 @@ static size_t chunk(uint64_t addr, size_t left) {
 	return left < available ? left : available;
 }
 
-static c64_status probe_unlocked(c64_vm *vm, uint64_t address, size_t size, c64_access access,
-								unsigned alignment, c64_fault *fault) {
+/* Valid for the duration of the read lock or execution gate. Single-page
+	accesses use the TLB. Larger ranges walk the sorted page array once. */
+typedef struct {
+	c64_page *single;
+	c64_page *const *pages;
+	size_t count;
+} page_span;
+
+static c64_status resolve_span(c64_vm *vm, uint64_t address, size_t size, c64_access access,
+								unsigned alignment, c64_fault *fault, page_span *span) {
 	static const unsigned permissions[] = {C64_PERM_EXEC, C64_PERM_READ, C64_PERM_WRITE};
 	if (!vm || (unsigned)access > C64_ACCESS_WRITE || !c64_is_power_of_two(alignment))
 		return C64_ERR_ARGUMENT;
 	uint64_t addr = address;
 	c64_fault_kind kind = C64_FAULT_ALIGNMENT;
-	if (addr % alignment == 0) {
-		for (size_t left = size; left;) {
-			c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
-			if (!page) {
-				kind = C64_FAULT_UNMAPPED;
-				goto faulted;
-			}
-			if (!(page->permissions & permissions[access])) {
-				kind = C64_FAULT_PROTECTION;
-				goto faulted;
-			}
-			size_t n = chunk(addr, left);
-			addr += n;
-			left -= n;
-		}
+	if (addr % alignment)
+		goto faulted;
+	span->count = 0;
+	if (!size)
 		return C64_OK;
+	kind = C64_FAULT_UNMAPPED;
+	size_t available;
+	if (size <= C64_PAGE_SIZE - address % C64_PAGE_SIZE) {
+		span->single = c64_translate_page(vm, address / C64_PAGE_SIZE);
+		span->pages = &span->single;
+		available = 1;
+	} else {
+		size_t pos = c64_page_position(vm, address / C64_PAGE_SIZE);
+		if (pos == vm->count)
+			goto faulted;
+		span->pages = vm->pages + pos;
+		available = vm->count - pos;
 	}
+	for (size_t left = size; left;) {
+		if (span->count == available)
+			goto faulted;
+		c64_page *page = span->pages[span->count++];
+		if (!page || page->number != addr / C64_PAGE_SIZE)
+			goto faulted;
+		if (!(page->permissions & permissions[access])) {
+			kind = C64_FAULT_PROTECTION;
+			goto faulted;
+		}
+		size_t n = chunk(addr, left);
+		addr += n;
+		left -= n;
+	}
+	return C64_OK;
 faulted:
 	if (fault)
 		*fault = (c64_fault){{addr}, access, kind, {size}};
@@ -42,7 +66,8 @@ faulted:
 
 c64_status c64_vm_probe_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access,
 								unsigned alignment, c64_fault *fault) {
-	return probe_unlocked(vm, address, size, access, alignment, fault);
+	page_span span;
+	return resolve_span(vm, address, size, access, alignment, fault, &span);
 }
 
 c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access access,
@@ -50,22 +75,19 @@ c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access ac
 	if (!vm)
 		return C64_ERR_ARGUMENT;
 	c64_vm_rdlock(vm);
-	c64_status st = probe_unlocked(vm, address, size, access, alignment, fault);
+	c64_status st = c64_vm_probe_locked(vm, address, size, access, alignment, fault);
 	c64_vm_rdunlock(vm);
 	return st;
 }
 
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access) {
+	page_span span;
 	if (!size || size > C64_PAGE_SIZE - address % C64_PAGE_SIZE ||
-		probe_unlocked(vm, address, size, access, 1, nullptr) != C64_OK)
+		resolve_span(vm, address, size, access, 1, nullptr, &span) != C64_OK)
 		return nullptr;
-	c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
-	if (access == C64_ACCESS_WRITE) {
-		if (!c64_page_materialize(vm, p))
-			return nullptr;
-		if (p->zero_clean)
-			p->zero_clean = false;
-	}
+	c64_page *p = span.single;
+	if (access == C64_ACCESS_WRITE && !c64_page_materialize(vm, p))
+		return nullptr;
 	return c64_page_data(vm, p) + address % C64_PAGE_SIZE;
 }
 
@@ -102,15 +124,16 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 			return C64_OK;
 		}
 	}
-	c64_status st = probe_unlocked(vm, address, size, access, alignment, fault);
+	page_span span;
+	c64_status st = resolve_span(vm, address, size, access, alignment, fault, &span);
 	if (st != C64_OK) {
 		c64_vm_rdunlock(vm);
 		return st;
 	}
 	uint8_t *dst = out;
-	while (size) {
+	for (size_t i = 0; i < span.count; ++i) {
 		size_t n = chunk(address, size);
-		c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
+		c64_page *p = span.pages[i];
 		memcpy(dst, c64_page_data(vm, p) + address % C64_PAGE_SIZE, n);
 		dst += n;
 		address += n;
@@ -167,7 +190,8 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 			return C64_OK;
 		}
 	}
-	c64_status st = probe_unlocked(vm, address, size, C64_ACCESS_WRITE, 1, fault);
+	page_span span;
+	c64_status st = resolve_span(vm, address, size, C64_ACCESS_WRITE, 1, fault, &span);
 	if (st != C64_OK || !size) {
 		c64_vm_rdunlock(vm);
 		return st;
@@ -176,18 +200,19 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 		c64_vm_rdunlock(vm);
 		return C64_ERR_OVERFLOW;
 	}
-	c64_vm_mutated(vm);
-	uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
-	const uint8_t *src = data;
-	while (size) {
-		c64_page *p = c64_translate_page(vm, address / C64_PAGE_SIZE);
-		size_t n = chunk(address, size);
-		if (!c64_page_materialize(vm, p)) {
+	/* Allocation failure on the last page must not commit a prefix or
+		invalidate a reservation. Allocate before publishing the mutation. */
+	for (size_t i = 0; i < span.count; ++i)
+		if (!c64_page_materialize(vm, span.pages[i])) {
 			c64_vm_rdunlock(vm);
 			return C64_ERR_NOMEM;
 		}
-		if (p->zero_clean)
-			p->zero_clean = false;
+	c64_vm_mutated(vm);
+	uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
+	const uint8_t *src = data;
+	for (size_t i = 0; i < span.count; ++i) {
+		c64_page *p = span.pages[i];
+		size_t n = chunk(address, size);
 		memcpy(c64_page_data(vm, p) + address % C64_PAGE_SIZE, src, n);
 		c64_vm_publish_write(vm, p, mut);
 		src += n;

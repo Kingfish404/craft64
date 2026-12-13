@@ -1,9 +1,11 @@
 #include "test.h"
 #include "compiler/storage.h"
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include "base/endian.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,6 +65,13 @@ static void codec(void) {
 	C64_CHECK(c64_artifact_encode(&b, again, sizeof(again), &m) == C64_OK && n == m &&
 				!memcmp(bytes, again, n));
 	C64_CHECK(memcmp(a.digest.bytes, a.identity.bytes, 32) != 0);
+	b.identity = b.digest = (c64_digest){0};
+	uint8_t *fresh = nullptr;
+	C64_REQUIRE(c64_artifact_encode_local(&b, &fresh, &m) == C64_OK);
+	C64_CHECK(m == n && !memcmp(fresh, bytes, n) && c64_artifact_validate(&b) == C64_OK);
+	free(fresh);
+	b.relocs[0].offset++;
+	C64_CHECK(c64_artifact_encode_local(&b, &fresh, &m) == C64_ERR_FORMAT && !fresh && !m);
 	for (size_t i = 0; i < n; ++i)
 		C64_CHECK(c64_artifact_decode((c64_byte_span){bytes, i}, &b) == C64_ERR_FORMAT);
 	C64_CHECK(c64_artifact_decode((c64_byte_span){bytes, n + 1}, &b) == C64_ERR_FORMAT);
@@ -177,6 +186,48 @@ static void codec(void) {
 	fork_arena(&a, request);
 }
 
+static void jump_table_loads(void) {
+	c64_test_begin("unsigned jump table loads followed by a separate signed add survive publication");
+	const uint32_t loads[] = {0x38604821, 0x78604821, 0xb8604821}; /* ldr{b,h,} w1,[x1,w0,uxtw] */
+	const uint32_t adds[] = {0x8b218801, 0x8b21a801, 0x8b21c801}; /* add x1,x0,w1,sxt{b,h,w} #2 */
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.abi = C64_NATIVE_ABI, .pc = {0x1000}, .generation = 1, .mapping_epoch = 1,
+							.count = 6, .source = {0x90000121, 0x9107e021, 0, 0x10000060, 0, 0xd61f0020}}};
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	for (unsigned chain = 0; chain < 2; ++chain) {
+		r.key.flags = chain ? C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD |
+								C64_INDEX_GUARD | C64_FAST_STORES : 0;
+		for (unsigned i = 0; i < C64_COUNT(loads); ++i) {
+			r.key.source[2] = loads[i];
+			r.key.source[4] = adds[i];
+			c64_artifact a, decoded;
+			c64_guest_pc successors[2];
+			unsigned count;
+			uint8_t wire[C64_ART_WIRE_MAX];
+			size_t used;
+			C64_REQUIRE(c64_jit_compile(&r, &a, successors, &count) == C64_OK);
+			C64_REQUIRE(c64_artifact_encode(&a, wire, sizeof(wire), &used) == C64_OK);
+			C64_REQUIRE(c64_artifact_decode((c64_byte_span){wire, used}, &decoded) == C64_OK);
+			unsigned d = 0;
+			while (d < decoded.deopt_count && decoded.deopts[d].reason != C64_DEOPT_MEMORY)
+				++d;
+			C64_REQUIRE(d < decoded.deopt_count && decoded.deopts[d].instruction == 2);
+			uint32_t *load = &decoded.words[decoded.deopts[d].offset / 4];
+			C64_CHECK(((*load >> 12) & 7) == 4 + i);
+			if (c64_native_available()) {
+				c64_executable rx;
+				C64_REQUIRE(c64_publish(&decoded, &rx) == C64_OK);
+				c64_unpublish(&rx);
+			}
+			if (!chain || i != 2) {
+				*load &= ~(UINT32_C(4) << 12);
+				C64_REQUIRE(c64_artifact_seal(&decoded) == C64_OK);
+				C64_CHECK(c64_artifact_validate(&decoded) == C64_ERR_FORMAT);
+			}
+		}
+	}
+}
+
 static void atomic_and_vector_deopts(void) {
 	c64_test_begin("atomic, barrier and guarded RVV memory artifacts validate with following scalar faults");
 	const uint32_t atomics[] = {
@@ -261,6 +312,7 @@ static void atomic_and_vector_deopts(void) {
 
 void c64_test_artifact(void) {
 	codec();
+	jump_table_loads();
 	atomic_and_vector_deopts();
 	c64_test_begin("unbounded branch targets use a validated inline cell until their slab is linked");
 	c64_frozen r = {.profile = c64_profile_default(),

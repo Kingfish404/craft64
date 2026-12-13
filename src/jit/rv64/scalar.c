@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 
 /* The operand field is a register, fixed unary selector, or shift amount. */
 #define REG   UINT32_C(0xfe00707f)

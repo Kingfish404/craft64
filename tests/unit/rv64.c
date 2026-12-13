@@ -1,5 +1,6 @@
 #include "test.h"
 #include "jit/frontend.h"
+#include "jit/rv64/emitter.h"
 #include "base/endian.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -913,6 +914,60 @@ static void vector_across_portable_slow_and_ivau(void) {
 	}
 }
 
+static void rvv_to_scalar_fp_fflags_drain(void) {
+	c64_test_begin("RVV FP to scalar FP transition drains fflags before scalar FP op");
+	const uint32_t prog[] = {
+		0x6e61d823u, /* ucvtf v3.2d, v1.2d (inexact uint64 -> double) */
+		0x1f061087u, /* fmadd s7, s4, s6, s4 (exact) */
+		0xd53b443du, /* mrs x29, fpsr */
+		0xd4200000u, /* brk #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_frozen fr = {0};
+	c64_jit dummy = {.flags = C64_CHAIN | C64_RVV};
+	ref->jit = &dummy;
+	C64_REQUIRE(c64_jit_freeze(ref, (c64_guest_pc){0x40000}, &fr) == C64_OK);
+	ref->jit = nullptr;
+	c64_artifact *art = calloc(1, sizeof(*art));
+	C64_REQUIRE(art);
+	c64_guest_pc succ[2];
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&fr, art, succ, &sc) == C64_OK);
+	bool saw_vfcvt = false, saw_drain = false, saw_fmadd_after_drain = false;
+	for (uint32_t i = 0; i < art->word_count; ++i) {
+		uint32_t w = art->words[i];
+		if ((w & 0x7fu) == 0x57u && ((w >> 12) & 7u) == 1u && ((w >> 26) & 63u) == 18u)
+			saw_vfcvt = true;
+		else if (saw_vfcvt && w == 0x00102073u) /* frflags zero */
+			saw_drain = true;
+		else if (saw_drain && (w & 0x7fu) == 0x43u) /* fmadd.s */
+			saw_fmadd_after_drain = true;
+	}
+	C64_CHECK(saw_vfcvt && saw_drain && saw_fmadd_after_drain);
+	free(art);
+	if (c64_native_available() && c64_host_capabilities().vlenb) {
+		ref->context.v[1] = (c64_vector128){UINT64_C(0xfb694ec1e49180ff), UINT64_C(0x7f8000006fe16bff)};
+		ref->context.v[4] = (c64_vector128){UINT64_C(0x6b3849e375495b30), 0};
+		ref->context.v[6] = (c64_vector128){0, 0};
+		c64_engine *jit = nullptr;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_PORTABLE;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(ref->context.fpsr == 0x10u && jit->context.fpsr == 0x10u);
+		C64_CHECK(jit->context.x[29] == ref->context.x[29]);
+		c64_engine_destroy(jit);
+	}
+	c64_engine_destroy(ref);
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -926,4 +981,5 @@ void c64_test_rv64(void) {
 	inventory();
 	helper_flag_before_edge_flags();
 	vector_across_portable_slow_and_ivau();
+	rvv_to_scalar_fp_fflags_drain();
 }

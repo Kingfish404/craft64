@@ -28,7 +28,7 @@ enum {
 	SHM_MIN_CAP = 8u << 20,             /* 8 MiB minimum capacity (fits 62.5 MiB container /dev/shm) */
 	SHM_MAX_CHAIN = 64u,                /* bounded probe length */
 	SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
-	SHM_VERSION = 3u,
+	SHM_VERSION = 4u,
 	SHM_STALE_SEC = 600,                /* sweep old-fingerprint files >10 min old */
 };
 
@@ -79,6 +79,7 @@ typedef struct {
 	uint32_t deferred_edges, cold_offset;
 	uint8_t exact, kills_entry_flags;
 	uint8_t reserved[6];
+	uint8_t host[32];
 	alignas(8) uint8_t payload[];
 } c64_shm_entry;
 
@@ -595,19 +596,19 @@ bool c64_shm_exists(const c64_block_key *key) {
 	return shm_find_in_chain(&shm, head, h, key) != nullptr;
 }
 
-bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
+c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a) {
 	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !r || !a)
-		return false;
+		return C64_CACHE_MISS;
 	const c64_block_key *k = &r->key;
 	if (!k->count || k->count > C64_BLOCK_INSNS)
-		return false;
+		return C64_CACHE_MISS;
 	uint64_t h = c64_memo_hash(k);
 	uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
 	const c64_shm_entry *e = shm_find_in_chain(&shm, head, h, k);
 	if (!e) {
 		if (shm_stats_enabled)
 			__atomic_fetch_add(&shm_proc_misses, 1, __ATOMIC_RELAXED);
-		return false;
+		return C64_CACHE_MISS;
 	}
 	a->key = *k;
 	a->key.count = e->built_count;
@@ -619,7 +620,9 @@ bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 	a->deferred_edges = e->deferred_edges;
 	a->cold_offset = e->cold_offset;
 	a->kills_entry_flags = e->kills_entry_flags != 0;
-	memset(a->host, 0, sizeof(a->host));
+	memcpy(a->host, e->host, sizeof(a->host));
+	if (!c64_host_map_valid(a))
+		return C64_CACHE_REJECT;
 	const uint8_t *p = e->payload + align8((size_t)e->req_count * sizeof(uint32_t));
 	if (e->word_count)
 		memcpy(a->words, p, (size_t)e->word_count * sizeof(a->words[0]));
@@ -671,7 +674,7 @@ bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 		__atomic_fetch_add(&shm.hdr->hits, 256u, __ATOMIC_RELAXED);
 	if (shm_stats_enabled)
 		__atomic_fetch_add(&shm_proc_hits, 1, __ATOMIC_RELAXED);
-	return true;
+	return C64_CACHE_HIT;
 }
 
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
@@ -717,6 +720,7 @@ bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
 	e->exact = (uint8_t)request->exact;
 	e->kills_entry_flags = a->kills_entry_flags ? 1u : 0u;
 	memset(e->reserved, 0, sizeof(e->reserved));
+	memcpy(e->host, a->host, sizeof(e->host));
 	uint8_t *p = e->payload;
 	memcpy(p, request->source, (size_t)request->count * sizeof(uint32_t));
 	p += s_src;
@@ -815,10 +819,10 @@ bool c64_shm_exists(const c64_block_key *key) {
 	(void)key;
 	return false;
 }
-bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
+c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a) {
 	(void)r;
 	(void)a;
-	return false;
+	return C64_CACHE_MISS;
 }
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
 	(void)request;

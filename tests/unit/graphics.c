@@ -202,6 +202,11 @@ void c64_test_graphics(void) {
 		C64_CHECK(c64_thunk_egl_swap_buffers_damage(&f, nullptr) && ctx.x[0]);
 	}
 	C64_CHECK(queries == 3 && reads == 4 && submissions == 4);
+	c64_gfx_present_stats pstats = {0};
+	C64_CHECK(c64_gfx_present_stats_get(&surface, &pstats));
+	/* Swaps 0, 2, 3 are full 8x6 (48 px); swap 1 is partial 5x3 (15 px). */
+	C64_CHECK(pstats.swaps == 4 && pstats.damage_px == 48u * 3u + 15u &&
+				pstats.total_px == 48u * 4u);
 	/* Exercise a completion before the third put and a stalled server
 		before the fourth. Hosts without SysV SHM keep using XPutImage. */
 	c64_gfx_api.xshm_query_ext = noop;
@@ -216,6 +221,9 @@ void c64_test_graphics(void) {
 		C64_CHECK(c64_thunk_egl_swap_buffers(&f, nullptr) && ctx.x[0]);
 	}
 	C64_CHECK(queries == 3 && reads == 8 && submissions == 8);
+	C64_CHECK(c64_gfx_present_stats_get(&surface, &pstats));
+	C64_CHECK(pstats.swaps == 8 && pstats.damage_px == 48u * 7u + 15u &&
+				pstats.total_px == 48u * 8u);
 	ctx.x[0] = (uintptr_t)&display;
 	void *sym;
 	uint32_t (*fn)(void *, void *) = destroy_buffer;

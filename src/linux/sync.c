@@ -1,6 +1,7 @@
 #include "linux/calls.h"
 #include "base/endian.h"
 #include "executor/executor.h"
+#include "vm/vm.h"
 #include <string.h>
 
 int64_t c64_robust_list(c64_process *p, const uint64_t a[6]) {

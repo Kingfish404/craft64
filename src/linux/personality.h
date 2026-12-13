@@ -1,6 +1,7 @@
 #ifndef C64_PERSONALITY_H
 #define C64_PERSONALITY_H
 #include "craft64/engine.h"
+#include "jit/stats.h"
 #include "craft64/thunk.h"
 #include "linux/extensions.h"
 #include <dirent.h>
@@ -115,6 +116,8 @@ struct c64_process {
 	uint8_t gate_pad1[60];
 	pthread_cond_t thread_cond;
 	unsigned live_threads;
+	c64_jit_totals worker_stats;
+	uint64_t worker_reactivated, worker_cold, worker_source, worker_epoch;
 	struct c64_jit *jit_pool[16];
 	unsigned jit_pool_count;
 	uint64_t sigreturn_pc;
@@ -149,7 +152,7 @@ struct c64_process {
 };
 
 struct c64_run_report {
-	c64_jit_stats stats;
+	c64_jit_totals stats;
 	c64_report_view view;
 	c64_buffer streams[2];
 };

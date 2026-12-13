@@ -33,8 +33,8 @@ static inline c64_page *fast_futex_page(c64_thread *t, c64_vm *vm, uint64_t addr
 	uint64_t pgno = addr >> 12;
 	if (t->futex_cache_epoch == vm->mapping_epoch && t->futex_cache_pg == pgno)
 		return t->futex_cache_page;
-	c64_page *pg = c64_translate_page(vm, pgno);
-	if (pg && (pg->permissions & C64_PERM_READ)) {
+	c64_page *pg = c64_futex_page(vm, pgno, C64_PERM_READ);
+	if (pg) {
 		t->futex_cache_epoch = vm->mapping_epoch;
 		t->futex_cache_pg = pgno;
 		t->futex_cache_page = pg;
@@ -174,8 +174,9 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		if (cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP) {
 			if (a[4] & 3u)
 				return false;
-			c64_page *pg2 = (a[4] >> 12) == (a[0] >> 12) ? pg : c64_translate_page(vm, a[4] >> 12);
-			if (!pg2 || !(pg2->permissions & C64_PERM_READ))
+			unsigned perm = cmd == FUTEX_WAKE_OP ? C64_PERM_WRITE : C64_PERM_READ;
+			c64_page *pg2 = c64_futex_page(vm, a[4] >> 12, perm);
+			if (!pg2)
 				return false;
 			void *u2 = c64_page_data(vm, pg2) + (a[4] % C64_PAGE_SIZE);
 			a[0] = (uint64_t)c64_host_result(
@@ -614,18 +615,6 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			return false;
 		fast_futex_waitv wv[128];
 		memcpy(wv, wptr, cnt * sizeof(fast_futex_waitv));
-		for (size_t i = 0; i < cnt; ++i) {
-			if ((wv[i].uaddr & 3u) != 0) {
-				a[0] = (uint64_t)(int64_t)-EINVAL;
-				return true;
-			}
-			c64_page *pg = fast_futex_page(t, vm, wv[i].uaddr);
-			if (!pg) {
-				a[0] = (uint64_t)(int64_t)-EFAULT;
-				return true;
-			}
-			wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
-		}
 		struct timespec ts;
 		if (a[3]) {
 			void *tptr = c64_fast_direct_ptr(vm, a[3], sizeof(ts), false);
@@ -635,20 +624,29 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		}
 		int64_t rc = 0;
 		for (;;) {
-			bool had_direct = vm->direct.alias != nullptr;
+			c64_page *held[128];
+			size_t pinned = 0;
 			uintptr_t reg_addr = 0;
-			if (had_direct) {
-				uintptr_t base = (uintptr_t)vm->direct.alias;
-				for (size_t i = 0; i < cnt; ++i) {
-					uintptr_t u = (uintptr_t)wv[i].uaddr;
-					if (u >= base && u < base + C64_APERTURE) {
-						reg_addr = u;
-						break;
-					}
+			/* Alias waiters participate in the aperture drain. Keep every
+				other backing alive while the execution gate is dropped. */
+			for (size_t i = 0; i < cnt; ++i) {
+				bool aligned = !(wv[i].uaddr & 3u);
+				c64_page *pg = aligned ? fast_futex_page(t, vm, wv[i].uaddr) : nullptr;
+				if (!pg) {
+					c64_pages_free(held, pinned);
+					a[0] = (uint64_t)(int64_t)(aligned ? -EFAULT : -EINVAL);
+					return true;
 				}
-				if (reg_addr)
-					c64_desktop_futex_wait_register(p, t, reg_addr);
+				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
+				if (!vm->direct.alias || !c64_in_aperture(pg->number) ||
+					__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
+					__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+					held[pinned++] = pg;
+				} else if (!reg_addr)
+					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
+			if (reg_addr)
+				c64_desktop_futex_wait_register(p, t, reg_addr);
 			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 			c64_gate_leave_shared(t);
 			rc = c64_host_result(
@@ -656,6 +654,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 						(clockid_t)a[4]));
 			if (reg_addr)
 				c64_desktop_futex_wait_unregister(p, t);
+			c64_pages_free(held, pinned);
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
 			if (!(reg_addr && !vm->direct.alias && (rc >= 0 || rc == -EINTR || rc == -EFAULT)))
@@ -666,19 +665,6 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			}
 			/* Re-translate all waitv entries after Direct-VA closed. */
 			if (!c64_desktop_read(p, a[0], wv, cnt * sizeof(fast_futex_waitv))) {
-				rc = -EFAULT;
-				break;
-			}
-			bool ok = true;
-			for (size_t i = 0; i < cnt; ++i) {
-				c64_page *pg = fast_futex_page(t, vm, wv[i].uaddr);
-				if (!pg) {
-					ok = false;
-					break;
-				}
-				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
-			}
-			if (!ok) {
 				rc = -EFAULT;
 				break;
 			}

@@ -1,4 +1,5 @@
 #include "jit/frontend.h"
+#include "jit/rv64/rv64.h"
 #include <string.h>
 
 bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, c64_decoded *d) {

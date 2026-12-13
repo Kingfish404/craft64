@@ -1,4 +1,4 @@
-#include "jit/frontend.h"
+#include "jit/hi_tlb.h"
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -23,6 +23,9 @@ void c64_jit_destroy(c64_jit *j) {
 	c64_chain_table_destroy(j->table);
 	if (j->backend) {
 		c64_pool_close(j->backend->pool);
+		if (j->backend->demand_worker.path)
+			c64_worker_close(&j->backend->demand_worker);
+		free(j->backend->demand_worker_path);
 		c64_bundle_close(&j->backend->bundle);
 		c64_storage_close(&j->backend->disk);
 		free(j->backend);
@@ -69,11 +72,7 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 	c64_chain_table_reset(j->table);
 	memset(j->table_pages, 0, sizeof(j->table_pages));
 	(void)fork_child;
-	if (j->hi_tlb) {
-		memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-		j->hi_tlb_mapping_epoch = UINT64_MAX;
-		j->hi_tlb_code_epoch = UINT64_MAX;
-	}
+	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	if (j->incoming)
 		memset(j->incoming, 0, j->set_count * sizeof(*j->incoming));
 	if (j->set_next)
@@ -91,6 +90,8 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 	j->neg_overflow = false;
 	j->profiled_slabs = nullptr;
 	j->last_ivau_page = 0;
+	j->exec_ready_time = 0;
+	j->exec_dispatch_ns = 0;
 }
 
 void c64_jit_prefork(c64_jit *j) {
@@ -112,11 +113,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 	j->mapping_epoch = vm->mapping_epoch;
 	j->use_memo = false;
 	j->keep_async_irq = (j->flags & C64_ASYNC_IRQ) != 0;
-	if (j->hi_tlb) {
-		memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-		j->hi_tlb_mapping_epoch = UINT64_MAX;
-		j->hi_tlb_code_epoch = UINT64_MAX;
-	}
+	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	return true;
 }
 
@@ -134,15 +131,66 @@ void c64_jit_reset_exec(c64_jit *j) {
 	j->flags &= ~(unsigned)(C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD);
 }
 
-static void store_translation_cache(const c64_frozen *r, c64_artifact *art, bool use_shm,
-									bool shared, bool multi) {
+static bool can_import(const c64_frozen *r) {
+	return r->static_code && !r->libc_thunk;
+}
+
+/* A hit can bind a shorter prefix. Restore the request on rejection so the
+	next lookup (or the outstanding ticket) still sees its original key.
+	Only a successful install or exhausted executable space ends the search. */
+static bool try_translation(c64_engine *e, c64_frozen *r, c64_artifact *a, c64_jit_block *block,
+							c64_cache_source source, c64_status *st, c64_pack_probe *probe) {
+	c64_jit *j = e->jit;
+	c64_backend *be = j->backend;
+	uint32_t count = r->key.count, flags = r->key.flags;
+	c64_cache_lookup lookup;
+	switch (source) {
+	case C64_SHM:
+		lookup = c64_shm_lookup(r, a);
+		break;
+	case C64_MEMO:
+		lookup = c64_memo_get(r, a) ? C64_CACHE_HIT : C64_CACHE_MISS;
+		break;
+	case C64_BUNDLE:
+		lookup = c64_bundle_get(&be->bundle, &be->disk, r, a);
+		break;
+	case C64_PACK:
+		lookup = c64_pack_get_fast(&be->disk, r, a, probe);
+		break;
+	default:
+		return false;
+	}
+	c64_cache_counts *counts = &j->cache_stats.source[source];
+	++counts->lookups;
+	if (lookup != C64_CACHE_HIT) {
+		counts->rejects += lookup == C64_CACHE_REJECT;
+		return false;
+	}
+	*st = source == C64_SHM || source == C64_MEMO ? c64_install_result(e, r, a, block, true)
+												: c64_install_cached(e, r, a, block);
+	if (*st == C64_ERR_CAPACITY)
+		return true;
+	if (*st != C64_OK) {
+		counts->rejects += *st == C64_ERR_FORMAT;
+		r->key.count = count;
+		r->key.flags = flags;
+		return false;
+	}
+	++counts->installs;
+	if (source == C64_BUNDLE)
+		++j->stats.aot_installs;
+	else
+		++j->stats.pack_hits;
+	return true;
+}
+
+static void store_translation(c64_engine *e, const c64_frozen *r, const c64_artifact *a, bool use_shm) {
 	if (r->libc_thunk)
 		return;
-	if (use_shm) {
-		(void)c64_shm_put(&r->key, art);
-	} else if (shared && (r->static_code || multi)) {
-		c64_memo_put(&r->key, art);
-	}
+	if (use_shm)
+		(void)c64_shm_put(&r->key, a);
+	else if (e->jit->use_memo && (r->static_code || __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE)))
+		c64_memo_put(&r->key, a);
 }
 
 static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status st, bool seed,
@@ -167,130 +215,77 @@ static c64_status compile_frozen(c64_engine *e, const c64_frozen *r, c64_status 
 		return st;
 	if (e->jit->is_worker && !__atomic_load_n(&e->vm->jit_multi, __ATOMIC_RELAXED))
 		__atomic_store_n(&e->vm->jit_multi, true, __ATOMIC_RELEASE);
+	c64_jit *j = e->jit;
+	c64_backend *backend = j->backend;
+	bool local = r->libc_thunk || (!backend->pool && !backend->demand_worker.path);
+	bool use_disk = can_import(r) && backend->disk.dir >= 0;
+	bool use_bundle = can_import(r) && backend->bundle.count;
+	bool use_shm = can_import(r) && j->use_shm && c64_shm_active();
 	c64_artifact art;
+	const c64_artifact *result = &art;
 	c64_frozen candidate = *r;
 	for (;;) {
-		c64_backend *backend = e->jit->backend;
-		bool use_shm = candidate.static_code && e->jit->use_shm && c64_shm_active();
-		bool multi = __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE);
-		bool shared = e->jit->use_memo;
-		bool hit_shm = !candidate.libc_thunk && use_shm && c64_shm_get(&candidate, &art);
-		if (hit_shm || (!candidate.libc_thunk && shared && c64_memo_get(&candidate, &art))) {
-			st = c64_install_result(e, &candidate, &art, fresh, true);
-			if (st == C64_OK || st == C64_ERR_CAPACITY) {
-				if (ticket) {
-					c64_ticket_release(ticket);
-					ticket = nullptr;
-				}
-				if (st == C64_OK) {
-					++e->jit->stats.pack_hits;
-					if (shm_hit && hit_shm)
-						*shm_hit = true;
-				}
-				break;
-			}
+		if (use_shm && try_translation(e, &candidate, &art, fresh, C64_SHM, &st, nullptr)) {
+			if (shm_hit)
+				*shm_hit = st == C64_OK;
+			break;
 		}
-		if (backend->inline_demand || candidate.libc_thunk) {
-			bool imported = false;
-			c64_digest pack_id;
-			bool have_pack_id = false;
-			bool use_disk = !candidate.libc_thunk && candidate.static_code && backend->disk.dir >= 0;
-			if (!ticket && use_disk) {
-				imported = c64_bundle_get(&backend->bundle, &backend->disk, &candidate, &art);
-				if (imported)
-					++e->jit->stats.aot_installs;
-				else if (c64_pack_get_fast(&backend->disk, &candidate, &art, &pack_id,
-											&have_pack_id)) {
-					imported = true;
-					++e->jit->stats.pack_hits;
-				}
-			}
-			if (imported) {
-				st = c64_install_cached(e, &candidate, &art, fresh);
-				if (st == C64_OK || st == C64_ERR_CAPACITY) {
-					store_translation_cache(r, &art, use_shm, shared, multi);
-					break;
-				}
-			}
-			if (!candidate.libc_thunk)
-				++e->jit->stats.compile_requests;
-			bool need_seal = use_disk;
+		if (j->use_memo && !r->libc_thunk &&
+			try_translation(e, &candidate, &art, fresh, C64_MEMO, &st, nullptr))
+			break;
+		c64_pack_probe probe = {.known = false};
+		if (!ticket &&
+			((use_bundle && try_translation(e, &candidate, &art, fresh, C64_BUNDLE, &st, nullptr)) ||
+			(use_disk && try_translation(e, &candidate, &art, fresh, C64_PACK, &st, &probe)))) {
+			if (st == C64_OK)
+				store_translation(e, r, &art, use_shm);
+			break;
+		}
+		uint32_t count = candidate.key.count, flags = candidate.key.flags;
+		if (!ticket && !candidate.libc_thunk)
+			++j->stats.compile_requests;
+		if (local) {
 			c64_guest_pc successors[2];
-			uint32_t successor_count = 0;
-			st = c64_jit_lower(&candidate, &art, successors, &successor_count, need_seal);
-			if (st == C64_OK) {
-				st = c64_install_result(e, &candidate, &art, fresh, true);
-				bool same_req = have_pack_id && candidate.key.count == r->key.count &&
-								candidate.key.flags == r->key.flags;
-				if ((st == C64_OK || st == C64_ERR_CAPACITY) && use_disk &&
-					c64_pack_put_id(&backend->disk, &r->key, &art, same_req ? &pack_id : nullptr))
-					++e->jit->stats.pack_writes;
-				if (st == C64_OK || st == C64_ERR_CAPACITY)
-					store_translation_cache(r, &art, use_shm, shared, multi);
-				break;
-			}
-			if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
-				break;
-			candidate.key.count = (candidate.key.count + 1) / 2;
-			candidate.key.flags &= C64_MODE_MASK;
-			continue;
+			unsigned n;
+			st = c64_jit_lower(&candidate, &art, successors, &n, use_disk);
+		} else if (backend->demand_worker.path) {
+			st = c64_worker_compile_retry(&backend->demand_worker, &candidate, &art);
+		} else {
+			if (!ticket)
+				st = c64_submit(backend->pool, &candidate, C64_P0, &ticket);
+			if (ticket)
+				st = c64_ticket_wait(ticket, -1, &result);
 		}
-		bool imported = false;
-		bool use_disk = candidate.static_code && backend->disk.dir >= 0;
-		if (!ticket && use_disk) {
-			imported = c64_bundle_get(&backend->bundle, &backend->disk, &candidate, &art);
-			if (imported)
-				++e->jit->stats.aot_installs;
-			else if (c64_pack_get(&backend->disk, &candidate, &art)) {
-				imported = true;
-				++e->jit->stats.pack_hits;
-			}
-		}
-		if (imported) {
-			st = c64_install_cached(e, &candidate, &art, fresh);
+		if (st == C64_OK) {
+			/* Keep the ticket alive through publication, write-back and metrics.
+				Its immutable artifact can be used directly without a full copy. */
+			st = c64_install_result(e, &candidate, result, fresh, local || !backend->process);
 			if (st == C64_OK || st == C64_ERR_CAPACITY) {
-				store_translation_cache(r, &art, use_shm, shared, multi);
-				break;
+				bool same = probe.known && count == r->key.count && flags == r->key.flags;
+				if (use_disk && c64_pack_put_id(&backend->disk, &r->key, result, same ? &probe.id : nullptr))
+					++j->stats.pack_writes;
+				store_translation(e, r, result, use_shm);
 			}
-		}
-		if (!ticket) {
-			if (!candidate.libc_thunk)
-				++e->jit->stats.compile_requests;
-			st = c64_submit(backend->pool, &candidate, C64_P0, &ticket);
-		}
-		bool compiled = false;
-		if (ticket) {
-			const c64_artifact *result;
-			st = c64_ticket_wait(ticket, -1, &result);
-			if (st == C64_OK) {
-				compiled = true;
-				art = *result;
-				st = c64_install_result(e, &candidate, &art, fresh, !backend->process);
-			}
-			c64_ticket_release(ticket);
-			ticket = nullptr;
-		}
-		if (compiled) {
-			if ((st == C64_OK || st == C64_ERR_CAPACITY) && use_disk &&
-				c64_pack_put(&backend->disk, &r->key, &art))
-				++e->jit->stats.pack_writes;
-			if (st == C64_OK || st == C64_ERR_CAPACITY)
-				store_translation_cache(r, &art, use_shm, shared, multi);
 			break;
 		}
-		if (st != C64_ERR_CAPACITY || candidate.key.count == 1)
+		if (st != C64_ERR_CAPACITY || count == 1)
 			break;
-		candidate.key.count = (candidate.key.count + 1) / 2;
+		c64_ticket_release(ticket);
+		ticket = nullptr;
+		result = &art;
+		candidate.key.count = (count + 1) / 2;
 		candidate.key.flags &= C64_MODE_MASK;
 	}
 	if (st == C64_OK) {
 		fresh->unguarded = r->unguarded;
-		if (e->jit->exact) {
-			c64_jit_metrics(&e->jit->stats, &art);
+		if (j->exact) {
+			c64_jit_metrics(&j->stats, result);
 			if (seed)
-				++e->jit->stats.pretranslated_blocks;
+				++j->stats.pretranslated_blocks;
 		}
 	}
+	if (ticket)
+		c64_ticket_release(ticket);
 	return st;
 }
 
@@ -316,7 +311,22 @@ static inline uint64_t fast_page_generation(c64_vm *vm, uint64_t address) {
 	}
 	return c64_vm_page_generation(vm, address);
 }
-static c64_jit_block *find(c64_engine *e, c64_guest_pc pc) {
+typedef enum { C64_MISS_COLD, C64_MISS_SOURCE, C64_MISS_EPOCH } c64_miss_reason;
+
+static void record_recompile_reason(c64_jit *j, c64_miss_reason reason, uint64_t n) {
+	if (!n)
+		return;
+	if (reason == C64_MISS_SOURCE)
+		j->recompile_source += n;
+	else if (reason == C64_MISS_EPOCH)
+		j->recompile_epoch += n;
+	else
+		j->recompile_cold += n;
+}
+
+static c64_jit_block *find_miss(c64_engine *e, c64_guest_pc pc, c64_miss_reason *reason) {
+	if (reason)
+		*reason = C64_MISS_COLD;
 	c64_jit *j = e->jit;
 	size_t idx = cache_index(j, pc.value);
 	size_t base = idx * j->way_count;
@@ -329,20 +339,31 @@ static c64_jit_block *find(c64_engine *e, c64_guest_pc pc) {
 		if (!b->key.count || b->key.pc.value != pc.value)
 			continue;
 		if (!b->negative && b->rx.base && b->key.mapping_epoch < j->rebind_epoch) {
-			if (!c64_chain_reactivate(e, b))
+			c64_reactivate_status rst = c64_chain_reactivate(e, b);
+			if (rst != C64_REACT_OK) {
+				if (reason)
+					*reason = rst == C64_REACT_SOURCE ? C64_MISS_SOURCE : C64_MISS_EPOCH;
 				return nullptr;
+			}
 			j->set_ref[idx] |= (uint8_t)(1u << w);
 			c64_slab_touch(j, b->rx.slab);
 			return b;
 		}
 		uint64_t gen = fast_page_generation(e->vm, pc.value);
-		if (!current(e, b, gen))
+		if (!current(e, b, gen)) {
+			if (reason)
+				*reason = b->key.generation != gen ? C64_MISS_SOURCE : C64_MISS_EPOCH;
 			return nullptr;
+		}
 		j->set_ref[idx] |= (uint8_t)(1u << w);
 		c64_slab_touch(j, b->rx.slab);
 		return b;
 	}
 	return nullptr;
+}
+
+static c64_jit_block *find(c64_engine *e, c64_guest_pc pc) {
+	return find_miss(e, pc, nullptr);
 }
 static c64_jit_block *install_slot(c64_engine *e, c64_jit_block *fresh) {
 	size_t idx = cache_index(e->jit, fresh->key.pc.value);
@@ -602,17 +623,13 @@ static void shm_extend_batch(c64_engine *e, c64_cfg_node *nodes, c64_jit_block *
 				continue;
 			uint32_t ds = compute_dead_flags(e, &nd, &req, &nd, 1);
 			req.key.flags |= (unsigned)nd.dead_edges * C64_DEAD_TAKEN | ds;
-			if (!c64_shm_get(&req, &art))
-				continue;
 			fresh[count] = (c64_jit_block){0};
-			c64_status ist = c64_install_result(e, &req, &art, &fresh[count], true);
-			if (ist != C64_OK) {
-				if (ist == C64_ERR_CAPACITY)
-					goto done;
+			c64_status ist;
+			if (!try_translation(e, &req, &art, &fresh[count], C64_SHM, &ist, nullptr))
 				continue;
-			}
+			if (ist == C64_ERR_CAPACITY)
+				goto done;
 			fresh[count].unguarded = req.unguarded;
-			++e->jit->stats.pack_hits;
 			nodes[count] = nd;
 			++count;
 		}
@@ -624,20 +641,22 @@ done:
 /* Lay out the frozen batch in guest-PC order and resolve its internal edges
 	while writable. Publish cache entries only after the whole slab is RX. */
 static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool seed,
-						c64_jit_block **out) {
+						c64_miss_reason root_reason, c64_jit_block **out) {
 	if (limit > C64_CFG_LIMIT)
 		limit = C64_CFG_LIMIT;
 	c64_cfg_node nodes[C64_CFG_LIMIT];
 	nodes[0] = (c64_cfg_node){.pc = pc};
 	c64_frozen requests[C64_CFG_LIMIT];
 	c64_status status[C64_CFG_LIMIT];
+	c64_miss_reason reasons[C64_CFG_LIMIT];
+	reasons[0] = root_reason;
 	bool cached[C64_CFG_LIMIT];
 	cached[0] = false;
 	unsigned count = 1;
 	for (unsigned i = 0; i < count; ++i) {
 		c64_cfg_node *node = &nodes[i];
 		/* The demand path has already missed this root in c64_jit_lookup. */
-		c64_jit_block *existing = (i || seed) ? find(e, node->pc) : nullptr;
+		c64_jit_block *existing = (i || seed) ? find_miss(e, node->pc, &reasons[i]) : nullptr;
 		if (existing) {
 			cached[i] = true;
 			node->kills_flags = existing->kills_flags;
@@ -719,18 +738,19 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 		if (status[i] != C64_OK || cached[i])
 			continue;
 		c64_backend *be = e->jit->backend;
-		bool in_bundle = c64_bundle_find(&be->bundle, nodes[i].pc.value).size != 0;
+		bool in_bundle = can_import(&requests[i]) && c64_bundle_find(&be->bundle, nodes[i].pc.value).size;
 		if (!in_bundle)
 			requests[i].key.flags |=
 				(unsigned)nodes[i].dead_edges * C64_DEAD_TAKEN | dead_sides[i];
 		bool use_shm = requests[i].static_code && e->jit->use_shm && c64_shm_active();
 		bool shared = e->jit->use_memo;
-		if (be->inline_demand || requests[i].libc_thunk || in_bundle ||
-			c64_pack_exists(&be->disk, &requests[i].key) ||
+		if (!be->pool || requests[i].libc_thunk || in_bundle ||
+			(requests[i].static_code && c64_pack_exists(&be->disk, &requests[i].key)) ||
 			(use_shm && c64_shm_exists(&requests[i].key)) ||
 			(shared && c64_memo_exists(&requests[i].key)))
 			continue;
 		++e->jit->stats.compile_requests;
+		record_recompile_reason(e->jit, reasons[i], 1);
 		status[i] = c64_submit(be->pool, &requests[i], i ? C64_P2 : C64_P0, &tickets[i]);
 		if (!i && status[i] != C64_OK)
 			root_status = status[i];
@@ -743,8 +763,10 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 		if (cached[i])
 			continue;
 		bool hit = false;
+		uint64_t before = e->jit->stats.compile_requests;
 		c64_status st = compile_frozen(e, &requests[i], status[i], seed, &fresh[i], tickets[i],
 										!i ? &hit : nullptr);
+		record_recompile_reason(e->jit, reasons[i], e->jit->stats.compile_requests - before);
 		if (!i) {
 			root_status = st;
 			root_shm_hit = hit;
@@ -773,7 +795,7 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 			*out = find(e, pc);
 	}
 	if (st == C64_OK && root_status == C64_ERR_CAPACITY && limit > 1)
-		return batch(e, pc, 1, seed, out);
+		return batch(e, pc, 1, seed, root_reason, out);
 	return st == C64_OK ? root_status : st;
 }
 static void relink_incoming_block(c64_jit *j, c64_jit_block *b, unsigned new_sets,
@@ -864,7 +886,8 @@ c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_blo
 		e->jit->host_count >= (size_t)e->jit->set_count * 5u)
 		grow_cache(e->jit);
 	c64_chain_sync(e);
-	c64_jit_block *b = find(e, pc);
+	c64_miss_reason reason = C64_MISS_COLD;
+	c64_jit_block *b = find_miss(e, pc, &reason);
 	if (b) {
 		if (e->jit->exact) {
 			if (b->negative)
@@ -881,16 +904,17 @@ c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_blo
 	unsigned limit = C64_JIT_BATCH;
 	if (e->jit->is_worker)
 		limit = C64_THREAD_JIT_BATCH;
-	c64_status st = batch(e, pc, limit, seed, out);
+	c64_status st = batch(e, pc, limit, seed, reason, out);
 	for (unsigned retry = 0; st == C64_ERR_FORMAT && retry < 2; ++retry) {
 		c64_chain_sync(e);
-		c64_jit_block *b2 = find(e, pc);
+		c64_miss_reason retry_reason = C64_MISS_COLD;
+		c64_jit_block *b2 = find_miss(e, pc, &retry_reason);
 		if (b2) {
 			c64_chain_publish(e, b2);
 			*out = b2;
 			return C64_OK;
 		}
-		st = batch(e, pc, 1, seed, out);
+		st = batch(e, pc, 1, seed, retry_reason, out);
 	}
 	return st;
 }
@@ -923,13 +947,16 @@ void c64_jit_unguard(c64_engine *e, uint64_t pc) {
 	if (st != C64_OK)
 		return;
 	r.unguarded = true;
-	if (compile_frozen(e, &r, C64_OK, false, &fresh, nullptr, nullptr) != C64_OK)
+	uint64_t before = e->jit->stats.compile_requests;
+	c64_status cst = compile_frozen(e, &r, C64_OK, false, &fresh, nullptr, nullptr);
+	record_recompile_reason(e->jit, C64_MISS_EPOCH, e->jit->stats.compile_requests - before);
+	if (cst != C64_OK)
 		return;
 	fresh.unguarded = true;
 	install_slot(e, &fresh);
 }
 c64_status c64_jit_seed(c64_engine *e) {
-	return batch(e, e->context.pc, C64_CFG_LIMIT, true, nullptr);
+	return batch(e, e->context.pc, C64_CFG_LIMIT, true, C64_MISS_COLD, nullptr);
 }
 
 /* A new VM can reuse numeric page generations from an unrelated previous
@@ -937,7 +964,7 @@ c64_status c64_jit_seed(c64_engine *e) {
 	Advance rebind_epoch and incoming_epoch in O(1) without writing to j->blocks
 	(avoiding thousands of CoW page faults after fork+execve); c64_chain_reactivate
 	verifies each slab lazily on first execution in the new address space. */
-void c64_jit_rebind(c64_engine *e, c64_jit *j) {
+static void rebind(c64_engine *e, c64_jit *j) {
 	e->jit = j;
 	if (e->vm->mapping_epoch <= j->mapping_epoch)
 		e->vm->mapping_epoch = j->mapping_epoch + 1;
@@ -969,12 +996,7 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 		j->negative_count = 0;
 		j->neg_overflow = false;
 	}
-	j->stats = (c64_jit_stats){0};
-	if (j->hi_tlb) {
-		memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-		j->hi_tlb_mapping_epoch = UINT64_MAX;
-		j->hi_tlb_code_epoch = UINT64_MAX;
-	}
+	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	if (!j->exact && (j->open_budget || j->async_irq)) {
 		j->async_irq = threaded || j->keep_async_irq;
@@ -989,6 +1011,18 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
 	j->has_suspended = false;
+	j->exec_ready_time = 0;
+	j->exec_dispatch_ns = 0;
+}
+
+void c64_jit_rebind(c64_engine *e, c64_jit *j) {
+	j->stats = (c64_jit_stats){0};
+	j->cache_stats = (c64_cache_stats){0};
+	j->reactivated_blocks = 0;
+	j->recompile_cold = 0;
+	j->recompile_source = 0;
+	j->recompile_epoch = 0;
+	rebind(e, j);
 }
 
 void c64_jit_rebind_exec(c64_engine *e, c64_jit *j) {
@@ -1000,5 +1034,32 @@ void c64_jit_rebind_exec(c64_engine *e, c64_jit *j) {
 		c64_bundle_close(&j->backend->bundle);
 		j->backend->bundle = (c64_bundle){0};
 	}
-	c64_jit_rebind(e, j);
+	rebind(e, j);
+}
+
+size_t c64_jit_memory_bytes(const c64_jit *j) {
+	if (!j)
+		return 0;
+	size_t total = sizeof(*j) + c64_jit_arena_bytes(j);
+	size_t slots = (size_t)j->set_count * j->way_count;
+	if (j->blocks)
+		total += slots * sizeof(*j->blocks);
+	if (j->set_next)
+		total += (size_t)j->set_count * sizeof(*j->set_next);
+	if (j->set_ref)
+		total += (size_t)j->set_count * sizeof(*j->set_ref);
+	if (j->set_tags)
+		total += slots * sizeof(*j->set_tags);
+	if (j->incoming)
+		total += (size_t)j->set_count * sizeof(*j->incoming);
+	if (j->pic_log)
+		total += C64_PIC_LOG_CAP * sizeof(*j->pic_log);
+	if (j->table)
+		total += RV_CHAIN_SIZE * sizeof(*j->table);
+	if (j->hi_tlb)
+		total += C64_HI_TLB_SIZE * sizeof(*j->hi_tlb);
+	for (size_t bi = 0; bi < j->bucket_count; ++bi)
+		total += j->buckets[bi].capacity * sizeof(*j->buckets[bi].blocks);
+	total += j->bucket_cap * sizeof(*j->buckets);
+	return total;
 }

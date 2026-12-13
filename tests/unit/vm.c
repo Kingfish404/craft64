@@ -7,10 +7,126 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
+#include "linux/desktop/internal.h"
 #include <unistd.h>
 #endif
 
+typedef struct {
+	c64_vm *vm;
+	uint64_t address;
+	uint8_t *ptr;
+} first_access;
+
+static void *first_write(void *opaque) {
+	first_access *a = opaque;
+	a->ptr = c64_vm_host_ptr(a->vm, a->address, 1, C64_ACCESS_WRITE);
+	if (a->ptr)
+		*a->ptr = (uint8_t)a->address;
+	return nullptr;
+}
+
+static void lazy_pages(void) {
+	c64_test_begin("lazy pages have stable backing across first write and concurrent access");
+	c64_guest_profile profile = c64_profile_default();
+	c64_engine *e;
+	C64_REQUIRE(c64_engine_create(&profile, &e) == C64_OK);
+	c64_vm *vm = e->vm;
+	const uint64_t base = C64_APERTURE + 0x18000;
+	c64_guest_range range = {{base}, {5 * C64_PAGE_SIZE}};
+	C64_REQUIRE(c64_vm_map_zero_slim(vm, range, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	c64_jit jit = {.flags = C64_FAST_STORES};
+	c64_native_frame frame = {.vm = vm, .jit = &jit};
+	C64_CHECK(c64_native_memory(&frame, base, 0, (1u << 8) | 8u) == 0);
+	C64_CHECK(!vm->pages[0]->shared_host && !jit.hi_tlb);
+	C64_CHECK(vm->tlb[(base >> 12) % 64].epoch != vm->mapping_epoch);
+	(void)c64_native_memory(&frame, base, 0x1234, (1u << 16) | (1u << 8) | 8u);
+	C64_CHECK(frame.status == C64_OK && vm->pages[0]->heap_data);
+	C64_CHECK(c64_native_memory(&frame, base, 0, (1u << 8) | 8u) == 0x1234 && jit.hi_tlb);
+	uint8_t *vec = c64_native_vector_address(&frame, base + C64_PAGE_SIZE, 256 | 16);
+	C64_REQUIRE(vec && vec != c64_zero_page && vm->pages[1]->heap_data);
+	memset(vec, 0x42, 16);
+	C64_CHECK(c64_native_memory(&frame, base + C64_PAGE_SIZE, 0, (1u << 8) | 1u) == 0x42);
+	free(jit.hi_tlb);
+
+	__atomic_store_n(&vm->threaded, true, __ATOMIC_RELEASE);
+	pthread_t threads[8];
+	first_access accesses[8];
+	for (unsigned i = 0; i < 8; ++i) {
+		accesses[i] = (first_access){vm, base + 2 * C64_PAGE_SIZE + i + 1, nullptr};
+		C64_REQUIRE(!pthread_create(&threads[i], nullptr, first_write, &accesses[i]));
+	}
+	for (unsigned i = 0; i < 8; ++i) {
+		C64_REQUIRE(!pthread_join(threads[i], nullptr));
+		C64_REQUIRE(accesses[i].ptr);
+		C64_CHECK(accesses[i].ptr == accesses[0].ptr + i && *accesses[i].ptr == i + 1);
+	}
+#ifdef __linux__
+	c64_page *p = c64_futex_page(vm, (base >> 12) + 3, C64_PERM_READ);
+	c64_page *q = c64_futex_page(vm, (base >> 12) + 4, C64_PERM_READ);
+	C64_REQUIRE(p && q && c64_page_data(vm, p) != c64_page_data(vm, q));
+	C64_CHECK(c64_page_data(vm, p) ==
+				c64_vm_host_ptr(vm, base + 3 * C64_PAGE_SIZE, 4, C64_ACCESS_WRITE));
+#endif
+	C64_CHECK(!c64_page_shared(vm->pages[0]));
+	C64_REQUIRE(c64_vm_protect(vm, range, C64_PERM_READ) == C64_OK);
+	C64_REQUIRE(c64_vm_protect(vm, range, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	C64_REQUIRE(c64_vm_unmap(vm, range) == C64_OK);
+
+	c64_test_begin("multi-page writes validate sparse ranges before touching lazy storage");
+	range.size.value = 3 * C64_PAGE_SIZE;
+	C64_REQUIRE(c64_vm_map_zero_slim(vm, range, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	uint8_t in[C64_PAGE_SIZE + 2], out[sizeof(in)];
+	memset(in, 0x57, sizeof(in));
+	uint64_t start = base + C64_PAGE_SIZE - 1;
+	c64_guest_range last = {{base + 2 * C64_PAGE_SIZE}, {C64_PAGE_SIZE}};
+	C64_REQUIRE(c64_vm_protect(vm, last, C64_PERM_READ) == C64_OK);
+	c64_fault fault;
+	uint64_t version = vm->mutation;
+	C64_CHECK(c64_vm_write(vm, start, in, sizeof(in), &fault) == C64_ERR_PERMISSION);
+	C64_CHECK(fault.address.value == last.start.value && version == vm->mutation);
+	C64_CHECK(!vm->pages[0]->shared_host && !vm->pages[1]->shared_host);
+	C64_REQUIRE(c64_vm_protect(vm, last, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, start, in, sizeof(in), &fault) == C64_OK);
+	C64_CHECK(c64_vm_read(vm, start, out, sizeof(out), &fault) == C64_OK && !memcmp(in, out, sizeof(in)));
+	for (size_t i = 0; i < 3; ++i)
+		vm->pages[i]->anon_id = 1;
+	uint8_t *saved = c64_page_data(vm, vm->pages[1]);
+	C64_REQUIRE(c64_vm_zero_anonymous(vm, range) == C64_OK);
+	C64_CHECK(saved == c64_page_data(vm, vm->pages[1]));
+	memset(in, 0, sizeof(in));
+	C64_CHECK(c64_vm_read(vm, start, out, sizeof(out), &fault) == C64_OK && !memcmp(in, out, sizeof(in)));
+	C64_REQUIRE(c64_vm_unmap(vm, (c64_guest_range){{base + C64_PAGE_SIZE}, {C64_PAGE_SIZE}}) == C64_OK);
+	C64_CHECK(c64_vm_read(vm, start, out, sizeof(out), &fault) == C64_ERR_NOT_FOUND);
+	C64_CHECK(fault.address.value == base + C64_PAGE_SIZE);
+	C64_REQUIRE(c64_vm_unmap(vm, range) == C64_OK);
+
+	c64_test_begin("threaded atomic store on a lazy page survives cloning and Direct-VA promotion");
+	range = (c64_guest_range){{0x24000}, {C64_PAGE_SIZE}};
+	C64_REQUIRE(c64_vm_map_zero_slim(vm, range, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	e->context.x[0] = range.start.value;
+	e->context.x[1] = UINT64_C(0x123456789abcdef0);
+	c64_helper h;
+	C64_REQUIRE(c64_helper_classify(0xc89ffc01, &h)); /* stlr x1, [x0] */
+	C64_REQUIRE(c64_atomic(e, &h, &fault) == C64_EXIT_BLOCK);
+	c64_vm *copy;
+	C64_REQUIRE(c64_vm_clone(vm, &copy) == C64_OK);
+	c64_page *pinned = vm->pages[0];
+	__atomic_add_fetch(&pinned->refs, 1, __ATOMIC_RELAXED);
+	c64_direct_open(vm, C64_VA_AUTO);
+	C64_CHECK(!vm->direct.mapping && vm->pages[0] == pinned);
+	c64_page_free(pinned);
+	c64_direct_open(vm, C64_VA_AUTO);
+	uint64_t value = 0;
+	C64_CHECK(c64_vm_read(vm, e->context.x[0], &value, sizeof(value), &fault) == C64_OK && value == e->context.x[1]);
+	value = 0;
+	C64_REQUIRE(c64_vm_write(vm, e->context.x[0], &value, sizeof(value), &fault) == C64_OK);
+	C64_CHECK(c64_vm_read(copy, e->context.x[0], &value, sizeof(value), &fault) == C64_OK && value == e->context.x[1]);
+	c64_vm_destroy(copy);
+	c64_engine_destroy(e);
+}
+
 void c64_test_vm(void) {
+	lazy_pages();
 	c64_test_begin("sparse mapping transactions, permissions, page generations and TLB invalidation");
 	c64_vm *vm;
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
@@ -144,6 +260,17 @@ void c64_test_vm(void) {
 		uint8_t file_bytes[8] = {0};
 		C64_CHECK(pread(fd, file_bytes, 8, 0) == 8 && !memcmp(file_bytes, bytes, 8));
 		C64_REQUIRE(c64_vm_unmap(vm, wo_sh) == C64_OK);
+		/* Hold the middle page across a batched unmap, as a futex waiter can. */
+		C64_REQUIRE(ftruncate(fd, 5 * C64_PAGE_SIZE) == 0);
+		C64_REQUIRE(pwrite(fd, bytes, 8, 2 * C64_PAGE_SIZE) == 8);
+		c64_guest_range file = {{0x300000}, {5 * C64_PAGE_SIZE}};
+		C64_REQUIRE(c64_vm_map_private_file(vm, file, C64_PERM_READ, fd, 0, true) == C64_OK);
+		c64_page *held = c64_translate_page(vm, (file.start.value >> 12) + 2);
+		C64_REQUIRE(held && held->private_file);
+		__atomic_add_fetch(&held->refs, 1, __ATOMIC_RELAXED);
+		C64_REQUIRE(c64_vm_unmap(vm, file) == C64_OK);
+		C64_CHECK(held->refs == 1 && !memcmp(held->shared_host, bytes, 8));
+		c64_page_free(held);
 		close(fd);
 	}
 #endif

@@ -60,29 +60,57 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 alignas(64) const uint8_t c64_zero_page[C64_PAGE_SIZE];
 
 bool c64_page_materialize(c64_vm *vm, c64_page *p) {
-	if (!p->direct_only || p->shared_host || (vm->direct.alias && c64_in_aperture(p->number)))
-		return true;
-	uint8_t *buf = calloc(1, C64_PAGE_SIZE);
-	if (!buf)
-		return false;
-	p->shared_host = buf;
-	p->heap_data = true;
-	p->zero_clean = false;
+	if (c64_page_needs_backing(vm, p)) {
+		uint8_t *buf = calloc(1, C64_PAGE_SIZE);
+		if (!buf)
+			return false;
+		/* Mark heap ownership before the release CAS so any acquire observer
+			of shared_host sees heap_data set. Only the CAS winner owns buf. */
+		__atomic_store_n(&p->heap_data, true, __ATOMIC_RELAXED);
+		uint8_t *empty = nullptr;
+		if (!__atomic_compare_exchange_n(&p->shared_host, &empty, buf, false,
+										__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			free(buf);
+	}
+	c64_page_mark_dirty(p);
 	return true;
 }
 
-void c64_page_free(c64_page *p) {
-	if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
-		return;
-	if (p->heap_data) {
-		free(p->shared_host);
-	} else {
+/* Release only the last reference. Merge adjacent owned file mappings, never
+	a lazy heap payload, a pinned page, or a borrowed host buffer. */
+void c64_pages_free(c64_page *const *pages, size_t count) {
 #ifdef __linux__
-		if (p->shared_host && !p->external_host)
-			munmap(p->shared_host, C64_PAGE_SIZE);
+	uint8_t *base = nullptr;
+	size_t bytes = 0;
 #endif
+	for (size_t i = 0; i < count; ++i) {
+		c64_page *p = pages[i];
+		if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
+			continue;
+		if (p->heap_data)
+			free(p->shared_host);
+#ifdef __linux__
+		else if (p->shared_host && !p->external_host) {
+			if (bytes && (uintptr_t)p->shared_host == (uintptr_t)base + bytes) {
+				bytes += C64_PAGE_SIZE;
+			} else {
+				if (bytes)
+					munmap(base, bytes);
+				base = p->shared_host;
+				bytes = C64_PAGE_SIZE;
+			}
+		}
+#endif
+		free(p);
 	}
-	free(p);
+#ifdef __linux__
+	if (bytes)
+		munmap(base, bytes);
+#endif
+}
+
+void c64_page_free(c64_page *p) {
+	c64_pages_free(&p, 1);
 }
 
 void c64_reservation_clear(c64_reservation *r) {
@@ -136,8 +164,7 @@ void c64_vm_destroy(c64_vm *vm) {
 	if (!vm)
 		return;
 	c64_direct_close(vm, false);
-	for (size_t i = 0; i < vm->count; ++i)
-		c64_page_free(vm->pages[i]);
+	c64_pages_free(vm->pages, vm->count);
 	free(vm->pages);
 	free(vm->libc_thunks);
 	pthread_rwlock_destroy(&vm->lock);

@@ -14,6 +14,19 @@ bool c64_desktop_trace_crash(void);
 int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl);
 bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc);
 
+/* A futex key must stay unique and stable across the first write, even if
+	the guest has so far only read a lazy zero page. */
+static inline c64_page *c64_futex_page(c64_vm *vm, uint64_t number, unsigned perm) {
+	c64_page *page = c64_translate_page(vm, number);
+	if (!page || !(page->permissions & perm))
+		return nullptr;
+	if (c64_page_needs_backing(vm, page) && !c64_page_materialize(vm, page))
+		return nullptr;
+	if (perm & C64_PERM_WRITE)
+		c64_page_mark_dirty(page);
+	return page;
+}
+
 static inline void c64_desktop_futex_wait_register(c64_process *p, c64_thread *t,
 													uintptr_t host_addr) {
 	(void)p;

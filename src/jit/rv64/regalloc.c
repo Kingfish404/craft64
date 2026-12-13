@@ -1,4 +1,4 @@
-#include "jit/rv64/rv64.h"
+#include "jit/rv64/emitter.h"
 #include <string.h>
 
 /* The short-lived integer scratch registers are available between clobbers.
@@ -198,21 +198,18 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 		if (e->last[e->address_base[i] - 1] < i)
 			e->last[e->address_base[i] - 1] = i;
 	}
+	/* The capsule map is fixed throughout allocation. Invert it once for
+		both scratch availability and the lifetime checks on aliased imports. */
+	uint8_t guest[32];
 	if (e->chain) {
-		for (unsigned r = R_A5; r <= (rv_has(e, C64_ZBA) ? R_A7 : R_A6); ++r) {
-			bool free = true;
-			for (unsigned g = 0; g < 32; ++g)
-				free &= e->art->host[g] != r;
-			if (free)
+		memset(guest, 32, sizeof(guest));
+		for (unsigned g = 0; g < 32; ++g)
+			guest[e->art->host[g]] = (uint8_t)g;
+		for (unsigned r = R_A5; r <= (rv_has(e, C64_ZBA) ? R_A7 : R_A6); ++r)
+			if (guest[r] == 32)
 				pool[size++] = r;
-		}
-		if (rv_skip_budget(e)) {
-			bool free = true;
-			for (unsigned g = 0; g < 32; ++g)
-				free &= e->art->host[g] != R_T3;
-			if (free)
-				pool[size++] = R_T3;
-		}
+		if (rv_skip_budget(e) && guest[R_T3] == 32)
+			pool[size++] = R_T3;
 		loop_alignment(e, u);
 		if (!u->vector_prefix && rv_has(e, C64_GUARD)) {
 			c64_guest_pc gt[2];
@@ -913,12 +910,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 				} else {
 					/* Pinned guest register: safe to alias if that guest reg is not
 						overwritten before vend. */
-					unsigned g = 32;
-					for (unsigned k = 0; k < 32; ++k)
-						if (e->art->host[k] == (unsigned)sloc) {
-							g = k;
-							break;
-						}
+					unsigned g = guest[sloc];
 					if (g < 32) {
 						bool clob = false;
 						for (uint32_t j = i + 1; j < u->count && j <= vend; ++j)

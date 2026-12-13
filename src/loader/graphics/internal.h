@@ -238,6 +238,12 @@ int32_t c64_gfx_host_gl_get_int(uint32_t pname, int32_t fallback);
 void c64_gfx_api_init_locked(void);
 void *c64_gfx_gles_dlsym(const char *name);
 bool c64_gfx_trace_enabled(void);
+bool c64_gfx_trace_all(void);
+
+typedef struct {
+	uint64_t swaps, wait_ns, read_ns, flip_ns, put_ns, damage_px, total_px;
+} c64_gfx_present_stats;
+bool c64_gfx_present_stats_get(void *guest_surf, c64_gfx_present_stats *out);
 
 void *c64_gfx_find_host_x11_locked(void *egl_dpy);
 bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy);

@@ -1,0 +1,209 @@
+#ifndef C64_RV64_EMITTER_H
+#define C64_RV64_EMITTER_H
+#include "jit/rv64/rv64.h"
+#include "jit/rv64/abi.h"
+
+/* Private state for lowering one already lifted unit. */
+enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128 };
+enum { RV_SF_ADD = 1, RV_SF_SUB = 2, RV_SF_OR = 3, RV_SF_XOR = 4 };
+typedef struct {
+	c64_artifact *art;
+	const c64_ir *unit;
+	uint32_t q_loaded, q_dirty;
+	unsigned q_size;
+	uint8_t f_loaded, f_dirty, f_double;
+	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
+		defer_mutation, f_ever_used, fflags_pending, stride_proven, fp_batch_active, hoist_t3;
+	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
+	uint8_t fp_batch_f_dirty, fp_batch_f_double;
+	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
+		rvv_fp_pending;
+	uint32_t loop_q_pin;
+	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
+	uint32_t loop_flag_write_op;
+	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg;
+	int loop_flag_delta, const_mem_disp;
+	uint64_t loop_flag_imm, page_base_hi;
+	bool loop_flag_wide, loop_flag_swapped, loop_flag_has_imm, loop_flag_is_fp, loop_flag_save,
+		const_mem_active, page_base_live;
+	struct {
+		uint32_t dispatch, admit, ready, kind, local, budget_miss, flag_op;
+		bool has_budget_miss;
+	} edge_path[C64_LINKS];
+	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
+	c64_status status;
+	unsigned registers, spills, frame_bytes, alignment, generation_reg, pass1_guards;
+	uint32_t aligned_bases;
+	uint32_t exit_count, faults, pred_flag_op;
+	c64_value a0_val;
+	c64_condition pred_cond;
+	unsigned tramp_count;
+	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
+	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
+		and cold records are initialized by their producers. */
+	uint8_t instrumentation[C64_CODE_WORDS];
+	struct rv_side_exit {
+		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
+		uint64_t target;
+		uint8_t f_dirty, f_double;
+		bool defer_in_stub, fallback_nzcv, flush_fflags;
+	} side[RV_SIDE_LIMIT];
+	uint32_t origin_pc[C64_BLOCK_INSNS];
+	uint32_t diamond_checked[C64_BLOCK_INSNS];
+	uint16_t diamond_dst[RV_VALUES];
+	bool diamond_join[C64_BLOCK_INSNS];
+	struct rv_vec_cold {
+		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
+		uint32_t hi_tlb_br, hi_tlb_resume;
+		uint8_t f_dirty, f_double;
+		bool sync_exit, flush_fflags, defer_flag;
+		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
+	} vec_cold[C64_BLOCK_INSNS];
+	uint32_t last[RV_VALUES], uses[RV_VALUES];
+	struct rv_pattern {
+		rv_scalar_op op;
+		c64_value a, b;
+		unsigned immediate;
+		bool valid;
+	} patterns[RV_VALUES];
+	struct rv_sel_fold {
+		c64_value base, delta;
+		uint8_t op, invert;
+	} sel_fold[RV_VALUES];
+	c64_value address_base[RV_VALUES];
+	int16_t displacement[RV_VALUES];
+	bool canonical_import[RV_VALUES], low_only[RV_VALUES], dead_write[RV_VALUES],
+		word_store[RV_VALUES];
+	bool aligned[RV_VALUES], signed_load[RV_VALUES], dead_flags[RV_VALUES], guarded[RV_VALUES],
+		omit[RV_VALUES], checked_val[RV_VALUES];
+	int32_t side_flag[RV_VALUES], ccmp_flag[RV_VALUES];
+	uint16_t fault_zext_end[RV_VALUES];
+	uint16_t dead_const_end[RV_VALUES];
+	uint8_t flag_mode[RV_VALUES];
+	struct rv_cold_access {
+		uint32_t op, point, fault, resume, commit, bail, pair_second, slow[4];
+		uint32_t q_dirty, q_loaded;
+		unsigned count;
+		uint8_t f_dirty, f_double, q_size;
+		bool flush_fflags;
+	} cold[C64_FAULTS];
+	c64_upper upper[RV_VALUES];
+	int locations[RV_VALUES];
+	uint32_t exits[C64_RELOCS];
+} rv_emitter;
+
+static inline unsigned rv_ctx(const rv_emitter *e) {
+	return e->chain ? R_T6 : R_CTX;
+}
+static inline unsigned rv_bool(const rv_emitter *e) {
+	return e->chain ? R_A1 : R_A5;
+}
+static inline bool rv_has(const rv_emitter *e, unsigned flag) {
+	return (e->art->key.flags & flag) != 0;
+}
+static inline bool rv_skip_budget(const rv_emitter *e) {
+	return e->chain && rv_has(e, C64_OPEN_BUDGET) && !e->art->key.exact;
+}
+static inline bool rv_no_budget_count(const rv_emitter *e) {
+	return e->chain && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !e->art->key.exact;
+}
+void rv_vector_emit(rv_emitter *e, unsigned origin);
+void rv_vector_flush(rv_emitter *e);
+void rv_vector_pin(rv_emitter *e, uint32_t mask);
+void rv_vector_loop_sync(rv_emitter *e);
+void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);
+void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty);
+void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
+							bool flush_fflags);
+void rv_vector_cold(rv_emitter *e);
+void rv_measure(rv_emitter *e);
+void rv_count(rv_emitter *e, int offset);
+void rv_adjust_count(rv_emitter *e, int offset, int delta);
+void rv_capsule_plan(rv_emitter *e, const c64_ir *u);
+void rv_capsule_transfer(rv_emitter *e, bool enter);
+void rv_capsule_exit(rv_emitter *e, uint32_t dirty_mask);
+void rv_patterns(rv_emitter *e, const c64_ir *u);
+void rv_dead_writes(rv_emitter *e, const c64_ir *u);
+void rv_coalesce(rv_emitter *e, const c64_ir *u);
+void rv_defer_flags(rv_emitter *e, const c64_ir_op *p);
+void rv_resolve_entry_flags(rv_emitter *e);
+void rv_link_stubs(rv_emitter *e);
+void rv_side_exit(rv_emitter *e, const c64_ir_op *p);
+void rv_bind_diamonds(rv_emitter *e);
+void rv_side_stubs(rv_emitter *e);
+void rv_chain_tail(rv_emitter *e, const c64_ir *u);
+void rv_chain_return(rv_emitter *e);
+void rv_call_preserve(rv_emitter *e, bool restore);
+void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
+					uint8_t f_dirty, uint8_t f_double, bool flush_fflags);
+void rv_fault_defer_flags(rv_emitter *e, uint32_t fop);
+void rv_fault_zext(rv_emitter *e, uint32_t fop);
+void rv_fault_const_writes(rv_emitter *e, uint32_t fop);
+void rv_fault_defer_flags_origin(rv_emitter *e, uint32_t orig);
+void rv_loop_flag_reconstruct(rv_emitter *e, uint32_t fop);
+void rv_put(rv_emitter *e, uint32_t word);
+uint32_t rv_offset(const rv_emitter *e);
+uint32_t rv_edge(rv_emitter *e, uint32_t template_word);
+void rv_bind(rv_emitter *e, uint32_t edge, uint32_t offset);
+void rv_split_cold(rv_emitter *e);
+void rv_leave(rv_emitter *e);
+void rv_checkpoint(rv_emitter *e, c64_deopt point);
+void rv_li(rv_emitter *e, unsigned rd, uint64_t value);
+void rv_move(rv_emitter *e, unsigned rd, unsigned src);
+void rv_extend(rv_emitter *e, unsigned rd, unsigned src, unsigned bits, bool sign);
+void rv_alu(rv_emitter *e, unsigned rd, unsigned f3, unsigned a, unsigned b, unsigned f7);
+void rv_addi(rv_emitter *e, unsigned rd, unsigned src, int imm);
+void rv_shift_i(rv_emitter *e, unsigned rd, unsigned src, unsigned n, unsigned mode);
+void rv_allocate(rv_emitter *e, const c64_ir *u);
+static inline bool rv_is_sign32(const rv_emitter *e, c64_value v) {
+	if (!v)
+		return false;
+	uint32_t def = e->unit->definitions[v - 1];
+	if (e->signed_load[def])
+		return true;
+	const c64_ir_op *d = &e->unit->ops[def];
+	if (d->tag == C64_IR_EXTEND && d->mode && d->bits <= 32 &&
+		(d->type == C64_I64 || e->low_only[v - 1]))
+		return true;
+	if (d->type == C64_I32 && e->low_only[v - 1] && !e->patterns[def].valid &&
+		(d->tag == C64_IR_ADD || d->tag == C64_IR_SUB || d->tag == C64_IR_MUL ||
+		d->tag == C64_IR_LSL || d->tag == C64_IR_ASR ||
+		(d->tag == C64_IR_ROR && rv_has(e, C64_ZBB))))
+		return true;
+	return false;
+}
+static inline bool rv_is_zero32(const rv_emitter *e, c64_value v) {
+	if (!v)
+		return true;
+	if (rv_is_sign32(e, v))
+		return false;
+	if (!e->low_only[v - 1])
+		return e->upper[v - 1] == C64_UPPER_ZERO;
+	uint32_t def = e->unit->definitions[v - 1];
+	const c64_ir_op *d = &e->unit->ops[def];
+	if (d->tag == C64_IR_CONST && d->imm <= UINT32_MAX)
+		return true;
+	if (d->tag == C64_IR_LOAD && d->size <= 4 && !e->signed_load[def])
+		return true;
+	if (d->tag == C64_IR_IMPORT && d->type == C64_I32 &&
+		(!e->art->host[d->reg] || e->canonical_import[v - 1]))
+		return true;
+	return false;
+}
+unsigned rv_input(rv_emitter *e, c64_value v, unsigned temp);
+void rv_output(rv_emitter *e, c64_value v, unsigned src);
+unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, unsigned b);
+void rv_flags(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b, unsigned result);
+void rv_predicate(rv_emitter *e, c64_condition cond);
+void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond);
+void rv_memory_cold(rv_emitter *e);
+void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b);
+unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 33]);
+void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u);
+void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u);
+void rv_plan_diamonds(rv_emitter *e, const c64_ir *u);
+bool rv_try_branchless_diamond(rv_emitter *e, const c64_ir *u, uint32_t op, bool is_self_loop,
+								uint32_t *next_op, uint32_t *next_i);
+void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop);
+void rv_select(rv_emitter *e, const c64_ir *u);
+#endif

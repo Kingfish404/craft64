@@ -3,8 +3,11 @@
 #include "linux/desktop_memory.h"
 #ifdef __linux__
 #include "jit/frontend.h"
+#include "base/format.h"
+#include "base/monotonic.h"
 #include "compiler/storage.h"
 #include "executor/executor.h"
+#include "host/linux/host.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -390,6 +393,18 @@ typedef struct {
 	int tid;
 } startup;
 
+static unsigned idle_jit_cap(unsigned live) {
+	uint64_t avail = c64_host_memory_available();
+	if (avail && avail < (UINT64_C(512) << 20))
+		return 2;
+	if (live <= 2)
+		return 4;
+	if (avail && avail < (UINT64_C(2) << 30))
+		return 8;
+	return (unsigned)(sizeof(((c64_process *)nullptr)->jit_pool) /
+						sizeof(((c64_process *)nullptr)->jit_pool[0]));
+}
+
 static void *worker(void *opaque) {
 	startup *start = opaque;
 	c64_thread *t = start->thread;
@@ -442,22 +457,61 @@ static void *worker(void *opaque) {
 	*link = t->next;
 	c64_fd_table_release(p, t->files);
 	pthread_mutex_unlock(&p->fd_lock);
+	bool had_jit = t->engine && t->engine->jit;
+	/* Still under thread_lock. A pooled JIT keeps its code, never its counters. */
+	if (had_jit) {
+		c64_jit *wj = t->engine->jit;
+		c64_jit_drain_counters(&p->worker_stats, wj);
+		p->worker_reactivated += wj->reactivated_blocks;
+		p->worker_cold += wj->recompile_cold;
+		p->worker_source += wj->recompile_source;
+		p->worker_epoch += wj->recompile_epoch;
+		wj->reactivated_blocks = 0;
+		wj->recompile_cold = 0;
+		wj->recompile_source = 0;
+		wj->recompile_epoch = 0;
+	}
+	unsigned cur_live = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED);
+	unsigned pool_cap = idle_jit_cap(cur_live > 1 ? cur_live - 1 : 0);
 	if (t->engine && t->engine->jit && !__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) &&
-		!t->engine->jit->perf_map && !t->engine->jit->exact &&
-		p->jit_pool_count < sizeof(p->jit_pool) / sizeof(p->jit_pool[0])) {
+		!p->fork_pool_stale && !t->engine->jit->perf_map && !t->engine->jit->exact &&
+		p->jit_pool_count < pool_cap) {
 		t->engine->jit->engine = nullptr;
 		p->jit_pool[p->jit_pool_count++] = t->engine->jit;
 		t->engine->jit = nullptr;
+	}
+	c64_jit *reclaim[16];
+	unsigned reclaim_n = 0;
+	if (!p->fork_child && !p->fork_pool_stale) {
+		while (p->jit_pool_count > pool_cap)
+			reclaim[reclaim_n++] = p->jit_pool[--p->jit_pool_count];
 	}
 	c64_engine_destroy(t->engine);
 	c64_desktop_clear_pending(t);
 	free(t);
 	c64_current_thread = nullptr;
 	unsigned rem = __atomic_sub_fetch(&p->live_threads, 1, __ATOMIC_RELEASE);
-	if (p->fork_child && !rem)
+	if (p->fork_child && !rem) {
+		uint64_t compiles = p->worker_stats.jit.compile_requests;
+		uint64_t hits = p->worker_stats.jit.pack_hits;
+		uint64_t reactivated = p->worker_reactivated;
+		uint64_t cold = p->worker_cold;
+		uint64_t source = p->worker_source;
+		uint64_t epoch = p->worker_epoch;
+		pthread_mutex_unlock(&p->thread_lock);
+		if (p->run.loader_timing && had_jit)
+			c64_diagnostic("desktop_child=%d compile_requests=%" PRIu64 " pack_hits=%" PRIu64
+							" reactivated=%" PRIu64 " cold=%" PRIu64 " source=%" PRIu64
+							" epoch=%" PRIu64 " exec_dispatch_ns=0",
+							(int)getpid(), compiles, hits, reactivated, cold, source, epoch);
 		_exit(p->exit_status);
+	}
 	pthread_cond_broadcast(&p->thread_cond);
 	pthread_mutex_unlock(&p->thread_lock);
+	for (unsigned ri = 0; ri < reclaim_n; ++ri)
+		c64_jit_destroy(reclaim[ri]);
+	if (reclaim_n)
+		(void)c64_arena_pool_trim(4);
 	return nullptr;
 }
 
@@ -529,13 +583,51 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 		v = p->thread_failure;
 	v.process_status = p->exit_status;
 	if (p->fork_child) {
+		bool had_jit = main.engine->jit != nullptr;
+		uint64_t compiles = p->worker_stats.jit.compile_requests +
+							(had_jit ? main.engine->jit->stats.compile_requests : 0);
+		uint64_t hits = p->worker_stats.jit.pack_hits +
+						(had_jit ? main.engine->jit->stats.pack_hits : 0);
+		uint64_t reactivated = p->worker_reactivated +
+								(had_jit ? main.engine->jit->reactivated_blocks : 0);
+		uint64_t cold = p->worker_cold + (had_jit ? main.engine->jit->recompile_cold : 0);
+		uint64_t source = p->worker_source + (had_jit ? main.engine->jit->recompile_source : 0);
+		uint64_t epoch = p->worker_epoch + (had_jit ? main.engine->jit->recompile_epoch : 0);
+		uint64_t dispatch_ns = had_jit ? main.engine->jit->exec_dispatch_ns : 0;
 		pthread_mutex_unlock(&p->thread_lock);
+		if (p->run.loader_timing && had_jit)
+			c64_diagnostic("desktop_child=%d compile_requests=%" PRIu64 " pack_hits=%" PRIu64
+							" reactivated=%" PRIu64 " cold=%" PRIu64 " source=%" PRIu64
+							" epoch=%" PRIu64 " exec_dispatch_ns=%" PRIu64,
+							(int)getpid(), compiles, hits, reactivated, cold, source, epoch,
+							dispatch_ns);
 		_exit(v.process_status);
+	}
+	bool report_memory = p->run.loader_timing;
+	size_t active_jits = 0, active_jit_bytes = 0, idle_jits = 0, idle_jit_bytes = 0;
+	if (report_memory) {
+		if (main.engine && main.engine->jit) {
+			active_jits = 1;
+			active_jit_bytes = c64_jit_memory_bytes(main.engine->jit);
+		}
+		idle_jits = p->jit_pool_count;
+		for (unsigned pi = 0; pi < p->jit_pool_count; ++pi)
+			idle_jit_bytes += c64_jit_memory_bytes(p->jit_pool[pi]);
 	}
 	c64_desktop_clear_pending(&main);
 	p->threads = nullptr;
 	__atomic_store_n(&p->live_threads, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&p->thread_lock);
+	if (report_memory) {
+		size_t arena_pool = 0, arena_pool_bytes = 0, memo_entries = 0, memo_bytes = 0;
+		c64_arena_pool_stats(&arena_pool, &arena_pool_bytes);
+		c64_memo_stats(&memo_entries, &memo_bytes);
+		c64_diagnostic("desktop_memory=%d active_jits=%zu active_jit_bytes=%zu "
+						"idle_jits=%zu idle_jit_bytes=%zu arena_pool=%zu arena_pool_bytes=%zu "
+						"memo_entries=%zu memo_bytes=%zu",
+						(int)getpid(), active_jits, active_jit_bytes, idle_jits, idle_jit_bytes,
+						arena_pool, arena_pool_bytes, memo_entries, memo_bytes);
+	}
 	futex_thread_detach(p, &main);
 	pthread_sigmask(SIG_SETMASK, &saved, nullptr);
 	pthread_mutex_lock(&signal_lock);
@@ -583,7 +675,10 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		return -EFAULT;
 #endif
 	if (!(flags & CLONE_THREAD) && (!(flags & CLONE_VM) || (flags & CLONE_VFORK))) {
+		bool timing = p->run.loader_timing;
+		uint64_t start = timing ? c64_monotonic_ns() : 0;
 		c64_gate_exclusive(p);
+		uint64_t gated = timing ? c64_monotonic_ns() : 0;
 		pthread_mutex_lock(&p->fd_lock);
 		pthread_mutex_lock(&p->thread_lock);
 		c64_backend *backend = cur->engine->jit ? cur->engine->jit->backend : nullptr;
@@ -607,6 +702,7 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			c64_jit_prefork(cur->engine->jit);
 		c64_memo_prefork();
 		c64_jit_pool_prefork();
+		uint64_t prepared = timing ? c64_monotonic_ns() : 0;
 		pid_t pid = ns_flags ? (pid_t)syscall(SYS_clone, ns_flags | (cl->exit_signal & 0xffu), 0,
 												nullptr, nullptr, 0)
 							: fork();
@@ -616,17 +712,18 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			c64_memo_postfork_parent();
 		if (pid == 0) {
 			bool direct_kept = false;
+			c64_fork_copy copy = {0};
+			uint64_t child = timing ? c64_monotonic_ns() : 0;
 			if (keep_parent_direct) {
 				close(sync_fd[0]);
-				direct_kept = c64_direct_fork_child(p->vm);
+				direct_kept = c64_direct_fork_child(p->vm, timing ? &copy : nullptr);
 				if (!direct_kept)
 					c64_direct_close(p->vm, true);
 				close(sync_fd[1]);
 				++p->vm->mapping_epoch;
 			}
-			/* The fork child can translate its path to exec synchronously. */
-			if (restart_pool)
-				backend->inline_demand = true;
+			uint64_t detached = timing ? c64_monotonic_ns() : 0;
+			/* With the pool detached, the child translates its path to exec synchronously. */
 			c64_memo_fork_child();
 			c64_vm_unlock(p->vm);
 			pthread_mutex_unlock(&p->thread_lock);
@@ -650,9 +747,22 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			signal_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
 			users = 1;
 			p->fork_child = true;
+			p->worker_stats = (c64_jit_totals){0};
+			p->worker_reactivated = 0;
+			p->worker_cold = 0;
+			p->worker_source = 0;
+			p->worker_epoch = 0;
 			p->fork_keep_slice = false;
 			__atomic_store_n(&p->live_threads, 1, __ATOMIC_RELEASE);
 			if (cur->engine && cur->engine->jit) {
+				cur->engine->jit->stats = (c64_jit_stats){0};
+				cur->engine->jit->cache_stats = (c64_cache_stats){0};
+				cur->engine->jit->reactivated_blocks = 0;
+				cur->engine->jit->recompile_cold = 0;
+				cur->engine->jit->recompile_source = 0;
+				cur->engine->jit->recompile_epoch = 0;
+				cur->engine->jit->exec_ready_time = 0;
+				cur->engine->jit->exec_dispatch_ns = 0;
 				if (!direct_kept || !c64_jit_fork_child_keep(cur->engine->jit, p->vm))
 					c64_jit_fork_child(cur->engine->jit);
 				else if (!(cur->engine->jit->flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)))
@@ -699,6 +809,13 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				cur->engine->context.sp = cl->stack + cl->stack_size;
 			if (flags & CLONE_SETTLS)
 				cur->engine->context.tpidr_el0 = cl->tls;
+			if (timing)
+				c64_diagnostic("desktop_fork=%d gate_ns=%" PRIu64 " prepare_ns=%" PRIu64
+								" fork_ns=%" PRIu64 " detach_ns=%" PRIu64 " copied_bytes=%" PRIu64
+								" remaps=%" PRIu64 " direct_kept=%u child_ready_ns=%" PRIu64,
+								cur->tid, gated - start, prepared - gated, child - prepared,
+								detached - child, copy.bytes, copy.remaps, (unsigned)direct_kept,
+								c64_monotonic_ns() - start);
 		} else {
 			if (keep_parent_direct) {
 				close(sync_fd[1]);
@@ -714,8 +831,8 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				c64_direct_open(p->vm, va_mode);
 				++p->vm->mapping_epoch;
 			}
-			if (restart_pool && c64_pool_open(&p->run, &backend->pool) != C64_OK)
-				backend->inline_demand = true;
+			if (restart_pool)
+				(void)c64_pool_open(&p->run, &backend->pool);
 			c64_vm_unlock(p->vm);
 			pthread_mutex_unlock(&p->thread_lock);
 			pthread_mutex_unlock(&p->fd_lock);

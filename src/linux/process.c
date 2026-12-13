@@ -206,11 +206,17 @@ void c64_process_run(c64_process *p, c64_budget budget, c64_run_report *report) 
 	view.stdout_bytes = (c64_byte_span){report->streams[0].data, report->streams[0].size};
 	view.stderr_bytes = (c64_byte_span){report->streams[1].data, report->streams[1].size};
 	report->view = view;
-	report->stats = c64_engine_jit_stats(p->engine);
+	report->stats = c64_engine_totals(p->engine);
+	if (p->desktop)
+		c64_jit_add_counters(&report->stats, &p->worker_stats);
+}
+
+const c64_jit_totals *c64_report_totals(const c64_run_report *report) {
+	return &report->stats;
 }
 
 c64_jit_stats c64_run_report_jit_stats(const c64_run_report *report) {
-	return report ? report->stats : (c64_jit_stats){0};
+	return report ? report->stats.jit : (c64_jit_stats){0};
 }
 
 c64_report_view c64_run_report_view(const c64_run_report *report) {

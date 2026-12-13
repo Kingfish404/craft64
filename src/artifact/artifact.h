@@ -98,7 +98,11 @@ c64_guest_pc c64_key_pc(const c64_block_key *key, uint32_t index);
 c64_status c64_block_identity(const c64_block_key *key, c64_digest *out);
 c64_status c64_artifact_digest(const c64_artifact *a, c64_digest *out);
 c64_status c64_artifact_seal(c64_artifact *a);
+bool c64_host_map_valid(const c64_artifact *a);
 c64_status c64_artifact_validate(const c64_artifact *a);
+/* Structural verification also applies before sealing fresh local output. */
+c64_status c64_artifact_check_layout(const c64_artifact *a);
+c64_status c64_artifact_encode_local(c64_artifact *a, uint8_t **out, size_t *used);
 c64_status c64_artifact_encode(const c64_artifact *a, uint8_t *out, size_t capacity, size_t *used);
 c64_status c64_artifact_decode(c64_byte_span wire, c64_artifact *out);
 bool c64_relocate_word(uint32_t word, const c64_reloc *r, uint32_t *out);

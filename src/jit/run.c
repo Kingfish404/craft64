@@ -1,4 +1,5 @@
-#include "jit/frontend.h"
+#include "jit/hi_tlb.h"
+#include "base/monotonic.h"
 #include "compiler/storage.h"
 #include <fcntl.h>
 #include <inttypes.h>
@@ -96,14 +97,7 @@ static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
 	j->set_tags = calloc(total, sizeof(*j->set_tags));
 	j->incoming = calloc(sets, sizeof(*j->incoming));
 	j->pic_log = malloc(C64_PIC_LOG_CAP * sizeof(*j->pic_log));
-	j->hi_tlb = malloc(C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-	if (j->hi_tlb) {
-		memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-		j->hi_tlb_mapping_epoch = UINT64_MAX;
-		j->hi_tlb_code_epoch = UINT64_MAX;
-	}
-	return j->blocks && j->set_next && j->set_ref && j->set_tags && j->incoming && j->pic_log &&
-		j->hi_tlb;
+	return j->blocks && j->set_next && j->set_ref && j->set_tags && j->incoming && j->pic_log;
 }
 
 c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_digest *image) {
@@ -164,7 +158,6 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	}
 	j->backend->disk.dir = -1;
 	j->backend->process = run->compiler == C64_COMPILER_PROCESS;
-	j->backend->aot = run->pretranslate == C64_PRETRANSLATE_AOT;
 	bool want_shm = run->cache_mode == C64_CACHE_DEFAULT && !j->exact &&
 					run->pretranslate != C64_PRETRANSLATE_AOT;
 	j->use_shm = c64_shm_enable(want_shm);
@@ -174,9 +167,20 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 		c64_storage_open(&j->backend->disk, run);
 	unsigned workers = run->compiler_workers ? run->compiler_workers :
 						c64_worker_count(run->pretranslate, caps.available_cpus);
-	j->backend->inline_demand = !j->backend->process && !j->backend->aot &&
-								(workers == 1 || image != nullptr);
-	if (!j->backend->inline_demand && st == C64_OK)
+	/* The planner has finished before a process executor forks. Its demand
+		batch contains just one request, so no compiler threads are needed in
+		the child. Keep process compilation isolated via a lazy worker. */
+	bool serial = image && run->executor == C64_EXECUTOR_PROCESS &&
+				run->pretranslate == C64_PRETRANSLATE_AOT;
+	if (serial && j->backend->process && st == C64_OK) {
+		j->backend->demand_worker_path =
+			strdup(run->compiler_worker ? run->compiler_worker : "craft64-compiler-worker");
+		if (!j->backend->demand_worker_path)
+			st = C64_ERR_NOMEM;
+		else
+			j->backend->demand_worker = (c64_worker){.fd = -1, .path = j->backend->demand_worker_path};
+	}
+	if (!serial && (j->backend->process || (!image && workers > 1)) && st == C64_OK)
 		st = c64_pool_open(run, &j->backend->pool);
 	c64_jit *old = e->jit;
 	e->jit = j;
@@ -242,7 +246,6 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 		return C64_ERR_NOMEM;
 	}
 	j->backend->disk.dir = -1;
-	j->backend->inline_demand = true;
 	c64_status st = acquire_trampoline(j);
 	if (st != C64_OK) {
 		c64_jit_destroy(j);
@@ -483,21 +486,17 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
-		if (!exact && j->hi_tlb) {
-			uint64_t vm_map = e->vm->mapping_epoch;
-			if (j->hi_tlb_mapping_epoch != vm_map) {
-				memset(j->hi_tlb, 0xff, C64_HI_TLB_SIZE * sizeof(*j->hi_tlb));
-				j->hi_tlb_mapping_epoch = vm_map;
-			}
-			f.hi_tlb = j->hi_tlb;
-		} else
-			f.hi_tlb = nullptr;
+		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->mapping_epoch, fast_stores);
 		/* An interrupt that arrived before the frame became visible to the signal
 			handler could not shorten the budget. Leave before entering native code. */
 		c64_signal_frame(&f);
 		if (c64_interrupt_pending()) {
 			c64_signal_frame(nullptr);
 			return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+		}
+		if (j->exec_ready_time) {
+			j->exec_dispatch_ns = c64_monotonic_ns() - j->exec_ready_time;
+			j->exec_ready_time = 0;
 		}
 		uint64_t result = c64_native_call(&j->trampoline, &f, admitted);
 		c64_signal_frame(nullptr);

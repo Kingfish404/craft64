@@ -20,7 +20,28 @@ bool c64_relocate_word(uint32_t word, const c64_reloc *r, uint32_t *out) {
 	return true;
 }
 
-c64_status c64_artifact_validate(const c64_artifact *a) {
+bool c64_host_map_valid(const c64_artifact *a) {
+	const c64_block_key *k = &a->key;
+	uint32_t resident = 0;
+	unsigned slots = 0;
+	bool open_unexact = (k->flags & C64_OPEN_BUDGET) && !k->exact;
+	for (unsigned g = 0; g < 32; ++g) {
+		unsigned r = a->host[g];
+		if (!r)
+			continue;
+		if (!(k->flags & C64_CHAIN) ||
+			!(r == 9 || (r >= 15 && r <= 27) || r == 30 || (open_unexact && r == R_T3)))
+			return false;
+		uint32_t bit = UINT32_C(1) << r;
+		if (resident & bit)
+			return false;
+		resident |= bit;
+		++slots;
+	}
+	return !(k->flags & C64_CHAIN) || (slots >= 12 && slots <= (open_unexact ? 16u : 15u));
+}
+
+c64_status c64_artifact_check_layout(const c64_artifact *a) {
 	if (!a)
 		return C64_ERR_ARGUMENT;
 	const c64_block_key *k = &a->key;
@@ -38,23 +59,7 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
 		!k->generation || !a->word_count || a->word_count > C64_CODE_WORDS ||
 		a->reloc_count > C64_RELOCS || a->deopt_count > C64_DEOPTS)
 		return C64_ERR_FORMAT;
-	uint32_t resident = 0;
-	unsigned slots = 0;
-	bool open_unexact = (k->flags & C64_OPEN_BUDGET) && !k->exact;
-	for (unsigned g = 0; g < 32; ++g) {
-		unsigned r = a->host[g];
-		if (!r)
-			continue;
-		if (!(k->flags & C64_CHAIN) ||
-			!(r == 9 || (r >= 15 && r <= 27) || r == 30 || (open_unexact && r == R_T3)))
-			return C64_ERR_FORMAT;
-		uint32_t bit = UINT32_C(1) << r;
-		if (resident & bit)
-			return C64_ERR_FORMAT;
-		resident |= bit;
-		++slots;
-	}
-	if ((k->flags & C64_CHAIN) && (slots < 12 || slots > (open_unexact ? 16u : 15u)))
+	if (!c64_host_map_valid(a))
 		return C64_ERR_FORMAT;
 	if (a->link_count > C64_LINKS || a->deferred_edges >= (1u << a->link_count))
 		return C64_ERR_FORMAT;
@@ -112,8 +117,15 @@ c64_status c64_artifact_validate(const c64_artifact *a) {
 			!c64_relocate_word(a->words[i], r, &word))
 			return C64_ERR_FORMAT;
 	}
+	return reloc == a->reloc_count && c64_deopts_valid(a) ? C64_OK : C64_ERR_FORMAT;
+}
+
+c64_status c64_artifact_validate(const c64_artifact *a) {
+	c64_status st = c64_artifact_check_layout(a);
+	if (st != C64_OK)
+		return st;
 	c64_digest id;
-	if (reloc != a->reloc_count || !c64_deopts_valid(a) || c64_block_identity(k, &id) != C64_OK ||
+	if (c64_block_identity(&a->key, &id) != C64_OK ||
 		memcmp(id.bytes, a->identity.bytes, 32) || c64_artifact_digest(a, &id) != C64_OK ||
 		memcmp(id.bytes, a->digest.bytes, 32))
 		return C64_ERR_FORMAT;
