@@ -7,5 +7,6 @@
 #include "craft64/memory.h"
 #include "craft64/engine.h"
 #include "craft64/loader.h"
+#include "craft64/darwin.h"
 
 #endif

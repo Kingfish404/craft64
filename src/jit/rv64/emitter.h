@@ -17,7 +17,7 @@ typedef struct {
 	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
 	uint8_t fp_batch_f_dirty, fp_batch_f_double;
 	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
-		rvv_fp_pending;
+		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
 	uint32_t loop_q_pin;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;

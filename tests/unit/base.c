@@ -193,7 +193,7 @@ static void profiles(void) {
 
 static void contexts(void) {
 	c64_test_begin("canonical context layout and little-endian record");
-	static_assert(alignof(c64_guest_context) == 64 && sizeof(c64_guest_context) == 832);
+	static_assert(alignof(c64_guest_context) == 64 && sizeof(c64_guest_context) == 896);
 	static_assert(offsetof(c64_guest_context, v[31].hi) == 776);
 	static_assert(offsetof(c64_guest_context, x[30]) == 240);
 	c64_guest_context ctx, decoded;
@@ -210,14 +210,14 @@ static void contexts(void) {
 	ctx.sp = 0x6789; ctx.nzcv = 0xb0000000;
 	ctx.fpcr = 0x00c00000; ctx.fpsr = 0x08000001; ctx.tpidr_el0 = 0xaabbccdd;
 	ctx.pending_signals = 3; ctx.exclusive_address = 0x4321;
-	ctx.fp_mode_epoch = 45; ctx.invalidation_epoch = 67;
+	ctx.fp_mode_epoch = 45; ctx.invalidation_epoch = 67; ctx.tpidrro_el0 = 0x1122334455667788;
 	uint8_t wire[C64_CONTEXT_WIRE_SIZE + 2];
 	memset(wire, 0xac, sizeof(wire));
 	uint8_t *p = wire + 1;
 	C64_CHECK(c64_context_encode(&ctx, p, C64_CONTEXT_WIRE_SIZE - 1) == C64_ERR_CAPACITY && p[0] == 0xac);
 	C64_REQUIRE(c64_context_encode(&ctx, p, C64_CONTEXT_WIRE_SIZE) == C64_OK);
 	C64_CHECK(wire[0] == 0xac && wire[sizeof(wire) - 1] == 0xac);
-	C64_CHECK(memcmp(p, "C64VCTX", 8) == 0 && c64_load_le64(p + 8) == 1);
+	C64_CHECK(memcmp(p, "C64VCTX", 8) == 0 && c64_load_le64(p + 8) == C64_CONTEXT_VERSION);
 	C64_CHECK(c64_load_le64(p + 16) == ctx.x[0] && c64_load_le64(p + 256) == ctx.x[30]);
 	C64_CHECK(c64_load_le64(p + 264) == ctx.sp && c64_load_le64(p + 272) == ctx.pc.value);
 	C64_CHECK(c64_load_le64(p + 280) == 0xb);
@@ -228,7 +228,7 @@ static void contexts(void) {
 	C64_CHECK(c64_load_le32(p + 800) == ctx.fpcr && c64_load_le32(p + 804) == ctx.fpsr);
 	C64_CHECK(c64_load_le64(p + 808) == ctx.tpidr_el0 && c64_load_le64(p + 816) == ctx.pending_signals);
 	C64_CHECK(c64_load_le64(p + 824) == ctx.exclusive_address && c64_load_le64(p + 832) == 45);
-	C64_CHECK(c64_load_le64(p + 840) == 67);
+	C64_CHECK(c64_load_le64(p + 840) == 67 && c64_load_le64(p + 848) == ctx.tpidrro_el0);
 	const c64_byte_span record = {p, C64_CONTEXT_WIRE_SIZE};
 	C64_REQUIRE(c64_context_decode(record, &decoded) == C64_OK);
 	uint8_t roundtrip[C64_CONTEXT_WIRE_SIZE];

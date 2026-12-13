@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mark Desktop .desktop shortcuts as trusted for LXQt (pcmanfm-qt / libfm-qt)
+# and GNOME/XFCE, then touch them after a brief flush delay so the desktop
+# manager immediately clears the untrusted exclamation-mark (!) badge.
+#
+# Usage:
+#   craft64-trust-desktop [FILE.desktop ...]
+#   (With no arguments, trusts all user *.desktop files in $HOME/Desktop.)
+
+bus="${DBUS_SESSION_BUS_ADDRESS:-}"
+if [[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]]; then
+	bus="unix:path=/run/user/$(id -u)/bus"
+fi
+
+if [[ $# -eq 0 ]]; then
+	targets=()
+	if [[ -d "$HOME/Desktop" ]]; then
+		for f in "$HOME/Desktop/"*.desktop; do
+			[[ -f "$f" ]] || continue
+			case "$(basename "$f")" in
+			computer.desktop|trash-can.desktop|user-home.desktop) continue ;;
+			esac
+			targets+=("$f")
+		done
+	fi
+else
+	targets=("$@")
+fi
+
+[[ ${#targets[@]} -gt 0 ]] || exit 0
+
+for f in "${targets[@]}"; do
+	[[ -f "$f" ]] || continue
+	chmod 755 "$f"
+	if command -v gio >/dev/null 2>&1; then
+		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$f" metadata::trust true 2>/dev/null || true
+		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$f" metadata::trusted true 2>/dev/null || true
+	fi
+done
+
+sleep 0.1
+for f in "${targets[@]}"; do
+	[[ -f "$f" ]] || continue
+	touch -c "$f"
+done

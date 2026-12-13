@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Thin Route-A wrapper around unmodified upstream Homebrew/brew targeting
+# Apple Silicon (arm64_sequoia) macOS bottles under CRaft64.
+#
+# - Never modifies upstream Homebrew/brew source or downloaded Mach-O bottles.
+# - Uses a standard upstream Homebrew prefix ($HOME/.brew-macos) so Route B
+#   (native macOS arm64 portable-ruby under CRaft64's Darwin dyld) can drop in
+#   without migrating Cellar/, opt/, or receipts.
+#
+# Runtime selector (Route B transition hook):
+#   CRAFT64_MACOS_BREW_RUNTIME=auto|linux-ruby|darwin-ruby
+
+CRAFT64="${CRAFT64_BIN:-$(command -v craft64 || echo "$HOME/.local/bin/craft64")}"
+ROOTFS="${CRAFT64_ROOTFS:-$HOME/Applications/desktop-rootfs}"
+PREFIX="${HOMEBREW_MACOS_PREFIX:-$HOME/.brew-macos}"
+BIN_DIR="${CRAFT64_BIN_DIR:-$HOME/.local/bin}"
+MACOS_OS="${CRAFT64_MACOS_OS:-sequoia}"
+RUNTIME="${CRAFT64_MACOS_BREW_RUNTIME:-auto}"
+
+if [[ ! -x "$PREFIX/bin/brew" ]]; then
+	echo "Error: macOS Homebrew prefix not provisioned at $PREFIX" >&2
+	echo "Run ./tools/darwin/setup-homebrew.sh first." >&2
+	exit 1
+fi
+
+select_runtime() {
+	if [[ "$RUNTIME" == "darwin-ruby" ]]; then
+		echo "darwin-ruby"
+		return 0
+	fi
+	if [[ "$RUNTIME" == "auto" && -x "$PREFIX/Library/Homebrew/vendor/portable-ruby-darwin/current/bin/ruby" ]]; then
+		echo "darwin-ruby"
+		return 0
+	fi
+	echo "linux-ruby"
+}
+
+ACTIVE_RUNTIME="$(select_runtime)"
+
+run_upstream_brew() {
+	export HOMEBREW_PREFIX="$PREFIX"
+	export HOMEBREW_CELLAR="$PREFIX/Cellar"
+	export HOMEBREW_REPOSITORY="$PREFIX"
+	export HOMEBREW_NO_AUTO_UPDATE="${HOMEBREW_NO_AUTO_UPDATE:-1}"
+	export HOMEBREW_NO_ANALYTICS=1
+	export HOMEBREW_NO_ENV_HINTS=1
+	export HOMEBREW_FORCE_VENDOR_RUBY=1
+	export HOMEBREW_CURL_PATH="/usr/bin/curl"
+	export HOMEBREW_GIT_PATH="/usr/bin/git"
+	export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+	export PATH="$PREFIX/bin:$PREFIX/sbin:/usr/local/bin:/usr/bin:/bin"
+
+	if [[ "$ACTIVE_RUNTIME" == "darwin-ruby" ]]; then
+		export HOMEBREW_RUBY_PATH="$PREFIX/Library/Homebrew/vendor/portable-ruby-darwin/current/bin/ruby"
+		export CRAFT64_DARWIN_PREFIX="$PREFIX"
+		"$CRAFT64" --desktop --rootfs "$ROOTFS" -- "$ROOTFS/usr/bin/bash" "$PREFIX/bin/brew" "$@"
+		return $?
+	fi
+
+	export HOMEBREW_SIMULATE_MACOS_ON_LINUX=1
+	"$CRAFT64" --desktop --rootfs "$ROOTFS" -- "$ROOTFS/usr/bin/bash" "$PREFIX/bin/brew" "$@"
+}
+
+sync_shims() {
+	local shim_dir="$PREFIX/shims"
+	local run_bin="$BIN_DIR/craft64-macos-brew-run"
+	mkdir -p "$shim_dir"
+	ln -sfn "$BIN_DIR/craft64-macos-brew" "$shim_dir/brew"
+
+	# Remove stale shims for uninstalled commands.
+	for s in "$shim_dir"/*; do
+		[[ -e "$s" || -L "$s" ]] || continue
+		local name
+		name="$(basename "$s")"
+		[[ "$name" == "brew" || "$name" == "bashrc" ]] && continue
+		if [[ ! -e "$PREFIX/bin/$name" && ! -e "$PREFIX/sbin/$name" ]]; then
+			rm -f "$s"
+		fi
+	done
+
+	# Create shims for every linked Homebrew command.
+	for dir in "$PREFIX/bin" "$PREFIX/sbin"; do
+		[[ -d "$dir" ]] || continue
+		for f in "$dir"/*; do
+			[[ -e "$f" ]] || continue
+			local b
+			b="$(basename "$f")"
+			[[ "$b" == "brew" ]] && continue
+			printf '#!/usr/bin/env bash\nexec "%s" "%s" "$@"\n' "$run_bin" "$b" >"$shim_dir/$b"
+			chmod 755 "$shim_dir/$b"
+		done
+	done
+}
+
+check_macho_runtime_support() {
+	command -v python3 >/dev/null 2>&1 || return 0
+	python3 - "$PREFIX" "$@" <<'PY'
+import os, struct, sys
+
+prefix = sys.argv[1]
+pkgs = sys.argv[2:]
+supported = {
+	"/usr/lib/libSystem.B.dylib",
+	"/usr/lib/libncurses.5.4.dylib",
+	"/usr/lib/libncurses.5.dylib",
+	"/usr/lib/libcurses.dylib",
+}
+
+def macho_dylibs(path):
+	try:
+		with open(path, "rb") as f:
+			hdr = f.read(32)
+			if len(hdr) < 32 or struct.unpack("<I", hdr[:4])[0] != 0xFEEDFACF:
+				return []
+			cputype, _sub, _ft, ncmds, sizeofcmds = struct.unpack("<IIIII", hdr[4:24])
+			if cputype != 0x0100000C:
+				return []
+			cmds = f.read(sizeofcmds)
+	except OSError:
+		return []
+	libs = []
+	off = 0
+	for _ in range(ncmds):
+		if off + 8 > len(cmds):
+			break
+		cmd, cmdsize = struct.unpack("<II", cmds[off:off + 8])
+		if cmdsize < 8 or off + cmdsize > len(cmds):
+			break
+		if cmd in (0xC, 0x18, 0x80000018, 0x1F) and cmdsize >= 24:
+			str_off = struct.unpack("<I", cmds[off + 8:off + 12])[0]
+			if str_off < cmdsize:
+				raw = cmds[off + str_off:off + cmdsize].split(b"\x00", 1)[0]
+				libs.append(raw.decode("utf-8", errors="replace"))
+		off += cmdsize
+	return libs
+
+for pkg in pkgs:
+	base = pkg.rsplit("/", 1)[-1]
+	keg_root = os.path.join(prefix, "Cellar", base)
+	if not os.path.isdir(keg_root):
+		continue
+	missing = set()
+	for root, _dirs, files in os.walk(keg_root):
+		if os.path.basename(root) not in ("bin", "sbin"):
+			continue
+		for fn in files:
+			p = os.path.join(root, fn)
+			if os.path.islink(p):
+				continue
+			for lib in macho_dylibs(p):
+				if lib not in supported:
+					missing.add(lib)
+	if missing:
+		print(f"Warning: {base} links additional macOS dylib(s) not yet in CRaft64's current Darwin runtime: {', '.join(sorted(missing))}", file=sys.stderr)
+PY
+}
+
+handle_install_cmd() {
+	local cmd="$1"
+	shift
+	local flags=()
+	local targets=()
+	local passthrough=0
+	local force_flag=0
+
+	for arg in "$@"; do
+		case "$arg" in
+		-h|--help|--cask|--casks|-s|--build-from-source|--HEAD)
+			passthrough=1
+			flags+=("$arg")
+			;;
+		-f|--force)
+			force_flag=1
+			flags+=("$arg")
+			;;
+		-*)
+			flags+=("$arg")
+			;;
+		*.tar.gz|*.tgz|*.rb)
+			passthrough=1
+			targets+=("$arg")
+			;;
+		*)
+			targets+=("$arg")
+			;;
+		esac
+	done
+
+	if [[ "$ACTIVE_RUNTIME" == "darwin-ruby" || "$passthrough" -eq 1 || "${#targets[@]}" -eq 0 ]]; then
+		local rc=0
+		run_upstream_brew "$cmd" "$@" || rc=$?
+		sync_shims
+		return "$rc"
+	fi
+
+	# If every requested formula is already installed on plain `install`, let
+	# upstream Homebrew emit its native up-to-date message.
+	if [[ "$cmd" == "install" && "$force_flag" -eq 0 ]]; then
+		local need_any=0
+		for t in "${targets[@]}"; do
+			local base="${t##*/}"
+			if [[ ! -d "$PREFIX/Cellar/$base" ]]; then
+				need_any=1
+				break
+			fi
+		done
+		if [[ "$need_any" -eq 0 ]]; then
+			local rc=0
+			run_upstream_brew "$cmd" "$@" || rc=$?
+			sync_shims
+			return "$rc"
+		fi
+	fi
+
+	# Resolve macOS runtime dependencies in topological order via upstream brew.
+	local deps_out=""
+	deps_out="$(run_upstream_brew deps --topological "${targets[@]}" 2>/dev/null || true)"
+	local fetch_list=()
+	local seen=" "
+	while IFS= read -r dep; do
+		[[ -n "$dep" ]] || continue
+		local dbase="${dep##*/}"
+		[[ -d "$PREFIX/Cellar/$dbase" ]] && continue
+		if [[ "$seen" != *" $dep "* ]]; then
+			fetch_list+=("$dep")
+			seen+="$dep "
+		fi
+	done <<<"$deps_out"
+	for t in "${targets[@]}"; do
+		if [[ "$seen" != *" $t "* ]]; then
+			fetch_list+=("$t")
+			seen+="$t "
+		fi
+	done
+
+	# Fetch official Apple Silicon macOS bottles using unmodified upstream brew.
+	local rc=0
+	run_upstream_brew fetch --os="$MACOS_OS" --arch=arm "${fetch_list[@]}" || rc=$?
+	if [[ "$rc" -ne 0 ]]; then
+		return "$rc"
+	fi
+
+	local cache_out=""
+	cache_out="$(run_upstream_brew --cache --os="$MACOS_OS" --arch=arm "${fetch_list[@]}")"
+	local bottles=()
+	while IFS= read -r line; do
+		[[ -n "$line" ]] || continue
+		if [[ ! -f "$line" ]]; then
+			echo "Error: expected macOS bottle not found in cache: $line" >&2
+			return 1
+		fi
+		bottles+=("$line")
+	done <<<"$cache_out"
+
+	if [[ "${#bottles[@]}" -eq 0 ]]; then
+		echo "Error: no macOS ($MACOS_OS arm64) bottles resolved for: ${fetch_list[*]}" >&2
+		return 1
+	fi
+
+	# Pour the fetched macOS bottles with unmodified upstream brew.
+	run_upstream_brew "$cmd" "${flags[@]}" "${bottles[@]}" || rc=$?
+	sync_shims
+	if [[ "$rc" -eq 0 ]]; then
+		check_macho_runtime_support "${fetch_list[@]}"
+	fi
+	return "$rc"
+}
+
+SUBCMD="${1:-}"
+case "$SUBCMD" in
+install|reinstall)
+	handle_install_cmd "$@"
+	;;
+uninstall|remove|rm|unlink|link|cleanup|upgrade)
+	rc=0
+	run_upstream_brew "$@" || rc=$?
+	sync_shims
+	exit "$rc"
+	;;
+*)
+	exec_rc=0
+	run_upstream_brew "$@" || exec_rc=$?
+	exit "$exec_rc"
+	;;
+esac

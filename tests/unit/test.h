@@ -25,6 +25,7 @@ void c64_test_cpu(void);
 void c64_test_elf(void);
 void c64_test_graphics(void);
 void c64_test_linux(void);
+void c64_test_darwin(void);
 void c64_test_binfmt(void);
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum);
 void c64_test_phdr(uint8_t *ph, uint32_t type, uint32_t flags, uint64_t offset,

@@ -82,7 +82,7 @@ if args.archive:
     scan(str(args.archive), args.archive.read_bytes())
 else:
     build = Path(os.environ.get("BUILD_ROOT", "build"))
-    walk(Path("."), {p.absolute() for p in (Path(".git"), Path("build"), build)})
+    walk(Path("."), {p.absolute() for p in (Path(".git"), Path("build"), Path("third_party"), build)})
     target = build if args.all else Path(os.environ.get("PACKAGE_DIR", build / "package"))
     if target.is_dir():
         walk(target, set(), publishing=not args.all)

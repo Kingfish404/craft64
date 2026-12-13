@@ -186,6 +186,11 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 	pos -= 16;
 	memcpy(stack + pos, random, 16);
 	uint64_t random_ptr = ARGS_BOTTOM + pos;
+	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
+	bool hwcap_baseline =
+		base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") || !strcmp(base_env, "true"));
+	uint64_t hwcap = hwcap_baseline ? UINT64_C(0x0012f9fb) : UINT64_C(0x2f52f9fb);
+	uint64_t hwcap2 = hwcap_baseline ? UINT64_C(0) : UINT64_C(0x180000017382);
 	const uint64_t aux[] = {3,  image->phdr,
 							4,  56,
 							5,  image->phnum,
@@ -197,11 +202,11 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 							12, 0,
 							13, 0,
 							14, 0,
-							16, UINT64_C(0x2f52f9fb), /* FP|ASIMD|AES|PMULL|SHA1|SHA2|CRC32|ATOMICS|CPUID|RDM|JSCVT|FCMA|LRCPC|SHA3|DP|SVE|DIT|USCAT|ILRCPC|FLAGM|SB */
+							16, hwcap,
 							17, 100,
 							23, 0,
 							25, random_ptr,
-							26, UINT64_C(0x180000017382), /* SVE2|FLAGM2|FRINT|SVEI8MM|SVEBF16|I8MM|BF16|RNG|MOPS|HBC */
+							26, hwcap2,
 							15, platform,
 							31, c64_load_le64(vec + 8),
 							33, image->vdso,
@@ -222,6 +227,12 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 		if (st == C64_OK)
 			st = c64_vm_map(staged, (c64_guest_range){{args_page}, {C64_STACK_TOP - args_page}},
 							C64_PERM_READ | C64_PERM_WRITE);
+		if (st == C64_OK) {
+			/* Mark the initial stack as a private anonymous mapping so musl's
+				pthread_getattr_np() mremap() stack-extent probe succeeds. */
+			for (size_t i = 0; i < staged->count; ++i)
+				staged->pages[i]->anon_id = 1;
+		}
 	}
 	if (st == C64_OK)
 		st = c64_vm_write(staged, ARGS_BOTTOM + pos, stack + pos, C64_STACK_ARGS - pos, nullptr);

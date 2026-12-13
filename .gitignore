@@ -4,6 +4,7 @@
 
 __pycache__/
 build/
+third_party
 
 *.pyc
 *.swp

@@ -69,6 +69,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			if (rv_atomic_form(&h, a->key.flags)) {
 				if (h.id != C64_H_DMB && h.id != C64_H_DSB && h.id != C64_H_ISB &&
 					h.id != C64_H_CLREX && h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
+					h.id != C64_H_READ_TPIDRRO &&
 					h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
 					h.id != C64_H_READ_CNTVCT && h.id != C64_H_HINT && !rv_crypto_form(h.id) &&
 					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&

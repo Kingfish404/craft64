@@ -12,7 +12,7 @@ Each message begins with 48 bytes. The zero-padded eight-byte channel magic is f
 | `C64COMP` | `C64REQ` schema 1 uses a 144-byte header plus guest words. It carries the key and canonical profile. A successful Linux reply carries a sealed artifact fd, LE64 byte count and 32-byte reply digest. |
 | `C64VMAP` | 32-byte mapping request with range, permissions and expected mapping epoch. Operations include stage, commit and abort. |
 | `C64VBUF` | 24-byte header and bounded data chunks for read, write, fetch, staged write or probe. Complete each chunk before advancing. |
-| `C64VRUN` | Budget and canonical context go to the child. A 64-byte event plus the 848-byte context returns the exit, PC, retired count, access fault or syscall state. |
+| `C64VRUN` | Budget and canonical context go to the child. A 64-byte event plus the 856-byte context returns the exit, PC, retired count, access fault or syscall state. |
 | `C64VFIN` | `C64LFIN` version 3 with 63 little-endian 64-bit fields. The 51 JIT fields are followed by lookup, rejection and installation counts for SHM, memo, bundle and pack, in that order. |
 
 A received artifact fd must have the expected size and seals against writes, growth and shrinkage. The client maps it read-only, validates the digest and artifact identity, then closes the fd and releases the mapping after use. On hosts without the sealed-fd path the compiler protocol also has an inline record form. [Worker protocol](../../src/compiler/worker.c) · [Frozen request codec](../../src/compiler/compile.c)

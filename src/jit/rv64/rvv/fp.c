@@ -112,6 +112,7 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 		rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi 0 */
 	rv_v_op(e, 8, FVV, d, tmp, n); /* vfsgnj.vv preserves -0.0 */
 	rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0: FRINT[NPMZA] never sets IXC */
+	e->scalar_fp_pending = false;
 	e->rvv_fp_pending = false;
 }
 
@@ -246,6 +247,7 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		e->fp_batch_active = false;
 	}
 	rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
+	e->scalar_fp_pending = false;
 	e->rvv_fp_pending = false;
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
@@ -497,6 +499,7 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 
 	enum { F0 = 29, F1 = 30, F2 = 31 };
+	e->loop_has_scalar_fp = true;
 	if (e->rvv_fp_pending) {
 		/* On X100 a vector FP op followed by a scalar FP op can drop RVV fflags. */
 		rv_put(e, rv_csr(0, 2, 0, 1));
@@ -614,6 +617,8 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, F0, R_T0, kind));
 		rv_put(e, rv_float(RV_FSGNJ, fmt, 0, F0, F0, fn));
 		rv_put(e, rv_csr(0, 5, 0, 1)); /* FRINT[NPMZA] never sets FPSR.IXC. */
+		e->scalar_fp_pending = false;
+		e->rvv_fp_pending = false;
 		store_scalar_fp(e, h->rd, h->size, F0);
 		return;
 	}
@@ -637,6 +642,8 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		unsigned f3 = (h->id == C64_H_FMAX || h->id == C64_H_FMAXNM) ? 1u : 0u;
 		rv_put(e, rv_float(RV_FMINMAX, fmt, f3, F0, fn, fm));
 		rv_put(e, rv_csr(0, 2, 0, 1)); /* Drain scalar FP fflags before any subsequent RVV FP op. */
+		e->scalar_fp_pending = false;
+		e->rvv_fp_pending = false;
 		store_scalar_fp(e, h->rd, h->size, F0);
 		return;
 	}
@@ -673,7 +680,8 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		} else {
 			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
 			rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
-	e->rvv_fp_pending = false;
+			e->scalar_fp_pending = false;
+			e->rvv_fp_pending = false;
 			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
@@ -742,6 +750,8 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 	rv_put(e, rv_float(RV_FCOMPARE, out_fmt, 2, R_T1, F0, F0)); /* 1 iff not NaN */
 	rv_put(e, rv_csr(R_A0, 2, 0, 1));                           /* frflags a0 */
+	e->scalar_fp_pending = false;
+	e->rvv_fp_pending = false;
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));

@@ -5,7 +5,7 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	if (!(flags & C64_CHAIN))
 		return false;
 	if (h->id == C64_H_DMB || h->id == C64_H_DSB || h->id == C64_H_ISB || h->id == C64_H_CLREX ||
-		h->id == C64_H_READ_TLS || h->id == C64_H_WRITE_TLS ||
+		h->id == C64_H_READ_TLS || h->id == C64_H_WRITE_TLS || h->id == C64_H_READ_TPIDRRO ||
 		h->id == C64_H_READ_NZCV || h->id == C64_H_WRITE_NZCV ||
 		h->id == C64_H_READ_CNTVCT || rv_crypto_form(h->id) ||
 		h->id == C64_H_HINT ||
@@ -178,6 +178,7 @@ void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, 
 			e->scalar_fp_pending = false;
 		}
 		e->rvv_fp_pending = true;
+		e->loop_has_vec_fp = true;
 	}
 	rv_put(e, rv_vop(fn, mode, d, n, m));
 }
@@ -287,7 +288,10 @@ void rv_vector_loop_sync(rv_emitter *e) {
 	}
 	if (!e->loop_defers_fflags) {
 		rv_v_flush_fflags_nx(e);
-	} else if (e->scalar_fp_pending || e->rvv_fp_pending) {
+	} else if ((e->scalar_fp_pending && e->loop_has_vec_fp) ||
+				(e->rvv_fp_pending && e->loop_has_scalar_fp)) {
+		/* Only serialize on a deferred-fflags backedge when the loop mixes
+			scalar FP and RVV FP; loop exits always flush via frflags. */
 		rv_put(e, rv_csr(0, 2, 0, 1));
 		e->scalar_fp_pending = false;
 		e->rvv_fp_pending = false;

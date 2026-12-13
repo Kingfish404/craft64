@@ -208,6 +208,16 @@ void c64_gfx_api_init_locked(void) {
 		memcpy(&c64_gfx_api.x_next_event, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.x11_handle, "XSync");
 		memcpy(&c64_gfx_api.x_sync, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XDefaultRootWindow");
+		memcpy(&c64_gfx_api.x_default_root_window, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XCreateSimpleWindow");
+		memcpy(&c64_gfx_api.x_create_simple_window, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XStoreName");
+		memcpy(&c64_gfx_api.x_store_name, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XMapWindow");
+		memcpy(&c64_gfx_api.x_map_window, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XDestroyWindow");
+		memcpy(&c64_gfx_api.x_destroy_window, &s, sizeof(s));
 	}
 	c64_gfx_api.xext_handle = c64_dlopen("libXext.so.6");
 	if (c64_gfx_api.xext_handle) {
@@ -392,16 +402,22 @@ static int32_t assign_rgba_vis32_locked(egl_dpy_entry *d, void *cfg, int32_t sam
 }
 
 static void *get_or_open_host_x11_locked(uint64_t guest_native) {
+	static bool default_x11_failed;
 	c64_gfx_api_init_locked();
 	for (unsigned i = 0; i < egl_dpy_count; ++i)
 		if (egl_dpys[i].guest_native == guest_native && egl_dpys[i].host_x11)
 			return egl_dpys[i].host_x11;
+	if (guest_native == 0 && default_x11_failed)
+		return nullptr;
 	if (!c64_gfx_api.x_open_display)
 		return nullptr;
 	const char *dname = getenv("DISPLAY");
 	if (!dname || !*dname)
 		return nullptr;
-	return c64_gfx_api.x_open_display(dname);
+	void *hx = c64_gfx_api.x_open_display(dname);
+	if (!hx && guest_native == 0)
+		default_x11_failed = true;
+	return hx;
 }
 
 static void record_egl_dpy_locked(uint64_t guest_native, void *host_x11, void *egl_dpy,
@@ -1254,16 +1270,17 @@ void *c64_gfx_gles_dlsym(const char *name) {
 }
 
 const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count) {
-	static c64_host_lib_desc graphics_libs[3];
+	static c64_host_lib_desc graphics_libs[4];
 	static bool initialized = false;
 	if (!initialized) {
 		size_t gl_n = 0, vk_n = 0;
 		const c64_host_sym_desc *gl = c64_graphics_gl_syms(&gl_n);
 		const c64_host_sym_desc *vk = c64_graphics_vk_syms(&vk_n);
 		graphics_libs[0] = (c64_host_lib_desc){
-			"libEGL.so.1", libegl_names, egl_syms, sizeof(egl_syms) / sizeof(*egl_syms)};
-		graphics_libs[1] = (c64_host_lib_desc){"libGLESv2.so.2", libgles2_names, gl, gl_n};
-		graphics_libs[2] = (c64_host_lib_desc){"libvulkan.so.1", libvulkan_names, vk, vk_n};
+			"libEGL.so", libegl_names, egl_syms, sizeof(egl_syms) / sizeof(*egl_syms)};
+		graphics_libs[1] = (c64_host_lib_desc){"libGLESv2.so", libgles2_names, gl, gl_n};
+		graphics_libs[2] = (c64_host_lib_desc){"libGLESv3.so", libgles2_names, gl, gl_n};
+		graphics_libs[3] = (c64_host_lib_desc){"libvulkan.so", libvulkan_names, vk, vk_n};
 		initialized = true;
 	}
 	if (count)

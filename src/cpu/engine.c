@@ -1,4 +1,6 @@
 #include "jit/frontend.h"
+#include "loader/host_thunk.h"
+#include <string.h>
 
 c64_run_config c64_run_config_default(void) {
 	return (c64_run_config){
@@ -49,6 +51,21 @@ c64_report_view c64_interp_step(c64_engine *e) {
 	if (e->exited)
 		return c64_boundary(e, C64_EXIT_PROCESS, 0);
 	c64_guest_pc pc = e->context.pc;
+	if (e->vm->wall_clock && e->vm->libc_thunk_count > 0) {
+		bool is_ifunc = false;
+		uint16_t tk = c64_vm_lookup_libc_thunk(e->vm, pc.value, &is_ifunc);
+		if (tk >= C64_THUNK_HOST_BASE && !is_ifunc) {
+			c64_native_frame nf = {
+				.ctx = &e->context,
+				.vm = e->vm,
+				.bias = e->vm->direct.bias,
+			};
+			if (c64_host_thunk_dispatch(&nf, tk)) {
+				e->context.pc.value = e->context.x[30];
+				return c64_boundary(e, C64_EXIT_BRANCH, 1u);
+			}
+		}
+	}
 	c64_fault fault = {0};
 	uint32_t word;
 	if (c64_vm_fetch(e->vm, pc.value, &word, &fault) != C64_OK) {
@@ -107,4 +124,70 @@ c64_report_view c64_engine_run(c64_engine *e, c64_budget budget) {
 		}
 	}
 	return c64_boundary(e, e->exited ? C64_EXIT_PROCESS : C64_EXIT_LIMIT, retired);
+}
+
+c64_status c64_engine_call(c64_engine *e, c64_guest_pc target, c64_call_frame *frame,
+							c64_report_view *out_exit) {
+	if (!e || !frame || (target.value & 3u) || (frame->sentinel_pc & 3u) ||
+		!frame->sentinel_pc || (frame->stack_bytes && !frame->stack_args))
+		return C64_ERR_ARGUMENT;
+	c64_guest_context saved_ctx = e->context;
+	c64_reservation saved_res = e->reservation;
+	uint64_t saved_sp = saved_ctx.sp;
+	uint64_t padded = (frame->stack_bytes + 15u) & ~UINT64_C(15);
+	uint64_t call_sp = (saved_sp & ~UINT64_C(15));
+	if (call_sp < padded + 128u)
+		return C64_ERR_OVERFLOW;
+	call_sp -= padded + 128u;
+	if (frame->stack_bytes) {
+		c64_status wst =
+			c64_vm_write(e->vm, call_sp, frame->stack_args, frame->stack_bytes, nullptr);
+		if (wst != C64_OK)
+			return wst;
+	}
+	for (unsigned i = 0; i < 9; ++i)
+		e->context.x[i] = frame->x[i];
+	for (unsigned i = 0; i < 8; ++i)
+		e->context.v[i] = frame->v[i];
+	e->context.sp = call_sp;
+	e->context.x[30] = frame->sentinel_pc;
+	e->context.pc = target;
+	c64_clear_monitor(e);
+	uint64_t total_retired = 0;
+	c64_budget rem = frame->budget;
+	c64_report_view last = c64_boundary(e, C64_EXIT_BLOCK, 0);
+	for (;;) {
+		last = c64_engine_run(e, rem);
+		total_retired += last.instructions;
+		if (rem.present)
+			rem.instructions = rem.instructions > last.instructions
+								? rem.instructions - last.instructions
+								: 0;
+		if (e->context.pc.value == frame->sentinel_pc ||
+			(last.kind == C64_EXIT_BREAKPOINT && last.origin_pc.value == frame->sentinel_pc)) {
+			last.kind = C64_EXIT_BLOCK;
+			break;
+		}
+		if (frame->on_exit && frame->on_exit(frame->opaque, e, &last)) {
+			if (e->exited)
+				break;
+			if (rem.present && rem.instructions == 0) {
+				last = c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+				break;
+			}
+			continue;
+		}
+		break;
+	}
+	last.instructions = total_retired;
+	for (unsigned i = 0; i < 9; ++i)
+		frame->x[i] = e->context.x[i];
+	for (unsigned i = 0; i < 8; ++i)
+		frame->v[i] = e->context.v[i];
+	e->context = saved_ctx;
+	e->reservation = saved_res;
+	e->reservation.address = &e->context.exclusive_address;
+	if (out_exit)
+		*out_exit = last;
+	return C64_OK;
 }

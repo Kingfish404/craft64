@@ -101,6 +101,7 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
 				h.id != C64_H_LDADD && h.id != C64_H_LDCLR && h.id != C64_H_LDEOR &&
 				h.id != C64_H_LDSET && h.id != C64_H_SWP &&
 				h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
+				h.id != C64_H_READ_TPIDRRO &&
 				h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
 				h.id != C64_H_READ_CNTVCT && h.id != C64_H_CVAU && h.id != C64_H_CVAC &&
 				h.id != C64_H_CIVAC && h.id != C64_H_IVAU &&

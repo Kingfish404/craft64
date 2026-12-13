@@ -3,8 +3,8 @@
 
 #include "craft64/types.h"
 
-#define C64_CONTEXT_WIRE_SIZE 848u
-#define C64_CONTEXT_VERSION 1u
+#define C64_CONTEXT_WIRE_SIZE 856u
+#define C64_CONTEXT_VERSION 2u
 
 typedef struct { uint64_t lo, hi; } c64_vector128;
 
@@ -22,10 +22,11 @@ typedef struct {
 	uint64_t exclusive_address;
 	uint64_t fp_mode_epoch;
 	uint64_t invalidation_epoch;
+	uint64_t tpidrro_el0;
 } c64_guest_context;
 
 static_assert(alignof(c64_guest_context) == 64);
-static_assert(sizeof(c64_guest_context) == 832);
+static_assert(sizeof(c64_guest_context) == 896);
 static_assert(sizeof(c64_vector128) == 16 && offsetof(c64_vector128, hi) == 8);
 static_assert(offsetof(c64_guest_context, x) == 0);
 static_assert(offsetof(c64_guest_context, sp) == 248);
@@ -39,6 +40,7 @@ static_assert(offsetof(c64_guest_context, pending_signals) == 800);
 static_assert(offsetof(c64_guest_context, exclusive_address) == 808);
 static_assert(offsetof(c64_guest_context, fp_mode_epoch) == 816);
 static_assert(offsetof(c64_guest_context, invalidation_epoch) == 824);
+static_assert(offsetof(c64_guest_context, tpidrro_el0) == 832);
 
 [[nodiscard]] c64_status c64_context_init(c64_guest_context *context, c64_guest_pc pc);
 [[nodiscard]] c64_status c64_context_validate(const c64_guest_context *context);

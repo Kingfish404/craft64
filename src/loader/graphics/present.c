@@ -12,7 +12,9 @@ typedef struct {
 	void *egl_dpy;
 	void *egl_cfg;
 	void *host_x11;
+	void *owned_x11;
 	unsigned long xid;
+	bool owned_xid;
 	bool pbuffer_bridge;
 	bool presenting, events, repaint, destroyed, check_size;
 	unsigned int pending, slot, swaps;
@@ -304,6 +306,44 @@ static bool promote_surf_to_pbuffer_locked(egl_surf_entry *s, unsigned w, unsign
 	return true;
 }
 
+static void parse_host_window_size(unsigned int *w_out, unsigned int *h_out) {
+	unsigned int w = 640u, h = 480u;
+	const char *env = getenv("CRAFT64_WINDOW_SIZE");
+	if (env && *env) {
+		unsigned int pw = 0, ph = 0;
+		if (sscanf(env, "%ux%u", &pw, &ph) == 2 && pw >= 16u && pw <= 4096u && ph >= 16u &&
+			ph <= 4096u) {
+			w = pw;
+			h = ph;
+		}
+	}
+	*w_out = w;
+	*h_out = h;
+}
+
+static unsigned long create_host_x11_window_locked(void *host_x11, unsigned int w, unsigned int h) {
+	if (!host_x11 || !c64_gfx_api.x_default_root_window || !c64_gfx_api.x_create_simple_window ||
+		!c64_gfx_api.x_map_window)
+		return 0;
+	unsigned long root = c64_gfx_api.x_default_root_window(host_x11);
+	if (!root)
+		return 0;
+	unsigned long xid =
+		c64_gfx_api.x_create_simple_window(host_x11, root, 0, 0, w, h, 0, 0, 0);
+	if (!xid)
+		return 0;
+	if (c64_gfx_api.x_store_name) {
+		const char *title = getenv("CRAFT64_WINDOW_TITLE");
+		c64_gfx_api.x_store_name(host_x11, xid, (title && *title) ? title : "CRaft64");
+	}
+	c64_gfx_api.x_map_window(host_x11, xid);
+	if (c64_gfx_api.x_sync)
+		c64_gfx_api.x_sync(host_x11, 0);
+	else if (c64_gfx_api.x_flush)
+		c64_gfx_api.x_flush(host_x11);
+	return xid;
+}
+
 static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, bool is_platform,
 											bool ptr_attr) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
@@ -336,6 +376,19 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 	c64_gfx_api_init_locked();
 	bool dpy_surfaceless = c64_gfx_is_surfaceless_dpy_locked(edpy);
 	void *host_x11_pre = c64_gfx_find_host_x11_locked(edpy);
+	bool owned_xid = false;
+	unsigned int auto_w = 0, auto_h = 0;
+	if (xid == 0 || xid > 0x1fffffffUL) {
+		/* Non-X11 native window handle (e.g. Android ANativeWindow* or NULL):
+			provision a real host X11 window when DISPLAY is available, or fall back
+			to an offscreen Pbuffer sized by CRAFT64_WINDOW_SIZE. */
+		parse_host_window_size(&auto_w, &auto_h);
+		xid = 0;
+		if (host_x11_pre) {
+			xid = create_host_x11_window_locked(host_x11_pre, auto_w, auto_h);
+			owned_xid = xid != 0;
+		}
+	}
 	unsigned int pre_depth = 0;
 	void *window_cfg = cfg;
 	if (!dpy_surfaceless && host_x11_pre && xid && c64_gfx_api.x_get_window_attributes) {
@@ -347,7 +400,7 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 					c64_gfx_api.x_visual_id_from_visual(wa.visual));
 		}
 	}
-	bool use_pbuffer = dpy_surfaceless || !window_cfg;
+	bool use_pbuffer = dpy_surfaceless || !window_cfg || !xid;
 	pthread_mutex_unlock(&c64_gfx_lock);
 
 	void *surf = nullptr;
@@ -367,9 +420,11 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 	pthread_mutex_lock(&c64_gfx_lock);
 	c64_gfx_api_init_locked();
 	void *host_x11 = c64_gfx_find_host_x11_locked(edpy);
-	if (!surf && host_x11 && xid && c64_gfx_api.egl_create_pbuffer) {
-		unsigned int w = 256, h = 256;
-		(void)query_x11_geom_locked(host_x11, xid, &w, &h, nullptr);
+	if (!surf && ((host_x11 && xid) || (auto_w && auto_h)) && c64_gfx_api.egl_create_pbuffer) {
+		unsigned int w = auto_w ? auto_w : 256u;
+		unsigned int h = auto_h ? auto_h : 256u;
+		if (host_x11 && xid)
+			(void)query_x11_geom_locked(host_x11, xid, &w, &h, nullptr);
 		int32_t pb_attr[] = {C64_EGL_WIDTH, (int32_t)w, C64_EGL_HEIGHT, (int32_t)h, C64_EGL_NONE};
 		surf = c64_gfx_api.egl_create_pbuffer(edpy, cfg, pb_attr);
 		if (surf) {
@@ -382,15 +437,19 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 						.egl_dpy = edpy,
 						.egl_cfg = cfg,
 						.host_x11 = host_x11,
+						.owned_x11 = owned_xid ? host_x11_pre : nullptr,
 						.xid = xid,
+						.owned_xid = owned_xid,
 						.pbuffer_bridge = true,
 						.pbuffer = surf,
 						.width = w,
 						.height = h,
 						.shm_info = {.shmid = -1},
 					};
-					bridge_open(&egl_surfs[i]);
-					surf_cache_visual_locked(&egl_surfs[i]);
+					if (host_x11 && xid) {
+						bridge_open(&egl_surfs[i]);
+						surf_cache_visual_locked(&egl_surfs[i]);
+					}
 					break;
 				}
 			}
@@ -404,7 +463,9 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 					.egl_dpy = edpy,
 					.egl_cfg = cfg,
 					.host_x11 = host_x11,
+					.owned_x11 = owned_xid ? host_x11_pre : nullptr,
 					.xid = xid,
+					.owned_xid = owned_xid,
 					.shm_info = {.shmid = -1},
 				};
 				surf_cache_visual_locked(&egl_surfs[i]);
@@ -412,10 +473,15 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 			}
 		}
 	}
+	if (!surf && owned_xid && host_x11_pre && c64_gfx_api.x_destroy_window) {
+		c64_gfx_api.x_destroy_window(host_x11_pre, xid);
+		if (c64_gfx_api.x_flush)
+			c64_gfx_api.x_flush(host_x11_pre);
+	}
 	if (c64_gfx_trace_enabled())
 		fprintf(stderr,
-				"[c64-gfx] createWinSurf dpy=%p xid=0x%lx depth=%u pb=%d -> surf=%p\n",
-				edpy, xid, pre_depth, (int)use_pbuffer, surf);
+				"[c64-gfx] createWinSurf dpy=%p xid=0x%lx owned=%d depth=%u pb=%d -> surf=%p\n",
+				edpy, xid, (int)owned_xid, pre_depth, (int)use_pbuffer, surf);
 	pthread_mutex_unlock(&c64_gfx_lock);
 	f->ctx->x[0] = (uint64_t)(uintptr_t)surf;
 	return 1;
@@ -834,6 +900,11 @@ uint64_t c64_thunk_egl_destroy_surface(c64_native_frame *f, void *host_sym) {
 		surf_free_buffers_locked(s);
 		if (s->events)
 			c64_gfx_api.x_close_display(s->host_x11);
+		if (s->owned_xid && s->owned_x11 && s->xid && c64_gfx_api.x_destroy_window) {
+			c64_gfx_api.x_destroy_window(s->owned_x11, s->xid);
+			if (c64_gfx_api.x_flush)
+				c64_gfx_api.x_flush(s->owned_x11);
+		}
 		*s = (egl_surf_entry){0};
 	}
 	pthread_mutex_unlock(&c64_gfx_lock);

@@ -276,6 +276,34 @@ static bool resolve(c64_helper *h, shape layout) {
 			h->effects.write_gpr |= gpr_bit(h->rn);
 			return true;
 		}
+		if (h->id == C64_H_PAC_REG) {
+			if ((w & (1u << 13)) && h->rn != 31)
+				return false;
+			return true;
+		}
+		if (h->id == C64_H_PAC_BR) {
+			if (!(w & (1u << 24))) {
+				if ((w & 31u) != 31u)
+					return false;
+			} else {
+				h->effects.read_gpr |= bit(w & 31u);
+			}
+			if (w & (1u << 21))
+				h->effects.write_gpr |= bit(30);
+			return true;
+		}
+		if (h->id == C64_H_PAC_RET) {
+			h->effects.read_gpr |= bit(30);
+			return true;
+		}
+		if (h->id == C64_H_LDRAA) {
+			h->size = 8;
+			unsigned u10 = (((w >> 22) & 1u) << 9) | ((w >> 12) & 0x1ffu);
+			h->offset = (uint64_t)(c64_sign_extend(u10, 10) * 8);
+			if (w & (1u << 11))
+				h->effects.write_gpr |= bit(h->rn);
+			return true;
+		}
 		return true;
 	case SVE: return c64_sve_classify(h);
 	case LITERAL:

@@ -53,7 +53,7 @@ static bool host_thunks_enabled(const c64_vm *vm) {
 	if (!vm || !vm->wall_clock)
 		return false;
 	const char *env = getenv("CRAFT64_HOST_THUNKS");
-	if (env && !strcmp(env, "0"))
+	if (env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false")))
 		return false;
 	return true;
 }
@@ -194,10 +194,16 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 	if (arena_cursor + len > C64_THUNK_ARENA_SIZE)
 		arena_cursor = 0;
 	uint64_t gaddr = C64_THUNK_ARENA_BASE + arena_cursor;
+	bool copied = false;
 	if (vm->direct.permissions && gaddr < C64_APERTURE &&
 		(vm->direct.permissions[gaddr >> 12] & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
 			(C64_PERM_READ | C64_PERM_WRITE)) {
 		memcpy((void *)(vm->direct.bias + gaddr), host_str, len);
+		copied = true;
+	} else if (c64_vm_write(vm, gaddr, host_str, len, nullptr) == C64_OK) {
+		copied = true;
+	}
+	if (copied) {
 		arena_cursor = (arena_cursor + len + 7u) & ~UINT64_C(7);
 		if (str_cache_count < STR_CACHE_MAX)
 			str_cache[str_cache_count++] = (str_cache_entry){host_str, gaddr};

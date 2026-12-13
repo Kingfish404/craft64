@@ -2,6 +2,7 @@
 #include "base/endian.h"
 #include "host/linux/host.h"
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t crc32_tbl[256];
@@ -18,6 +19,16 @@ static void init_crc32_tables(void) {
 		crc32_tbl[i] = a;
 		crc32c_tbl[i] = b;
 	}
+}
+
+static inline uint64_t pac_strip_data(uint64_t ptr) {
+	return (ptr & (UINT64_C(1) << 55)) ? (ptr | UINT64_C(0x007f000000000000))
+										: (ptr & ~UINT64_C(0x007f000000000000));
+}
+
+static inline uint64_t pac_strip_inst(uint64_t ptr) {
+	return (ptr & (UINT64_C(1) << 55)) ? (ptr | UINT64_C(0xffff000000000000))
+										: (ptr & UINT64_C(0x0000ffffffffffff));
 }
 
 static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n) {
@@ -78,31 +89,39 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 		break;
 	}
 	case C64_H_READ_TLS: c64_set_gpr(c, h->rd, c->tpidr_el0); break;
-	case C64_H_READ_TPIDRRO: c64_set_gpr(c, h->rd, 0); break;
+	case C64_H_READ_TPIDRRO: c64_set_gpr(c, h->rd, c->tpidrro_el0); break;
 	case C64_H_READ_CPUID: {
+		const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
+		bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
+									!strcmp(base_env, "true"));
 		unsigned crm = (h->word >> 8) & 7u, op2 = (h->word >> 5) & 7u;
 		uint64_t id = 0;
 		if (crm == 0 && op2 == 0)
 			id = 0x410fd400u; /* MIDR_EL1: ARMv9 Neoverse-V1 / Cortex-A710 compatible */
 		else if (crm == 4 && op2 == 0)
-			id = (UINT64_C(1) << 32) | (UINT64_C(1) << 48);
+			id = baseline ? 0 : ((UINT64_C(1) << 32) | (UINT64_C(1) << 48));
 		/* ID_AA64PFR0_EL1: SVE=1, DIT=1 */
 		else if (crm == 4 && op2 == 4)
-			id = UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44);
+			id = baseline ? 0 : (UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44));
 		/* ID_AA64ZFR0_EL1: SVEver=1 (SVE2), BF16=1, I8MM=1 */
-		else if (crm == 6 && op2 == 0)
+		else if (crm == 6 && op2 == 0) {
 			id = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) | (UINT64_C(1) << 12) |
 				(UINT64_C(1) << 16) | (UINT64_C(2) << 20) | (UINT64_C(1) << 28) |
-				(UINT64_C(1) << 32) | (UINT64_C(1) << 44) | (UINT64_C(2) << 52) |
-				(UINT64_C(1) << 60);
+				(UINT64_C(1) << 32) | (UINT64_C(1) << 44);
+			if (!baseline)
+				id |= (UINT64_C(2) << 52) | (UINT64_C(1) << 60);
+		}
 		/* ID_AA64ISAR0_EL1: AES=2(PMULL), SHA1=1, SHA2=1, CRC32=1, LSE, RDM=1, SHA3=1, DP=1, TS=2, RNDR=1 */
-		else if (crm == 6 && op2 == 1)
-			id = (UINT64_C(1) << 12) | (UINT64_C(1) << 16) | (UINT64_C(2) << 20) |
-				(UINT64_C(1) << 32) | (UINT64_C(1) << 36) | (UINT64_C(1) << 44) |
-				(UINT64_C(1) << 52);
+		else if (crm == 6 && op2 == 1) {
+			id = (UINT64_C(1) << 12) | (UINT64_C(1) << 16) |
+				((baseline ? UINT64_C(1) : UINT64_C(2)) << 20);
+			if (!baseline)
+				id |= (UINT64_C(1) << 32) | (UINT64_C(1) << 36) | (UINT64_C(1) << 44) |
+					(UINT64_C(1) << 52);
+		}
 		/* ID_AA64ISAR1_EL1: JSCVT=1, FCMA=1, LRCPC=2, FRINTTS=1, SB=1, BF16=1, I8MM=1 */
 		else if (crm == 6 && op2 == 2)
-			id = (UINT64_C(1) << 16) | (UINT64_C(1) << 20);
+			id = baseline ? 0 : ((UINT64_C(1) << 16) | (UINT64_C(1) << 20));
 		/* ID_AA64ISAR2_EL1: MOPS=1, BC=1 (HBC) */
 		else if (crm == 7 && op2 == 0)
 			id = UINT64_C(0x00000002); /* ID_AA64MMFR0_EL1: 40-bit PA, 4 KiB granule */
@@ -401,6 +420,52 @@ c64_exit_kind c64_system(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 		for (unsigned i = 0; i < nbytes; ++i)
 			acc = (acc >> 8) ^ tbl[(acc ^ (uint32_t)(data >> (8u * i))) & 0xffu];
 		c64_set_gpr(c, h->rd, acc);
+		break;
+	}
+	case C64_H_PAC_REG: {
+		/* Stage 2 compatible PAC stripping: PAC* keeps canonical pointer, AUT* strips tag. */
+		unsigned op = (h->word >> 10) & 7u;
+		bool is_data = (op & 2u) != 0;
+		c64_set_gpr(c, h->rd, is_data ? pac_strip_data(value) : pac_strip_inst(value));
+		break;
+	}
+	case C64_H_XPAC_REG: {
+		bool is_data = (h->word & (1u << 10)) != 0;
+		c64_set_gpr(c, h->rd, is_data ? pac_strip_data(value) : pac_strip_inst(value));
+		break;
+	}
+	case C64_H_PACGA: {
+		uint64_t a = c64_gpr(c, h->rn);
+		uint64_t b = (h->rm == 31) ? c->sp : c64_gpr(c, h->rm);
+		uint64_t tag = (a ^ (b * UINT64_C(0x9e3779b97f4a7c15))) & UINT64_C(0xffffffff00000000);
+		c64_set_gpr(c, h->rd, tag);
+		break;
+	}
+	case C64_H_PAC_BR: {
+		uint64_t target = pac_strip_inst(c64_gpr(c, h->rn));
+		if (h->word & (1u << 21))
+			c->x[30] = c->pc.value + 4;
+		c->pc.value = target;
+		return C64_EXIT_BRANCH;
+	}
+	case C64_H_PAC_RET: {
+		c->pc.value = pac_strip_inst(c->x[30]);
+		return C64_EXIT_BRANCH;
+	}
+	case C64_H_LDRAA: {
+		uint64_t raw_base = (h->rn == 31) ? c->sp : c64_gpr(c, h->rn);
+		uint64_t base = pac_strip_data(raw_base);
+		uint64_t addr = base + h->offset;
+		uint8_t buf[8] = {0};
+		if (c64_vm_read(e->vm, addr, buf, sizeof(buf), fault) != C64_OK)
+			return C64_EXIT_FAULT;
+		c64_set_gpr(c, h->rd, c64_load_le64(buf));
+		if (h->word & (1u << 11)) {
+			if (h->rn == 31)
+				c->sp = addr;
+			else
+				c64_set_gpr(c, h->rn, addr);
+		}
 		break;
 	}
 	default: return C64_EXIT_INTERNAL;

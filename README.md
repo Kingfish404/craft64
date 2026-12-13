@@ -1,6 +1,6 @@
 # CRaft64
 
-**CRaft64** is an AArch64 Linux userspace compatibility runtime for little-endian RV64 Linux (written in C23). It runs AArch64 ELF64 executables (`ET_EXEC` / PIE `ET_DYN`) on little-endian RV64 Linux via an RV64/RVV 1.0 JIT (or a portable interpreter on development hosts), shipping as a CLI launcher, static `binfmt_misc` interpreter, out-of-process compiler worker, and embeddable library (`libcraft64.a`).
+**CRaft64** is an AArch64 userspace compatibility runtime for little-endian RV64 Linux (written in C23). It runs AArch64 ELF64 executables (`ET_EXEC` / PIE `ET_DYN`) on little-endian RV64 Linux via an RV64/RVV 1.0 JIT (or a portable interpreter on development hosts), shipping as a CLI launcher, static `binfmt_misc` interpreter, out-of-process compiler worker, and embeddable library (`libcraft64.a`).
 
 Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates **AArch64 to RV64 (`arm2rv`)**—matching ARMv8/RVWMO weak memory ordering (no x86 TSO penalty), lowering 128-bit NEON directly to RVV 1.0, and avoiding 32-bit x86 legacy while supporting nested `FEX-Emu` for x86-64 games.
 

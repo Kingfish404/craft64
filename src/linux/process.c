@@ -67,7 +67,9 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 		/* Keep one read-only zeroed page above C64_STACK_TOP so aligned 16-byte
 			string scans over argv/envp never fault past the end of the stack. */
 		(void)c64_vm_map(p->vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
-		if (!p->services.clock) {
+		const char *ht = getenv("CRAFT64_HOST_THUNKS");
+		bool vdso_thunks = !(ht && (!strcmp(ht, "0") || !strcmp(ht, "off") || !strcmp(ht, "false")));
+		if (!p->services.clock && vdso_thunks) {
 			c64_vm_register_thunk_pc(p->vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
 									C64_LIBC_CLOCK_GETTIME, false);
 			c64_vm_register_thunk_pc(p->vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,

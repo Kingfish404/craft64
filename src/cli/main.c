@@ -3,6 +3,7 @@
 #include "base/monotonic.h"
 #include "cli/options.h"
 #include "base/format.h"
+#include "craft64/darwin.h"
 #include "loader/warm.h"
 #include "artifact/artifact.h"
 #include "host/linux/host.h"
@@ -107,6 +108,51 @@ static c64_binfmt_context detect_binfmt(void) {
 	return ctx;
 }
 
+static bool try_read_macho_file(const char *path, uint8_t **out_buf, size_t *out_len) {
+	*out_buf = nullptr;
+	*out_len = 0;
+	if (!path || !*path)
+		return false;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return false;
+	uint8_t head[4] = {0};
+	ssize_t n = read(fd, head, sizeof(head));
+	if (n != 4 || !c64_macho_is_file((c64_byte_span){head, 4})) {
+		close(fd);
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4 ||
+		(uint64_t)st.st_size > 256u * 1024u * 1024u) {
+		close(fd);
+		return false;
+	}
+	size_t total = (size_t)st.st_size;
+	uint8_t *buf = malloc(total);
+	if (!buf) {
+		close(fd);
+		return false;
+	}
+	memcpy(buf, head, 4);
+	size_t pos = 4;
+	while (pos < total) {
+		ssize_t r = read(fd, buf + pos, total - pos);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR)
+				continue;
+			free(buf);
+			close(fd);
+			return false;
+		}
+		pos += (size_t)r;
+	}
+	close(fd);
+	*out_buf = buf;
+	*out_len = total;
+	return true;
+}
+
 static bool desktop_route1_gpu_active(void) {
 	const char *gt = getenv("CRAFT64_GRAPHICS_THUNKS");
 	if (gt && (!strcmp(gt, "0") || !strcmp(gt, "off") || !strcmp(gt, "false")))
@@ -187,6 +233,62 @@ int main(int argc, char **argv) {
 		options.run.services.output = stream_output;
 	if (options.image_fd >= 0)
 		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
+	const char *prog_path =
+		options.image.program ? options.image.program
+							: (options.image.argc > 0 ? options.image.argv[0] : nullptr);
+	uint8_t *macho_buf = nullptr;
+	size_t macho_len = 0;
+	if (options.executor_fd < 0 && try_read_macho_file(prog_path, &macho_buf, &macho_len)) {
+		if (binfmt.has_execfd)
+			close(binfmt.execfd);
+		if (options.image_fd >= 0)
+			close(options.image_fd);
+		c64_guest_profile profile = c64_profile_default();
+		profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		c64_engine *eng = nullptr;
+		c64_status mst = c64_engine_create(&profile, &eng);
+		c64_macho_info minfo = {0};
+		if (mst == C64_OK)
+			mst = c64_engine_configure(eng, &options.run);
+		if (mst == C64_OK)
+			mst = c64_macho_load(c64_engine_memory(eng), (c64_byte_span){macho_buf, macho_len},
+								&minfo);
+		free(macho_buf);
+		if (mst == C64_ERR_ENGINE_UNAVAILABLE) {
+			c64_diagnostic("error=engine_unavailable engine=jit requires=rv64gc-linux");
+			code = 125;
+		} else if (mst != C64_OK) {
+			code = mst == C64_ERR_NOMEM || mst == C64_ERR_INTERNAL || mst == C64_ERR_UNSUPPORTED
+					? 125
+					: 126;
+			c64_diagnostic("error=%s detail=%s", code == 126 ? "load" : "launch",
+							c64_status_string(mst));
+		} else {
+			size_t envc = 0;
+			if (options.image.envp)
+				while (options.image.envp[envc])
+					++envc;
+			c64_darwin_config dcfg = {
+				.argv = (const char *const *)options.image.argv,
+				.argc = options.image.argc,
+				.envp = (const char *const *)options.image.envp,
+				.envc = envc,
+				.budget = options.run.budget,
+				.services = options.run.services,
+				.desktop = options.run.desktop,
+			};
+			c64_report_view dv = {0};
+			mst = c64_darwin_run(eng, &minfo, &dcfg, &dv);
+			code = mst == C64_OK ? outcome(dv) : 125;
+			if (options.run.jit_stats) {
+				c64_jit_stats js = c64_engine_jit_stats(eng);
+				print_stats(&js);
+			}
+		}
+		c64_engine_destroy(eng);
+		c64_cli_options_destroy(&options);
+		return code;
+	}
 	c64_loader *loader = nullptr;
 	uint64_t started = c64_monotonic_ns();
 	c64_status st =

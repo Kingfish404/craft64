@@ -105,6 +105,15 @@ c64_status c64_engine_create_thread_with_jit(c64_engine *parent, struct c64_jit 
 	return C64_OK;
 }
 
+c64_status c64_engine_attach_thread(c64_engine *parent, c64_engine **out) {
+	if (!parent || !out)
+		return C64_ERR_ARGUMENT;
+	__atomic_store_n(&parent->vm->threaded, true, __ATOMIC_RELEASE);
+	if (parent->jit)
+		__atomic_store_n(&parent->vm->jit_multi, true, __ATOMIC_RELEASE);
+	return c64_engine_create_thread_with_jit(parent, nullptr, out);
+}
+
 void c64_engine_destroy(c64_engine *e) {
 	if (e) {
 		/* A thread engine owns its JIT and borrows the process VM. */

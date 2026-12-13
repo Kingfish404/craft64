@@ -111,6 +111,9 @@ c64_jit_stats c64_run_report_jit_stats(const c64_run_report *report);
 	state. Their borrowed handles remain valid until the engine is destroyed. */
 c64_status c64_engine_create(const c64_guest_profile *profile, c64_engine **out);
 c64_status c64_engine_clone(const c64_engine *source, c64_engine **out);
+/* Attach a sibling thread engine sharing parent's VM with its own canonical
+	context and private JIT. Destroy it before destroying the owning parent. */
+c64_status c64_engine_attach_thread(c64_engine *parent, c64_engine **out);
 void c64_engine_destroy(c64_engine *engine);
 c64_vm *c64_engine_memory(c64_engine *engine);
 c64_guest_context *c64_engine_context(c64_engine *engine);
@@ -119,6 +122,24 @@ c64_status c64_engine_set_zva(c64_engine *engine, unsigned block_bytes);
 void c64_engine_process_exit(c64_engine *engine, uint8_t status);
 c64_report_view c64_engine_step(c64_engine *engine);
 c64_report_view c64_engine_run(c64_engine *engine, c64_budget budget);
+
+/* Re-entrant Host -> Guest AAPCS64 call primitive. Saves/restores caller
+	context and exclusive reservation, passes x[0..8], v[0..7] and optional
+	stack arguments, sets LR to sentinel_pc, and loops until guest returns to
+	sentinel_pc or on_exit declines to continue. */
+typedef bool c64_call_exit_fn(void *opaque, c64_engine *engine, const c64_report_view *exit);
+typedef struct {
+	uint64_t x[9];
+	c64_vector128 v[8];
+	const void *stack_args;
+	size_t stack_bytes;
+	uint64_t sentinel_pc;
+	c64_budget budget;
+	c64_call_exit_fn *on_exit;
+	void *opaque;
+} c64_call_frame;
+c64_status c64_engine_call(c64_engine *engine, c64_guest_pc target, c64_call_frame *frame,
+							c64_report_view *out_exit);
 
 c64_report_view c64_run_report_view(const c64_run_report *report);
 void c64_run_report_destroy(c64_run_report *report);

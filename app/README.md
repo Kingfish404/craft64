@@ -1,23 +1,15 @@
-# Craft64 Desktop Applications Guide (for Agents & Operators)
+# Applications Guide (for Agents & Operators)
 
-This directory standardizes how ARM64 Linux desktop applications are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated under `craft64` on RV64 Linux hosts (e.g., SiFive P550, SpacemiT K1/K3, XuanTie C920). Each application has a dedicated runbook:
+This directory standardizes how ARM64 applications (Linux desktop/CLI, Android Bionic/APK, and Apple Silicon Darwin Mach-O) are obtained, installed, registered with the desktop environment, launched, verified, and cleanly terminated on RV64 Linux hosts (e.g., SiFive P550, SpacemiT K1/K3, XuanTie C920).
 
-| Application | Runbook | Install Directory | Launcher Command | Pre-Setup Warning |
-| --- | --- | --- | --- | --- |
-| Steam Client (ARM64) | [steam.md](steam.md) | `$HOME/Applications/steam` | `craft64-steam` | None |
-| WPS Office (ARM64) | [wps.md](wps.md) | `$HOME/Applications/wps` | `craft64-wps` | None |
-| WeChat / 微信 (ARM64) | [weixin.md](weixin.md) | `$HOME/Applications/weixin` | `craft64-weixin` | **Account-ban risk — confirmation required** |
-| EasyEDA Pro / 嘉立创EDA专业版 (ARM64) | [easyeda-pro.md](easyeda-pro.md) | `$HOME/Applications/easyeda-pro` | `craft64-easyeda-pro` | None |
-| Feishu / 飞书 (ARM64) | [feishu.md](feishu.md) | `$HOME/Applications/feishu` | `craft64-feishu` | None |
-| DingTalk / 钉钉 (ARM64) | [dingtalk.md](dingtalk.md) | `$HOME/Applications/dingtalk` | `craft64-dingtalk` | None |
-| Obsidian (ARM64) | [obsidian.md](obsidian.md) | `$HOME/Applications/obsidian` | `craft64-obsidian` | None |
-| Linux QQ (ARM64) | [qq.md](qq.md) | `$HOME/Applications/qq` | `craft64-qq` | None |
+## Directory Organization
 
-### CLI Applications (`app/cli/`)
+Per-application runbooks live directly in this tree rather than in a centrally duplicated index:
 
-| Application | Runbook | Install Path | Launcher Command | Pre-Setup Warning |
-| --- | --- | --- | --- | --- |
-| Herdr (ARM64 static CLI) | [cli/herdr.md](cli/herdr.md) | `$HOME/Applications/bin/herdr-linux-aarch64` | `craft64-herdr` | None |
+- `app/*.md` — ARM64 Linux desktop application runbooks (each file documents acquisition, dependencies, launcher, desktop registration, verification, and cleanup).
+- `app/cli/*.md` — ARM64 Linux CLI tools and package managers.
+- [android/README.md](android/README.md) (`app/android/*.md`) — Shared Android 13 Bionic rootfs, Android Translation Layer (ATL) APK runtime, and Android application runbooks.
+- [darwin/README.md](darwin/README.md) (`app/darwin/*.md`) — Shared Apple Silicon macOS/iOS Mach-O environment, Homebrew macOS prefix, and Darwin application runbooks.
 
 ## 0. Agent Runbook Standards (Mandatory for AI Agents)
 
@@ -103,8 +95,10 @@ update-desktop-database "$HOME/.local/share/applications"
      gio set -t string "$HOME/Desktop/<App>.desktop" metadata::trust true
    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
      gio set -t string "$HOME/Desktop/<App>.desktop" metadata::trusted true
-   touch "$HOME/Desktop/<App>.desktop"
+   sleep 0.1
+   touch -c "$HOME/Desktop/<App>.desktop"
    ```
+   - Or run the bundled helper `tools/desktop/craft64-trust-desktop` (installed to `$HOME/.local/bin/craft64-trust-desktop`), which marks all user `$HOME/Desktop/*.desktop` shortcuts trusted and triggers the inotify refresh automatically.
    - Verify with `gio info -a "metadata::trust,metadata::trusted" "$HOME/Desktop/<App>.desktop"` (both must report `true`).
 
 ### 3.2 Panel Launcher (`tint2`) & Window-Frame Right-Click Menu (`openbox`)

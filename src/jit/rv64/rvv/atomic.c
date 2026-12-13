@@ -98,8 +98,10 @@ void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_v_write_gpr(e, h->rd, R_A3);
 		return;
 	}
-	if (h->id == C64_H_READ_TLS) {
-		rv_put(e, rv_i(RV_LOAD, R_A0, 3, rv_ctx(e), offsetof(c64_guest_context, tpidr_el0)));
+	if (h->id == C64_H_READ_TLS || h->id == C64_H_READ_TPIDRRO) {
+		int off = h->id == C64_H_READ_TLS ? (int)offsetof(c64_guest_context, tpidr_el0)
+											: (int)offsetof(c64_guest_context, tpidrro_el0);
+		rv_put(e, rv_i(RV_LOAD, R_A0, 3, rv_ctx(e), off));
 		if (h->rd < 31)
 			rv_v_write_gpr(e, h->rd, R_A0);
 		return;

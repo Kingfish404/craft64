@@ -323,13 +323,21 @@ typedef struct {
 static libc_elf_cache_entry libc_elf_cache[4];
 static unsigned libc_elf_cache_next;
 
+static bool builtin_libc_thunks_enabled(void) {
+	const char *env = getenv("CRAFT64_HOST_THUNKS");
+	if (env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false")))
+		return false;
+	return true;
+}
+
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
 								uint64_t map_size) {
 	if (!vm || fd < 0 || !map_size)
 		return;
+	bool allow_libc = builtin_libc_thunks_enabled();
 	struct stat st;
 	bool have_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
-	if (have_stat) {
+	if (allow_libc && have_stat) {
 		pthread_mutex_lock(&thunk_lock);
 		for (unsigned ci = 0; ci < 4; ++ci) {
 			const libc_elf_cache_entry *ce = &libc_elf_cache[ci];
@@ -437,6 +445,10 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 		}
 	}
 	free(dynbuf);
+	if (!allow_libc) {
+		is_libc = false;
+		is_libm = false;
+	}
 	if (!is_libc && !is_libm && !c64_host_thunk_matches_soname(soname))
 		return;
 	uint8_t *symbuf = malloc((size_t)sym_sz);
@@ -506,7 +518,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 }
 
 void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, uint64_t load_bias) {
-	if (!vm || !elf || size < 64)
+	if (!vm || !elf || size < 64 || !builtin_libc_thunks_enabled())
 		return;
 	if (elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2 || elf[5] != 1)
 		return;

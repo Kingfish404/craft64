@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
 		c64_test_elf();
 		c64_test_graphics();
 		c64_test_linux();
+		c64_test_darwin();
 		c64_test_binfmt();
 	}
 #if defined(__riscv) && __riscv_xlen == 64

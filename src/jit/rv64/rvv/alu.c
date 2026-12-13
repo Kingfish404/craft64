@@ -918,6 +918,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_v_op(e, eq ? 25u : 27u, FVV, 0, z, n);
 		}
 		rv_put(e, rv_csr(R_A0, 2, 0, 1));
+		e->scalar_fp_pending = false;
 		e->rvv_fp_pending = false;
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
@@ -976,6 +977,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		if (frm)
 			rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
 		rv_put(e, rv_csr(R_A0, 2, 0, 1));
+		e->scalar_fp_pending = false;
 		e->rvv_fp_pending = false;
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));

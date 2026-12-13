@@ -681,12 +681,16 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 			c64_vm_register_libc_memory(new_vm, interp_ptr->file.data, interp_ptr->file.size,
 										C64_INTERP_BASE);
 		img.vdso = C64_VDSO_BASE;
-		c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
-								C64_LIBC_CLOCK_GETTIME, false);
-		c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,
-								C64_LIBC_GETTIMEOFDAY, false);
-		c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETRES_OFF,
-								C64_LIBC_CLOCK_GETRES, false);
+		const char *ht = getenv("CRAFT64_HOST_THUNKS");
+		bool vdso_thunks = !(ht && (!strcmp(ht, "0") || !strcmp(ht, "off") || !strcmp(ht, "false")));
+		if (vdso_thunks) {
+			c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
+									C64_LIBC_CLOCK_GETTIME, false);
+			c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,
+									C64_LIBC_GETTIMEOFDAY, false);
+			c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETRES_OFF,
+									C64_LIBC_CLOCK_GETRES, false);
+		}
 	}
 	size_t total_spans = args->count + env->count;
 	spans = calloc(total_spans ? total_spans : 1u, sizeof(*spans));

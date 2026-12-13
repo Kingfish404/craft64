@@ -191,6 +191,12 @@ typedef struct {
 	int (*x_select_input)(void *, unsigned long, long);
 	int (*x_pending)(void *);
 	int (*x_next_event)(void *, void *);
+	unsigned long (*x_default_root_window)(void *);
+	unsigned long (*x_create_simple_window)(void *, unsigned long, int, int, unsigned int,
+											unsigned int, unsigned int, unsigned long, unsigned long);
+	int (*x_store_name)(void *, unsigned long, const char *);
+	int (*x_map_window)(void *, unsigned long);
+	int (*x_destroy_window)(void *, unsigned long);
 
 	void *xext_handle;
 	int (*xshm_event_base)(void *);

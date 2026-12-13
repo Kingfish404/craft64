@@ -9,7 +9,7 @@ enum {
 	wire_fpcr = 800, wire_fpsr = 804, wire_tls = 808, wire_control = 816
 };
 static const uint8_t magic[8] = "C64VCTX";
-static_assert(wire_control + 4 * 8 == C64_CONTEXT_WIRE_SIZE);
+static_assert(wire_control + 5 * 8 == C64_CONTEXT_WIRE_SIZE);
 
 c64_status c64_context_init(c64_guest_context *context, c64_guest_pc pc) {
 	if (context == nullptr) return C64_ERR_ARGUMENT;
@@ -48,6 +48,7 @@ c64_status c64_context_encode(const c64_guest_context *context, uint8_t *out, si
 	c64_store_le64(record + wire_control + 8, context->exclusive_address);
 	c64_store_le64(record + wire_control + 16, context->fp_mode_epoch);
 	c64_store_le64(record + wire_control + 24, context->invalidation_epoch);
+	c64_store_le64(record + wire_control + 32, context->tpidrro_el0);
 	memcpy(out, record, sizeof(record));
 	return C64_OK;
 }
@@ -77,6 +78,7 @@ c64_status c64_context_decode(c64_byte_span record, c64_guest_context *out) {
 	value.exclusive_address = c64_load_le64(p + wire_control + 8);
 	value.fp_mode_epoch = c64_load_le64(p + wire_control + 16);
 	value.invalidation_epoch = c64_load_le64(p + wire_control + 24);
+	value.tpidrro_el0 = c64_load_le64(p + wire_control + 32);
 	const c64_status status = c64_context_validate(&value);
 	if (status == C64_OK) *out = value;
 	return status;
