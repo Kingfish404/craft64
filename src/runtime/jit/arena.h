@@ -1,0 +1,88 @@
+#ifndef C64_JIT_ARENA_H
+#define C64_JIT_ARENA_H
+
+#include "core/host/linux/rx_mem.h"
+#include "runtime/jit/jit.h"
+
+#if C64_NATIVE
+enum {
+	C64_FAULT_BATCH_MIN = 24,
+	C64_ARENA_POOL_CAP = 32,
+	C64_ARENA_LINK_BYTES = 512u << 10,
+	C64_ARENA_CODE_BYTES = 2304u << 10,
+	C64_THREAD_ARENA_LINK_BYTES = 64u << 10,
+	C64_THREAD_ARENA_CODE_BYTES = 256u << 10,
+	C64_THREAD_ARENA_LARGE_LINK_BYTES = 256u << 10,
+	C64_THREAD_ARENA_LARGE_CODE_BYTES = 1024u << 10,
+	C64_ARENA_RW_KEEP = 4,
+	C64_ARENA_RW_BATCH_LIMIT = 16,
+	C64_ARENA_ACTIVE = 0,
+	C64_ARENA_SEALED = 1,
+	C64_ARENA_PROBATION = 2
+};
+
+typedef struct c64_fault_chunk {
+	struct c64_fault_chunk *next;
+	unsigned used, capacity;
+	c64_fault_state points[];
+} c64_fault_chunk;
+
+struct c64_rx_arena {
+	c64_jit *owner;
+	struct c64_rx_arena *prev, *next;
+	uint8_t *base;
+	uint8_t *rx;
+	uint8_t *rw;
+	size_t link_bytes, code_bytes, hot_off, hot_limit;
+	size_t used, cold_used, cold_hi_used, live_bytes;
+	unsigned cells, max_cells, references;
+	uint32_t last_seen_epoch;
+	uint64_t fork_generation;
+	uint8_t state;
+	bool recycled;
+};
+
+struct c64_rx_slab {
+	c64_rx_arena *arena;
+	c64_fault_chunk *faults;
+	uintptr_t code_start;
+	size_t start_off;
+	size_t length, header, used;
+	unsigned references, cells, max_cells;
+	bool profiled, batched;
+	struct c64_rx_slab *profile_next;
+	alignas(16) c64_bound_link links[];
+};
+
+static inline size_t c64_arena_hot_avail(const c64_rx_arena *a) {
+	return a->hot_off ? (a->hot_limit - a->hot_off - a->used)
+						: (a->code_bytes - a->used - a->cold_used);
+}
+
+static inline size_t c64_arena_cold_avail(const c64_rx_arena *a) {
+	if (!a->hot_off)
+		return a->code_bytes - a->used - a->cold_used;
+	size_t h = a->hot_off + a->used;
+	size_t lo_pos = a->hot_off - a->cold_used;
+	size_t lo_floor = h > 1048570u ? h - 1048570u : 0;
+	size_t lo_max = lo_pos > lo_floor ? lo_pos - lo_floor : 0;
+	size_t hi_pos = a->hot_limit + a->cold_hi_used;
+	size_t hi_lim = h + 1048570u;
+	if (hi_lim > a->code_bytes)
+		hi_lim = a->code_bytes;
+	size_t hi_max = hi_pos < hi_lim ? hi_lim - hi_pos : 0;
+	return lo_max > hi_max ? lo_max : hi_max;
+}
+
+static inline uint32_t *c64_slab_rw_word(const c64_rx_slab *s, uint32_t *rx_p) {
+	if (!s->arena)
+		return rx_p;
+	return (uint32_t *)(void *)(s->arena->rw + ((uintptr_t)rx_p - (uintptr_t)s->arena->rx));
+}
+
+c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links);
+c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes);
+void c64_slab_release(c64_rx_slab *s);
+#endif
+
+#endif

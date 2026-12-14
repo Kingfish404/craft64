@@ -1,5 +1,5 @@
 #include "test.h"
-#include "executor/executor.h"
+#include "runtime/executor/executor.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -53,9 +53,13 @@ int main(int argc, char **argv) {
 		c64_test_artifact();
 		c64_test_fault();
 		c64_test_elf();
+#if !defined(C64_ENABLE_GRAPHICS) || C64_ENABLE_GRAPHICS
 		c64_test_graphics();
+#endif
 		c64_test_linux();
+#if !defined(C64_ENABLE_DARWIN) || C64_ENABLE_DARWIN
 		c64_test_darwin();
+#endif
 		c64_test_binfmt();
 	}
 #if defined(__riscv) && __riscv_xlen == 64

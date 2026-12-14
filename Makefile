@@ -20,6 +20,7 @@ ifeq ($(origin RV64_CC),undefined)
 RV64_CC := $(call c23_compiler,$(CROSS_COMPILE)gcc $(CROSS_COMPILE)gcc-16 $(CROSS_COMPILE)gcc-15 $(CROSS_COMPILE)gcc-14)
 endif
 RV64_AR ?= $(CROSS_COMPILE)ar
+RV64_NM ?= $(CROSS_COMPILE)nm
 RV64_LTO_AR := $(shell command -v $(CROSS_COMPILE)gcc-ar >/dev/null 2>&1 && echo $(CROSS_COMPILE)gcc-ar || echo $(RV64_AR))
 RV64_CFLAGS ?= -march=rv64gc -mabi=lp64d
 QEMU_RISCV64 ?= qemu-riscv64
@@ -85,18 +86,20 @@ lto_archiver := $(if $(findstring clang,$(shell $(CC) --version)),llvm-ar,gcc-ar
 AR := $(shell $(CC) -print-prog-name=$(lto_archiver))
 endif
 endif
-COMMON := -D_POSIX_C_SOURCE=200809L $(CPPFLAGS) -Iinclude -Isrc $(CFLAGS) $(CRAFT64_CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(STRICT)
+ENABLE_GRAPHICS ?= 1
+ENABLE_DARWIN ?= 1
+COMMON := -D_POSIX_C_SOURCE=200809L -DC64_ENABLE_GRAPHICS=$(ENABLE_GRAPHICS) -DC64_ENABLE_DARWIN=$(ENABLE_DARWIN) $(CPPFLAGS) -Iinclude -Isrc $(CFLAGS) $(CRAFT64_CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(STRICT)
 LINK = $(CC) $(CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(if $(PGO),-Werror) $(LDFLAGS)
 
-SRC_ALL := $(shell find src -type f -name '*.c' | LC_ALL=C sort)
-CLI_ALL := $(filter src/cli/%,$(SRC_ALL))
-CLI_OPTIONS := $(filter-out src/cli/main.c src/cli/worker_main.c,$(CLI_ALL))
-LIBSRC := $(filter-out src/cli/% src/loader/dl_static.c,$(SRC_ALL))
-UNIT := $(shell find tests/unit -type f -name '*.c' | LC_ALL=C sort) \
+include mk/modules.mk
+UNIT_EXCLUDE := $(if $(filter 0,$(ENABLE_GRAPHICS)),tests/unit/graphics.c) \
+	$(if $(filter 0,$(ENABLE_DARWIN)),tests/unit/darwin.c)
+UNIT := $(filter-out $(UNIT_EXCLUDE),$(shell find tests/unit -type f -name '*.c' | LC_ALL=C sort)) \
 	tests/oracle/manifest.c tests/oracle/observe.c
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
 LIBOBJ := $(call objects,$(LIBSRC))
 CLIOBJ := $(call objects,$(CLI_OPTIONS) src/cli/main.c)
+WORKEROBJ := $(call objects,$(WORKER_SRC))
 TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS))
 LIB := $(BUILD_DIR)/libcraft64.a
 CLI := $(BUILD_DIR)/craft64
@@ -105,9 +108,9 @@ WORKER := $(BUILD_DIR)/craft64-compiler-worker
 THREAD_FLAGS ?= -pthread
 LDLIBS += -lm -ldl $(THREAD_FLAGS)
 
-$(BUILD_DIR)/src/aarch64/fp.o: COMMON += -fno-fast-math -frounding-math -ffp-contract=off
+$(BUILD_DIR)/src/isa/aarch64/exec/fp.o: COMMON += -fno-fast-math -frounding-math -ffp-contract=off
 
-.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install install-files uninstall install-binfmt uninstall-binfmt
+.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install install-files uninstall install-binfmt uninstall-binfmt arch-check-host arch-check-rv64
 
 ##@ Build
 all: $(LIB) $(CLI) $(WORKER) ## Build the library, launcher and compiler worker
@@ -125,8 +128,8 @@ $(LIB): $(LIBOBJ)
 $(CLI): $(CLIOBJ) $(LIB)
 	$(LINK) -o $@ $^ $(LDLIBS)
 
-$(WORKER): $(BUILD_DIR)/src/cli/worker_main.o $(LIB)
-	$(LINK) -o $@ $^ $(LDLIBS)
+$(WORKER): $(WORKEROBJ)
+	$(LINK) -o $@ $^ $(THREAD_FLAGS)
 
 $(TEST): $(TESTOBJ) $(LIB)
 	$(LINK) -o $@ $^ $(LDLIBS)
@@ -149,10 +152,20 @@ cross-build: ## Cross-compile RV64GC library, CLI, worker and unit tests
 		ARCH_FLAGS="$(RV64_CFLAGS)" all unit
 
 ##@ Test & Verification
+arch-check-host: all ## Check host architecture layers, SCCs and worker symbol closure
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_DIR)" --label host --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_DIR)" --label host
+
+arch-check-rv64: cross-build ## Check RV64 architecture layers, SCCs and worker symbol closure
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)" --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)"
+
 check: run-tests ## Run host unit, CLI, transport, corpus and name checks
 	@./tests/oracle/check-corpus.sh
 	@./tests/integration/wire.sh $(TEST)
 	@./tools/check/isa-coverage.sh
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_DIR)" --label host --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_DIR)" --label host
 	@./tools/check/names.sh
 
 sanitize: ## Run host test suite under ASan + UBSan
@@ -186,6 +199,8 @@ rv64-test: cross-build $(TEST) $(WORKER) ## Execute RV64GC, RVA22, RVA23 and RVV
 	@$(RV64_RUN) $(BUILD_ROOT)/rv64/unit-tests --registry > $(BUILD_ROOT)/rv64/registry.tsv
 	@cmp $(BUILD_DIR)/registry.tsv $(BUILD_ROOT)/rv64/registry.tsv
 	@echo "Host and RV64 registry observations match (73 scalar IDs)"
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)" --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)"
 
 rv64-desktop-test: cross-build ## Verify --desktop runtime under RV64GC and RVA23 + RVV
 	@CRAFT64_ENGINE=jit QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" \

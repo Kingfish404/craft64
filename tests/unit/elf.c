@@ -1,7 +1,7 @@
 #include "test.h"
-#include "base/endian.h"
-#include "elf/elf.h"
-#include "vm/vm.h"
+#include "core/base/endian.h"
+#include "os/format/elf/elf.h"
+#include "core/vm/vm.h"
 #include <string.h>
 
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum) {

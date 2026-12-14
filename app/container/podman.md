@@ -110,7 +110,7 @@ rm -rf "$tmpdir"
 
 ### 1. Host-Shared `/dev/shm` JIT Cache (Fast Container Restarts & CI)
 
-Bind-mounting a single host-owned `/dev/shm` directory lets completely separate rootless Podman containers reuse compiled JIT blocks (91–99% hit rate measured on SpacemiT K1/K3, cutting warm Node.js startup by 1.56×–2.30×):
+Bind-mounting a single host-owned `/dev/shm` directory lets completely separate rootless Podman containers reuse compiled JIT blocks (91-99% hit rate measured on SpacemiT K1/K3, cutting warm Node.js startup by 1.56x-2.30x):
 
 ```sh
 mkdir -p -m 700 /dev/shm/craft64-containers
@@ -130,9 +130,9 @@ podman run -d --name my-node-svc --arch arm64 \
 	node:20-alpine node server.js
 ```
 
-### 3. Avoid `podman run --rm` in Tight Loops (`podman exec` is 6×–15× Faster)
+### 3. Avoid `podman run --rm` in Tight Loops (`podman exec` is 6x-15x Faster)
 
-On RV64 hosts, `podman create` alone takes ~3 seconds (Go CLI + storage layer setup), whereas `craft64-static` executes an Alpine command in 26–61 ms warm. For repeated CLI invocations, keep a single container running with `--init` and run commands via `podman exec`:
+On RV64 hosts, `podman create` alone takes ~3 seconds (Go CLI + storage layer setup), whereas `craft64-static` executes an Alpine command in 26-61 ms warm. For repeated CLI invocations, keep a single container running with `--init` and run commands via `podman exec`:
 
 ```sh
 podman run -d --init --name arm64-work --arch arm64 --shm-size=256m alpine:latest sleep infinity

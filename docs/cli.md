@@ -16,7 +16,7 @@ The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Put each option va
 | `--jit-pretranslate` | `off` discovers code on demand, `entry` (default) seeds entry successors, `aot` builds or maps the bounded ELF bundle. |
 | `--jit-stats` | Enable exact instrumentation. Writes space-separated `key=value` fields to launcher stderr. |
 | `--compiler` | `local` (default) or `process`. Both accept frozen requests and produce the same artifact format. |
-| `--compiler-workers` | 1–64, applies to both transports. The default is available CPUs minus two, clamped to 1–4. AOT uses the available count clamped to 1–8. |
+| `--compiler-workers` | 1-64, applies to both transports. The default is available CPUs minus two, clamped to 1-4. AOT uses the available count clamped to 1-8. |
 | `--compiler-worker` | Executable path, allowed with a process compiler. Default is `craft64-compiler-worker` beside the launcher. |
 | `--executor` | `local` (default) or `process`. This choice is independent of the compiler transport. |
 | `--artifact-cache` | Private cache directory or `off`. An empty value disables storage. Overrides the environment. |
@@ -51,7 +51,7 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
 | `CRAFT64_SHARED_CACHE` | In-memory `/dev/shm` shared translation cache directory, `off`/`0` to disable, or unset/empty to use `/dev/shm/craft64-<euid>` automatically when `--artifact-cache` is default. |
-| `CRAFT64_SHARED_CACHE_MB` | Optional `/dev/shm` shared translation cache capacity in MiB (up to 4096 MiB; automatic default scales with available RAM up to 3072 MiB on hosts with ≥22 GiB available). |
+| `CRAFT64_SHARED_CACHE_MB` | Optional `/dev/shm` shared translation cache capacity in MiB (up to 4096 MiB; automatic default scales with available RAM up to 3072 MiB on hosts with >=22 GiB available). |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
 | `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
 | `CRAFT64_X86_64_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_X86_64` child binaries. Overridden by `--x86-64-runner`. |
@@ -72,7 +72,7 @@ The test-only ISA and VA selectors belong to the cross harness. Production selec
 
 | Status | Meaning |
 | --- | --- |
-| 0–255 on normal exit | Low byte supplied by guest `exit` or `exit_group` |
+| 0-255 on normal exit | Low byte supplied by guest `exit` or `exit_group` |
 | 2 | Invalid launcher arguments |
 | 124 | Instruction limit reached |
 | 125 | Engine unavailable, internal or execution/transport failure |
@@ -82,4 +82,4 @@ The test-only ISA and VA selectors belong to the cross harness. Production selec
 
 For abnormal guest exits the diagnostic includes PC and retired instruction count. Faults can include the instruction encoding, address and access kind. Guest status can have the same number as a launcher diagnostic. Guest stderr is a separate stream in the library report, and shares fd 2 with launcher diagnostics at the CLI.
 
-`native_instructions` and `fallback_instructions` count guest instructions. `body_host_insns` excludes probes and `measured_host_insns` includes instrumentation. `compiled_blocks`, `code_bytes` and `fault_points` describe compilation/installation work. `resident_blocks` and `resident_code_bytes` describe current residency. Loader records report lookups, rejections and installations separately for `shm`, `memo`, `bundle` and `pack`. `pack_hits` sums SHM, memo and disk-pack installations. `aot_index_hits` counts reused indexes and `aot_installs` counts installed bundle members. An index hit can precede many installations. For production timing, leave exact instrumentation and syscall tracing disabled. [CLI report fields](../src/cli/main.c) · [Loader and cache](specs/loader-aot.md)
+`native_instructions` and `fallback_instructions` count guest instructions. `body_host_insns` excludes probes and `measured_host_insns` includes instrumentation. `compiled_blocks`, `code_bytes` and `fault_points` describe compilation/installation work. `resident_blocks` and `resident_code_bytes` describe current residency. Loader records report lookups, rejections and installations separately for `shm`, `memo`, `bundle` and `pack`. `pack_hits` sums SHM, memo and disk-pack installations. `aot_index_hits` counts reused indexes and `aot_installs` counts installed bundle members. An index hit can precede many installations. For production timing, leave exact instrumentation and syscall tracing disabled. [CLI report fields](../src/cli/main.c) / [Loader and cache](specs/loader-aot.md)

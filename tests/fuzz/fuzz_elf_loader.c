@@ -1,5 +1,5 @@
-#include "elf/elf.h"
-#include "vm/vm.h"
+#include "os/format/elf/elf.h"
+#include "core/vm/vm.h"
 #include <stddef.h>
 #include <stdint.h>
 

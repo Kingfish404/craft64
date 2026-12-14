@@ -1,6 +1,6 @@
 #include "oracle.h"
-#include "aarch64/decode.h"
-#include "aarch64/helpers.h"
+#include "isa/aarch64/decode/decode.h"
+#include "isa/aarch64/decode/helpers.h"
 #include <string.h>
 
 int main(int argc, char **argv) {

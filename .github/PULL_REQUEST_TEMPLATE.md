@@ -6,12 +6,13 @@ Closes #<!-- issue number, if applicable -->
 
 ## Change Area
 
-- [ ] AArch64 / ARMv9 decoder, helpers, or oracle corpus (`src/aarch64/`, `tests/oracle/`)
-- [ ] IR, RV64 / RVV 1.0 JIT, or block cache (`src/ir/`, `src/jit/`)
-- [ ] VM, Direct-VA, TLB, or signal fault recovery (`src/vm/`, `src/host/`)
-- [ ] Linux syscalls, `--desktop`, ELF loader, or host/GPU thunks (`src/linux/`, `src/elf/`, `src/loader/`)
-- [ ] Compiler worker, IPC, or disk artifact cache (`src/compiler/`, `src/ipc/`, `src/artifact/`)
-- [ ] Build system, packaging, `binfmt_misc`, or CI (`Makefile`, `mk/`, `tools/`, `.github/`)
+- [ ] Core base, ABI contracts, Linux host primitives, VM, or Direct-VA (`src/core/`)
+- [ ] AArch64 / ARMv9 decoder, helpers, or oracle corpus (`src/isa/aarch64/`, `tests/oracle/`)
+- [ ] IR, AArch64 frontend, RV64 / RVV 1.0 backend, artifact/cache/IPC, or compiler pool (`src/compile/`)
+- [ ] Execution state, interpreter, JIT block cache/arena/fault recovery, AOT, engine, or executor (`src/runtime/`)
+- [ ] Host library thunks or EGL/GLES3/Vulkan graphics bridge (`src/bridge/`)
+- [ ] ELF/Mach-O loaders, Linux syscalls/`--desktop`, or Darwin personality (`src/os/`)
+- [ ] CLI launcher, build system, packaging, `binfmt_misc`, or CI (`src/cli/`, `Makefile`, `mk/`, `tools/`, `.github/`)
 - [ ] Documentation or desktop application runbooks (`docs/`, `app/`, `README.md`)
 
 ## Verification
@@ -19,7 +20,8 @@ Closes #<!-- issue number, if applicable -->
 Check all verification gates executed locally (see [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-matrix)):
 
 - [ ] `./tools/check/hygiene.sh` (names, corpus, scripts, static docs & contracts)
-- [ ] `make check` (unit tests, CLI, worker, cache, wire, names)
+- [ ] `make check` (unit tests, CLI, worker, cache, wire, host arch/symbol check, names)
+- [ ] `make arch-check-host arch-check-rv64` (0-SCC DAG & standalone worker symbol closure)
 - [ ] `make sanitize` (ASan + UBSan)
 - [ ] `make tsan` (ThreadSanitizer)
 - [ ] `make oracle` (AArch64 observation corpus)

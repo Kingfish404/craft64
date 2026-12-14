@@ -1,10 +1,12 @@
+#include "compile/frontend/aarch64/lift.h"
+#include "runtime/interpreter/interpreter.h"
 #include "test.h"
-#include "jit/frontend.h"
-#include "jit/rv64/emitter.h"
-#include "base/endian.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/emitter.h"
+#include "core/base/endian.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include "host/linux/host.h"
+#include "core/host/linux/host.h"
 #include <string.h>
 
 typedef struct {

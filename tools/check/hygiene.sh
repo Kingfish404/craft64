@@ -189,10 +189,10 @@ print(f"Static documentation passed ({len(manual) + len(community)} pages, {link
 if os.environ.get("SKIP_CONTRACTS") != "1":
 	with (ROOT / "docs/testing/contracts.tsv").open(encoding="utf-8") as f:
 		contracts = list(csv.DictReader(f, delimiter="\t"))
-	dispatched = set(re.findall(r"\[\d+\] = \w+", (ROOT / "src/linux/syscall.c").read_text(encoding="utf-8")))
+	dispatched = set(re.findall(r"\[\d+\] = \w+", (ROOT / "src/os/linux/syscall.c").read_text(encoding="utf-8")))
 	recorded = [row["source_anchor"] for row in contracts if row["group"] == "Linux syscall"]
 	if set(recorded) != dispatched or len(recorded) != len(dispatched):
-		raise SystemExit("syscall ledger differs from src/linux/syscall.c dispatch table")
+		raise SystemExit("syscall ledger differs from src/os/linux/syscall.c dispatch table")
 	for row in contracts:
 		src_text = (ROOT / row["source"]).read_text(encoding="utf-8")
 		test_bytes = (ROOT / row["test"]).read_bytes()

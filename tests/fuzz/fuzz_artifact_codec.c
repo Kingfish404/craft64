@@ -1,5 +1,5 @@
-#include "artifact/artifact.h"
-#include "jit/frontend.h"
+#include "compile/artifact/artifact.h"
+#include "runtime/jit/jit.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

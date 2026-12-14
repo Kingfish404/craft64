@@ -6,11 +6,11 @@ This directory standardizes how ARM64 applications (Linux desktop/CLI, OCI conta
 
 Per-application runbooks live directly in this tree rather than in a centrally duplicated index:
 
-- `app/*.md` — ARM64 Linux desktop application runbooks (each file documents acquisition, dependencies, launcher, desktop registration, verification, and cleanup).
-- `app/cli/*.md` — ARM64 Linux CLI tools and package managers.
-- [container/README.md](container/README.md) (`app/container/*.md`) — Zero-emulator ARM64 OCI containers and rootfs environments via `craft64-static` + `binfmt_misc` (`POCF`) for rootless Podman, Docker/Buildx, Distrobox, `systemd-nspawn`, and `chroot`.
-- [android/README.md](android/README.md) (`app/android/*.md`) — Shared Android 13 Bionic rootfs, Android Translation Layer (ATL) APK runtime, and Android application runbooks.
-- [darwin/README.md](darwin/README.md) (`app/darwin/*.md`) — Shared Apple Silicon macOS/iOS Mach-O environment, Homebrew macOS prefix, and Darwin application runbooks.
+- `app/*.md` - ARM64 Linux desktop application runbooks (each file documents acquisition, dependencies, launcher, desktop registration, verification, and cleanup).
+- `app/cli/*.md` - ARM64 Linux CLI tools and package managers.
+- [container/README.md](container/README.md) (`app/container/*.md`) - Zero-emulator ARM64 OCI containers and rootfs environments via `craft64-static` + `binfmt_misc` (`POCF`) for rootless Podman, Docker/Buildx, Distrobox, `systemd-nspawn`, and `chroot`.
+- [android/README.md](android/README.md) (`app/android/*.md`) - Shared Android 13 Bionic rootfs, Android Translation Layer (ATL) APK runtime, and Android application runbooks.
+- [darwin/README.md](darwin/README.md) (`app/darwin/*.md`) - Shared Apple Silicon macOS/iOS Mach-O environment, Homebrew macOS prefix, and Darwin application runbooks.
 
 ## 0. Agent Runbook Standards (Mandatory for AI Agents)
 
@@ -158,7 +158,7 @@ On RV64 distributions that run a Wayland compositor (`labwc`) + `Xwayland :0` + 
 `craft64` supports two complementary hardware GPU acceleration paths on RV64 Linux hosts with EGL 1.5 / OpenGL ES 3.2 GPUs (such as PowerVR B-Series BXM-4-64):
 
 ### Route 1: Direct Host EGL 1.5 + GLES 3.2 Thunk (`CRAFT64_GRAPHICS_THUNKS=1`, Zero Host Daemons)
-- **How it works**: `craft64` dynamically `dlopen`s host `libX11.so.6`, `libXext.so.6` (MIT-SHM), `libEGL.so.1`, and `libGLESv2.so.2`, intercepting **68 EGL 1.5** and **312 GL/GLES 3.0–3.2** symbols from guest `libEGL.so.1` / `libGLESv2.so.2` while leaving Chromium/Electron's bundled ANGLE (`libEGL.so` / `libGLESv2.so`) intact so Chromium's passthrough command decoder retains all ANGLE extensions (`GL_ANGLE_robust_client_memory`, WebGL 2.0 / WebGPU / ES 3.2). No host daemons (`virgl_test_server`) and no `EGL_PLATFORM` / `CRAFT64_EGL_SURFACELESS` overrides are needed:
+- **How it works**: `craft64` dynamically `dlopen`s host `libX11.so.6`, `libXext.so.6` (MIT-SHM), `libEGL.so.1`, and `libGLESv2.so.2`, intercepting **68 EGL 1.5** and **312 GL/GLES 3.0-3.2** symbols from guest `libEGL.so.1` / `libGLESv2.so.2` while leaving Chromium/Electron's bundled ANGLE (`libEGL.so` / `libGLESv2.so`) intact so Chromium's passthrough command decoder retains all ANGLE extensions (`GL_ANGLE_robust_client_memory`, WebGL 2.0 / WebGPU / ES 3.2). No host daemons (`virgl_test_server`) and no `EGL_PLATFORM` / `CRAFT64_EGL_SURFACELESS` overrides are needed:
   - **Automatic PowerVR hardware selection**: Keeps native zero-copy X11 EGL for 24-bit windows on hosts with hardware X11 EGL (e.g., SpacemiT K3 `PowerVR BXM-4-64`), while automatically upgrading hosts whose X11 EGL falls back to Zink ES 2.0 (e.g., SpacemiT K1 `PowerVR BXE-2-32`) to native `EGL_PLATFORM_SURFACELESS_MESA` GLES 3.2.
   - **Depth-32 X11 visual matching & fast presentation**: Spreads host `RGBA8888` EGL configs across X11 32-bit `TrueColor` visuals and transparently promotes depth-32/surfaceless windows to hardware GPU Pbuffers presented via persistent **MIT-SHM (`XShmPutImage`)** with direct **`GL_BGRA` (`GL_EXT_read_format_bgra`)** readback (with automatic `XPutImage` fallback).
   - **Automatic Chromium/Electron/CEF GPU steering & Qt EGL/GLES defaults**: Under `--desktop`, whenever Route 1 graphics thunks are active and `/dev/dri/renderD128` is accessible (and neither software rendering nor `virpipe` is selected), `craft64` automatically sets `QT_XCB_GL_INTEGRATION=xcb_egl`, `QT_OPENGL=es2`, and `ANGLE_DEFAULT_PLATFORM=opengles` when unset, transparently remaps desktop `EGL_OPENGL_BIT`/`EGL_OPENGL_API` probes onto GLES 2/3 when the host driver is EGL/GLES-only, and steers `--type=gpu-process` children (unless explicitly `--disable-gpu`, `--use-gl=disabled`, or SwiftShader/Vulkan) onto `--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist` (set `CRAFT64_AUTO_GLES_EGL=0` to disable steering).
@@ -168,7 +168,7 @@ On RV64 distributions that run a Wayland compositor (`labwc`) + `Xwayland :0` + 
 
 ### Route 2: Mesa `virpipe` / `virgl_test_server` Unix-Socket Passthrough (`GALLIUM_DRIVER=virpipe`)
 - **How it works**: Deploy [tools/desktop/craft64-virgl-server](../tools/desktop/craft64-virgl-server) to `$HOME/.local/bin/craft64-virgl-server` and run `craft64-virgl-server start`. It launches the native RV64 `virgl_test_server --use-egl-surfaceless --rendernode /dev/dri/renderD128 --socket-path /tmp/.virgl_test --use-gles` daemon backed by the host PowerVR EGL/GLES 3.2 driver (auto-selecting `--no-fork --multi-clients` on `virglrenderer >= 1.1` such as K3's `1.2.0`, and fork-per-client mode on `virglrenderer 1.0.x` such as K1's `1.0.0-1ubuntu2` to avoid `1.0.x`'s `--multi-clients` vtest protocol bug). Guest Mesa `25.2.8` (`noble-updates`, vtest protocol v3) in both ARM64 `desktop-rootfs` and x86-64 `fex-mesa` streams OpenGL 3.3 / GLES 3.2 commands over `/tmp/.virgl_test` directly to the host GPU.
-- **When to use**: Full desktop OpenGL 3.3 + GLES 3.2 across Chromium <= 136 apps (EasyEDA Pro), Qt apps (WPS/WeChat), and **x86-64 games** (`box64`/`felix86`/FEX-Emu inside `SteamLinuxRuntime_soldier`, where host `/tmp` is bind-mounted into `srt-bwrap`). Note: `virglrenderer --use-gles` caps `MAX_SAMPLES=1` and omits UBO limits, so ANGLE downgrades `virpipe` to ES 2.0 — modern Chromium 140+ apps (which forbid ES 2.0 fallback) should use **Route 1 (`thunk`)** instead.
+- **When to use**: Full desktop OpenGL 3.3 + GLES 3.2 across Chromium <= 136 apps (EasyEDA Pro), Qt apps (WPS/WeChat), and **x86-64 games** (`box64`/`felix86`/FEX-Emu inside `SteamLinuxRuntime_soldier`, where host `/tmp` is bind-mounted into `srt-bwrap`). Note: `virglrenderer --use-gles` caps `MAX_SAMPLES=1` and omits UBO limits, so ANGLE downgrades `virpipe` to ES 2.0 - modern Chromium 140+ apps (which forbid ES 2.0 fallback) should use **Route 1 (`thunk`)** instead.
 - **Environment**:
   ```sh
   craft64-virgl-server start

@@ -1,9 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
-#include "base/endian.h"
+#include "core/base/endian.h"
 #include "craft64/loader.h"
-#include "linux/personality.h"
-#include "vm/vm.h"
+#include "os/linux/personality.h"
+#include "core/vm/vm.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>

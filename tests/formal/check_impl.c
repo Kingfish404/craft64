@@ -1,10 +1,10 @@
-#include "aarch64/helpers.h"
-#include "artifact/artifact.h"
-#include "base/endian.h"
-#include "cpu/session.h"
-#include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
-#include "vm/vm.h"
+#include "isa/aarch64/decode/helpers.h"
+#include "compile/artifact/artifact.h"
+#include "core/base/endian.h"
+#include "runtime/state/session.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/rv64.h"
+#include "core/vm/vm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -11,11 +11,11 @@ When the Linux kernel invokes `craft64` (or `craft64-static`) via `binfmt_misc`,
 - **`C` (`credentials`)**: lets the kernel apply binary credentials and ownership rules safely alongside `O`.
 - **`F` (`fix-binary`)**: keeps the interpreter pinned in the kernel across mount namespaces. Host registrations default to dynamic `/usr/bin/craft64` so host-library and GPU thunks remain active; use `/usr/bin/craft64-static` when running inside foreign-architecture `chroot`, Docker, Podman or `systemd-nspawn` containers without RV64 libc.
 
-When neither `--rootfs` nor `CRAFT64_ROOTFS` is set, the launcher automatically searches `/` first when invoked via `binfmt_misc`, then `../share/craft64/rootfs`, `../rootfs`, `$XDG_DATA_HOME/craft64/rootfs`, `$HOME/.local/share/craft64/rootfs`, `$HOME/Applications/desktop-rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` for `lib/ld-linux-aarch64.so.1` or `lib/ld-musl-aarch64.so.1` (supporting both glibc and musl/Alpine containers). [CLI parser](../src/cli/options.c) · [Rootfs discovery](../src/cli/paths.c)
+When neither `--rootfs` nor `CRAFT64_ROOTFS` is set, the launcher automatically searches `/` first when invoked via `binfmt_misc`, then `../share/craft64/rootfs`, `../rootfs`, `$XDG_DATA_HOME/craft64/rootfs`, `$HOME/.local/share/craft64/rootfs`, `$HOME/Applications/desktop-rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` for `lib/ld-linux-aarch64.so.1` or `lib/ld-musl-aarch64.so.1` (supporting both glibc and musl/Alpine containers). [CLI parser](../src/cli/options.c) / [Rootfs discovery](../src/cli/paths.c)
 
 ## Registration files and management CLI
 
-The repository ships ready-to-install drop-ins for both `systemd-binfmt(8)` and Debian `binfmt-support`, plus the POSIX shell utility `craft64-binfmt` and container setup runbooks. [systemd drop-in](../packaging/binfmt/craft64-aarch64.conf) · [Debian binfmt descriptor](../packaging/binfmt/craft64-aarch64.binfmt) · [Helper script](../tools/binfmt/craft64-binfmt) · [Container runbooks](../app/container/README.md)
+The repository ships ready-to-install drop-ins for both `systemd-binfmt(8)` and Debian `binfmt-support`, plus the POSIX shell utility `craft64-binfmt` and container setup runbooks. [systemd drop-in](../packaging/binfmt/craft64-aarch64.conf) / [Debian binfmt descriptor](../packaging/binfmt/craft64-aarch64.binfmt) / [Helper script](../tools/binfmt/craft64-binfmt) / [Container runbooks](../app/container/README.md)
 
 ```sh
 tools/binfmt/craft64-binfmt print --interpreter /usr/bin/craft64 --flags POCF

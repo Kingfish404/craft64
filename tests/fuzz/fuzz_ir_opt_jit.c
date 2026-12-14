@@ -1,7 +1,7 @@
-#include "artifact/artifact.h"
-#include "base/endian.h"
+#include "compile/artifact/artifact.h"
+#include "core/base/endian.h"
 #include "fuzz_gen.h"
-#include "jit/frontend.h"
+#include "runtime/jit/jit.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

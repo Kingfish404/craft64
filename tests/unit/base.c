@@ -1,11 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
-#include "host/linux/host.h"
+#include "core/host/linux/host.h"
 #include "craft64/craft64.h"
-#include "base/arena.h"
-#include "base/checked.h"
-#include "base/digest.h"
-#include "base/endian.h"
+#include "core/base/arena.h"
+#include "core/base/checked.h"
+#include "core/base/digest.h"
+#include "core/base/endian.h"
 #include "cli/options.h"
 
 #include <stdio.h>

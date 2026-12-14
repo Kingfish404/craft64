@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
 #include "test.h"
-#include "base/endian.h"
+#include "core/base/endian.h"
 #include "craft64/craft64.h"
-#include "darwin/libsystem.h"
-#include "elf/elf.h"
-#include "linux/calls.h"
-#include "macho/macho.h"
+#include "os/darwin/libsystem.h"
+#include "os/format/elf/elf.h"
+#include "os/linux/calls.h"
+#include "os/format/macho/macho.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -299,6 +299,7 @@ static void test_darwin_vm_commpage_and_syscalls(void) {
 			C64_REQUIRE(c64_engine_configure(eng, &rc) == C64_OK);
 		}
 		c64_macho_info info = {0};
+		c64_darwin_register_macho_hooks();
 		C64_REQUIRE(c64_macho_load(c64_engine_memory(eng), (c64_byte_span){img, sz}, &info) ==
 					C64_OK);
 
@@ -742,6 +743,7 @@ static void test_darwin_chained_fixups_libsystem(void) {
 	c64_engine *eng = nullptr;
 	C64_REQUIRE(c64_engine_create(&profile, &eng) == C64_OK);
 	c64_macho_info info = {0};
+	c64_darwin_register_macho_hooks();
 	C64_REQUIRE(c64_macho_load(c64_engine_memory(eng), (c64_byte_span){img, 0xc000u}, &info) ==
 				C64_OK);
 	C64_CHECK(info.has_chained_fixups);

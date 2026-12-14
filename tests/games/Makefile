@@ -68,7 +68,7 @@ $(OBJ)/doomgeneric_indexed.o: doomgeneric_indexed.c wall.h $(DOOM_TREE)/.verifie
 $(OBJ)/vice_headless.o: vice_headless.c wall.h $(VICE_TREE)/.verified Makefile
 	@mkdir -p "$(@D)"
 	$(PORT_CC) $(PORT_FLAGS) -isystem "$(VICE)" -MMD -MP -c "$<" -o "$@"
-$(OBJ)/sha256.o: ../../src/base/sha256.c Makefile
+$(OBJ)/sha256.o: ../../src/core/base/sha256.c Makefile
 	@mkdir -p "$(@D)"
 	$(PORT_CC) $(PORT_FLAGS) -MMD -MP -c "$<" -o "$@"
 $(BIN)/doom: $(addprefix $(OBJ)/doom/,$(DOOM_OBJS)) $(OBJ)/doomgeneric_headless.o $(OBJ)/sha256.o

@@ -1,8 +1,8 @@
 #include "test.h"
 #include "../oracle/oracle.h"
-#include "jit/hi_tlb.h"
-#include "jit/rv64/rv64.h"
-#include "base/endian.h"
+#include "runtime/jit/hi_tlb.h"
+#include "compile/backend/rv64/rv64.h"
+#include "core/base/endian.h"
 #include <stdio.h>
 #include <string.h>
 #include <threads.h>

@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "compiler/compiler.h"
-#include "base/digest.h"
+#include "compile/pool/compiler.h"
+#include "core/base/digest.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>

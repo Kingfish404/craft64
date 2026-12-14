@@ -1,0 +1,19 @@
+#ifndef C64_CPU_INTERPRETER_H
+#define C64_CPU_INTERPRETER_H
+
+#include "isa/aarch64/decode/helpers.h"
+#include "core/base/arena.h"
+#include "runtime/state/session.h"
+#include "compile/ir/ir.h"
+
+void c64_interp_cache_destroy(struct c64_interp_cache *cache);
+void c64_interp_cache_reset(struct c64_interp_cache *cache);
+c64_report_view c64_interp_step(c64_engine *e);
+c64_report_view c64_execute_helper(c64_engine *e, const c64_helper *helper);
+void c64_interp_crypto(c64_engine *e, uint32_t word, c64_helper_id id);
+c64_report_view c64_interpret(c64_engine *engine, const c64_ir *unit, c64_arena *scratch,
+								c64_budget budget);
+c64_report_view c64_interpret_verified(c64_engine *engine, const c64_ir *unit, c64_arena *scratch,
+										c64_budget budget);
+
+#endif

@@ -1,5 +1,5 @@
 #include <doomgeneric.h>
-#include "base/digest.h"
+#include "core/base/digest.h"
 #include "wall.h"
 #include <string.h>
 

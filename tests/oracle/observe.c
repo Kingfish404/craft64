@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "oracle.h"
-#include "cpu/session.h"
-#include "base/endian.h"
-#include "base/digest.h"
+#include "runtime/state/session.h"
+#include "core/base/endian.h"
+#include "core/base/digest.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>

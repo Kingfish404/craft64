@@ -19,7 +19,7 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
 3. Key extracted paths under `$HOME/Applications/qq/`:
    - Main Electron binary: `opt/QQ/qq` (ARM64 PIE).
    - Native NT core libraries: `opt/QQ/resources/app/major.node` (~114 MiB), `opt/QQ/resources/app/wrapper.node` (~148 MiB), `opt/QQ/resources/app/ipc.node`, `opt/QQ/resources/app/libparent-ipc-core-arm64.so`, `opt/QQ/resources/app/liblinux_compat.so`.
-   - Application icon: `usr/share/icons/hicolor/512x512/apps/qq.png` (`512×512` PNG).
+   - Application icon: `usr/share/icons/hicolor/512x512/apps/qq.png` (`512x512` PNG).
 
 ## 2. Dependencies & Rootfs Requirements
 
@@ -120,11 +120,11 @@ ln -sfn "$HOME/Applications/qq/run-qq.sh" "$HOME/.local/bin/craft64-qq"
 
 ## 4. Runtime Notes & Configuration
 
-- **CRITICAL — Do NOT pass `--no-zygote`**: Linux QQ patches Electron's `ElectronMainDelegate` so that `resources/app/major.node` (which registers V8's `process._linkedBinding("major")`) is **only preloaded inside `--type=zygote` processes** (`[preload] succeeded. .../major.node`). Passing `--no-zygote` skips `major.node` preloading in renderer processes, causing `preload_login.js` (`window.electron.load('r_login')`) to throw a `TypeError` and leaving the `320×460` login window permanently blank (`#f2f2f2`).
-- **CRITICAL — Pass `--disable-gpu-sandbox --disable-seccomp-filter-sandbox`**: With Chromium's zygote enabled alongside `--no-sandbox`, Chromium's `gpu-process` still attempts to initialize the Linux seccomp/GPU sandbox and trips `sandbox_linux.cc`'s single-thread `CHECK` (`SIGTRAP` / `brk #0`) unless both sandbox-disable flags are set.
+- **CRITICAL - Do NOT pass `--no-zygote`**: Linux QQ patches Electron's `ElectronMainDelegate` so that `resources/app/major.node` (which registers V8's `process._linkedBinding("major")`) is **only preloaded inside `--type=zygote` processes** (`[preload] succeeded. .../major.node`). Passing `--no-zygote` skips `major.node` preloading in renderer processes, causing `preload_login.js` (`window.electron.load('r_login')`) to throw a `TypeError` and leaving the `320x460` login window permanently blank (`#f2f2f2`).
+- **CRITICAL - Pass `--disable-gpu-sandbox --disable-seccomp-filter-sandbox`**: With Chromium's zygote enabled alongside `--no-sandbox`, Chromium's `gpu-process` still attempts to initialize the Linux seccomp/GPU sandbox and trips `sandbox_linux.cc`'s single-thread `CHECK` (`SIGTRAP` / `brk #0`) unless both sandbox-disable flags are set.
 - **`--password-store=basic`**: Prevents Electron `safeStorage` from blocking on an unlocked `gnome-keyring` dialog on lightweight LXQt/Openbox/Wayland desktop sessions.
 - **`LD_LIBRARY_PATH`**: Must include both `$app_dir` (`opt/QQ`) and `$app_dir/resources/app` so `major.node`, `wrapper.node`, and `libparent-ipc-core-arm64.so` resolve cleanly.
-- **Memory & cache notes**: QQ spawns 6–7 processes (`browser`, `2× zygote`, `gpu-process`, `NetworkService`, `StorageService`, `renderer`) and loads ~262 MiB of native `.node` libraries (`major.node` + `wrapper.node`). Total PSS settles around **4.6–5.1 GiB**; hosts should have at least 16 GiB RAM (32 GiB recommended for concurrent heavy apps). Leaving `--artifact-cache` unset enables `craft64`'s zero-disk-I/O `/dev/shm` shared JIT cache across QQ's child processes. On 16 GiB hosts where QQ's combined code footprint approaches the 1 GiB shared-memory cap, you can optionally pass `CRAFT64_ARTIFACT_CACHE=off` if you prefer lower shared-memory usage (~3.5 GiB PSS).
+- **Memory & cache notes**: QQ spawns 6-7 processes (`browser`, `2x zygote`, `gpu-process`, `NetworkService`, `StorageService`, `renderer`) and loads ~262 MiB of native `.node` libraries (`major.node` + `wrapper.node`). Total PSS settles around **4.6-5.1 GiB**; hosts should have at least 16 GiB RAM (32 GiB recommended for concurrent heavy apps). Leaving `--artifact-cache` unset enables `craft64`'s zero-disk-I/O `/dev/shm` shared JIT cache across QQ's child processes. On 16 GiB hosts where QQ's combined code footprint approaches the 1 GiB shared-memory cap, you can optionally pass `CRAFT64_ARTIFACT_CACHE=off` if you prefer lower shared-memory usage (~3.5 GiB PSS).
 - **User Data & Cache**: `$HOME/.config/QQ/`.
 
 ## 5. Desktop Registration
@@ -189,9 +189,9 @@ ln -sfn "$HOME/Applications/qq/run-qq.sh" "$HOME/.local/bin/craft64-qq"
 - **SpacemiT K3 (16-core X100/A100, Route 1 zero-daemon `thunk`, native zero-copy X11 EGL on PowerVR B-Series BXM-4-64)**:
   - Runs with zero host daemons and zero EGL env vars (`--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist`); QQ's 24-bit login window uses native zero-copy X11 EGL (`depth=24`), rendering the full login UI (`QQ` logo, `手机QQ扫码登录`, live QR code, `自动登录`, `账密登录`, `注册账号`, tray icon) pixel-perfect with ~35% GPU process CPU, **0 crashes**, and **0 `SIGILL`**.
 - **SpacemiT K3 (16-core X100/A100, 32 GiB RAM, X11 TigerVNC, `sw` fallback)**:
-  - Main `320×460` login window mapped in **47.4–48.3 s**, full QQ login UI with live scannable QR code (`手机QQ扫码登录`), `自动登录` toggle, `账密登录` / `注册账号` links, and system-tray icon painted in **90.8–91.2 s** (vs. **95.3–98.4 s** with `--artifact-cache off`), **6–7 processes**, **~4.65–4.89 GiB total PSS**, ~0.5% idle CPU, **0 crashes** and **0 `SIGILL`**.
+  - Main `320x460` login window mapped in **47.4-48.3 s**, full QQ login UI with live scannable QR code (`手机QQ扫码登录`), `自动登录` toggle, `账密登录` / `注册账号` links, and system-tray icon painted in **90.8-91.2 s** (vs. **95.3-98.4 s** with `--artifact-cache off`), **6-7 processes**, **~4.65-4.89 GiB total PSS**, ~0.5% idle CPU, **0 crashes** and **0 `SIGILL`**.
 - **SpacemiT K1 (8-core X60 1.6 GHz, 16 GiB RAM, LXQt Wayland `labwc` + `Xwayland :0` + `wayvnc`, `sw` mode)**:
-  - Main `320×460` login window mapped in **126.9 s** (cold, shared cache) / **134.7 s** (`--artifact-cache off`), full QQ login UI (`QQ` logo, `手机QQ扫码登录`, `自动登录`, `账密登录`, `注册账号`, penguin tray icon) painted in **~276 s**, **7 processes**, **~3.45 GiB PSS** (`--artifact-cache off`) to **~5.07 GiB PSS** (with 908 MiB shared JIT cache), **0 crashes** and **0 `SIGILL`**.
+  - Main `320x460` login window mapped in **126.9 s** (cold, shared cache) / **134.7 s** (`--artifact-cache off`), full QQ login UI (`QQ` logo, `手机QQ扫码登录`, `自动登录`, `账密登录`, `注册账号`, penguin tray icon) painted in **~276 s**, **7 processes**, **~3.45 GiB PSS** (`--artifact-cache off`) to **~5.07 GiB PSS** (with 908 MiB shared JIT cache), **0 crashes** and **0 `SIGILL`**.
 - Key `craft64` / launch fixes unlocked during bring-up:
   - Removing `--no-zygote` and adding `--disable-gpu-sandbox --disable-seccomp-filter-sandbox --password-store=basic` so QQ's patched `ElectronMainDelegate` preloads `major.node` inside `--type=zygote` without tripping Chromium's `sandbox_linux.cc` `gpu-process` check.
   - Base ARMv8.0 AdvSIMD helpers (`VFCVTA` + RVV 1.0 lowering, `SUQADD`/`USQADD`, `SQABS`/`SQNEG`) ensuring zero `SIGILL` across Electron 40 / Chromium 144 rendering and native NT libraries.

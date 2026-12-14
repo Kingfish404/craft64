@@ -27,7 +27,7 @@ static const fuzz_helper_desc fuzz_all_helpers[] = {
 	{UINT32_C(mask), UINT32_C(val), C64_H_##name,                                                  \
 		(uint8_t)(((rd) & C64_H_MEM) != 0 || ((wr) & C64_H_MEM) != 0),                             \
 		(uint8_t)(#grp[0] == 'n' || #grp[0] == 'f' || #grp[0] == 'c')},
-#include "aarch64/helper_forms.def"
+#include "isa/aarch64/decode/helper_forms.def"
 #undef C64_HELPER
 #undef MEM
 #undef MONITOR

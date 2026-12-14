@@ -104,7 +104,7 @@ craft64-wps /path/to/doc.docx    # Opens directly in WPS Writer
 ## 4. First-Run EULA & Configuration
 
 - WPS stores user settings and EULA acceptance in `$HOME/.config/Kingsoft/Office.conf`.
-- On a brand-new `HOME`, WPS presents a `524×317` EULA dialog first (~9.0–10.5 s on K3). Once accepted (or with `common\AcceptedEULA=true` in `Office.conf`), `WPS_APP=wps craft64-wps` opens the full `1920×1050` Writer editor directly (~1.87 GiB steady RSS).
+- On a brand-new `HOME`, WPS presents a `524x317` EULA dialog first (~9.0-10.5 s on K3). Once accepted (or with `common\AcceptedEULA=true` in `Office.conf`), `WPS_APP=wps craft64-wps` opens the full `1920x1050` Writer editor directly (~1.87 GiB steady RSS).
 - Login is **not** required to create/edit local documents.
 
 ## 5. Desktop Registration
@@ -119,5 +119,5 @@ craft64-wps /path/to/doc.docx    # Opens directly in WPS Writer
 
 ## 6. Clean Termination & Known Pitfalls
 
-- **CRITICAL — Detached Background Daemons**: WPS Office spawns `wpscloudsvr` and `promecefpluginhost` in new process sessions (`setsid`). Closing the editor window (or sending `SIGTERM` only to the main `wps` PID) leaves those daemons running, which can accumulate high CPU and multi-GiB RAM usage if left behind.
+- **CRITICAL - Detached Background Daemons**: WPS Office spawns `wpscloudsvr` and `promecefpluginhost` in new process sessions (`setsid`). Closing the editor window (or sending `SIGTERM` only to the main `wps` PID) leaves those daemons running, which can accumulate high CPU and multi-GiB RAM usage if left behind.
 - **Always terminate completely with** `craft64-appctl quit wps` (or right-click titlebar -> `Quit App Completely` / right-click icon -> `Quit WPS Office Completely`), then verify `wps stopped` via `craft64-appctl status`.

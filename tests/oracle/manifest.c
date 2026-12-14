@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "oracle.h"
-#include "aarch64/decode.h"
-#include "base/endian.h"
+#include "isa/aarch64/decode/decode.h"
+#include "core/base/endian.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>

@@ -206,7 +206,7 @@ exec "${CRAFT64_BIN:-craft64}" \
    curl -s http://127.0.0.1:9222/json | python3 -m json.tool | grep -E '"title"|"type"'
    ```
    - Logged-out login prompt: title `"Sign in to Steam"`.
-   - Logged-in session: ~14–16 live targets including `"Steam"`, `"SharedJSContext"`, `"Friends List"`, and menus.
+   - Logged-in session: ~14-16 live targets including `"Steam"`, `"SharedJSContext"`, `"Friends List"`, and menus.
 4. Check process health: `craft64-appctl status`.
 
 ## 6. Clean Termination & Known Pitfalls

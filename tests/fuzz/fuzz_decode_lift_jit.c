@@ -1,7 +1,7 @@
-#include "aarch64/helpers.h"
-#include "artifact/artifact.h"
-#include "base/endian.h"
-#include "jit/frontend.h"
+#include "isa/aarch64/decode/helpers.h"
+#include "compile/artifact/artifact.h"
+#include "core/base/endian.h"
+#include "runtime/jit/jit.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

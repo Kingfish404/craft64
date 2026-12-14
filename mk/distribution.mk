@@ -25,7 +25,7 @@ rv64-release-rva23:
 		ARCH_FLAGS="$(RVA23_CFLAGS)" LTO="$(RELEASE_LTO)" all static-cli
 
 static-cli: $(BUILD_DIR)/craft64-static
-STATIC_DLOBJ := $(call objects,src/loader/dl_static.c)
+STATIC_DLOBJ := $(call objects,src/bridge/thunk/dl_static.c)
 $(BUILD_DIR)/craft64-static: $(CLIOBJ) $(STATIC_DLOBJ) $(LIB)
 	$(LINK) -static -o $@ $^ -lm $(THREAD_FLAGS)
 

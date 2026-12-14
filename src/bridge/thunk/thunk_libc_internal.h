@@ -1,0 +1,37 @@
+#ifndef C64_BRIDGE_THUNK_LIBC_INTERNAL_H
+#define C64_BRIDGE_THUNK_LIBC_INTERNAL_H
+#include "bridge/thunk/host_thunk.h"
+#include "core/abi/rv64_abi.h"
+#include "core/vm/vm.h"
+#include "craft64/thunk.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+	uint8_t *host;
+	size_t first_idx;
+} c64_thunk_range;
+
+static inline const uint8_t *readable_page_ptr(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
+												uint64_t addr) {
+	if (addr < C64_APERTURE)
+		return (perm[addr >> 12] & C64_PERM_READ) ? (const uint8_t *)(bias + addr) : nullptr;
+	c64_page *p = c64_translate_page(vm, addr >> 12);
+	if (!p || !(p->permissions & C64_PERM_READ))
+		return nullptr;
+	return c64_page_data(vm, p) + (addr & (C64_PAGE_SIZE - 1));
+}
+
+bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
+							uint64_t n, bool write, c64_thunk_range *out);
+bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
+							uint64_t *len_out);
+uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind kind);
+uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
+										uintptr_t bias, uint64_t x0, uint64_t x1, uint64_t x2,
+										c64_libc_kind kind);
+uint64_t c64_thunk_dispatch_string(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
+								uintptr_t bias, uint64_t x0, uint64_t x1, uint64_t x2,
+								c64_libc_kind kind);
+#endif

@@ -1,8 +1,11 @@
+#include "isa/aarch64/exec/exec.h"
+#include "compile/frontend/aarch64/lift.h"
+#include "runtime/interpreter/interpreter.h"
 #include "test.h"
 #include "../oracle/oracle.h"
-#include "jit/rv64/rv64.h"
-#include "cpu/session.h"
-#include "base/endian.h"
+#include "compile/backend/rv64/rv64.h"
+#include "runtime/state/session.h"
+#include "core/base/endian.h"
 #include <fenv.h>
 #include <stdio.h>
 #include <string.h>

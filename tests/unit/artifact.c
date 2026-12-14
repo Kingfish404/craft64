@@ -1,8 +1,8 @@
 #include "test.h"
-#include "compiler/storage.h"
-#include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
-#include "base/endian.h"
+#include "compile/cache/storage.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/rv64.h"
+#include "core/base/endian.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>

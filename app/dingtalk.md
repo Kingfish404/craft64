@@ -21,12 +21,12 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
    - `$REL="$HOME/Applications/dingtalk/app/opt/apps/com.alibabainc.dingtalk/files/9.0.0-Release.261105002"`
    - Main executable: `$REL/com.alibabainc.dingtalk` (ARM64 PIE).
    - Embedded web engine: `$REL/plugins/dtwebview/`.
-   - Application icon: `$REL/Resources/image/common/about/logo.png` (`256×256` RGBA PNG).
+   - Application icon: `$REL/Resources/image/common/about/logo.png` (`256x256` RGBA PNG).
 
 ## 2. Dependencies, Rootfs & Bundled Syslib Cleanup (Mandatory)
 
 1. **Shared sysroot**: `$HOME/Applications/desktop-rootfs` (Ubuntu 24.04 `noble` ARM64; see [README.md](README.md)).
-2. **Required extra package — `libcrypt1` (`arm64`)**: `dingtalk_dll.so` links against `libcrypt.so.1`. Install Ubuntu 24.04 `arm64` `libcrypt1` into `desktop-rootfs` without `root` and record it in `packages.tsv`:
+2. **Required extra package - `libcrypt1` (`arm64`)**: `dingtalk_dll.so` links against `libcrypt.so.1`. Install Ubuntu 24.04 `arm64` `libcrypt1` into `desktop-rootfs` without `root` and record it in `packages.tsv`:
    ```sh
    curl -fL -o /tmp/libcrypt1_arm64.deb \
      "http://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxcrypt/libcrypt1_4.4.36-4build1_arm64.deb"
@@ -139,7 +139,7 @@ ln -sfn "$HOME/Applications/dingtalk/run-dingtalk.sh" "$HOME/.local/bin/craft64-
 
 - **Zero-daemon Hardware GPU Acceleration for Qt5 (`CRAFT64_GPU_MODE=thunk`, launcher default)**: When `/dev/dri/renderD128` is accessible, `run-dingtalk.sh` enables Route 1 host EGL/GLES 3.2 thunks (`QT_XCB_GL_INTEGRATION=xcb_egl`, `QT_OPENGL=es2`, with `craft64`'s automatic `EGL_OPENGL_BIT -> EGL_OPENGL_ES2_BIT` config/API fallback and depth-32 Pbuffer + `XShmPutImage` presentation), while keeping `--disable-gpu --disable-gpu-compositing` on the command line for DingTalk's embedded `dtwebview` (CEF 109), which otherwise falls back to an unstable `in-process-gpu` mode on Linux.
 - **`QT_ENABLE_REGEXP_JIT=0`**: Prevents Qt5's legacy PCRE/YARR JIT from emitting incompatible self-modifying code paths.
-- **Lightweight footprint**: Unlike full Electron apps, DingTalk's Qt5 + `dtwebview` architecture uses only **4 processes** and **~1.7–1.9 GiB steady RSS** with ~0.1% idle CPU, making it well suited even for entry-level RV64 boards such as SpacemiT K1.
+- **Lightweight footprint**: Unlike full Electron apps, DingTalk's Qt5 + `dtwebview` architecture uses only **4 processes** and **~1.7-1.9 GiB steady RSS** with ~0.1% idle CPU, making it well suited even for entry-level RV64 boards such as SpacemiT K1.
 - **User Data & Cache**: `$HOME/.local/share/DingTalk/` and `$HOME/.config/DingTalk/`.
 
 ## 5. Desktop Registration
@@ -199,11 +199,11 @@ ln -sfn "$HOME/Applications/dingtalk/run-dingtalk.sh" "$HOME/.local/bin/craft64-
 ## 7. Verified RV64 Results
 
 - **SpacemiT K3 (16-core X100/A100, 32 GiB RAM, X11 TigerVNC)**:
-  - Main `480×638` login window with live scannable QR code (`扫码登录` / `账号登录` tabs, `自动登录` checkbox) rendered in **~31–43 s**, **4 processes**, **~1.70–1.90 GiB steady RSS**, ~0.1% idle CPU, **0 crashes** and **0 `SIGILL`**.
+  - Main `480x638` login window with live scannable QR code (`扫码登录` / `账号登录` tabs, `自动登录` checkbox) rendered in **~31-43 s**, **4 processes**, **~1.70-1.90 GiB steady RSS**, ~0.1% idle CPU, **0 crashes** and **0 `SIGILL`**.
 - **SpacemiT K1 (8-core X60 1.6 GHz, 16 GiB RAM, LXQt Wayland `labwc` + `Xwayland :0` + `wayvnc`)**:
-  - Main `480×638` login window with live scannable QR code rendered in **~87 s**, **4 processes**, **~1.70–2.20 GiB steady RSS**, **0 crashes**, **0 `SIGILL`**, and deterministic `libaliumidsdk.so` device `umid_token` across restarts.
+  - Main `480x638` login window with live scannable QR code rendered in **~87 s**, **4 processes**, **~1.70-2.20 GiB steady RSS**, **0 crashes**, **0 `SIGILL`**, and deterministic `libaliumidsdk.so` device `umid_token` across restarts.
 - Key `craft64` fixes unlocked during bring-up:
-  - Scalar 64-bit AdvSIMD `VNEG_D` (`0x7ee0b800`) and `VABS_D` (`0x5ee0b800`) helpers in `src/aarch64/neon.c`.
+  - Scalar 64-bit AdvSIMD `VNEG_D` (`0x7ee0b800`) and `VABS_D` (`0x5ee0b800`) helpers in `src/isa/aarch64/exec/neon_lanes.c`.
   - `libcrypt1` (`arm64`) in `desktop-rootfs` and quarantining DingTalk's bundled `libm-2.31.so`/`libstdc++`/`libz` with `./libz.so.1` symlinked to `desktop-rootfs`.
-  - Write-only Direct-VA permission handling (`c64_direct_perm_bits()` in `src/vm/vm.h`, `src/vm/mapping.c`, `src/host/linux/direct_va.c`, `src/loader/thunk.c`, `src/loader/host_thunk.c`) fixing a post-login host `SIGSEGV` when `Sync_v2` maps `feynman_topic` as `MAP_SHARED | PROT_WRITE`.
-  - Network interface enumeration ioctls (`SIOCGIFCONF` and peer address/metric/txqlen ioctls in `src/linux/desktop_vfs.c`) so `libaliumidsdk.so` computes a deterministic `umid_token` from the host NIC MAC instead of triggering server `/push/kickout` session invalidation on restart.
+  - Write-only Direct-VA permission handling (`c64_direct_perm_bits()` in `src/core/vm/fast_va.h`, `src/core/vm/mapping.c`, `src/core/vm/direct_va.c`, `src/bridge/thunk/thunk.c`, `src/bridge/thunk/host_thunk.c`) fixing a post-login host `SIGSEGV` when `Sync_v2` maps `feynman_topic` as `MAP_SHARED | PROT_WRITE`.
+  - Network interface enumeration ioctls (`SIOCGIFCONF` and peer address/metric/txqlen ioctls in `src/os/linux/desktop/vfs.c`) so `libaliumidsdk.so` computes a deterministic `umid_token` from the host NIC MAC instead of triggering server `/push/kickout` session invalidation on restart.

@@ -9,9 +9,9 @@ Once `craft64-static` is registered with the kernel `POCF` flags (especially `F`
 
 ## Runbooks in This Directory
 
-- [podman.md](podman.md) — Rootless (and rootful) Podman `podman run --arch arm64` and `podman build --arch arm64`.
-- [docker.md](docker.md) — Docker Engine and `docker buildx` (`--platform linux/arm64`) plus handling `tonistiigi/binfmt` conflicts.
-- [nspawn-chroot.md](nspawn-chroot.md) — Lightweight `systemd-nspawn`, `chroot`, and interactive ARM64 `distrobox` environments.
+- [podman.md](podman.md) - Rootless (and rootful) Podman `podman run --arch arm64` and `podman build --arch arm64`.
+- [docker.md](docker.md) - Docker Engine and `docker buildx` (`--platform linux/arm64`) plus handling `tonistiigi/binfmt` conflicts.
+- [nspawn-chroot.md](nspawn-chroot.md) - Lightweight `systemd-nspawn`, `chroot`, and interactive ARM64 `distrobox` environments.
 
 ## How Zero-Emulator Container Dispatch Works
 
@@ -21,7 +21,7 @@ Once `craft64-static` is registered with the kernel `POCF` flags (especially `F`
    - **`O` (`open-binary`, `AT_EXECFD`)**: Passes an open executable descriptor directly into `craft64-static`, supporting execute-only (`0111`) binaries and chroots without `/proc`.
    - **`C` (`credentials`)**: Preserves binary credential semantics alongside `O`.
    - **`F` (`fix-binary`)**: Pins `craft64-static` in the kernel across container mount namespaces so container images remain 100% pure ARM64.
-3. **Automatic container rootfs & compatibility defaults**: When invoked via `binfmt_misc`, `craft64-static` enables full Linux compatibility mode (`CRAFT64_DESKTOP=1`) by default and automatically detects `/` as the guest rootfs whenever `/lib/ld-linux-aarch64.so.1` (glibc: Debian/Ubuntu/Fedora) or `/lib/ld-musl-aarch64.so.1` (musl: Alpine, Node Alpine) is present inside the container — **no manual musl loader bind-mount and no extra `-e CRAFT64_DESKTOP=1` flag are needed**.
+3. **Automatic container rootfs & compatibility defaults**: When invoked via `binfmt_misc`, `craft64-static` enables full Linux compatibility mode (`CRAFT64_DESKTOP=1`) by default and automatically detects `/` as the guest rootfs whenever `/lib/ld-linux-aarch64.so.1` (glibc: Debian/Ubuntu/Fedora) or `/lib/ld-musl-aarch64.so.1` (musl: Alpine, Node Alpine) is present inside the container - **no manual musl loader bind-mount and no extra `-e CRAFT64_DESKTOP=1` flag are needed**.
 4. **Coexistence with host desktop apps**: Desktop runbooks (`app/*.md`) launch dynamic `$HOME/.local/bin/craft64` explicitly (not via `binfmt_misc`). Registering `/usr/local/bin/craft64-static` (or `/usr/bin/craft64-static`) in `binfmt_misc` does **not** interfere with host desktop GPU/library thunks.
 
 ## Standard Host Layout
@@ -30,7 +30,7 @@ Once `craft64-static` is registered with the kernel `POCF` flags (especially `F`
 | --- | --- | --- |
 | Static RV64 container interpreter | `/usr/local/bin/craft64-static` (or `/usr/bin/craft64-static` via `.deb`) | Zero `PT_INTERP` static ELF (`make static-cli`). Always stage and atomically `mv -f`, then re-register `binfmt_misc`. |
 | `binfmt_misc` management CLI | `/usr/local/bin/craft64-binfmt` (or `/usr/bin/craft64-binfmt`) | Deployed from [tools/binfmt/craft64-binfmt](../../tools/binfmt/craft64-binfmt). |
-| Persistent systemd registration | `/etc/binfmt.d/zz-craft64-aarch64.conf` | Uses `zz-` prefix so `systemd-binfmt` loads it after `/usr/lib/binfmt.d/qemu-aarch64.conf` (Linux `binfmt_misc` matches LIFO — last registered wins). |
+| Persistent systemd registration | `/etc/binfmt.d/zz-craft64-aarch64.conf` | Uses `zz-` prefix so `systemd-binfmt` loads it after `/usr/lib/binfmt.d/qemu-aarch64.conf` (Linux `binfmt_misc` matches LIFO - last registered wins). |
 | Active kernel registration | `/proc/sys/fs/binfmt_misc/craft64-aarch64` | Inspect via `craft64-binfmt status`. |
 
 ## One-Command Setup (Build, Deploy & Register)
@@ -80,8 +80,8 @@ RV64_HOST=<user@rv64-host> ./tools/container/verify-containers.sh --engine podma
 3. **Competing `qemu-aarch64` handler & `zz-` reboot priority**: If `qemu-user-static` or `qemu-user-binfmt` is installed, `/usr/lib/binfmt.d/qemu-aarch64.conf` is present. `craft64-binfmt register --systemd` writes `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 *after* `qemu-aarch64` across reboots (Linux `binfmt_misc` is LIFO), and `./tools/container/setup-binfmt.sh --disable-competing` disables `qemu-aarch64` immediately without uninstalling it (reversible via `echo 1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-aarch64`).
 4. **Two verified `/dev/shm` JIT cache strategies (huge impact on RAM & startup)**:
    - Default container `/dev/shm` is an **ephemeral 64 MiB `tmpfs`**. When `craft64-static` runs as container PID 1 with an ephemeral `<= 64 MiB` `/dev/shm`, no pre-existing `memo-*.shm`, and no explicit `CRAFT64_SHARED_CACHE*` override, it automatically skips creating an ephemeral SHM file (saving **~64 MiB RSS / Private Dirty** on single-service containers such as Node.js 20 while keeping `0.0%` idle CPU).
-   - **Strategy A — Single long-lived service / minimum memory**: default behavior for PID 1 in a standard 64 MiB `/dev/shm` container; for child processes under an entrypoint wrapper or larger `/dev/shm`, you can still opt out explicitly with `-e CRAFT64_SHARED_CACHE=off`.
-   - **Strategy B — Fast restarts / multi-container / CI builds**: bind-mount a persistent host directory (`mkdir -p -m 700 /dev/shm/craft64-containers`) into containers via `-v /dev/shm/craft64-containers:/dev/shm/craft64-0:rw` (or pass `--shm-size=256m` / `512m` for multi-process builds). Because rootless Podman maps container UID 0 to your host UID and `binfmt_misc` (`F`) pins the identical `craft64-static` inode across containers, separate `podman run` invocations achieve **91–99% SHM cache hit rates** and **1.56×–2.30× faster warm startup**.
+   - **Strategy A - Single long-lived service / minimum memory**: default behavior for PID 1 in a standard 64 MiB `/dev/shm` container; for child processes under an entrypoint wrapper or larger `/dev/shm`, you can still opt out explicitly with `-e CRAFT64_SHARED_CACHE=off`.
+   - **Strategy B - Fast restarts / multi-container / CI builds**: bind-mount a persistent host directory (`mkdir -p -m 700 /dev/shm/craft64-containers`) into containers via `-v /dev/shm/craft64-containers:/dev/shm/craft64-0:rw` (or pass `--shm-size=256m` / `512m` for multi-process builds). Because rootless Podman maps container UID 0 to your host UID and `binfmt_misc` (`F`) pins the identical `craft64-static` inode across containers, separate `podman run` invocations achieve **91-99% SHM cache hit rates** and **1.56x-2.30x faster warm startup**.
 5. **Debugging inside a container**: Pass environment variables directly on `podman run` / `docker run` (not only inside a nested subshell, because in-process `execve` inherits the entrypoint's trace flags):
    - `-e CRAFT64_ENGINE=interp` (force interpreter for bisecting JIT issues)
    - `-e CRAFT64_SHARED_CACHE_STATS=1` (print SHM hit/miss/capacity summary on exit)

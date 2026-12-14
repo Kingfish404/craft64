@@ -132,7 +132,7 @@ GUIDE
 fi
 
 version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
-abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/artifact/artifact.h)
+abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/core/abi/versions.h)
 source_id=$(find include src mk Makefile -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
 for tier in rv64gc rva22 rva23; do
 	case "$tier" in

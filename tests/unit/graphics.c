@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
-#include "loader/graphics/internal.h"
+#include "bridge/graphics/internal.h"
 
 static int cfg[3], display, surface, gc, visual;
 static unsigned queries, reads, submissions;

@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-#include "jit/frontend.h"
+#include "runtime/jit/jit.h"
 #include "test.h"
-#include "executor/executor.h"
-#include "base/digest.h"
+#include "runtime/executor/executor.h"
+#include "core/base/digest.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -10,7 +10,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdio.h>
-#include "compiler/storage.h"
+#include "runtime/aot/aot.h"
+#include "compile/pool/compiler.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>

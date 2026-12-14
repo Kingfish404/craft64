@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
-#include "cpu/session.h"
+#include "runtime/state/session.h"
 #include "test.h"
-#include "executor/executor.h"
+#include "runtime/executor/executor.h"
 #include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>

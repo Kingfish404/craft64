@@ -1,7 +1,7 @@
 # WeChat / 微信 (ARM64) Setup & Configuration Guide
 
 > [!CAUTION]
-> **ACCOUNT BAN RISK / 封号风险警告 — DO NOT USE YOUR PRIMARY ACCOUNT!**
+> **ACCOUNT BAN RISK / 封号风险警告 - DO NOT USE YOUR PRIMARY ACCOUNT!**
 >
 > - **请尽量不要使用常用主账号登录微信！** 在二进制转译/兼容运行环境（`craft64`）中运行桌面端微信可能触发腾讯的安全风控机制，存在**限制登录或封号风险**。请仅使用专门的测试号/小号进行验证。
 > - **Do NOT log in with your primary or everyday WeChat account.** Running WeChat under a binary translator (`craft64`) alters the execution environment and may trigger automated anti-abuse / risk-control checks, potentially resulting in **temporary restrictions or permanent account suspension**. Use a disposable test account only.
@@ -110,7 +110,7 @@ exec "${CRAFT64_BIN:-craft64}" \
 
 - Persistent user profile directory: `$HOME/.xwechat` (and `$HOME/Documents/xwechat_files`).
 - Verified milestones (cold `--artifact-cache off` on X11 desktop):
-  - Login window (`280×380`) maps and paints the scannable login QR code cleanly without crashes.
+  - Login window (`280x380`) maps and paints the scannable login QR code cleanly without crashes.
 - Status check: `craft64-appctl status`.
 
 ## 6. Clean Termination & Known Pitfalls

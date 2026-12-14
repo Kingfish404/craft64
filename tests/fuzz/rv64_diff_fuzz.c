@@ -1,15 +1,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "aarch64/helpers.h"
-#include "artifact/artifact.h"
-#include "base/endian.h"
-#include "cpu/session.h"
+#include "isa/aarch64/decode/helpers.h"
+#include "compile/artifact/artifact.h"
+#include "core/base/endian.h"
+#include "runtime/state/session.h"
 #include "craft64/engine.h"
-#include "elf/elf.h"
+#include "os/format/elf/elf.h"
 #include "fuzz_gen.h"
-#include "host/linux/host.h"
-#include "jit/frontend.h"
+#include "core/host/linux/host.h"
+#include "runtime/jit/jit.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>

@@ -1,0 +1,391 @@
+{
+	"domains": [
+		"core",
+		"isa",
+		"compile",
+		"runtime",
+		"bridge",
+		"os",
+		"cli"
+	],
+	"allowed_edges": {
+		"core/base": [],
+		"core/abi": [
+			"core/base"
+		],
+		"core/host": [
+			"core/base",
+			"core/abi"
+		],
+		"core/vm": [
+			"core/base",
+			"core/abi",
+			"core/host"
+		],
+		"isa/aarch64/decode": [
+			"core/base",
+			"core/abi"
+		],
+		"isa/aarch64/exec": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode"
+		],
+		"compile/target/rv64": [
+			"core/base",
+			"core/abi",
+			"isa/aarch64/decode"
+		],
+		"compile/ir": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode"
+		],
+		"compile/frontend/aarch64": [
+			"core/base",
+			"core/abi",
+			"isa/aarch64/decode",
+			"compile/ir"
+		],
+		"compile/artifact": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode",
+			"compile/ir",
+			"compile/target/rv64"
+		],
+		"compile/cache": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"isa/aarch64/decode",
+			"compile/artifact"
+		],
+		"compile/ipc": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"compile/artifact",
+			"compile/cache"
+		],
+		"compile/backend/rv64": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode",
+			"compile/target/rv64",
+			"compile/ir",
+			"compile/artifact"
+		],
+		"compile/pipeline": [
+			"core/base",
+			"core/abi",
+			"isa/aarch64/decode",
+			"compile/target/rv64",
+			"compile/ir",
+			"compile/frontend/aarch64",
+			"compile/artifact",
+			"compile/backend/rv64"
+		],
+		"compile/pool": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"compile/artifact",
+			"compile/cache",
+			"compile/ipc",
+			"compile/pipeline"
+		],
+		"runtime/state": [
+			"core/base",
+			"core/abi",
+			"core/vm"
+		],
+		"runtime/interpreter": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode",
+			"isa/aarch64/exec",
+			"compile/ir",
+			"compile/frontend/aarch64",
+			"runtime/state"
+		],
+		"runtime/jit": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"isa/aarch64/decode",
+			"compile/target/rv64",
+			"compile/artifact",
+			"compile/cache",
+			"compile/backend/rv64",
+			"compile/pipeline",
+			"compile/pool",
+			"runtime/state",
+			"runtime/interpreter"
+		],
+		"runtime/aot": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"isa/aarch64/decode",
+			"compile/artifact",
+			"compile/cache",
+			"compile/pipeline",
+			"compile/pool",
+			"runtime/state",
+			"runtime/jit"
+		],
+		"runtime/engine": [
+			"core/base",
+			"core/abi",
+			"core/vm",
+			"runtime/state",
+			"runtime/interpreter",
+			"runtime/jit",
+			"runtime/aot"
+		],
+		"runtime/executor": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"compile/cache",
+			"compile/ipc",
+			"compile/pool",
+			"runtime/state",
+			"runtime/jit",
+			"runtime/engine"
+		],
+		"bridge/thunk": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"runtime/state",
+			"runtime/engine"
+		],
+		"bridge/graphics": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"bridge/thunk"
+		],
+		"os/format/elf": [
+			"core/base",
+			"core/abi",
+			"core/vm"
+		],
+		"os/format/macho": [
+			"core/base",
+			"core/abi",
+			"core/vm"
+		],
+		"os/linux": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"os/format/elf",
+			"compile/cache",
+			"compile/pool",
+			"runtime/state",
+			"runtime/jit",
+			"runtime/engine",
+			"runtime/executor",
+			"bridge/thunk",
+			"bridge/graphics"
+		],
+		"os/darwin": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"os/format/macho",
+			"compile/pool",
+			"runtime/state",
+			"runtime/engine",
+			"runtime/executor",
+			"bridge/thunk",
+			"bridge/graphics"
+		],
+		"os/loader": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"core/vm",
+			"os/format/elf",
+			"os/linux",
+			"compile/cache",
+			"compile/pool",
+			"runtime/jit",
+			"runtime/aot",
+			"runtime/engine",
+			"runtime/executor",
+			"bridge/thunk"
+		],
+		"cli": [
+			"core/base",
+			"core/abi",
+			"core/host",
+			"compile/artifact",
+			"compile/cache",
+			"compile/pool",
+			"runtime/engine",
+			"runtime/executor",
+			"os/format/elf",
+			"os/format/macho",
+			"os/linux",
+			"os/darwin",
+			"os/loader"
+		]
+	},
+	"worker_forbidden_prefixes": [
+		"isa/aarch64/exec",
+		"core/vm",
+		"runtime/",
+		"bridge/",
+		"os/"
+	],
+	"legacy_exact_map": {},
+	"legacy_prefix_map": [
+		[
+			"src/core/base/",
+			"core/base"
+		],
+		[
+			"src/core/abi/",
+			"core/abi"
+		],
+		[
+			"src/core/host/",
+			"core/host"
+		],
+		[
+			"src/core/vm/",
+			"core/vm"
+		],
+		[
+			"src/isa/aarch64/decode/",
+			"isa/aarch64/decode"
+		],
+		[
+			"src/isa/aarch64/exec/",
+			"isa/aarch64/exec"
+		],
+		[
+			"src/compile/target/rv64/",
+			"compile/target/rv64"
+		],
+		[
+			"src/compile/ir/",
+			"compile/ir"
+		],
+		[
+			"src/compile/frontend/aarch64/",
+			"compile/frontend/aarch64"
+		],
+		[
+			"src/compile/artifact/",
+			"compile/artifact"
+		],
+		[
+			"src/compile/cache/",
+			"compile/cache"
+		],
+		[
+			"src/compile/ipc/",
+			"compile/ipc"
+		],
+		[
+			"src/compile/backend/rv64/",
+			"compile/backend/rv64"
+		],
+		[
+			"src/compile/pipeline/",
+			"compile/pipeline"
+		],
+		[
+			"src/compile/pool/",
+			"compile/pool"
+		],
+		[
+			"src/runtime/state/",
+			"runtime/state"
+		],
+		[
+			"src/runtime/interpreter/",
+			"runtime/interpreter"
+		],
+		[
+			"src/runtime/jit/",
+			"runtime/jit"
+		],
+		[
+			"src/runtime/aot/",
+			"runtime/aot"
+		],
+		[
+			"src/runtime/engine/",
+			"runtime/engine"
+		],
+		[
+			"src/runtime/executor/",
+			"runtime/executor"
+		],
+		[
+			"src/bridge/thunk/",
+			"bridge/thunk"
+		],
+		[
+			"src/bridge/graphics/",
+			"bridge/graphics"
+		],
+		[
+			"src/os/format/elf/",
+			"os/format/elf"
+		],
+		[
+			"src/os/format/macho/",
+			"os/format/macho"
+		],
+		[
+			"src/os/linux/",
+			"os/linux"
+		],
+		[
+			"src/os/darwin/",
+			"os/darwin"
+		],
+		[
+			"src/os/loader/",
+			"os/loader"
+		],
+		[
+			"src/cli/",
+			"cli"
+		]
+	],
+	"ratchet": {
+		"host": {
+			"max_physical_scc": 0,
+			"max_logical_scc": 0,
+			"max_domain_scc": 0,
+			"allowed_logical_violations": [],
+			"strict_worker": true
+		},
+		"rv64": {
+			"max_physical_scc": 0,
+			"max_logical_scc": 0,
+			"max_domain_scc": 0,
+			"allowed_logical_violations": [],
+			"strict_worker": true
+		}
+	}
+}

@@ -1,12 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
-#include "executor/executor.h"
-#include "base/monotonic.h"
+#include "runtime/executor/executor.h"
+#include "core/base/monotonic.h"
 #include "cli/options.h"
-#include "base/format.h"
+#include "core/base/format.h"
 #include "craft64/darwin.h"
-#include "loader/warm.h"
-#include "artifact/artifact.h"
-#include "host/linux/host.h"
+#include "os/darwin/darwin.h"
+#include "os/linux/personality.h"
+#include "os/loader/warm.h"
+#include "compile/artifact/artifact.h"
+#include "core/host/linux/host.h"
 #include <inttypes.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -250,9 +252,11 @@ int main(int argc, char **argv) {
 		c64_macho_info minfo = {0};
 		if (mst == C64_OK)
 			mst = c64_engine_configure(eng, &options.run);
-		if (mst == C64_OK)
+		if (mst == C64_OK) {
+			c64_darwin_register_macho_hooks();
 			mst = c64_macho_load(c64_engine_memory(eng), (c64_byte_span){macho_buf, macho_len},
 								&minfo);
+		}
 		free(macho_buf);
 		if (mst == C64_ERR_ENGINE_UNAVAILABLE) {
 			c64_diagnostic("error=engine_unavailable engine=jit requires=rv64gc-linux");

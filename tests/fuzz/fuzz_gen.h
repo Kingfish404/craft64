@@ -1,7 +1,7 @@
 #ifndef CRAFT64_TESTS_FUZZ_GEN_H
 #define CRAFT64_TESTS_FUZZ_GEN_H
 
-#include "aarch64/helpers.h"
+#include "isa/aarch64/decode/helpers.h"
 #include "craft64/engine.h"
 #include <stdbool.h>
 #include <stdint.h>

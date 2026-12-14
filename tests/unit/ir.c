@@ -1,5 +1,7 @@
+#include "compile/frontend/aarch64/lift.h"
+#include "runtime/interpreter/interpreter.h"
 #include "test.h"
-#include "cpu/session.h"
+#include "runtime/state/session.h"
 #include <string.h>
 
 static bool lift_word(uint32_t word, c64_arena *arena, c64_ir *u) {

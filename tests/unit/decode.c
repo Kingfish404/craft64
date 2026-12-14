@@ -1,5 +1,5 @@
 #include "test.h"
-#include "aarch64/decode.h"
+#include "isa/aarch64/decode/decode.h"
 
 #include <inttypes.h>
 #include <stdio.h>

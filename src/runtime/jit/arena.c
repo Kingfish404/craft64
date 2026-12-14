@@ -1,0 +1,651 @@
+#define _GNU_SOURCE
+#include "core/host/linux/host.h"
+#include "runtime/jit/arena.h"
+#include <stdlib.h>
+#include <string.h>
+#if C64_NATIVE
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+c64_chain_entry *c64_chain_table_create(void) {
+#if C64_NATIVE
+	void *p = mmap(nullptr, RV_CHAIN_SIZE * sizeof(c64_chain_entry), PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return p == MAP_FAILED ? nullptr : p;
+#else
+	return nullptr;
+#endif
+}
+void c64_chain_table_reset(c64_chain_entry *table) {
+	if (!table)
+		return;
+#if C64_NATIVE
+	if (madvise(table, RV_CHAIN_SIZE * sizeof(*table), MADV_DONTNEED) != 0)
+		memset(table, 0, RV_CHAIN_SIZE * sizeof(*table));
+#else
+	memset(table, 0, RV_CHAIN_SIZE * sizeof(*table));
+#endif
+}
+void c64_chain_table_destroy(c64_chain_entry *table) {
+#if C64_NATIVE
+	if (table)
+		munmap(table, RV_CHAIN_SIZE * sizeof(*table));
+#else
+	(void)table;
+#endif
+}
+c64_jit_block *c64_jit_blocks_alloc(size_t count) {
+	if (!count)
+		return nullptr;
+#if C64_NATIVE
+	void *p = mmap(nullptr, count * sizeof(c64_jit_block), PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return p == MAP_FAILED ? nullptr : p;
+#else
+	return calloc(count, sizeof(c64_jit_block));
+#endif
+}
+void c64_jit_blocks_reset(c64_jit_block *blocks, size_t count) {
+	if (!blocks || !count)
+		return;
+#if C64_NATIVE
+	size_t bytes = count * sizeof(*blocks);
+	if (madvise(blocks, bytes, MADV_DONTNEED) != 0)
+		memset(blocks, 0, bytes);
+#else
+	memset(blocks, 0, count * sizeof(*blocks));
+#endif
+}
+void c64_jit_blocks_free(c64_jit_block *blocks, size_t count) {
+	if (!blocks)
+		return;
+#if C64_NATIVE
+	munmap(blocks, count * sizeof(*blocks));
+#else
+	(void)count;
+	free(blocks);
+#endif
+}
+bool c64_native_available(void) {
+	return C64_NATIVE != 0;
+}
+
+
+#if C64_NATIVE
+static pthread_mutex_t arena_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static c64_rx_arena *arena_pool[C64_ARENA_POOL_CAP];
+static unsigned arena_pool_count;
+static uint64_t arena_fork_generation;
+static pthread_once_t arena_pool_exit_once = PTHREAD_ONCE_INIT;
+
+static void arena_free_unmap(c64_rx_arena *a) {
+	if (a->rw)
+		munmap(a->rw, a->code_bytes);
+	munmap(a->base, a->link_bytes + a->code_bytes);
+	free(a);
+}
+
+static void arena_pool_drain(void) {
+	(void)c64_arena_pool_trim(0);
+}
+
+static void arena_pool_register_exit(void) {
+	(void)atexit(arena_pool_drain);
+}
+
+static bool arena_pool_push(c64_rx_arena *a) {
+	/* Recycle intact dual-mapped memfd arenas on kernels with fast userspace
+		I-cache ctx-switch support (Linux 6.10+) to avoid memfd munmap/mmap VA
+		churn; skip on QEMU user-mode where munmap invalidates TCG TBs. */
+	if (!a->rw || a->fork_generation != arena_fork_generation || !c64_icache_fast() ||
+		c64_icache_syscall_blocked())
+		return false;
+	pthread_once(&arena_pool_exit_once, arena_pool_register_exit);
+	unsigned dirty_cells = a->cells;
+	a->owner = nullptr;
+	a->prev = a->next = nullptr;
+	a->used = a->cold_used = a->cold_hi_used = a->live_bytes = 0;
+	a->cells = 0;
+	a->references = 0;
+	a->last_seen_epoch = 0;
+	a->state = C64_ARENA_ACTIVE;
+	pthread_mutex_lock(&arena_pool_lock);
+	bool stored = arena_pool_count < C64_ARENA_POOL_CAP;
+	if (stored) {
+		if (dirty_cells)
+			memset(a->base, 0, (size_t)dirty_cells * sizeof(c64_bound_link));
+		arena_pool[arena_pool_count++] = a;
+	}
+	pthread_mutex_unlock(&arena_pool_lock);
+	return stored;
+}
+
+static c64_rx_arena *arena_pool_pop(size_t link_bytes, size_t code_bytes) {
+	c64_rx_arena *a = nullptr;
+	pthread_mutex_lock(&arena_pool_lock);
+	for (unsigned i = arena_pool_count; i > 0; --i) {
+		c64_rx_arena *cand = arena_pool[i - 1];
+		if (cand->link_bytes == link_bytes && cand->code_bytes == code_bytes) {
+			a = cand;
+			arena_pool[i - 1] = arena_pool[--arena_pool_count];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (a)
+		a->recycled = true;
+	return a;
+}
+
+static void release_arena(c64_rx_arena *a) {
+	if (!a || --a->references)
+		return;
+	c64_jit *j = a->owner;
+	if (j) {
+		if (j->gc_hand == a)
+			j->gc_hand = a->next;
+		if (a->prev)
+			a->prev->next = a->next;
+		else
+			j->arena_head = a->next;
+		if (a->next)
+			a->next->prev = a->prev;
+		else
+			j->arena_tail = a->prev;
+		--j->arena_count;
+		if (a->rw && j->rw_arena_count)
+			--j->rw_arena_count;
+	}
+	if (arena_pool_push(a))
+		return;
+	arena_free_unmap(a);
+}
+
+static bool arena_pinned(const c64_jit *j, const c64_rx_arena *a) {
+	return a == j->arena || (j->building && a == j->building->arena);
+}
+
+/* Zero-overhead Epoch + Probation-CLOCK Arena GC:
+	1. Reclaim C64_ARENA_PROBATION arenas untouched for >= 2 epochs (proven cold).
+	2. Reclaim sealed/probation arenas fragmented below 25% of their actual used
+		bytes (cur->live_bytes * 4 < cur->used) once above soft_min.
+	3. When above soft_cap, advance a CLOCK hand to place old sealed arenas on
+		probation (unlinking table/edges without discarding RX so hot direct loops
+		promote back to SEALED in O(1) without recompilation).
+	4. At arena_limit, evict the oldest probation arena or lowest occupancy/age
+		sealed arena so active core runtime arenas stay resident. */
+static void evict_arenas(c64_jit *j) {
+	if (!j || !j->arena_limit)
+		return;
+	uint32_t epoch = ++j->gc_epoch;
+	bool is_worker = j->is_worker;
+	uint64_t avail = c64_host_memory_available();
+	unsigned soft_min = is_worker ? 4u : 16u;
+	unsigned soft_cap, hard_limit;
+	if (is_worker) {
+		if (avail >= (UINT64_C(8) << 30)) {
+			soft_cap = 64u;
+			hard_limit = 128u;
+		} else if (avail >= (UINT64_C(4) << 30)) {
+			soft_cap = 48u;
+			hard_limit = 96u;
+		} else if (avail >= (UINT64_C(2) << 30)) {
+			soft_cap = 32u;
+			hard_limit = 64u;
+		} else {
+			soft_cap = 12u;
+			hard_limit = 24u;
+		}
+	} else {
+		if (avail >= (UINT64_C(8) << 30)) {
+			soft_cap = 768u;
+			hard_limit = j->arena_limit;
+		} else if (avail >= (UINT64_C(4) << 30)) {
+			soft_cap = 512u;
+			hard_limit = j->arena_limit;
+		} else if (avail >= (UINT64_C(2) << 30)) {
+			soft_cap = 256u;
+			hard_limit = 512u;
+		} else {
+			soft_cap = 128u;
+			hard_limit = 256u;
+		}
+	}
+	if (hard_limit > j->arena_limit)
+		hard_limit = j->arena_limit;
+	if (soft_cap > hard_limit)
+		soft_cap = hard_limit;
+
+	/* Pass 1: reclaim proven-cold probation arenas. */
+	for (c64_rx_arena *cur = j->arena_head; cur && j->arena_count > soft_min;) {
+		c64_rx_arena *next = cur->next;
+		if (!arena_pinned(j, cur) && cur->state == C64_ARENA_PROBATION &&
+			(uint32_t)(epoch - cur->last_seen_epoch) >= 8u)
+			c64_chain_discard_range(j, (uintptr_t)cur->rx, (uintptr_t)(cur->rx + cur->code_bytes));
+		cur = next;
+	}
+
+	/* Pass 2: reclaim genuinely fragmented arenas (<25% of actual used bytes). */
+	for (c64_rx_arena *cur = j->arena_head; cur && j->arena_count > soft_min;) {
+		c64_rx_arena *next = cur->next;
+		size_t alloc_bytes = cur->used + cur->cold_used + cur->cold_hi_used;
+		if (!arena_pinned(j, cur) && alloc_bytes > 0 && cur->live_bytes * 4u < alloc_bytes)
+			c64_chain_discard_range(j, (uintptr_t)cur->rx, (uintptr_t)(cur->rx + cur->code_bytes));
+		cur = next;
+	}
+
+	/* Pass 3: Probation-CLOCK hand when above soft_cap. */
+	if (j->arena_count >= soft_cap) {
+		unsigned checked = 0, demoted = 0;
+		while (checked < 8u && demoted < 2u && j->arena_head) {
+			if (!j->gc_hand)
+				j->gc_hand = j->arena_head;
+			c64_rx_arena *cur = j->gc_hand;
+			j->gc_hand = cur->next;
+			++checked;
+			if (!arena_pinned(j, cur) && cur->state == C64_ARENA_SEALED &&
+				(uint32_t)(epoch - cur->last_seen_epoch) >= 4u) {
+				cur->state = C64_ARENA_PROBATION;
+				cur->last_seen_epoch = epoch;
+				c64_chain_probation_range(j, (uintptr_t)cur->rx,
+											(uintptr_t)(cur->rx + cur->code_bytes));
+				++demoted;
+			}
+		}
+	}
+
+	/* Pass 4: hard-cap fallback preferring probation, then oldest/sparsest. */
+	while (j->arena_count >= hard_limit) {
+		c64_rx_arena *victim = nullptr;
+		uint64_t best_score = UINT64_MAX;
+		for (c64_rx_arena *cur = j->arena_head; cur; cur = cur->next) {
+			if (arena_pinned(j, cur))
+				continue;
+			uint32_t age = epoch - cur->last_seen_epoch;
+			uint64_t score = (uint64_t)cur->live_bytes / (uint64_t)(1u + age);
+			if (cur->state == C64_ARENA_PROBATION)
+				score >>= 2;
+			if (!victim || score < best_score) {
+				victim = cur;
+				best_score = score;
+			}
+		}
+		if (!victim)
+			break;
+		unsigned before = j->arena_count;
+		c64_chain_discard_range(j, (uintptr_t)victim->rx,
+								(uintptr_t)(victim->rx + victim->code_bytes));
+		if (j->arena_count >= before)
+			break;
+	}
+	/* Release writable code aliases in batches on older sealed arenas (keeping
+		the 4 most recent arenas writable for +/-1 MiB direct jump patching) to
+		enforce stricter W^X while avoiding per-arena multi-core TLB shootdowns
+		and preserving arena-pool recyclability for short-lived worker threads. */
+	if (j->rw_arena_count > C64_ARENA_RW_BATCH_LIMIT) {
+		unsigned keep = 0;
+		c64_rx_arena *cutoff = j->arena_tail;
+		while (cutoff && keep < C64_ARENA_RW_KEEP) {
+			cutoff = cutoff->prev;
+			++keep;
+		}
+		bool drop_rw = false;
+		for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+			if (arena_pinned(j, cur) || !cur->rw)
+				continue;
+			c64_chain_drop_rw_range(j, (uintptr_t)cur->rx,
+									(uintptr_t)(cur->rx + cur->code_bytes));
+			drop_rw = true;
+		}
+		if (drop_rw) {
+			if (j->icache_dirty && !c64_icache_flush_thread())
+				j->icache_dirty = false;
+			for (c64_rx_arena *cur = cutoff; cur; cur = cur->prev) {
+				if (!arena_pinned(j, cur) && cur->rw) {
+					munmap(cur->rw, cur->code_bytes);
+					cur->rw = nullptr;
+					if (j->rw_arena_count)
+						--j->rw_arena_count;
+				}
+			}
+		}
+	}
+}
+
+static c64_rx_arena *new_arena(c64_jit *j) {
+	evict_arenas(j);
+	bool is_worker = j && j->is_worker;
+	bool large_worker = is_worker && j->arena_count >= 2u;
+	size_t link_bytes = is_worker ? (large_worker ? C64_THREAD_ARENA_LARGE_LINK_BYTES : C64_THREAD_ARENA_LINK_BYTES)
+								: C64_ARENA_LINK_BYTES;
+	size_t code_bytes = is_worker ? (large_worker ? C64_THREAD_ARENA_LARGE_CODE_BYTES : C64_THREAD_ARENA_CODE_BYTES)
+								: C64_ARENA_CODE_BYTES;
+	c64_rx_arena *a = arena_pool_pop(link_bytes, code_bytes);
+	if (!a) {
+		uint8_t *base = nullptr, *rx = nullptr, *rw = nullptr;
+		if (!c64_rx_mem_dual_alloc(link_bytes, code_bytes, &base, &rx, &rw))
+			return nullptr;
+		a = calloc(1, sizeof(*a));
+		if (!a) {
+			c64_rx_mem_unmap(rw, code_bytes);
+			c64_rx_mem_unmap(base, link_bytes + code_bytes);
+			return nullptr;
+		}
+		a->fork_generation = arena_fork_generation;
+		a->base = base;
+		a->rx = rx;
+		a->rw = rw;
+		a->link_bytes = link_bytes;
+		a->code_bytes = code_bytes;
+		if (code_bytes > (1024u << 10)) {
+			a->hot_off = 768u << 10;
+			a->hot_limit = 1536u << 10;
+		} else {
+			a->hot_off = 0;
+			a->hot_limit = 0;
+		}
+		a->max_cells = (unsigned)(link_bytes / sizeof(c64_bound_link));
+	}
+	a->owner = j;
+	a->prev = a->next = nullptr;
+	a->references = 1;
+	a->last_seen_epoch = j ? j->gc_epoch : 0;
+	a->state = C64_ARENA_ACTIVE;
+	if (j) {
+		a->prev = j->arena_tail;
+		if (j->arena_tail)
+			j->arena_tail->next = a;
+		else
+			j->arena_head = a;
+		j->arena_tail = a;
+		++j->arena_count;
+		++j->rw_arena_count;
+	}
+	return a;
+}
+
+c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links) {
+	c64_rx_arena *a = j->arena;
+	if (a && (c64_arena_hot_avail(a) < need_code ||
+				(a->hot_off && c64_arena_cold_avail(a) < 16384u) ||
+				a->max_cells - a->cells < need_links)) {
+		a->state = C64_ARENA_SEALED;
+		a->last_seen_epoch = j->gc_epoch;
+		release_arena(a);
+		j->arena = a = nullptr;
+	}
+	if (!a) {
+		a = new_arena(j);
+		if (!a)
+			return nullptr;
+		j->arena = a;
+	}
+	c64_rx_slab *s = calloc(1, sizeof(*s));
+	if (!s)
+		return nullptr;
+	s->arena = a;
+	++a->references;
+	s->start_off = a->hot_off + a->used;
+	s->code_start = (uintptr_t)(a->rx + s->start_off);
+	s->references = 1;
+	return s;
+}
+
+c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes) {
+	long page = sysconf(_SC_PAGESIZE);
+	if (page <= 0)
+		return nullptr;
+	size_t mask = (size_t)page - 1;
+	unsigned cap = batch ? (batch_cap && batch_cap <= C64_JIT_BATCH ? batch_cap : C64_JIT_BATCH) : 1u;
+	unsigned max_cells = cap * C64_LINKS;
+	size_t header = (sizeof(c64_rx_slab) + (size_t)max_cells * sizeof(c64_bound_link) + mask) & ~mask;
+	size_t space = batch ? (size_t)cap * C64_CODE_WORDS * sizeof(uint32_t) : bytes;
+	if (space < bytes)
+		space = bytes;
+	size_t length = header + ((space + mask) & ~mask);
+	c64_rx_slab *s = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+							MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (s == MAP_FAILED)
+		return nullptr;
+	s->code_start = (uintptr_t)s + header;
+	s->length = length;
+	s->header = header;
+	s->max_cells = max_cells;
+	s->references = 1;
+	return s;
+}
+
+void c64_slab_release(c64_rx_slab *s) {
+	if (--s->references)
+		return;
+	while (s->faults) {
+		c64_fault_chunk *chunk = s->faults;
+		s->faults = chunk->next;
+		free(chunk);
+	}
+	if (s->arena) {
+		if (s->arena->live_bytes >= s->used)
+			s->arena->live_bytes -= s->used;
+		else
+			s->arena->live_bytes = 0;
+		release_arena(s->arena);
+		free(s);
+	} else
+		munmap(s, s->length);
+}
+
+
+#endif
+
+c64_fault_state *c64_slab_fault_states(c64_rx_slab *slab, unsigned count) {
+#if C64_NATIVE
+	if (!count || count > C64_FAULTS)
+		return nullptr;
+	c64_fault_chunk *chunk = slab->faults;
+	if (!chunk || chunk->capacity - chunk->used < count) {
+		unsigned cap = slab->batched && count < C64_FAULT_BATCH_MIN ? C64_FAULT_BATCH_MIN : count;
+		chunk = malloc(sizeof(*chunk) + (size_t)cap * sizeof(chunk->points[0]));
+		if (!chunk)
+			return nullptr;
+		chunk->used = 0;
+		chunk->capacity = cap;
+		chunk->next = slab->faults;
+		slab->faults = chunk;
+	}
+	c64_fault_state *points = chunk->points + chunk->used;
+	chunk->used += count;
+	return points;
+#else
+	(void)slab;
+	(void)count;
+	return nullptr;
+#endif
+}
+
+uintptr_t c64_slab_base(const c64_rx_slab *slab) {
+#if C64_NATIVE
+	return slab ? slab->code_start : 0;
+#else
+	(void)slab;
+	return 0;
+#endif
+}
+
+bool c64_slab_is_single(const c64_rx_slab *slab) {
+#if C64_NATIVE
+	return !slab || slab->references <= 1;
+#else
+	(void)slab;
+	return true;
+#endif
+}
+
+bool c64_slab_arena_range(const c64_rx_slab *slab, uintptr_t *start, uintptr_t *limit) {
+#if C64_NATIVE
+	if (!slab || !slab->arena)
+		return false;
+	*start = (uintptr_t)slab->arena->rx;
+	*limit = (uintptr_t)(slab->arena->rx + slab->arena->code_bytes);
+	return true;
+#else
+	(void)slab;
+	(void)start;
+	(void)limit;
+	return false;
+#endif
+}
+
+void c64_slab_touch(c64_jit *j, const c64_rx_slab *slab) {
+#if C64_NATIVE
+	if (!j || !slab || !slab->arena)
+		return;
+	c64_rx_arena *a = slab->arena;
+	a->last_seen_epoch = j->gc_epoch;
+	if (a->state == C64_ARENA_PROBATION)
+		a->state = C64_ARENA_SEALED;
+#else
+	(void)j;
+	(void)slab;
+#endif
+}
+
+void c64_jit_detach_arena(c64_jit *j) {
+#if C64_NATIVE
+	if (j) {
+		j->gc_hand = nullptr;
+		if (j->arena) {
+			release_arena(j->arena);
+			j->arena = nullptr;
+		}
+	}
+#else
+	(void)j;
+#endif
+}
+
+void c64_jit_pool_prefork(void) {
+#if C64_NATIVE
+	pthread_mutex_lock(&arena_pool_lock);
+#endif
+}
+
+void c64_jit_pool_postfork(bool child) {
+#if C64_NATIVE
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (child) {
+		/* Other threads' arenas and free pool entries still alias the
+			parent's memfds. Never recycle either for child translations. */
+		++arena_fork_generation;
+		arena_pool_drain();
+	}
+#else
+	(void)child;
+#endif
+}
+
+void c64_arena_pool_stats(size_t *count, size_t *bytes) {
+#if C64_NATIVE
+	size_t n = 0, total = 0;
+	pthread_mutex_lock(&arena_pool_lock);
+	n = arena_pool_count;
+	for (unsigned i = 0; i < arena_pool_count; ++i)
+		total += arena_pool[i]->link_bytes + arena_pool[i]->code_bytes;
+	pthread_mutex_unlock(&arena_pool_lock);
+	if (count)
+		*count = n;
+	if (bytes)
+		*bytes = total;
+#else
+	if (count)
+		*count = 0;
+	if (bytes)
+		*bytes = 0;
+#endif
+}
+
+size_t c64_arena_pool_trim(unsigned keep) {
+#if C64_NATIVE
+	c64_rx_arena *local[C64_ARENA_POOL_CAP];
+	unsigned n = 0;
+	pthread_mutex_lock(&arena_pool_lock);
+	while (arena_pool_count > keep)
+		local[n++] = arena_pool[--arena_pool_count];
+	pthread_mutex_unlock(&arena_pool_lock);
+	size_t freed = 0;
+	for (unsigned i = 0; i < n; ++i) {
+		freed += local[i]->link_bytes + local[i]->code_bytes;
+		arena_free_unmap(local[i]);
+	}
+	return freed;
+#else
+	(void)keep;
+	return 0;
+#endif
+}
+
+size_t c64_jit_arena_bytes(const c64_jit *j) {
+#if C64_NATIVE
+	if (!j)
+		return 0;
+	size_t total = 0;
+	for (const c64_rx_arena *a = j->arena_head; a; a = a->next)
+		total += a->link_bytes + a->code_bytes;
+	return total;
+#else
+	(void)j;
+	return 0;
+#endif
+}
+
+/* Seal and make all existing RX arenas read-only before fork() so the child
+	can safely retain inherited CoW block/chain tables and RX mappings without
+	either process ever writing to a shared arena memfd. */
+void c64_jit_arena_prefork(c64_jit *j) {
+#if C64_NATIVE
+	if (!j)
+		return;
+	bool has_rw = j->arena != nullptr;
+	for (c64_rx_arena *a = j->arena_head; !has_rw && a; a = a->next)
+		if (a->rw)
+			has_rw = true;
+	if (!has_rw)
+		return;
+	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
+		c64_host_bucket *bk = &j->buckets[bi];
+		for (size_t i = 0; i < bk->count; ++i) {
+			c64_executable *rx = &bk->blocks[i]->rx;
+			for (unsigned k = 0; k < rx->link_count; ++k) {
+				c64_bound_link *l = &rx->links[k];
+				if (!l->rw_jump)
+					continue;
+				if (l->patched)
+					c64_link_patch(j, l, nullptr);
+				l->rw_jump = nullptr;
+			}
+		}
+	}
+	for (c64_rx_arena *a = j->arena_head; a; a = a->next)
+		if (a->rw)
+			(void)c64_icache_flush_global(a->rx, a->rx + a->code_bytes);
+	j->icache_dirty = false;
+	if (j->arena) {
+		j->arena->state = C64_ARENA_SEALED;
+		j->arena->last_seen_epoch = j->gc_epoch;
+		release_arena(j->arena);
+		j->arena = nullptr;
+	}
+	for (c64_rx_arena *a = j->arena_head; a; a = a->next) {
+		if (a->rw) {
+			munmap(a->rw, a->code_bytes);
+			a->rw = nullptr;
+			if (j->rw_arena_count)
+				--j->rw_arena_count;
+		}
+	}
+#else
+	(void)j;
+#endif
+}
+

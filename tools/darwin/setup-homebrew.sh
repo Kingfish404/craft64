@@ -99,7 +99,7 @@ else
 fi
 export CRAFT64_DARWIN_PREFIX="\$PREFIX"
 extra_args=()
-# Route-A convenience until Route B maps /opt/homebrew -> \$CRAFT64_DARWIN_PREFIX in src/darwin/.
+# Route-A convenience until Route B maps /opt/homebrew -> \$CRAFT64_DARWIN_PREFIX in src/os/darwin/.
 if [[ "\$(basename "\$TARGET")" == "figlet" ]]; then
 	has_d=0
 	for a in "\$@"; do

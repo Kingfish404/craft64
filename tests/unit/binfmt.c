@@ -1,9 +1,9 @@
 #define _GNU_SOURCE
 #include "test.h"
-#include "base/endian.h"
+#include "core/base/endian.h"
 #include "cli/options.h"
 #include "craft64/loader.h"
-#include "linux/desktop/internal.h"
+#include "os/linux/desktop/internal.h"
 
 #include <elf.h>
 #include <fcntl.h>

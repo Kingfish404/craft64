@@ -1,13 +1,14 @@
-#include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
-#include "loader/host_thunk.h"
+#include "isa/aarch64/exec/exec.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/rv64.h"
+#include "bridge/thunk/host_thunk.h"
 #include "test.h"
-#include "vm/vm.h"
+#include "core/vm/vm.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
-#include "linux/desktop/internal.h"
+#include "os/linux/desktop/internal.h"
 #include <unistd.h>
 #endif
 
@@ -107,7 +108,7 @@ static void lazy_pages(void) {
 	e->context.x[1] = UINT64_C(0x123456789abcdef0);
 	c64_helper h;
 	C64_REQUIRE(c64_helper_classify(0xc89ffc01, &h)); /* stlr x1, [x0] */
-	C64_REQUIRE(c64_atomic(e, &h, &fault) == C64_EXIT_BLOCK);
+	C64_REQUIRE(c64_atomic(&e->exec, &h, &fault) == C64_EXIT_BLOCK);
 	c64_vm *copy;
 	C64_REQUIRE(c64_vm_clone(vm, &copy) == C64_OK);
 	c64_page *pinned = vm->pages[0];
@@ -343,4 +344,27 @@ void c64_test_vm(void) {
 	C64_CHECK(c64_host_thunk_matches_soname("libwebp.so.7"));
 	C64_CHECK(c64_host_thunk_matches_soname("libxxhash.so.0"));
 	c64_vm_destroy(vm);
+
+	c64_test_begin("vm-thunk-lifecycle-isolation");
+	/* Repeated create/destroy exceeding CB_SLOT_MAX (64) must reclaim slots on c64_vm_destroy. */
+	for (unsigned i = 0; i < 80; ++i) {
+		c64_vm *v = nullptr;
+		C64_REQUIRE(c64_vm_create(48, &v) == C64_OK);
+		c64_vm_register_thunk_pc(v, 0x10000u + (uint64_t)i * 4u, C64_LIBC_MEMCPY, false);
+		void *cb = c64_thunk_callback_alloc(v, 0x20000u + (uint64_t)i * 4u);
+		C64_CHECK(cb != nullptr);
+		c64_vm_destroy(v);
+	}
+	/* Two live VMs with the same guest callback PC must stay isolated by vm->id. */
+	c64_vm *va = nullptr, *vb = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &va) == C64_OK);
+	C64_REQUIRE(c64_vm_create(48, &vb) == C64_OK);
+	C64_CHECK(va->id != vb->id);
+	c64_vm_register_thunk_pc(va, 0x10000u, C64_LIBC_MEMCPY, false);
+	c64_vm_register_thunk_pc(vb, 0x10000u, C64_LIBC_MEMCPY, false);
+	void *cba = c64_thunk_callback_alloc(va, 0x30000u);
+	void *cbb = c64_thunk_callback_alloc(vb, 0x30000u);
+	C64_CHECK(cba != nullptr && cbb != nullptr && cba != cbb);
+	c64_vm_destroy(va);
+	c64_vm_destroy(vb);
 }

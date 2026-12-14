@@ -119,7 +119,7 @@ def main():
 		raise SystemExit("instruction ledger differs from the corpus/classifier output")
 	with (ROOT / "docs/testing/contracts.tsv").open() as f:
 		contracts = list(csv.DictReader(f, delimiter="\t"))
-	dispatched = set(re.findall(r"\[\d+\] = \w+", (ROOT / "src/linux/syscall.c").read_text()))
+	dispatched = set(re.findall(r"\[\d+\] = \w+", (ROOT / "src/os/linux/syscall.c").read_text()))
 	recorded = [row["source_anchor"] for row in contracts if row["group"] == "Linux syscall"]
 	if set(recorded) != dispatched or len(recorded) != len(dispatched):
 		raise SystemExit("syscall ledger differs from the dispatch table")

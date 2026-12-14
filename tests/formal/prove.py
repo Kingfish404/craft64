@@ -2,7 +2,7 @@
 """Formal SMT-LIB2 (QF_BV) verification of CRaft64 AArch64->RV64 invariants.
 
 Generates self-contained bit-vector proof obligations matching the exact
-implementations in src/aarch64/, src/ir/, src/jit/rv64/, and src/linux/desktop/,
+implementations in src/isa/aarch64/, src/compile/ir/, src/compile/backend/rv64/, and src/os/linux/desktop/,
 then proves each theorem (unsat of negation) across every installed SMT solver
 (Z3 and cvc5) for dual-solver cross-validation.
 """
@@ -436,7 +436,7 @@ def build_theorems() -> list[Theorem]:
 (assert (bvsge disp (bvneg #x00001000)))
 (assert (bvsle disp #x00000ffe))
 (assert (= (bvand disp #x00000001) #x00000000))
-; Exact encoding from src/jit/rv64/encode.c: rv_b()
+; Exact encoding from src/compile/target/rv64/encode.c: rv_b()
 (define-fun u () (_ BitVec 32) disp)
 (define-fun b12 () (_ BitVec 1) ((_ extract 12 12) u))
 (define-fun b11 () (_ BitVec 1) ((_ extract 11 11) u))
@@ -444,7 +444,7 @@ def build_theorems() -> list[Theorem]:
 (define-fun b4_1 () (_ BitVec 4) ((_ extract 4 1) u))
 (define-fun word () (_ BitVec 32)
 	(concat b12 b10_5 #b00000 #b00000 #b000 b4_1 b11 #b1100011))
-; Exact decoding from src/jit/rv64/model.c
+; Exact decoding from src/compile/target/rv64/model.c
 (define-fun dec () (_ BitVec 32)
 	((_ sign_extend 19)
 		(concat ((_ extract 31 31) word)

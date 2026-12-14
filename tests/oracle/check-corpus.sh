@@ -23,7 +23,7 @@ for index, line in enumerate(rows.decode().splitlines(), 1):
     layers[layer] += 1
     if layer == "D0" and int(number):
         ids.add(int(number))
-catalogue = Path("src/aarch64/opcodes.def").read_text()
+catalogue = Path("src/isa/aarch64/decode/opcodes.def").read_text()
 expected = {int(n) for n in re.findall(r"^C64_OPCODE\(\s*(\d+),", catalogue, re.M)}
 if ids != expected or expected != set(range(1, 74)) or layers != {"D0": 75, "D1": 1202, "D2": 156}:
     raise SystemExit("incomplete corpus coverage")

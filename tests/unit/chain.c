@@ -1,9 +1,9 @@
 #include "test.h"
-#include "compiler/storage.h"
-#include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
-#include "loader/host_thunk.h"
-#include "base/endian.h"
+#include "compile/cache/storage.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/rv64.h"
+#include "bridge/thunk/host_thunk.h"
+#include "core/base/endian.h"
 #include "../oracle/oracle.h"
 #include <math.h>
 #include <string.h>

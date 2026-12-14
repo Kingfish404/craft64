@@ -1,9 +1,9 @@
 #include "test.h"
 #include "../oracle/oracle.h"
-#include "jit/frontend.h"
-#include "jit/rv64/rv64.h"
-#include "loader/host_thunk.h"
-#include "host/linux/host.h"
+#include "runtime/jit/jit.h"
+#include "compile/backend/rv64/rv64.h"
+#include "bridge/thunk/host_thunk.h"
+#include "core/host/linux/host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

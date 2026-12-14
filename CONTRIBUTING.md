@@ -35,7 +35,7 @@ make -j"$(nproc)" all check
   -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -fno-common
   ```
 - Keep **zero external runtime dependencies** (`libc`, `libm`, `libdl`, and POSIX threads only).
-- Floating-point semantics (`src/aarch64/fp.c`) require `-fno-fast-math -frounding-math -ffp-contract=off` and must preserve IEEE-754 / AArch64 NaN and rounding behavior.
+- Floating-point semantics (`src/isa/aarch64/exec/fp.c`) require `-fno-fast-math -frounding-math -ffp-contract=off` and must preserve IEEE-754 / AArch64 NaN and rounding behavior.
 - Host C codegen for RV64 tiers intentionally omits `v` from `-march` so compiler auto-vectorization cannot emit unaligned `vle{16,32,64}.v` accesses on strict-alignment RVV cores; generated JIT code probes `Zba`/`Zbb`/`Zbs`/`Zicond` and RVV 1.0 dynamically at runtime.
 
 ### 2. Safety, W^X & Concurrency Invariants
@@ -58,10 +58,10 @@ When modifying tracked interfaces or tests, update their corresponding ledgers i
 | Change | Required companion updates |
 | --- | --- |
 | AArch64 decoder opcodes / helpers | `tests/oracle/corpus.tsv`, `docs/testing/instructions.tsv` (`unit-tests --evidence`) |
-| Linux syscall dispatch (`src/linux/syscall.c`) | `docs/testing/contracts.tsv`, `docs/specs/linux-abi.md` |
+| Linux syscall dispatch (`src/os/linux/syscall.c`) | `docs/testing/contracts.tsv`, `docs/specs/linux-abi.md` |
 | Tracked unit tests referenced in `contracts.tsv` | Refresh the corresponding `test_source_sha256` column in `docs/testing/contracts.tsv` |
 | CLI options (`src/cli/options.c`) | `docs/cli.md` (checked for exact parity with `--help`) |
-| Artifact keys / record wire format | `src/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tests/integration/wire.sh` |
+| Artifact keys / record wire format | `src/compile/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tests/integration/wire.sh` |
 | Version bump (`C64_VERSION` in `include/craft64/types.h`) | `CITATION.cff` (`version` field) |
 
 ### 5. Documentation & Desktop Runbooks
@@ -122,7 +122,7 @@ Run the targets matching the areas your PR touches before pushing:
 | Touched area | Recommended local verification commands |
 | --- | --- |
 | Any change (fast static check) | `./tools/check/hygiene.sh` |
-| Core runtime, CLI, IR, loader | `make -j"$(nproc)" all check` |
+| Core runtime, CLI, IR, loader | `make -j"$(nproc)" all check arch-check-host arch-check-rv64` |
 | Threading, VM, IPC, atomics, JIT cache | `make -j"$(nproc)" sanitize tsan` |
 | AArch64 decoder, helpers, lifters | `make -j"$(nproc)" oracle rv64-test cross-test` |
 | RV64/RVV codegen, Direct-VA, `--desktop` | `make -j"$(nproc)" rv64-test cross-test desktop-test rv64-desktop-test concurrency-test` |
