@@ -30,6 +30,7 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved);
 void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i);
+bool rv_v_crypto_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 void rv_v_reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t reserved);
 void rv_v_pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved);

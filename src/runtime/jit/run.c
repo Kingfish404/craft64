@@ -139,7 +139,7 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	j->use_memo = run->cache_mode != C64_CACHE_OFF;
 	j->va_mode = run->va_mode;
 	c64_host_caps caps = c64_host_capabilities();
-	j->isa = caps.scalar_isa | (caps.vlenb ? C64_RVV : 0u) |
+	j->isa = caps.scalar_isa | caps.ext_isa | (caps.vlenb ? C64_RVV : 0u) |
 			(caps.fast_lui_mem ? C64_FAST_LUI_MEM : 0u);
 	if (!c64_signals_enable())
 		j->va_mode = C64_VA_PORTABLE;

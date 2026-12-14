@@ -155,7 +155,7 @@ static bool shm_fingerprint(uint64_t out[2]) {
 		((uint64_t)sizeof(c64_shm_header) << 32) | sizeof(c64_shm_entry),
 		((uint64_t)sizeof(c64_shm_reloc) << 32) | ((uint64_t)sizeof(c64_shm_deopt) << 16) |
 			sizeof(c64_shm_link),
-		((uint64_t)caps.scalar_isa << 32) | ((uint64_t)caps.vlenb << 1) |
+		((uint64_t)(caps.scalar_isa | caps.ext_isa) << 32) | ((uint64_t)caps.vlenb << 1) |
 			(uint64_t)(caps.fast_lui_mem ? 1u : 0u),
 		(uint64_t)exe_st.st_dev,
 		(uint64_t)exe_st.st_ino,
@@ -241,8 +241,19 @@ static void shm_sweep_stale(int dir_fd, const char *keep_name) {
 			strcmp(name, keep_name) == 0)
 			continue;
 		struct stat st;
-		if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) &&
-			st.st_uid == geteuid() && now > st.st_mtim.tv_sec + SHM_STALE_SEC)
+		if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
+			st.st_uid != geteuid())
+			continue;
+		bool removable = now > st.st_mtim.tv_sec + SHM_STALE_SEC;
+		if (!removable) {
+			int cfd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+			if (cfd >= 0) {
+				if (flock(cfd, LOCK_EX | LOCK_NB) == 0)
+					removable = true;
+				close(cfd);
+			}
+		}
+		if (removable)
 			(void)unlinkat(dir_fd, name, 0);
 	}
 	closedir(d);
@@ -307,6 +318,10 @@ static bool shm_try_attach(int dir_fd, const char *name, const uint64_t fp[2]) {
 		close(fd);
 		return false;
 	}
+	(void)flock(fd, LOCK_SH | LOCK_NB);
+#ifdef MADV_HUGEPAGE
+	(void)madvise(map, (size_t)size, MADV_HUGEPAGE);
+#endif
 	uint32_t *buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET);
 	shm = (shm_region){
 		.base = map,
@@ -426,6 +441,10 @@ static bool shm_open_in_dir(const char *dir, uint64_t max_bytes, bool explicit_e
 		close(dir_fd);
 		return false;
 	}
+	(void)flock(fd, LOCK_SH | LOCK_NB);
+#ifdef MADV_HUGEPAGE
+	(void)madvise(map, (size_t)cap, MADV_HUGEPAGE);
+#endif
 	shm_sweep_stale(dir_fd, name);
 	flock(dir_fd, LOCK_UN);
 	close(dir_fd);

@@ -1,4 +1,6 @@
 #include "compile/ir/ir.h"
+#include "core/abi/versions.h"
+#include <string.h>
 
 uint32_t c64_ir_flags(uint64_t a, uint64_t b, uint64_t result, c64_ir_type type, bool subtract) {
 	unsigned width = c64_ir_width(type);
@@ -130,10 +132,40 @@ static inline uint32_t expr_sig(const c64_ir_op *op) {
 	SSA ID to the surviving definition. Rebuild the dense index after the
 	terminator has consumed the last old ID. */
 void c64_ir_fold(c64_ir *u) {
-	uint32_t sig[16] = {0};
+	bool has_join = false;
+	bool join_origin[C64_BLOCK_INSNS];
+	if (u->instructions > 2u) {
+		for (uint32_t i = 0; i < u->count; ++i) {
+			if (u->ops[i].tag != C64_IR_SIDE_EXIT)
+				continue;
+			uint64_t tgt = u->ops[i].imm;
+			for (uint32_t k = u->ops[i].origin + 1u;
+				k < u->instructions && k < C64_BLOCK_INSNS; ++k) {
+				if (u->origins[k].pc.value == tgt) {
+					if (!has_join) {
+						memset(join_origin, 0,
+								u->instructions < C64_BLOCK_INSNS ? u->instructions
+																: C64_BLOCK_INSNS);
+						has_join = true;
+					}
+					join_origin[k] = true;
+					break;
+				}
+			}
+		}
+	}
+	uint32_t cse[256] = {0};
+	uint32_t cse_floor = 0, last_origin = 0;
 	uint32_t count = 0, values = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_op op = u->ops[i];
+		if (has_join) {
+			while (last_origin < op.origin) {
+				++last_origin;
+				if (last_origin < C64_BLOCK_INSNS && join_origin[last_origin])
+					cse_floor = count;
+			}
+		}
 		uint32_t left = op.a ? u->definitions[op.a - 1] : 0;
 		uint32_t right = op.b ? u->definitions[op.b - 1] : 0;
 		if (op.a)
@@ -160,7 +192,25 @@ void c64_ir_fold(c64_ir *u) {
 			op.a = op.b = 0;
 		}
 		uint32_t keep = count;
-		if (op.dst && op.tag != C64_IR_IMPORT && op.tag != C64_IR_SELECT && op.tag != C64_IR_LOAD) {
+		if (op.tag == C64_IR_OFFSET && op.a && u->ops[left].tag == C64_IR_OFFSET &&
+			op.type == u->ops[left].type) {
+			uint64_t sum = (u->ops[left].imm + op.imm) & c64_low_mask(c64_ir_width(op.type));
+			if (sum) {
+				op.a = u->ops[left].a;
+				op.imm = sum;
+			} else {
+				uint32_t lim = left > 32 ? left - 32 : 0;
+				for (uint32_t k = left; k > lim; --k)
+					if (u->ops[k - 1].dst == u->ops[left].a) {
+						keep = k - 1;
+						break;
+					}
+			}
+		}
+		bool cse_eligible = false;
+		uint32_t h1 = 0, h2 = 0;
+		if (keep == count && op.dst && op.tag != C64_IR_IMPORT && op.tag != C64_IR_SELECT &&
+			op.tag != C64_IR_LOAD) {
 			bool zero = op.b && u->ops[right].tag == C64_IR_CONST && !u->ops[right].imm;
 			bool ones = op.b && u->ops[right].tag == C64_IR_CONST &&
 						u->ops[right].imm == c64_low_mask(c64_ir_width(op.type));
@@ -192,14 +242,18 @@ void c64_ir_fold(c64_ir *u) {
 				op.a = op.b = 0;
 				op.imm = 0;
 			} else {
-				/* A bounded local search with a 16-entry signature ring avoids scanning full ops. */
+				/* 2-way 256-slot direct-mapped CSE within a 128-op live-range cap. */
 				uint32_t s = expr_sig(&op);
-				uint32_t lim = count > 16 ? count - 16 : 0;
-				for (uint32_t j = count; j > lim; --j)
-					if (sig[(j - 1) & 15u] == s && same_expression(&op, &u->ops[j - 1])) {
-						keep = j - 1;
-						break;
-					}
+				h1 = (s ^ (s >> 16)) & 255u;
+				h2 = ((s >> 8) ^ (s >> 20)) & 255u;
+				uint32_t s1 = cse[h1], s2 = cse[h2];
+				if (s1 && s1 - 1u >= cse_floor && count - (s1 - 1u) <= 128u &&
+					same_expression(&op, &u->ops[s1 - 1u]))
+					keep = s1 - 1u;
+				else if (s2 && s2 - 1u >= cse_floor && count - (s2 - 1u) <= 128u &&
+						same_expression(&op, &u->ops[s2 - 1u]))
+					keep = s2 - 1u;
+				cse_eligible = true;
 			}
 		}
 		if (op.dst) {
@@ -208,7 +262,11 @@ void c64_ir_fold(c64_ir *u) {
 				continue;
 			op.dst = ++values;
 		}
-		sig[count & 15u] = expr_sig(&op);
+		if (cse_eligible) {
+			if (cse[h1] && h2 != h1)
+				cse[h2] = cse[h1];
+			cse[h1] = count + 1u;
+		}
 		u->ops[count++] = op;
 	}
 	if (u->term.value)

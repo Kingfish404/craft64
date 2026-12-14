@@ -210,10 +210,22 @@ bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, b
 		if (i < p->sparse_count && p->sparse[i].start <= page) {
 			if (access_permitted(p->sparse[i].perm, access)) {
 				c64_sparse_extent ext = p->sparse[i];
-				uint64_t chunk_sz = (ext.end - ext.start >= UINT64_C(0x40000) &&
-									c64_host_memory_available() >= (UINT64_C(1) << 30))
-										? UINT64_C(0x40000)
-										: UINT64_C(0x10000);
+				uint64_t avail = c64_host_memory_available();
+				uint64_t base_sz =
+					(ext.end - ext.start >= UINT64_C(0x40000) && avail >= (UINT64_C(1) << 30))
+						? UINT64_C(0x40000)
+						: UINT64_C(0x10000);
+				uint64_t chunk_sz = base_sz;
+				if (base_sz == UINT64_C(0x40000) && avail >= (UINT64_C(2) << 30)) {
+					if (p->sparse_last_end && page >= p->sparse_last_end &&
+						page - p->sparse_last_end < (UINT64_C(1) << 21)) {
+						if (p->sparse_seq_shift < 3u)
+							++p->sparse_seq_shift;
+					} else {
+						p->sparse_seq_shift = 0;
+					}
+					chunk_sz = base_sz << p->sparse_seq_shift;
+				}
 				uint64_t chunk_start = page & ~(chunk_sz - 1u);
 				if (chunk_start < ext.start)
 					chunk_start = ext.start;
@@ -221,6 +233,8 @@ bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, b
 				if (chunk_end > ext.end)
 					chunk_end = ext.end;
 				ok = materialize_extent_slice(p, &ext, chunk_start, chunk_end);
+				if (ok)
+					p->sparse_last_end = chunk_end;
 			} else if (prot_fault) {
 				*prot_fault = true;
 			}

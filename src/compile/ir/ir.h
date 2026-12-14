@@ -114,6 +114,7 @@ bool c64_ir_has_value(c64_ir_tag tag);
 uint32_t c64_ir_flags(uint64_t a, uint64_t b, uint64_t result, c64_ir_type type, bool subtract);
 uint64_t c64_ir_evaluate(const c64_ir_op *op, uint64_t a, uint64_t b, uint32_t nzcv);
 void c64_region_forward(c64_ir *u);
+bool c64_region_mem_forward(c64_ir *u, bool allow_store_forward);
 void c64_ir_dead_flags(const c64_ir *u, bool *dead);
 bool c64_ir_flags_killed(const c64_ir *u);
 bool c64_ir_flags_killed_mem(const c64_ir *u, bool ignore_mem);

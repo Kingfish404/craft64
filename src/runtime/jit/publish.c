@@ -212,9 +212,10 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	unsigned isa = j ? j->isa : 0;
 	if (!j) {
 		c64_host_caps caps = c64_host_capabilities();
-		isa = caps.scalar_isa | (caps.vlenb ? C64_RVV : 0u);
+		isa = caps.scalar_isa | caps.ext_isa | (caps.vlenb ? C64_RVV : 0u);
 	}
-	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV) & ~isa) || (!locally_compiled && !c64_baseline_matches(a)))
+	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
+		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
 	size_t n = a->word_count * 4;
 	bool batch = j && j->batching;

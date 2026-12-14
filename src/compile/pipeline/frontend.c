@@ -275,6 +275,12 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 #endif
 	c64_region_forward(&unit);
 	c64_ir_fold(&unit);
+	if (!r->key.exact) {
+		bool store_fwd = (r->key.flags & C64_DIRECT_VA) != 0 &&
+						(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)) != 0;
+		if (c64_region_mem_forward(&unit, store_fwd))
+			c64_ir_fold(&unit);
+	}
 	*count = (unsigned)c64_ir_successors(&term, successors);
 	out->key = r->key;
 	return rv_lower_inplace(&unit, out, seal);

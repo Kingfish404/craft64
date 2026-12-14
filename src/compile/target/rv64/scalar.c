@@ -45,7 +45,8 @@ static unsigned identify(uint32_t w, unsigned isa) {
 bool rv_decode_isa(uint32_t w, unsigned isa, rv_decoded *d) {
 	if (rv_decode(w, d))
 		return true;
-	if (!((isa & C64_RVV) && rv_vector_word(w)) && identify(w, isa) == RV_SCALAR_COUNT)
+	if (!((isa & C64_RVV) && rv_vector_word(w)) && !rv_vcrypto_word(w, isa) &&
+		identify(w, isa) == RV_SCALAR_COUNT)
 		return false;
 	if (d)
 		*d = (rv_decoded){.opcode = w & 127,

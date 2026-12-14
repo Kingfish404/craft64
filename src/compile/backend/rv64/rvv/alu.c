@@ -203,6 +203,10 @@ static int rv_v_alu_emit_perm_arith(rv_emitter *e, const c64_helper *h, unsigned
 		break;
 	}
 	case C64_H_VRBIT: {
+		if (rv_has(e, C64_ZVBB)) {
+			rv_v_op(e, 18, MVV, d, n, 10); /* vbrev.v */
+			break;
+		}
 		unsigned t1 = rv_v_scratch(e, &reserved), t2 = rv_v_scratch(e, &reserved);
 		/* Reverse bits in each 8-bit lane: swap nibbles, 2-bit pairs, adjacent bits. */
 		rv_v_op(e, 40, VI, t1, n, 4);
@@ -503,6 +507,10 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 		break;
 	}
 	case C64_H_CNT: {
+		if (rv_has(e, C64_ZVBB)) {
+			rv_v_op(e, 18, MVV, d, n, 14); /* vcpop.v */
+			break;
+		}
 		unsigned t = rv_v_scratch(e, &reserved);
 		rv_li(e, R_A0, 0x55);
 		rv_v_op(e, 40, VI, t, n, 1);
@@ -548,6 +556,10 @@ static int rv_v_alu_emit_basic(rv_emitter *e, const c64_helper *h, unsigned i,
 		break;
 	}
 	case C64_H_VBIC: {
+		if (rv_has(e, C64_ZVBB)) {
+			rv_v_op(e, 1, VV, d, n, m); /* vandn.vv */
+			break;
+		}
 		unsigned t = rv_v_scratch(e, &reserved);
 		rv_v_op(e, 11, VI, t, m, 31);
 		rv_v_op(e, 9, VV, d, n, t);
@@ -710,7 +722,8 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		size = 2;
 	if (h->id == C64_H_ADDP_SCALAR || h->id == C64_H_MOVI_D || h->id == C64_H_VFIMM_D)
 		size = 8;
-	if (h->id == C64_H_CNT || h->id == C64_H_EXT || h->id == C64_H_TBL || h->id == C64_H_TBX)
+	if (h->id == C64_H_CNT || h->id == C64_H_VRBIT || h->id == C64_H_EXT ||
+		h->id == C64_H_TBL || h->id == C64_H_TBX)
 		size = 1;
 	if ((h->id >= C64_H_VAND && h->id <= C64_H_VEOR) || h->id == C64_H_VNOT ||
 		h->id == C64_H_BIT || h->id == C64_H_BIF || h->id == C64_H_BSL)

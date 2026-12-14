@@ -25,7 +25,7 @@ static uint32_t available_cpus(void) {
 }
 
 c64_host_caps c64_host_capabilities(void) {
-	unsigned isa = 0, vlenb = 0;
+	unsigned isa = 0, ext = 0, vlenb = 0;
 	bool fast_lui_mem = false;
 #if defined(__riscv)
 	bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
@@ -40,6 +40,13 @@ c64_host_caps c64_host_capabilities(void) {
 			isa |= C64_ZBB;
 		if (p.value & RISCV_HWPROBE_EXT_ZBS)
 			isa |= C64_ZBS;
+		if (p.value & (UINT64_C(1) << 7)) /* Zbc */
+			ext |= C64_ZBC;
+		if (p.value & (UINT64_C(1) << 17)) /* Zvbb */
+			ext |= C64_ZVBB;
+		if ((p.value & ((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) ==
+			((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) /* Zvbc+Zvkned+Zvknha */
+			ext |= C64_ZVCRYPTO;
 		if (p.value & (UINT64_C(1) << 35))
 			isa |= C64_ZICOND;
 		if (p.value & (UINT64_C(1) << 32))
@@ -64,17 +71,23 @@ c64_host_caps c64_host_capabilities(void) {
 	const char *override = secure_getenv("CRAFT64_TEST_ISA");
 	if (override && !strcmp(override, "gc")) {
 		isa = 0;
+		ext = 0;
 		vlenb = 0;
 	}
 	const char *disable = secure_getenv("CRAFT64_TEST_RVV");
 	if (disable && !strcmp(disable, "off"))
 		vlenb = 0;
-	if (override && !strcmp(override, "rva22"))
+	if (!vlenb)
+		ext &= ~(unsigned)(C64_ZVBB | C64_ZVCRYPTO);
+	if (override && !strcmp(override, "rva22")) {
 		isa = C64_ZBA | C64_ZBB | C64_ZBS;
-	else if (override && !strcmp(override, "rva23"))
+		ext &= ~(unsigned)(C64_ZBC | C64_ZVBB | C64_ZVCRYPTO);
+	} else if (override && !strcmp(override, "rva23")) {
 		isa = C64_SCALAR_ISA;
+	}
 #endif
 	return (c64_host_caps){.scalar_isa = isa,
+							.ext_isa = ext,
 							.vlenb = vlenb,
 							.probed_isa = probed,
 							.available_cpus = available_cpus(),

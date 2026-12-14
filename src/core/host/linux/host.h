@@ -3,7 +3,7 @@
 #include "craft64/types.h"
 
 typedef struct {
-	uint32_t available_cpus, scalar_isa, probed_isa, vlenb;
+	uint32_t available_cpus, scalar_isa, probed_isa, ext_isa, vlenb;
 	bool fast_lui_mem;
 } c64_host_caps;
 

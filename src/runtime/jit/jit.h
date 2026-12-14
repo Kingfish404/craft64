@@ -48,6 +48,7 @@ typedef struct {
 	c64_fault_map faults;
 	uint64_t incoming_epoch;
 	uint8_t guard_fails;
+	int8_t page2_delta;
 	bool negative, helper, kills_flags, unguarded, published;
 } c64_jit_block;
 typedef struct c64_bound_link {

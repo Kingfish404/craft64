@@ -1,4 +1,5 @@
 #include "bridge/thunk/host_thunk.h"
+#include "bridge/thunk/thunk_cpu_internal.h"
 #include "runtime/state/session.h"
 #include <string.h>
 
@@ -24,6 +25,81 @@ static uint64_t thunk_openssl_hash(c64_native_frame *f, void *host_sym) {
 		c64_reservation_clear((c64_reservation *)f->reservation);
 	f->ctx->x[0] = ret ? md_g : 0;
 	return 1;
+}
+
+/* OpenSSL SHA_CTX (96B), SHA256_CTX (112B), SHA512_CTX (216B) are pure POD
+	integer structs with identical layout across AArch64 and RV64 LP64. */
+enum { C64_SHA1_CTX_BYTES = 96, C64_SHA256_CTX_BYTES = 112, C64_SHA512_CTX_BYTES = 216 };
+
+static uint64_t thunk_sha_init(c64_native_frame *f, void *host_sym, size_t ctx_bytes) {
+	void *ctx = c64_thunk_g2h(f, f->ctx->x[0], ctx_bytes, true);
+	if (!ctx)
+		return 0;
+	int (*fn)(void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int rc = fn(ctx);
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t thunk_sha_update(c64_native_frame *f, void *host_sym, size_t ctx_bytes) {
+	void *ctx = c64_thunk_g2h(f, f->ctx->x[0], ctx_bytes, true);
+	size_t len = (size_t)f->ctx->x[2];
+	const void *data = len ? c64_thunk_g2h(f, f->ctx->x[1], len, false) : nullptr;
+	if (!ctx || (len && !data))
+		return 0;
+	int (*fn)(void *, const void *, size_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int rc = fn(ctx, data, len);
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t thunk_sha_final(c64_native_frame *f, void *host_sym, size_t ctx_bytes,
+								size_t md_bytes) {
+	void *md = c64_thunk_g2h(f, f->ctx->x[0], md_bytes, true);
+	void *ctx = c64_thunk_g2h(f, f->ctx->x[1], ctx_bytes, true);
+	if (!md || !ctx)
+		return 0;
+	int (*fn)(unsigned char *, void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int rc = fn((unsigned char *)md, ctx);
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t thunk_sha1_init(c64_native_frame *f, void *s) {
+	return thunk_sha_init(f, s, C64_SHA1_CTX_BYTES);
+}
+static uint64_t thunk_sha1_update(c64_native_frame *f, void *s) {
+	return thunk_sha_update(f, s, C64_SHA1_CTX_BYTES);
+}
+static uint64_t thunk_sha1_final(c64_native_frame *f, void *s) {
+	return thunk_sha_final(f, s, C64_SHA1_CTX_BYTES, 20);
+}
+static uint64_t thunk_sha256_init(c64_native_frame *f, void *s) {
+	return thunk_sha_init(f, s, C64_SHA256_CTX_BYTES);
+}
+static uint64_t thunk_sha256_update(c64_native_frame *f, void *s) {
+	return thunk_sha_update(f, s, C64_SHA256_CTX_BYTES);
+}
+static uint64_t thunk_sha256_final(c64_native_frame *f, void *s) {
+	return thunk_sha_final(f, s, C64_SHA256_CTX_BYTES, 32);
+}
+static uint64_t thunk_sha512_init(c64_native_frame *f, void *s) {
+	return thunk_sha_init(f, s, C64_SHA512_CTX_BYTES);
+}
+static uint64_t thunk_sha512_update(c64_native_frame *f, void *s) {
+	return thunk_sha_update(f, s, C64_SHA512_CTX_BYTES);
+}
+static uint64_t thunk_sha512_final(c64_native_frame *f, void *s) {
+	return thunk_sha_final(f, s, C64_SHA512_CTX_BYTES, 64);
 }
 
 /* OpenSSL AES_KEY layout (unsigned int rd_key[60]; int rounds;) is identical
@@ -555,6 +631,25 @@ static const c64_host_sym_desc libz_syms[] = {
 	{"compress2", nullptr, thunk_zlib_buf5, false},
 	{"uncompress", nullptr, thunk_zlib_buf4, false},
 	{"uncompress2", "i:wwpw", nullptr, false},
+	{"deflateInit_", nullptr, c64_thunk_deflate_init, false},
+	{"deflateInit2_", nullptr, c64_thunk_deflate_init2, false},
+	{"deflate", nullptr, c64_thunk_deflate, false},
+	{"deflateEnd", nullptr, c64_thunk_deflate_end, false},
+	{"deflateReset", nullptr, c64_thunk_deflate_reset, false},
+	{"deflateBound", nullptr, c64_thunk_deflate_bound, false},
+	{"deflateSetDictionary", nullptr, c64_thunk_deflate_set_dict, false},
+	{"deflateParams", nullptr, c64_thunk_deflate_params, false},
+	{"deflatePrime", nullptr, c64_thunk_deflate_prime, false},
+	{"deflatePending", nullptr, c64_thunk_deflate_pending, false},
+	{"inflateInit_", nullptr, c64_thunk_inflate_init, false},
+	{"inflateInit2_", nullptr, c64_thunk_inflate_init2, false},
+	{"inflate", nullptr, c64_thunk_inflate, false},
+	{"inflateEnd", nullptr, c64_thunk_inflate_end, false},
+	{"inflateReset", nullptr, c64_thunk_inflate_reset, false},
+	{"inflateReset2", nullptr, c64_thunk_inflate_reset2, false},
+	{"inflateSetDictionary", nullptr, c64_thunk_inflate_set_dict, false},
+	{"inflateSync", nullptr, c64_thunk_inflate_sync, false},
+	{"inflateSyncPoint", nullptr, c64_thunk_inflate_sync_point, false},
 };
 
 static const char *const libzstd_names[] = {"libzstd.so.1", "libzstd.so", nullptr};
@@ -578,10 +673,19 @@ static const char *const libcrypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.
 											nullptr};
 static const c64_host_sym_desc libcrypto_syms[] = {
 	{"SHA1", nullptr, thunk_openssl_hash, false},
+	{"SHA1_Init", nullptr, thunk_sha1_init, false},
+	{"SHA1_Update", nullptr, thunk_sha1_update, false},
+	{"SHA1_Final", nullptr, thunk_sha1_final, false},
 	{"SHA224", nullptr, thunk_openssl_hash, false},
 	{"SHA256", nullptr, thunk_openssl_hash, false},
+	{"SHA256_Init", nullptr, thunk_sha256_init, false},
+	{"SHA256_Update", nullptr, thunk_sha256_update, false},
+	{"SHA256_Final", nullptr, thunk_sha256_final, false},
 	{"SHA384", nullptr, thunk_openssl_hash, false},
 	{"SHA512", nullptr, thunk_openssl_hash, false},
+	{"SHA512_Init", nullptr, thunk_sha512_init, false},
+	{"SHA512_Update", nullptr, thunk_sha512_update, false},
+	{"SHA512_Final", nullptr, thunk_sha512_final, false},
 	{"MD5", nullptr, thunk_openssl_hash, false},
 	{"CRYPTO_memcmp", "i:ppl", nullptr, false},
 	{"RAND_bytes", nullptr, thunk_rand_bytes, false},

@@ -19,6 +19,9 @@ typedef struct {
 	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
 		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp, sfp_batch_active, sfp_batch_defer_flag;
 	uint32_t sfp_batch_origin, loop_q_pin, loop_q_ro, last_simd;
+	uint32_t last_aes_origin, last_aes_word_off;
+	uint8_t last_aes_rd;
+	bool last_aes_valid, last_aes_dec;
 	uint8_t sfp_batch_f_dirty, sfp_batch_f_double, sfp_batch_written, sfp_batch_tiny,
 		sfp_batch_tiny_dbl;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
@@ -110,6 +113,7 @@ static inline bool rv_no_budget_count(const rv_emitter *e) {
 	return e->chain && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !e->art->key.exact;
 }
 void rv_vector_emit(rv_emitter *e, unsigned origin);
+bool rv_v_crypto_native(const c64_helper *h, unsigned flags);
 void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
 void rv_vector_loop_sync(rv_emitter *e);

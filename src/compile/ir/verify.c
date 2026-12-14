@@ -97,9 +97,11 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
 				h.id != C64_H_DMB && h.id != C64_H_DSB && h.id != C64_H_ISB &&
 				h.id != C64_H_CLREX && h.id != C64_H_LDXR && h.id != C64_H_LDAXR &&
 				h.id != C64_H_STXR && h.id != C64_H_STLXR &&
-				h.id != C64_H_LDAR && h.id != C64_H_STLR && h.id != C64_H_CAS &&
+				h.id != C64_H_LDAR && h.id != C64_H_LDAPR && h.id != C64_H_LDAPUR &&
+				h.id != C64_H_STLR && h.id != C64_H_STLUR && h.id != C64_H_CAS &&
 				h.id != C64_H_LDADD && h.id != C64_H_LDCLR && h.id != C64_H_LDEOR &&
-				h.id != C64_H_LDSET && h.id != C64_H_SWP &&
+				h.id != C64_H_LDSET && h.id != C64_H_LDSMAX && h.id != C64_H_LDSMIN &&
+				h.id != C64_H_LDUMAX && h.id != C64_H_LDUMIN && h.id != C64_H_SWP &&
 				h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
 				h.id != C64_H_READ_TPIDRRO &&
 				h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&

@@ -94,6 +94,8 @@ typedef struct {
 struct c64_process {
 	c64_sparse_extent *sparse;
 	size_t sparse_count, sparse_capacity;
+	uint64_t sparse_last_end;
+	unsigned sparse_seq_shift;
 	bool desktop, locks_ready, fork_child, fork_keep_slice, fork_pool_stale;
 	c64_run_config run;
 	const char *rootfs_path;

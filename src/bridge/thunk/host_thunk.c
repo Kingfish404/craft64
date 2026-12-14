@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "bridge/thunk/host_thunk.h"
+#include "bridge/thunk/thunk_cpu_internal.h"
 #include "core/base/endian.h"
 #include "runtime/state/session.h"
 #include <pthread.h>
@@ -13,9 +14,43 @@ enum {
 	STR_CACHE_MAX = 512
 };
 
+enum {
+	SIG_RET_INVALID = 0,
+	SIG_RET_V,
+	SIG_RET_I,
+	SIG_RET_U,
+	SIG_RET_L,
+	SIG_RET_P,
+	SIG_RET_S,
+	SIG_RET_F,
+	SIG_RET_D
+};
+
+enum {
+	SIG_ARG_I = 1,
+	SIG_ARG_U,
+	SIG_ARG_L,
+	SIG_ARG_P,
+	SIG_ARG_W,
+	SIG_ARG_O,
+	SIG_ARG_C,
+	SIG_ARG_F,
+	SIG_ARG_D
+};
+
+typedef struct {
+	uint8_t ret_kind;
+	uint8_t nargs;
+	uint8_t ni, nf, nd;
+	bool valid;
+	bool pure_int_fast;
+	uint8_t arg_kinds[16];
+} sig_plan;
+
 typedef struct {
 	void *host_sym;
 	const c64_host_sym_desc *desc;
+	sig_plan plan;
 	uint64_t stub_vm_id;
 	uint64_t stub_pc;
 } host_slot;
@@ -253,6 +288,60 @@ static bool desc_is_leaf_host(const c64_host_sym_desc *desc, bool from_cpu_lib) 
 	return !desc->custom && desc->sig && desc->sig[0] != 's' && !strchr(desc->sig, 'c');
 }
 
+static sig_plan compile_sig_plan(const char *sig) {
+	sig_plan p = {0};
+	if (!sig || sig[1] != ':')
+		return p;
+	switch (sig[0]) {
+	case 'v': p.ret_kind = SIG_RET_V; break;
+	case 'i': p.ret_kind = SIG_RET_I; break;
+	case 'u': p.ret_kind = SIG_RET_U; break;
+	case 'l': p.ret_kind = SIG_RET_L; break;
+	case 'p': p.ret_kind = SIG_RET_P; break;
+	case 's': p.ret_kind = SIG_RET_S; break;
+	case 'f': p.ret_kind = SIG_RET_F; break;
+	case 'd': p.ret_kind = SIG_RET_D; break;
+	default: return p;
+	}
+	bool pure_int = p.ret_kind != SIG_RET_F && p.ret_kind != SIG_RET_D;
+	for (const char *s = sig + 2; *s; ++s) {
+		if (p.nargs >= 16)
+			return (sig_plan){0};
+		uint8_t k = 0;
+		switch (*s) {
+		case 'i': k = SIG_ARG_I; ++p.ni; break;
+		case 'u': k = SIG_ARG_U; ++p.ni; break;
+		case 'l': k = SIG_ARG_L; ++p.ni; break;
+		case 'p': k = SIG_ARG_P; ++p.ni; pure_int = false; break;
+		case 'w': k = SIG_ARG_W; ++p.ni; pure_int = false; break;
+		case 'o': k = SIG_ARG_O; ++p.ni; pure_int = false; break;
+		case 'c': k = SIG_ARG_C; ++p.ni; pure_int = false; break;
+		case 'f':
+			if (p.nf + p.nd >= 8)
+				return (sig_plan){0};
+			k = SIG_ARG_F;
+			++p.nf;
+			pure_int = false;
+			break;
+		case 'd':
+			if (p.nf + p.nd >= 8)
+				return (sig_plan){0};
+			k = SIG_ARG_D;
+			++p.nd;
+			pure_int = false;
+			break;
+		default:
+			return (sig_plan){0};
+		}
+		if (p.ni > 16)
+			return (sig_plan){0};
+		p.arg_kinds[p.nargs++] = k;
+	}
+	p.pure_int_fast = pure_int && p.ni <= 8;
+	p.valid = true;
+	return p;
+}
+
 static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, bool is_leaf) {
 	uint16_t leaf_bit = is_leaf ? (uint16_t)C64_THUNK_HOST_LEAF : 0u;
 	pthread_mutex_lock(&host_lock);
@@ -268,7 +357,8 @@ static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, b
 		return C64_LIBC_NONE;
 	}
 	unsigned idx = host_slot_count;
-	host_slots[idx] = (host_slot){.host_sym = host_sym, .desc = desc};
+	sig_plan plan = (!desc->custom && desc->sig) ? compile_sig_plan(desc->sig) : (sig_plan){0};
+	host_slots[idx] = (host_slot){.host_sym = host_sym, .desc = desc, .plan = plan};
 	__atomic_store_n(&host_slot_count, idx + 1, __ATOMIC_RELEASE);
 	uint16_t id = (uint16_t)((C64_THUNK_HOST_BASE + idx) | leaf_bit);
 	pthread_mutex_unlock(&host_lock);
@@ -465,6 +555,7 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 		}
 	}
 	pthread_mutex_unlock(&arena_lock);
+	c64_zlib_stream_cleanup(vm);
 }
 
 /* --- Generic Signature-Driven ABI Marshaller --- */
@@ -507,99 +598,106 @@ static uint64_t read_guest_arg(c64_native_frame *f, unsigned idx) {
 	return c64_thunk_read_arg(f, idx);
 }
 
-static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const char *sig,
+static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const sig_plan *plan,
 									bool require_exact_va) {
-	if (!f || !host_sym || !sig)
+	if (!f || !host_sym || !plan || !plan->valid)
 		return 0;
 	if (require_exact_va && f->bias != 0)
 		return 0;
-	char ret_t = sig[0];
-	if (sig[1] != ':')
-		return 0;
+	uint8_t ret_k = plan->ret_kind;
+	uint64_t res = 0;
+	if (plan->pure_int_fast) {
+		uint64_t a[8] = {0};
+		const uint64_t *x = f->ctx->x;
+		for (unsigned k = 0; k < plan->nargs; ++k) {
+			uint8_t ak = plan->arg_kinds[k];
+			if (ak == SIG_ARG_I)
+				a[k] = (uint64_t)(int64_t)(int32_t)x[k];
+			else if (ak == SIG_ARG_U)
+				a[k] = x[k] & UINT32_MAX;
+			else
+				a[k] = x[k];
+		}
+		typedef uint64_t (*fn8_t)(uint64_t, uint64_t, uint64_t, uint64_t,
+								uint64_t, uint64_t, uint64_t, uint64_t);
+		fn8_t fn;
+		memcpy(&fn, &host_sym, sizeof(fn));
+		res = fn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+		goto write_ret;
+	}
 	uint64_t iargs[16] = {0};
 	float fargs[8] = {0};
 	double dargs[8] = {0};
 	unsigned ni = 0, nf = 0, nd = 0;
-	for (const char *s = sig + 2; *s; ++s) {
-		if (ni >= 16)
-			return 0;
-		switch (*s) {
-		case 'i':
-			iargs[ni] = (uint64_t)(int64_t)(int32_t)read_guest_arg(f, ni);
-			++ni;
+	for (unsigned k = 0; k < plan->nargs; ++k) {
+		uint8_t ak = plan->arg_kinds[k];
+		if (ak == SIG_ARG_F) {
+			fargs[nf] = ctx_f32(f->ctx, nf + nd);
+			++nf;
+			continue;
+		}
+		if (ak == SIG_ARG_D) {
+			dargs[nd] = ctx_f64(f->ctx, nf + nd);
+			++nd;
+			continue;
+		}
+		uint64_t raw = ni < 8u ? f->ctx->x[ni] : read_guest_arg(f, ni);
+		switch (ak) {
+		case SIG_ARG_I:
+			iargs[ni++] = (uint64_t)(int64_t)(int32_t)raw;
 			break;
-		case 'u':
-			iargs[ni] = read_guest_arg(f, ni) & UINT32_MAX;
-			++ni;
+		case SIG_ARG_U:
+			iargs[ni++] = raw & UINT32_MAX;
 			break;
-		case 'l':
-			iargs[ni] = read_guest_arg(f, ni);
-			++ni;
+		case SIG_ARG_L:
+			iargs[ni++] = raw;
 			break;
-		case 'p': {
-			uint64_t g = read_guest_arg(f, ni);
-			if (!g) {
+		case SIG_ARG_P: {
+			if (!raw) {
 				iargs[ni++] = 0;
 			} else {
-				void *h = c64_thunk_g2h(f, g, 0, false);
+				void *h = c64_thunk_g2h(f, raw, 0, false);
 				if (!h)
 					return 0;
 				iargs[ni++] = (uintptr_t)h;
 			}
 			break;
 		}
-		case 'w': {
-			uint64_t g = read_guest_arg(f, ni);
-			if (!g) {
+		case SIG_ARG_W: {
+			if (!raw) {
 				iargs[ni++] = 0;
 			} else {
-				void *h = c64_thunk_g2h(f, g, 0, true);
+				void *h = c64_thunk_g2h(f, raw, 0, true);
 				if (!h)
 					return 0;
 				iargs[ni++] = (uintptr_t)h;
 			}
 			break;
 		}
-		case 'o': {
-			/* GL buffer offset (small int) or client memory pointer. */
-			uint64_t g = read_guest_arg(f, ni);
-			if (!g || g < 0x10000u) {
-				iargs[ni++] = g;
+		case SIG_ARG_O: {
+			if (!raw || raw < 0x10000u) {
+				iargs[ni++] = raw;
 			} else {
-				void *h = c64_thunk_g2h(f, g, 0, false);
+				void *h = c64_thunk_g2h(f, raw, 0, false);
 				if (!h)
-					h = c64_thunk_g2h(f, g, 1, false);
-				iargs[ni++] = h ? (uintptr_t)h : g;
+					h = c64_thunk_g2h(f, raw, 1, false);
+				iargs[ni++] = h ? (uintptr_t)h : raw;
 			}
 			break;
 		}
-		case 'c': {
-			uint64_t g = read_guest_arg(f, ni);
-			void *cb = g ? c64_thunk_callback_alloc(f->vm, g) : nullptr;
-			if (g && !cb)
+		case SIG_ARG_C: {
+			void *cb = raw ? c64_thunk_callback_alloc(f->vm, raw) : nullptr;
+			if (raw && !cb)
 				return 0;
 			iargs[ni++] = (uintptr_t)cb;
 			break;
 		}
-		case 'f':
-			if (nf + nd >= 8)
-				return 0;
-			fargs[nf] = ctx_f32(f->ctx, nf + nd);
-			++nf;
-			break;
-		case 'd':
-			if (nf + nd >= 8)
-				return 0;
-			dargs[nd] = ctx_f64(f->ctx, nf + nd);
-			++nd;
-			break;
 		default:
 			return 0;
 		}
 	}
 
-	uint64_t res = 0;
-	if (!nf && !nd && ret_t != 'f' && ret_t != 'd') {
+	if (!nf && !nd && ret_k != SIG_RET_F && ret_k != SIG_RET_D) {
 		typedef uint64_t (*fn16_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
 									uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
 									uint64_t, uint64_t, uint64_t, uint64_t);
@@ -608,7 +706,7 @@ static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const ch
 		res = fn(iargs[0], iargs[1], iargs[2], iargs[3], iargs[4], iargs[5], iargs[6], iargs[7],
 				iargs[8], iargs[9], iargs[10], iargs[11], iargs[12], iargs[13], iargs[14],
 				iargs[15]);
-	} else if (nd == 0 && ret_t == 'v') {
+	} else if (nd == 0 && ret_k == SIG_RET_V) {
 		if (ni == 0 && nf == 1) {
 			void (*fn)(float);
 			memcpy(&fn, &host_sym, sizeof(fn));
@@ -656,20 +754,20 @@ static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const ch
 		} else {
 			return 0;
 		}
-	} else if (nf == 0 && nd == 1 && ni == 0 && ret_t == 'v') {
+	} else if (nf == 0 && nd == 1 && ni == 0 && ret_k == SIG_RET_V) {
 		void (*fn)(double);
 		memcpy(&fn, &host_sym, sizeof(fn));
 		fn(dargs[0]);
-	} else if (nf == 0 && nd == 2 && ni == 0 && ret_t == 'v') {
+	} else if (nf == 0 && nd == 2 && ni == 0 && ret_k == SIG_RET_V) {
 		void (*fn)(double, double);
 		memcpy(&fn, &host_sym, sizeof(fn));
 		fn(dargs[0], dargs[1]);
-	} else if (ret_t == 'f' && !nf && !nd) {
+	} else if (ret_k == SIG_RET_F && !nf && !nd) {
 		float (*fn)(uint64_t, uint64_t, uint64_t, uint64_t);
 		memcpy(&fn, &host_sym, sizeof(fn));
 		ctx_set_f32(f->ctx, fn(iargs[0], iargs[1], iargs[2], iargs[3]));
 		return 1;
-	} else if (ret_t == 'd' && !nf && !nd) {
+	} else if (ret_k == SIG_RET_D && !nf && !nd) {
 		double (*fn)(uint64_t, uint64_t, uint64_t, uint64_t);
 		memcpy(&fn, &host_sym, sizeof(fn));
 		ctx_set_f64(f->ctx, fn(iargs[0], iargs[1], iargs[2], iargs[3]));
@@ -678,21 +776,22 @@ static uint64_t c64_thunk_call_sig(c64_native_frame *f, void *host_sym, const ch
 		return 0;
 	}
 
-	if (ret_t == 's') {
+write_ret:
+	if (ret_k == SIG_RET_S) {
 		const char *str = nullptr;
 		uintptr_t rp = (uintptr_t)res;
 		memcpy(&str, &rp, sizeof(str));
 		f->ctx->x[0] = str ? c64_thunk_mirror_cstr(f->vm, str) : 0;
-	} else if (ret_t == 'p') {
+	} else if (ret_k == SIG_RET_P) {
 		void *hp = nullptr;
 		uintptr_t rp = (uintptr_t)res;
 		memcpy(&hp, &rp, sizeof(hp));
 		f->ctx->x[0] = c64_thunk_h2g(f, hp);
-	} else if (ret_t == 'i') {
+	} else if (ret_k == SIG_RET_I) {
 		f->ctx->x[0] = (uint64_t)(int64_t)(int32_t)res;
-	} else if (ret_t == 'u') {
+	} else if (ret_k == SIG_RET_U) {
 		f->ctx->x[0] = res & UINT32_MAX;
-	} else if (ret_t == 'l') {
+	} else if (ret_k == SIG_RET_L) {
 		f->ctx->x[0] = res;
 	}
 	if (f->reservation)
@@ -904,19 +1003,19 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 	if (!f || raw < C64_THUNK_HOST_BASE)
 		return 0;
 	unsigned idx = (unsigned)(raw - C64_THUNK_HOST_BASE);
-	if (idx >= host_slot_count)
+	if (idx >= __atomic_load_n(&host_slot_count, __ATOMIC_ACQUIRE))
 		return 0;
-	host_slot slot = host_slots[idx];
-	if (!slot.host_sym || !slot.desc)
+	const host_slot *slot = &host_slots[idx];
+	if (!slot->host_sym || !slot->desc)
 		return 0;
 	c64_engine *prev_eng = active_thunk_engine;
 	active_thunk_engine = (c64_engine *)(void *)((char *)f->ctx - offsetof(c64_engine, context));
 	uint64_t ok;
-	if (slot.desc->custom)
-		ok = slot.desc->custom(f, slot.host_sym);
+	if (slot->desc->custom)
+		ok = slot->desc->custom(f, slot->host_sym);
 	else
-		ok = c64_thunk_call_sig(f, slot.host_sym, slot.desc->sig, slot.desc->require_exact_va);
-	if (!ok && slot.desc->name) {
+		ok = c64_thunk_call_plan(f, slot->host_sym, &slot->plan, slot->desc->require_exact_va);
+	if (!ok && slot->desc->name) {
 		static int trace_fb = -1;
 		if (trace_fb < 0) {
 			const char *e = getenv("CRAFT64_GFX_TRACE");
@@ -924,7 +1023,7 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 		}
 		if (trace_fb)
 			fprintf(stderr, "[c64-gfx] THUNK_FALLBACK %s x0=0x%llx x1=0x%llx x2=0x%llx\n",
-					slot.desc->name, (unsigned long long)f->ctx->x[0],
+					slot->desc->name, (unsigned long long)f->ctx->x[0],
 					(unsigned long long)f->ctx->x[1], (unsigned long long)f->ctx->x[2]);
 	}
 	active_thunk_engine = prev_eng;

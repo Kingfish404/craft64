@@ -34,12 +34,22 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 				memcmp(a->identity.bytes, expected.bytes, 32) != 0))))
 		return C64_ERR_FORMAT;
 	c64_guest_pc pc = r->key.pc;
+	uint64_t p0 = pc.value / C64_PAGE_SIZE;
+	int8_t page2_delta = 0;
 	uint64_t lr = 0;
-	for (uint32_t i = 0; check_source && i < r->key.count; ++i) {
-		uint32_t word;
-		if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK ||
-			word != r->key.source[i])
-			return C64_ERR_FORMAT;
+	for (uint32_t i = 0; i < r->key.count; ++i) {
+		uint32_t word = r->key.source[i];
+		if (check_source) {
+			uint32_t fetched = 0;
+			if (c64_vm_fetch(e->vm, pc.value, &fetched, nullptr) != C64_OK || fetched != word)
+				return C64_ERR_FORMAT;
+		}
+		uint64_t pg = pc.value / C64_PAGE_SIZE;
+		if (pg != p0) {
+			int64_t delta = (int64_t)pg - (int64_t)p0;
+			if (delta == 1 || delta == -1)
+				page2_delta = (int8_t)delta;
+		}
 		pc = c64_trace_step(pc, word, &lr);
 	}
 	c64_status st = c64_publish_links(a, e->jit, locally_compiled, &block->rx);
@@ -48,6 +58,7 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 		if (st == C64_OK) {
 			block->key = c64_block_meta_from_key(&r->key);
 			block->kills_flags = a->kills_entry_flags;
+			block->page2_delta = page2_delta;
 		} else
 			c64_unpublish(&block->rx);
 	}

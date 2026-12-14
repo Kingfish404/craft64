@@ -1037,10 +1037,12 @@ static void fuzz_async_interrupt(unsigned tid, rng_t *r, c64_engine *ref, c64_en
 
 	c64_report_view jr = {0};
 	unsigned slices = 0;
-	for (; slices < 128u; ++slices) {
+	unsigned zero_progress = 0;
+	for (; slices < 512u; ++slices) {
 		/* c64_signal_interrupt() intentionally clamps regs[R_T3] to force an early
 			C64_EXIT_LIMIT preemption, so resume with a fresh slice budget just like
-			the desktop scheduler while capping total slices to guarantee termination. */
+			the desktop scheduler while capping total slices and zero-progress streaks
+			to guarantee termination under both native RV64 and slower QEMU TCG. */
 		c64_budget step_bud = open_async
 			? (c64_budget){.present = false, .instructions = 0}
 			: total_bud;
@@ -1048,6 +1050,12 @@ static void fuzz_async_interrupt(unsigned tid, rng_t *r, c64_engine *ref, c64_en
 		if (jr.kind == C64_EXIT_LIMIT && c64_interrupt_pending()) {
 			c64_interrupt_clear();
 			atomic_fetch_add_explicit(&g_irq_deliveries, 1, memory_order_relaxed);
+			if (jr.instructions == 0) {
+				if (++zero_progress >= 64u)
+					break;
+			} else {
+				zero_progress = 0;
+			}
 			continue;
 		}
 		break;

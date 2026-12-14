@@ -295,7 +295,7 @@ static size_t cache_index(const c64_jit *j, uint64_t pc) {
 }
 static bool current(const c64_engine *e, const c64_jit_block *b, uint64_t generation) {
 	unsigned mask =
-		b->unguarded ? (C64_MODE_MASK & ~(C64_GUARD | C64_INDEX_GUARD)) : C64_MODE_MASK;
+		b->unguarded ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD)) : C64_MODE_MASK;
 	return b->key.generation == generation && b->key.mapping_epoch >= e->jit->rebind_epoch &&
 			b->key.mapping_epoch != 0 &&
 			e->jit->code_epoch == e->vm->code_epoch &&

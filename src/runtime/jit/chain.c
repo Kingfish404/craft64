@@ -156,6 +156,8 @@ static bool bucket_insert(c64_host_bucket *bk, c64_jit_block *b) {
 			}
 			bk->blocks[bk->count++] = b;
 			bucket_track_page(bk, pg);
+			if (b->page2_delta)
+				bucket_track_page(bk, (uint64_t)((int64_t)pg + b->page2_delta));
 			return true;
 		}
 	}
@@ -174,6 +176,8 @@ static bool bucket_insert(c64_host_bucket *bk, c64_jit_block *b) {
 	bk->blocks[i] = b;
 	++bk->count;
 	bucket_track_page(bk, pg);
+	if (b->page2_delta)
+		bucket_track_page(bk, (uint64_t)((int64_t)pg + b->page2_delta));
 	return true;
 }
 
@@ -574,7 +578,12 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 		if (r < count) {
 			for (size_t i = 0; i < bk->count;) {
 				c64_jit_block *b = bk->blocks[i];
-				if (!page_in_ranges(ranges, count, b->key.pc.value / C64_PAGE_SIZE, sorted)) {
+				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
+				bool hit = page_in_ranges(ranges, count, bpg, sorted) ||
+							(b->page2_delta &&
+							page_in_ranges(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta),
+											sorted));
+				if (!hit) {
 					++i;
 					continue;
 				}

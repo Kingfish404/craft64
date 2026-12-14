@@ -82,14 +82,16 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					(pc.value + h.offset) >= C64_APERTURE)) {
 					bool is_cache = h.id == C64_H_CVAU || h.id == C64_H_CVAC ||
 									h.id == C64_H_CIVAC || h.id == C64_H_IVAU;
-					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDXR ||
+					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDAPR ||
+									h.id == C64_H_LDAPUR || h.id == C64_H_LDXR ||
 									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL;
 					unsigned n =
 						(h.id == C64_H_CAS || h.id == C64_H_STXR || h.id == C64_H_STLXR) ? 2u : 1u;
 					unsigned acc = is_load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
-					unsigned expect_op = is_load                          ? RV_LOAD
-										: h.id == C64_H_STLR && h.size < 4 ? RV_STORE
-																			: RV_AMO;
+					unsigned expect_op = is_load ? RV_LOAD
+										: (h.id == C64_H_STLR || h.id == C64_H_STLUR) && h.size < 4
+											? RV_STORE
+											: RV_AMO;
 					unsigned d_size = is_cache ? 1u : h.size;
 					unsigned expect_size = is_cache ? 1u
 						: (h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4 ? 4u : h.size;
@@ -162,10 +164,16 @@ bool c64_deopts_valid(const c64_artifact *a) {
 		bool signed_source =
 			source.info->opcode == C64_OP_LDR_SIGNED || source.info->opcode == C64_OP_LDPSW;
 		unsigned count = source.info->form == C64_FORM_PAIR ? 2u : 1u;
-		for (unsigned element = 0; element < count; ++element, ++cursor) {
+		for (unsigned element = 0; element < count; ++element) {
+			/* Non-exact blocks may forward a redundant scalar load from a
+				dominating in-block load/store, omitting its memory deopt point. */
+			if (!store && !a->key.exact &&
+				(cursor >= a->deopt_count || a->deopts[cursor].reason != C64_DEOPT_MEMORY ||
+				a->deopts[cursor].instruction != i || a->deopts[cursor].element != element))
+				continue;
 			if (cursor >= a->deopt_count)
 				return false;
-			c64_deopt d = a->deopts[cursor];
+			c64_deopt d = a->deopts[cursor++];
 			rv_decoded access;
 			bool direct = (a->key.flags & C64_DIRECT_VA) != 0;
 			unsigned base = direct && !(a->key.flags & C64_BIASED) ? R_A1 : R_A4;

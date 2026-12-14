@@ -304,6 +304,11 @@ void rv_v_permute_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned d = h->rd, n = h->rn, m = h->rm;
 	if (h->id == C64_H_REV16 || h->id == C64_H_REV32 || h->id == C64_H_REV64) {
 		unsigned box = h->id == C64_H_REV64 ? 8u : h->id == C64_H_REV32 ? 4u : 2u;
+		if (h->size == 1 && rv_has(e, C64_ZVBB)) {
+			rv_v_config(e, box);
+			rv_v_op(e, 18, MVV, d, n, 9); /* vrev8.v */
+			return;
+		}
 		unsigned per = box / h->size;
 		unsigned idx = rv_v_scratch(e, &reserved);
 		unsigned out = d == n ? rv_v_scratch(e, &reserved) : d;

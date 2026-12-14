@@ -551,15 +551,17 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!c64_helper_classify(u->origins[i].word, &h) ||
-			rv_atomic_form(&h, e->art->key.flags) || h.id == C64_H_ISB)
+		if (!c64_helper_classify(u->origins[i].word, &h) || h.id == C64_H_ISB)
+			return;
+		bool native_crypto = rv_v_crypto_native(&h, e->art->key.flags);
+		if (rv_atomic_form(&h, e->art->key.flags) && !native_crypto)
 			return;
 		/* Scalar integer conversions only accumulate sticky IXC. Keep NX
 			across the back edge until the loop exit or a cold recovery. */
 		if ((h.effects.read_state & C64_H_FPSR) && h.id != C64_H_SCVTF && h.id != C64_H_UCVTF &&
 			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF)
 			reads_fpsr = true;
-		bool is_128 = (h.count && h.size == 16) ||
+		bool is_128 = native_crypto || (h.count && h.size == 16) ||
 						(!h.count && h.length == 16 && rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
 		if (is_128) {
 			vec_read |= h.effects.read_vec;

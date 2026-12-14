@@ -84,7 +84,8 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 		h->id == C64_H_IVAU) &&
 		(flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
 		return true;
-	if (h->id == C64_H_LDAR || h->id == C64_H_STLR ||
+	if (h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_LDAPUR ||
+		h->id == C64_H_STLR || h->id == C64_H_STLUR ||
 		h->id == C64_H_LDXR || h->id == C64_H_LDAXR ||
 		h->id == C64_H_STXR || h->id == C64_H_STLXR)
 		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
@@ -96,6 +97,10 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	case C64_H_LDCLR:
 	case C64_H_LDEOR:
 	case C64_H_LDSET:
+	case C64_H_LDSMAX:
+	case C64_H_LDSMIN:
+	case C64_H_LDUMAX:
+	case C64_H_LDUMIN:
 	case C64_H_SWP:
 	case C64_H_CAS:
 		return true;
@@ -212,9 +217,9 @@ bool rv_vector_word(uint32_t w) {
 		return (mode == VI || mode == VV) && fn == 23; /* vmerge.vim / vmerge.vvm */
 	switch (mode) {
 	case VV:
-		return fn == 0 || fn == 2 || (fn >= 4 && fn <= 7) || (fn >= 9 && fn <= 12) || fn == 23 ||
-				fn == 24 || (fn >= 26 && fn <= 29) || (fn >= 32 && fn <= 35) || fn == 37 ||
-				fn == 39 || (fn >= 40 && fn <= 43) || fn == 48 || fn == 49;
+		return fn == 0 || fn == 2 || (fn >= 4 && fn <= 7) || (fn >= 9 && fn <= 12) || fn == 14 ||
+				fn == 23 || fn == 24 || (fn >= 26 && fn <= 29) || (fn >= 32 && fn <= 35) ||
+				fn == 37 || fn == 39 || (fn >= 40 && fn <= 43) || fn == 48 || fn == 49;
 	case VX:
 		return fn == 0 || fn == 3 || fn == 4 || fn == 7 || (fn >= 9 && fn <= 11) || fn == 23 ||
 				fn == 24 || fn == 26 || fn == 27 || fn == 37 || (fn >= 40 && fn <= 44) ||
@@ -235,4 +240,34 @@ bool rv_vector_word(uint32_t w) {
 	default:
 		return false;
 	}
+}
+
+bool rv_vcrypto_word(uint32_t w, unsigned isa) {
+	unsigned op = w & 127u, mode = (w >> 12) & 7u, fn = w >> 26;
+	if (op == RV_OP && (isa & C64_ZBC))
+		return (w >> 25) == 5u && (mode == 1u || mode == 3u); /* clmul / clmulh */
+	if (!(isa & C64_RVV))
+		return false;
+	if (op == 0x77u && (isa & C64_ZVCRYPTO) && (w & rv_v_bit(25)) && mode == 2u) {
+		if (fn == 0x29u) {
+			unsigned vs1 = (w >> 15) & 31u;
+			return vs1 <= 3u; /* vaesdm/vaesdf/vaesem/vaesef.vs */
+		}
+		return fn == 0x2du || fn == 0x2eu || fn == 0x2fu; /* vsha2ms/vsha2ch/vsha2cl.vv */
+	}
+	if (op == RV_VECTOR && (w & rv_v_bit(25))) {
+		if ((isa & C64_ZVCRYPTO) && mode == MVV && (fn == 12u || fn == 13u))
+			return true; /* vclmul.vv / vclmulh.vv */
+		if (isa & C64_ZVBB) {
+			if (mode == VV && fn == 1u)
+				return true; /* vandn.vv */
+			if (mode == VI && (fn == 20u || fn == 21u))
+				return true; /* vror.vi */
+			if (mode == MVV && fn == 18u) {
+				unsigned vs1 = (w >> 15) & 31u;
+				return vs1 == 9u || vs1 == 10u || vs1 == 12u || vs1 == 14u; /* vrev8/vbrev/vclz/vcpop */
+			}
+		}
+	}
+	return false;
 }

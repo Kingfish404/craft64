@@ -145,6 +145,7 @@ c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file
 c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace);
 c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range);
 c64_status c64_vm_madvise_fast(c64_vm *vm, c64_guest_range range, bool advisory_only);
+c64_status c64_vm_protect_fast(c64_vm *vm, c64_guest_range range, unsigned perm);
 size_t c64_page_position(const c64_vm *vm, uint64_t number);
 void c64_reservation_clear(c64_reservation *monitor);
 void c64_vm_mutated(c64_vm *vm);

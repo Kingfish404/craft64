@@ -190,14 +190,28 @@ bool rv_scalar_eval(uint32_t word, uint64_t a, uint64_t b, uint64_t *result);
 bool rv_vector_form(const c64_helper *h);
 bool rv_v_scalar_fp_form(const c64_helper *h);
 static inline bool rv_crypto_form(c64_helper_id id) {
-	return id == C64_H_PMULL_64 || id == C64_H_SHA256_3 || id == C64_H_SHA1_3 || id == C64_H_SHA_2;
+	return id == C64_H_AES_ED || id == C64_H_AES_MC || id == C64_H_PMULL_64 ||
+			id == C64_H_SHA256_3 || id == C64_H_SHA1_3 || id == C64_H_SHA_2;
 }
 bool rv_atomic_form(const c64_helper *h, unsigned flags);
 bool rv_vector_word(uint32_t word);
+bool rv_vcrypto_word(uint32_t word, unsigned isa);
 uint32_t rv_vset(unsigned size);
 uint32_t rv_vmem(bool store, unsigned size, unsigned reg, unsigned base);
 uint32_t rv_vseg(bool store, unsigned nf, unsigned size, unsigned reg, unsigned base);
 uint32_t rv_vop(unsigned fn, unsigned mode, unsigned vd, unsigned vs2, unsigned vs1);
+static inline uint32_t rv_vcrypto_op(unsigned fn6, unsigned vd, unsigned vs2, unsigned vs1) {
+	return (fn6 << 26) | (UINT32_C(1) << 25) | ((vs2 & 31u) << 20) | ((vs1 & 31u) << 15) |
+			(2u << 12) | ((vd & 31u) << 7) | 0x77u;
+}
+static inline uint32_t rv_clmul(unsigned rd, unsigned rs1, unsigned rs2) {
+	return (5u << 25) | ((rs2 & 31u) << 20) | ((rs1 & 31u) << 15) | (1u << 12) |
+			((rd & 31u) << 7) | RV_OP;
+}
+static inline uint32_t rv_clmulh(unsigned rd, unsigned rs1, unsigned rs2) {
+	return (5u << 25) | ((rs2 & 31u) << 20) | ((rs1 & 31u) << 15) | (3u << 12) |
+			((rd & 31u) << 7) | RV_OP;
+}
 
 static inline uint32_t rv_v_bit(unsigned r) { return UINT32_C(1) << r; }
 static inline uint32_t rv_v_half_config(unsigned size) {

@@ -961,6 +961,61 @@ c64_status c64_vm_madvise_fast(c64_vm *vm, c64_guest_range range, bool advisory_
 	return C64_OK;
 }
 
+c64_status c64_vm_protect_fast(c64_vm *vm, c64_guest_range range, unsigned perm) {
+#ifdef C64_TSAN_ENABLED
+	(void)vm;
+	(void)range;
+	(void)perm;
+	return C64_ERR_UNSUPPORTED;
+#else
+	if (!vm || vm->remote || (perm & ~(unsigned)7u) || (perm & C64_PERM_EXEC) ||
+		range.start.value % C64_PAGE_SIZE || range.size.value % C64_PAGE_SIZE)
+		return C64_ERR_UNSUPPORTED;
+	if (range.start.value >= vm->limit || range.size.value > vm->limit - range.start.value)
+		return C64_ERR_UNSUPPORTED;
+	if (!range.size.value)
+		return C64_OK;
+	c64_vm_wrlock(vm);
+	if (!vm->direct.mapping || range.start.value >= C64_APERTURE ||
+		range.size.value > C64_APERTURE - range.start.value) {
+		c64_vm_unlock(vm);
+		return C64_ERR_UNSUPPORTED;
+	}
+	uint64_t first = range.start.value / C64_PAGE_SIZE;
+	size_t pages = (size_t)(range.size.value / C64_PAGE_SIZE);
+	size_t pos = c64_page_position(vm, first);
+	if (pages > vm->count - pos || vm->pages[pos + pages - 1]->number != first + pages - 1) {
+		c64_vm_unlock(vm);
+		return C64_ERR_UNSUPPORTED;
+	}
+	for (size_t i = 0; i < pages; ++i) {
+		c64_page *pg = vm->pages[pos + i];
+		if (!pg->direct_only || pg->private_file || c64_page_aliased(pg) ||
+			(pg->permissions & C64_PERM_EXEC) ||
+			((perm & C64_PERM_WRITE) && c64_page_shared(pg) && !pg->shared_writable)) {
+			c64_vm_unlock(vm);
+			return C64_ERR_UNSUPPORTED;
+		}
+	}
+	c64_direct_protect(vm, range, perm);
+	c64_vm_mutated(vm);
+	uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
+	uint8_t dbits = c64_direct_perm_bits(perm, false);
+	for (size_t i = 0; i < pages; ++i) {
+		c64_page *pg = vm->pages[pos + i];
+		pg->permissions = perm;
+		pg->static_code = false;
+		__atomic_store_n(&pg->generation, mut, __ATOMIC_RELEASE);
+		if (vm->direct.generations)
+			__atomic_store_n(&vm->direct.generations[pg->number], mut, __ATOMIC_RELEASE);
+		if (vm->direct.permissions)
+			__atomic_store_n(&vm->direct.permissions[pg->number], dbits, __ATOMIC_RELEASE);
+	}
+	c64_vm_unlock(vm);
+	return C64_OK;
+#endif
+}
+
 /* Map an externally owned host buffer (e.g. PowerVR/GLES glMapBufferRange
 	DMA-BUF mapping) into an unused high-VA guest address range above Direct-VA.
 	Pages use shared_host with external_host=true so c64_page_free never munmaps

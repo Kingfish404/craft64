@@ -573,6 +573,14 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 222:
 	case 226:
 	case 233: {
+		if (nr == 226 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1) &&
+			!(a[2] & ~(UINT64_C(7) | UINT64_C(0x10))) && !(a[2] & 4u)) {
+			uint64_t psize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
+			if (!psize ||
+				c64_vm_protect_fast(p->vm, (c64_guest_range){{a[0]}, {psize}},
+									(unsigned)(a[2] & 7u)) == C64_OK)
+				return 0;
+		}
 		if (nr == 233 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1)) {
 			uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
 			bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 10 && a[2] <= 25);
