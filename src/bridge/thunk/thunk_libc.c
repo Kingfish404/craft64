@@ -105,6 +105,37 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 								uint64_t kind) {
 	if (kind >= C64_THUNK_HOST_BASE)
 		return c64_host_thunk_dispatch(f, (uint16_t)kind);
+	if (kind == C64_LIBC_CLOCK_GETTIME) {
+		c64_vm *vm = f->vm;
+		const uint8_t *perm = vm->direct.permissions;
+		if (!perm || !vm->wall_clock || !x1)
+			return 0;
+		uintptr_t bias = f->bias;
+		uint8_t *dst = nullptr;
+		if (x1 < C64_APERTURE - sizeof(struct timespec) &&
+			(x1 >> 12) == ((x1 + sizeof(struct timespec) - 1) >> 12) &&
+			(perm[x1 >> 12] & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE) {
+			dst = (uint8_t *)(bias + x1);
+		} else {
+			c64_thunk_range ts;
+			if (!c64_thunk_validate_range(vm, perm, bias, x1, sizeof(struct timespec), true, &ts) || !ts.host)
+				return 0;
+			dst = ts.host;
+		}
+		if (((uintptr_t)dst & (_Alignof(struct timespec) - 1)) == 0) {
+			if (clock_gettime((clockid_t)(int32_t)x0, (struct timespec *)(void *)dst) != 0)
+				return 0;
+		} else {
+			struct timespec now;
+			if (clock_gettime((clockid_t)(int32_t)x0, &now) != 0)
+				return 0;
+			memcpy(dst, &now, sizeof(now));
+		}
+		if (f->reservation)
+			c64_reservation_clear((c64_reservation *)f->reservation);
+		f->thunk_ret = 0;
+		return 1;
+	}
 	if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST)
 		return c64_thunk_dispatch_libm(f->ctx, x0, (c64_libc_kind)kind);
 	c64_vm *vm = f->vm;

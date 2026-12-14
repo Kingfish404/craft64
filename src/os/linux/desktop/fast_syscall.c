@@ -291,21 +291,20 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 					any_pos = true;
 			}
 			if (any_pos) {
-				pthread_mutex_lock(&p->fd_lock);
 				for (size_t i = 0; i < nfds; ++i) {
 					if (gpfd[i].fd < 0)
 						continue;
-					c64_file *f = c64_fd_get(p, (uint64_t)(unsigned)gpfd[i].fd);
-					if (f && f->host >= 0) {
-						hpfd[i].fd = f->host;
-						__atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
-						pinned[npinned++] = f;
+					c64_file *pf = nullptr;
+					int hfd = c64_fast_pin_fd(p, nullptr, (uint64_t)(unsigned)gpfd[i].fd, &pf);
+					if (hfd >= 0) {
+						hpfd[i].fd = hfd;
+						if (pf)
+							pinned[npinned++] = pf;
 					} else {
 						hpfd[i].fd = -1;
 						hpfd[i].revents = POLLNVAL;
 					}
 				}
-				pthread_mutex_unlock(&p->fd_lock);
 			}
 			if (nfds == 1 && gpfd[0].fd >= 0 && hpfd[0].revents == POLLNVAL) {
 				gpfd[0].revents = POLLNVAL;
@@ -315,14 +314,20 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 				return true;
 			}
 		}
-		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
-		c64_gate_leave_shared(t);
+		bool nonblock = a[2] && ts.tv_sec == 0 && ts.tv_nsec == 0;
+		bool release = !nonblock && __atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) > 1;
+		if (release) {
+			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+			c64_gate_leave_shared(t);
+		}
 		int64_t rc = c64_host_result(
 			syscall(SYS_ppoll, nfds ? hpfd : nullptr, nfds, a[2] ? &ts : nullptr, nullptr, a[4]));
 		for (size_t i = 0; i < npinned; ++i)
 			c64_file_release(p, pinned[i]);
-		c64_gate_enter_shared(p, t);
-		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		if (release) {
+			c64_gate_enter_shared(p, t);
+			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		}
 		if (rc >= 0 && nfds) {
 			int64_t extra = 0;
 			for (size_t i = 0; i < nfds; ++i) {
@@ -361,21 +366,21 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			ev.events = g.events;
 			ev.data.u64 = g.data;
 		}
-		pthread_mutex_lock(&p->fd_lock);
-		c64_file *ef = c64_fd_get(p, a[0]);
-		c64_file *tf = c64_fd_get(p, a[2]);
-		int efd = ef && ef->host >= 0 ? ef->host : -1;
-		int tfd = tf && tf->host >= 0 ? tf->host : -1;
-		if (efd >= 0 && tfd >= 0) {
-			__atomic_add_fetch(&ef->refs, 1, __ATOMIC_RELAXED);
-			__atomic_add_fetch(&tf->refs, 1, __ATOMIC_RELAXED);
-		}
-		pthread_mutex_unlock(&p->fd_lock);
-		if (efd < 0 || tfd < 0)
+		c64_file *ef = nullptr, *tf = nullptr;
+		int efd = c64_fast_pin_fd(p, nullptr, a[0], &ef);
+		int tfd = efd >= 0 ? c64_fast_pin_fd(p, nullptr, a[2], &tf) : -1;
+		if (efd < 0 || tfd < 0) {
+			if (ef)
+				c64_file_release(p, ef);
+			if (tf)
+				c64_file_release(p, tf);
 			return false;
+		}
 		int64_t rc = c64_host_result(epoll_ctl(efd, (int)a[1], tfd, &ev));
-		c64_file_release(p, ef);
-		c64_file_release(p, tf);
+		if (ef)
+			c64_file_release(p, ef);
+		if (tf)
+			c64_file_release(p, tf);
 		a[0] = (uint64_t)rc;
 		return true;
 	}
@@ -400,11 +405,14 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			return false;
 		struct epoll_event evs[64];
 		bool threaded = f != nullptr;
+		bool nonblock = (nr == 22 && (int)a[3] == 0) ||
+						(nr == 441 && a[3] && ts.tv_sec == 0 && ts.tv_nsec == 0);
+		bool release = threaded && !nonblock;
 		void *direct_dst = nullptr;
-		if (!threaded && sizeof(struct epoll_event) == 16 &&
+		if (!release && sizeof(struct epoll_event) == 16 &&
 			offsetof(struct epoll_event, events) == 0 && offsetof(struct epoll_event, data) == 8)
 			direct_dst = c64_fast_direct_ptr(vm, a[1], (size_t)a[2] * 16u, true);
-		if (threaded) {
+		if (release) {
 			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 			c64_gate_leave_shared(t);
 		}
@@ -416,8 +424,8 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 #endif
 						syscall(SYS_epoll_pwait, host, direct_dst ? direct_dst : (void *)evs,
 								(int)a[2], (long)(int)a[3], nullptr, a[5]));
-		if (threaded) {
-			c64_fast_unpin_fd(p, t, f);
+		c64_fast_unpin_fd(p, t, f);
+		if (release) {
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
 		}

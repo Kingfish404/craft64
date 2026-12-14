@@ -245,11 +245,20 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 	return gaddr;
 }
 
-static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc) {
+static bool desc_is_leaf_host(const c64_host_sym_desc *desc, bool from_cpu_lib) {
+	if (!desc)
+		return false;
+	if (from_cpu_lib)
+		return true;
+	return !desc->custom && desc->sig && desc->sig[0] != 's' && !strchr(desc->sig, 'c');
+}
+
+static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, bool is_leaf) {
+	uint16_t leaf_bit = is_leaf ? (uint16_t)C64_THUNK_HOST_LEAF : 0u;
 	pthread_mutex_lock(&host_lock);
 	for (unsigned i = 0; i < host_slot_count; ++i) {
 		if (host_slots[i].host_sym == host_sym && host_slots[i].desc == desc) {
-			uint16_t id = (uint16_t)(C64_THUNK_HOST_BASE + i);
+			uint16_t id = (uint16_t)((C64_THUNK_HOST_BASE + i) | leaf_bit);
 			pthread_mutex_unlock(&host_lock);
 			return id;
 		}
@@ -261,7 +270,7 @@ static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc) {
 	unsigned idx = host_slot_count;
 	host_slots[idx] = (host_slot){.host_sym = host_sym, .desc = desc};
 	__atomic_store_n(&host_slot_count, idx + 1, __ATOMIC_RELEASE);
-	uint16_t id = (uint16_t)(C64_THUNK_HOST_BASE + idx);
+	uint16_t id = (uint16_t)((C64_THUNK_HOST_BASE + idx) | leaf_bit);
 	pthread_mutex_unlock(&host_lock);
 	return id;
 }
@@ -269,10 +278,10 @@ static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc) {
 uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host_sym_desc *desc) {
 	if (!vm || !host_sym || !desc)
 		return 0;
-	uint16_t id = alloc_host_slot(host_sym, desc);
+	uint16_t id = alloc_host_slot(host_sym, desc, desc_is_leaf_host(desc, false));
 	if (!id)
 		return 0;
-	unsigned idx = (unsigned)(id - C64_THUNK_HOST_BASE);
+	unsigned idx = (unsigned)((id & ~(uint16_t)C64_THUNK_HOST_LEAF) - C64_THUNK_HOST_BASE);
 	pthread_mutex_lock(&arena_lock);
 	if (stub_vm_id != vm->id) {
 		stub_vm_id = vm->id;
@@ -874,7 +883,11 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 					hsym = egl_gpa(name);
 				if (!hsym)
 					break;
-				uint16_t id = alloc_host_slot(hsym, &lib->syms[i]);
+				bool from_cpu = strncmp(lib->soname_prefix, "libEGL", 6) != 0 &&
+								strncmp(lib->soname_prefix, "libGLES", 7) != 0 &&
+								strncmp(lib->soname_prefix, "libvulkan", 9) != 0;
+				uint16_t id = alloc_host_slot(hsym, &lib->syms[i],
+											desc_is_leaf_host(&lib->syms[i], from_cpu));
 				if (id) {
 					c64_vm_register_thunk_pc(vm, pc, id, type == 10u);
 					any = true;
@@ -887,9 +900,10 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 }
 
 uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
-	if (!f || kind < C64_THUNK_HOST_BASE)
+	uint16_t raw = (uint16_t)(kind & ~(uint16_t)C64_THUNK_HOST_LEAF);
+	if (!f || raw < C64_THUNK_HOST_BASE)
 		return 0;
-	unsigned idx = (unsigned)(kind - C64_THUNK_HOST_BASE);
+	unsigned idx = (unsigned)(raw - C64_THUNK_HOST_BASE);
 	if (idx >= host_slot_count)
 		return 0;
 	host_slot slot = host_slots[idx];

@@ -53,7 +53,7 @@ typedef struct {
 	unsigned ends;
 } c64_pipe;
 typedef enum { C64_REGULAR, C64_INPUT, C64_OUTPUT, C64_ERROR, C64_PIPE_R, C64_PIPE_W, C64_HOST_FD } c64_fd_kind;
-typedef struct {
+typedef struct c64_file {
 	int host;
 	uint64_t offset;
 	c64_fd_kind kind;
@@ -64,6 +64,7 @@ typedef struct {
 	unsigned scratch_cursor;
 	bool scratch_dir, proc_fd_dir;
 	const c64_mount *mount;
+	struct c64_file *retire_next;
 } c64_file;
 typedef struct {
 	c64_file *file;
@@ -101,6 +102,8 @@ struct c64_process {
 	char *x86_64_runner_path, *i386_runner_path;
 	int x86_64_runner_fd, i386_runner_fd;
 	c64_file *initial_stdio[3];
+	c64_file *retired_files;
+	unsigned retired_file_count;
 	bool destroying_fds;
 	pthread_mutex_t fd_lock, thread_lock, futex_wait_lock;
 	struct c64_thread *futex_waiters;
@@ -118,6 +121,7 @@ struct c64_process {
 	c64_jit_totals worker_stats;
 	uint64_t worker_reactivated, worker_cold, worker_source, worker_epoch;
 	struct c64_jit *jit_pool[16];
+	uint64_t jit_pool_idle_ns[16];
 	unsigned jit_pool_count;
 	uint64_t sigreturn_pc;
 	uint32_t personality;
@@ -179,6 +183,7 @@ int c64_guest_path(c64_vm *vm, uint64_t address, char out[C64_PATH_LIMIT]);
 c64_fd_slot *c64_fd_slots(c64_process *p);
 c64_file *c64_fd_get(c64_process *p, uint64_t guest);
 void c64_file_release(c64_process *p, c64_file *f);
+void c64_files_drain_retired(c64_process *p);
 void c64_fds_destroy(c64_process *p);
 int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec);
 int c64_path_open(c64_process *p, uint64_t dirfd, const char *path, unsigned flags, c64_file *opened, bool *writable);

@@ -270,7 +270,8 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_libm_thunk_prefix(e, kind);
 		return;
 	}
-	bool is_full = kind >= C64_THUNK_HOST_BASE;
+	bool is_leaf_host = (kind & C64_THUNK_HOST_LEAF) != 0;
+	bool is_full = !is_leaf_host && kind >= C64_THUNK_HOST_BASE;
 	uint32_t skip = UINT32_MAX;
 	uint32_t zero_ret = UINT32_MAX;
 	if (e->unit->libc_thunk_mops) {
@@ -310,6 +311,14 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 				rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
 		rv_addi(e, R_T0, R_T4, -1);
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, mutation)));
+	} else if (is_leaf_host) {
+		/* Leaf host thunk: only sync AAPCS64 arg GPRs x0..x6 and SP (callee-saved
+			x19..x30 remain intact in RV64 s-registers / save[] across the C call). */
+		for (unsigned g = 0; g <= 6u; ++g)
+			if (rv_core[g])
+				rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
+		if (rv_core[31])
+			rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[31], 31 * 8));
 	} else if (kind == C64_LIBC_MEMMEM || kind == C64_LIBC_MEMCPY_CHK ||
 				kind == C64_LIBC_MEMMOVE_CHK || kind == C64_LIBC_MEMSET_CHK ||
 				kind == C64_LIBC_STRNCPY_CHK || kind == C64_LIBC_STRNCAT_CHK) {
@@ -333,7 +342,9 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_addi(e, R_T4, R_T4, 1);
 	}
 	uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
-	if (!is_full)
+	if (is_leaf_host)
+		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_T6, 0));
+	else if (!is_full)
 		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
 	if (libc_thunk_writes_mem(kind))
 		rv_addi(e, R_T4, R_T4, 1);

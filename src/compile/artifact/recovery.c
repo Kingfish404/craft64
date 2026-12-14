@@ -62,7 +62,10 @@ bool c64_deopts_valid(const c64_artifact *a) {
 		c64_decoded source;
 		c64_guest_pc pc = cur_pc;
 		visited[i] = pc;
-		if (pc.value / C64_PAGE_SIZE != a->key.pc.value / C64_PAGE_SIZE)
+		uint64_t p0 = a->key.pc.value / C64_PAGE_SIZE;
+		uint64_t p1 = pc.value / C64_PAGE_SIZE;
+		if (p1 != p0 && (a->key.exact || !(a->key.flags & C64_CHAIN) ||
+						(p1 != p0 + 1u && p1 + 1u != p0)))
 			return false;
 		c64_helper h;
 		if (c64_helper_classify(a->key.source[i], &h)) {

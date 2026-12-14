@@ -20,7 +20,8 @@ int c64_exec_open_rootfs_arm64(const c64_process *p, const char *guest_path,
 							char resolved[C64_PATH_LIMIT]);
 bool c64_exec_parse_shebang(int fd, char interp[256], char interp_arg[256]);
 int c64_exec_read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *out_mapped);
-int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c64_byte_span *out);
+int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c64_byte_span *out,
+								int *out_fd);
 size_t c64_exec_format_host_cmdline(char *dst, size_t cap, const c64_process *p, const char *path,
 									const c64_exec_strings *args);
 int c64_exec_fallback(const c64_process *p, const char *reason);

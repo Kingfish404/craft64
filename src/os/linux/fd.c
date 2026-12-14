@@ -24,10 +24,12 @@ c64_file *c64_fd_get(c64_process *p, uint64_t guest) {
 }
 
 int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec) {
+	c64_fd_slot *slots = c64_fd_slots(p);
 	for (unsigned i = minimum; i < C64_FD_LIMIT; ++i) {
-		if (!c64_fd_slots(p)[i].file) {
-			c64_fd_slots(p)[i] = (c64_fd_slot){file, cloexec};
+		if (!slots[i].file) {
 			__atomic_add_fetch(&file->refs, 1, __ATOMIC_RELAXED);
+			slots[i].cloexec = cloexec;
+			__atomic_store_n(&slots[i].file, file, __ATOMIC_RELEASE);
 			return (int)i;
 		}
 	}
@@ -38,9 +40,21 @@ int64_t c64_fd_close(c64_process *p, uint64_t guest) {
 	c64_file *f = c64_fd_get(p, guest);
 	if (!f)
 		return -C64_EBADF;
-	c64_fd_slots(p)[guest] = (c64_fd_slot){0};
+	c64_fd_slot *slots = c64_fd_slots(p);
+	slots[guest].cloexec = false;
+	__atomic_store_n(&slots[guest].file, nullptr, __ATOMIC_RELEASE);
 	c64_file_release(p, f);
 	return 0;
+}
+
+void c64_files_drain_retired(c64_process *p) {
+	c64_file *head = __atomic_exchange_n(&p->retired_files, nullptr, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&p->retired_file_count, 0u, __ATOMIC_RELAXED);
+	while (head) {
+		c64_file *next = head->retire_next;
+		free(head);
+		head = next;
+	}
 }
 
 void c64_file_release(c64_process *p, c64_file *f) {
@@ -60,12 +74,25 @@ void c64_file_release(c64_process *p, c64_file *f) {
 	}
 	if (f->directory)
 		closedir(f->directory);
-	if (f->host >= 0)
+	if (f->host >= 0) {
 		close(f->host);
+		__atomic_store_n(&f->host, -1, __ATOMIC_RELEASE);
+	}
 	if (f->pipe && !--f->pipe->ends)
 		free(f->pipe);
-	if (f != &p->stdio[0] && f != &p->stdio[1] && f != &p->stdio[2])
+	if (f != &p->stdio[0] && f != &p->stdio[1] && f != &p->stdio[2]) {
+		if (p->desktop && !p->destroying_fds &&
+			__atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) > 1) {
+			c64_file *head = __atomic_load_n(&p->retired_files, __ATOMIC_RELAXED);
+			do {
+				f->retire_next = head;
+			} while (!__atomic_compare_exchange_n(&p->retired_files, &head, f, true,
+												__ATOMIC_RELEASE, __ATOMIC_RELAXED));
+			__atomic_fetch_add(&p->retired_file_count, 1u, __ATOMIC_RELAXED);
+			return;
+		}
 		free(f);
+	}
 }
 
 void c64_fds_destroy(c64_process *p) {
@@ -73,6 +100,7 @@ void c64_fds_destroy(c64_process *p) {
 	for (unsigned i = 0; i < C64_FD_LIMIT; ++i)
 		if (c64_fd_slots(p)[i].file)
 			(void)c64_fd_close(p, i);
+	c64_files_drain_retired(p);
 	if (p->scratch)
 		for (unsigned i = 0; i < C64_SCRATCH_LIMIT; ++i)
 			if (p->scratch[i].name[0])
@@ -127,7 +155,7 @@ int64_t c64_openat(c64_process *p, const uint64_t a[6], bool access_only) {
 		close(host);
 		return result;
 	}
-	f->host = host;
+	__atomic_store_n(&f->host, host, __ATOMIC_RELEASE);
 	f->flags = (flags & (3u | 0x400u | C64_O_NONBLOCK | C64_O_DIRECTORY | C64_O_NOFOLLOW)) |
 				C64_O_LARGEFILE;
 	return slot;

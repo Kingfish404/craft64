@@ -132,6 +132,11 @@ int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6]
 	}
 	if (call.scratch_fd >= 0)
 		close(call.scratch_fd);
+	if (!c64_vm_gate_held &&
+		__atomic_load_n(&p->retired_file_count, __ATOMIC_RELAXED) >= 512u) {
+		c64_gate_exclusive(p);
+		c64_gate_release(p);
+	}
 	return result;
 }
 

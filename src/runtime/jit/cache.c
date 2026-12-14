@@ -188,9 +188,9 @@ static bool try_translation(c64_engine *e, c64_frozen *r, c64_artifact *a, c64_j
 static void store_translation(c64_engine *e, const c64_frozen *r, const c64_artifact *a, bool use_shm) {
 	if (r->libc_thunk)
 		return;
-	if (use_shm)
-		(void)c64_shm_put(&r->key, a);
-	else if (e->jit->use_memo && (r->static_code || __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE)))
+	if (use_shm && c64_shm_put(&r->key, a))
+		return;
+	if (e->jit->use_memo && (r->static_code || __atomic_load_n(&e->vm->jit_multi, __ATOMIC_ACQUIRE)))
 		c64_memo_put(&r->key, a);
 }
 
@@ -833,7 +833,7 @@ static void grow_cache(c64_jit *j) {
 		return;
 	unsigned new_sets = j->set_count * 2u;
 	if (new_sets > j->max_sets)
-		new_sets = j->max_sets;
+		return;
 	size_t new_total = (size_t)new_sets * j->way_count;
 	c64_jit_block *new_blocks = c64_jit_blocks_alloc(new_total);
 	uint8_t *new_next = calloc(new_sets, sizeof(*new_next));

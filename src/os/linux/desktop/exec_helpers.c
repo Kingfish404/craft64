@@ -382,6 +382,7 @@ typedef struct {
 	off_t size;
 	struct timespec mtime;
 	uint8_t *bytes;
+	bool mapped;
 } cached_elf_file;
 
 static cached_elf_file interp_cache;
@@ -427,7 +428,10 @@ int c64_exec_read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *ou
 	return 0;
 }
 
-int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c64_byte_span *out) {
+int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c64_byte_span *out,
+								int *out_fd) {
+	if (out_fd)
+		*out_fd = -1;
 	int ifd = c64_root_file(p->root, interp_name, 0);
 	if (ifd < 0 && (errno == ENOENT || errno == ENOTDIR))
 		ifd = open(interp_name, O_RDONLY | O_CLOEXEC);
@@ -442,23 +446,38 @@ int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c
 	if (interp_cache.bytes && interp_cache.dev == st.st_dev && interp_cache.ino == st.st_ino &&
 		interp_cache.size == st.st_size && interp_cache.mtime.tv_sec == st.st_mtim.tv_sec &&
 		interp_cache.mtime.tv_nsec == st.st_mtim.tv_nsec) {
-		close(ifd);
+		if (out_fd)
+			*out_fd = ifd;
+		else
+			close(ifd);
 		*out = (c64_byte_span){interp_cache.bytes, (size_t)interp_cache.size};
 		return 0;
 	}
 	uint8_t *buf = nullptr;
 	size_t size = 0;
-	int err = c64_exec_read_fd_all(ifd, &buf, &size, nullptr);
-	close(ifd);
-	if (err)
+	bool mapped = false;
+	int err = c64_exec_read_fd_all(ifd, &buf, &size, &mapped);
+	if (err) {
+		close(ifd);
 		return err;
-	free(interp_cache.bytes);
+	}
+	if (out_fd)
+		*out_fd = ifd;
+	else
+		close(ifd);
+	if (interp_cache.bytes) {
+		if (interp_cache.mapped)
+			munmap(interp_cache.bytes, (size_t)interp_cache.size);
+		else
+			free(interp_cache.bytes);
+	}
 	interp_cache = (cached_elf_file){
 		.dev = st.st_dev,
 		.ino = st.st_ino,
 		.size = st.st_size,
 		.mtime = st.st_mtim,
 		.bytes = buf,
+		.mapped = mapped,
 	};
 	*out = (c64_byte_span){buf, size};
 	return 0;

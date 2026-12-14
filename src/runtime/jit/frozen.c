@@ -47,10 +47,41 @@ static bool writes_x30(const c64_decoded *d, const c64_helper *h) {
 	return false;
 }
 
+static bool same_or_adj_static_page(c64_engine *e, const c64_frozen *r, uint64_t base_page,
+									uint64_t addr, uint64_t *second_page, bool mark) {
+	uint64_t pg = addr / C64_PAGE_SIZE;
+	if (pg == base_page)
+		return true;
+	if (!r->static_code || r->key.exact || !(r->key.flags & C64_CHAIN) ||
+		!(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
+		return false;
+	if (pg != base_page + 1u && pg + 1u != base_page)
+		return false;
+	if (*second_page && pg != *second_page)
+		return false;
+	if (!*second_page) {
+		if (mark) {
+			if (!c64_vm_mark_translated(e->vm, addr))
+				return false;
+		} else {
+			c64_vm_rdlock(e->vm);
+			c64_page *p = c64_translate_page(e->vm, pg);
+			bool ok = p && p->static_code && !(p->permissions & C64_PERM_WRITE);
+			c64_vm_rdunlock(e->vm);
+			if (!ok)
+				return false;
+		}
+		*second_page = pg;
+	}
+	return true;
+}
+
 static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc block_pc,
-								uint64_t target, const c64_guest_pc *visited, unsigned vcount,
-								unsigned side_exits, unsigned ext_exits) {
-	if (target / C64_PAGE_SIZE != block_pc.value / C64_PAGE_SIZE)
+								uint64_t target, uint64_t second_page, const c64_guest_pc *visited,
+								unsigned vcount, unsigned side_exits, unsigned ext_exits) {
+	uint64_t base_page = block_pc.value / C64_PAGE_SIZE;
+	uint64_t tmp_second = second_page;
+	if (!same_or_adj_static_page(e, r, base_page, target, &tmp_second, false))
 		return false;
 	bool is_ifunc = false;
 	if (c64_thunk_lookup(__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, target, &is_ifunc))
@@ -62,7 +93,7 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 	unsigned leaf_sides = 0, leaf_ext = 0;
 	for (unsigned step = 0; step < 12; ++step) {
 		if (vcount + 1 + step >= C64_BLOCK_INSNS ||
-			cur.value / C64_PAGE_SIZE != block_pc.value / C64_PAGE_SIZE)
+			!same_or_adj_static_page(e, r, base_page, cur.value, &tmp_second, false))
 			return false;
 		for (unsigned j = 0; j < vcount; ++j)
 			if (visited[j].value == cur.value)
@@ -148,8 +179,12 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	bool open_chain = (k->flags & C64_CHAIN) && (k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES));
 	bool observed = false;
 	c64_decoded last_d = {0};
+	uint64_t base_page = pc.value / C64_PAGE_SIZE;
+	uint64_t second_page = 0;
 	for (unsigned i = 0; i < C64_BLOCK_INSNS; ++i) {
-		if (here.value / C64_PAGE_SIZE != pc.value / C64_PAGE_SIZE)
+		if (here.value / C64_PAGE_SIZE != base_page &&
+			((!inline_lr && side_exits > 2u) ||
+			!same_or_adj_static_page(e, r, base_page, here.value, &second_page, true)))
 			break;
 		visited[i] = here;
 		uint32_t word;
@@ -244,8 +279,8 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 					n->side_targets[n->side_count++] = (c64_guest_pc){tgt};
 			} else if (open_chain && !k->exact && !inline_lr && !r->libc_thunk &&
 						d.info->opcode == C64_OP_BL &&
-						can_inline_leaf_bl(e, r, pc, c64_pc_target(&d).value, visited, i + 1,
-											side_exits, ext_exits)) {
+						can_inline_leaf_bl(e, r, pc, c64_pc_target(&d).value, second_page,
+											visited, i + 1, side_exits, ext_exits)) {
 				/* Inline short same-page leaf callees (e.g. outline-atomics, crcu8)
 					directly into the caller trace. */
 			} else if (inline_lr && word == 0xd65f03c0u) {

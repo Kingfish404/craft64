@@ -30,7 +30,7 @@ enum {
 	SHM_MIN_CAP = 8u << 20,             /* 8 MiB minimum capacity (fits 62.5 MiB container /dev/shm) */
 	SHM_MAX_CHAIN = 64u,                /* bounded probe length */
 	SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
-	SHM_VERSION = 5u,
+	SHM_VERSION = 6u,
 	SHM_STALE_SEC = 600,                /* sweep old-fingerprint files >10 min old */
 };
 
@@ -50,6 +50,7 @@ typedef struct {
 	alignas(64) uint64_t alloc_pos;
 	alignas(64) uint64_t entries;
 	alignas(64) uint64_t hits;
+	alignas(64) uint64_t full_flag;
 } c64_shm_header;
 
 /* Compact packed artifact tables inside shared memory:
@@ -415,6 +416,7 @@ static bool shm_open_in_dir(const char *dir, uint64_t max_bytes, bool explicit_e
 	hdr->alloc_pos = dstart;
 	hdr->entries = 0;
 	hdr->hits = 0;
+	hdr->full_flag = 0;
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	if (renameat(dir_fd, temp, dir_fd, name) != 0) {
 		munmap(map, (size_t)cap);
@@ -490,8 +492,11 @@ static bool shm_ensure_committed(const shm_region *r, uint64_t need) {
 	uint64_t target = (need + SHM_CHUNK_BYTES - 1u) & ~(uint64_t)(SHM_CHUNK_BYTES - 1u);
 	if (target > r->capacity)
 		target = r->capacity;
-	if (fallocate(r->fd, 0, (off_t)comm, (off_t)(target - comm)) != 0)
+	while (fallocate(r->fd, 0, (off_t)comm, (off_t)(target - comm)) != 0) {
+		if (errno == EINTR)
+			continue;
 		return false;
+	}
 	while (comm < target &&
 			!__atomic_compare_exchange_n(&r->hdr->committed, &comm, target, true, __ATOMIC_RELEASE,
 										__ATOMIC_ACQUIRE)) {
@@ -503,11 +508,16 @@ static uint64_t shm_alloc(const shm_region *r, size_t total) {
 	total = align8(total);
 	uint64_t cur = __atomic_load_n(&r->hdr->alloc_pos, __ATOMIC_RELAXED);
 	for (;;) {
-		if (cur < r->data_offset || total > r->capacity || cur > r->capacity - total)
+		if (cur < r->data_offset || total > r->capacity || cur > r->capacity - total) {
+			if (cur >= r->data_offset && r->capacity >= cur && r->capacity - cur < 8192u)
+				__atomic_store_n(&r->hdr->full_flag, 1u, __ATOMIC_RELEASE);
 			return 0;
+		}
 		if (cur + total > __atomic_load_n(&r->hdr->committed, __ATOMIC_ACQUIRE)) {
-			if (!shm_ensure_committed(r, cur + total))
+			if (!shm_ensure_committed(r, cur + total)) {
+				__atomic_store_n(&r->hdr->full_flag, 1u, __ATOMIC_RELEASE);
 				return 0;
+			}
 		}
 		if (__atomic_compare_exchange_n(&r->hdr->alloc_pos, &cur, cur + total, true,
 										__ATOMIC_RELAXED, __ATOMIC_RELAXED))
@@ -784,6 +794,7 @@ c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bo
 
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
 	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !request || !a ||
+		__atomic_load_n(&shm.hdr->full_flag, __ATOMIC_RELAXED) != 0 ||
 		!c64_prefix_matches(request, &a->key) || !a->word_count ||
 		a->word_count > C64_CODE_WORDS || a->reloc_count > C64_RELOCS ||
 		a->deopt_count > C64_DEOPTS || a->link_count > C64_LINKS ||

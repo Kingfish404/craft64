@@ -277,6 +277,8 @@ uint64_t c64_thunk_gl_get_internalformativ(c64_native_frame *f, void *host_sym) 
 		return 1;
 	if (buf_sz > 4096)
 		return 0;
+	if (internal == 0x93A1u || internal == 0x80E1u)
+		internal = 0x8058u;
 	size_t bytes = (size_t)buf_sz * sizeof(int32_t);
 	void *owned = nullptr;
 	int32_t *dst = c64_gfx_write_begin(f, dst_g, bytes, &owned);
@@ -286,6 +288,23 @@ uint64_t c64_thunk_gl_get_internalformativ(c64_native_frame *f, void *host_sym) 
 	memcpy(&fn, &host_sym, sizeof(fn));
 	fn(target, internal, pname, buf_sz, dst);
 	c64_gfx_write_commit(f, dst_g, bytes, owned);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_renderbuffer_storage_ms(c64_native_frame *f, void *host_sym) {
+	uint32_t target = (uint32_t)f->ctx->x[0];
+	int32_t samples = (int32_t)f->ctx->x[1];
+	uint32_t internal = (uint32_t)f->ctx->x[2];
+	int32_t w = (int32_t)f->ctx->x[3];
+	int32_t h = (int32_t)f->ctx->x[4];
+	/* PowerVR GLES 3.2 advertises GL_EXT_texture_format_BGRA8888 but rejects
+		GL_BGRA8_EXT (0x93A1) / GL_BGRA_EXT (0x80E1) in multisample renderbuffer
+		allocation with GL_INVALID_ENUM (0x0500). Normalize to GL_RGBA8 (0x8058). */
+	if (internal == 0x93A1u || internal == 0x80E1u)
+		internal = 0x8058u;
+	void (*fn)(uint32_t, int32_t, uint32_t, int32_t, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(target, samples, internal, w, h);
 	return 1;
 }
 

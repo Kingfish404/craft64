@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "core/host/linux/host.h"
 
 static c64_report_view jit_internal_exit(c64_engine *e, uint64_t retired, const char *site,
 										uint64_t a, uint64_t b, uint64_t c) {

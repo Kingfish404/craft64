@@ -92,7 +92,10 @@ void c64_gate_enter_shared(c64_process *p, c64_thread *t) {
 		__atomic_exchange_n(&t->in_gate, 1u, __ATOMIC_SEQ_CST);
 #else
 		__atomic_store_n(&t->in_gate, 1u, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (c64_host_membarrier_ready())
+			__atomic_signal_fence(__ATOMIC_SEQ_CST);
+		else
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 		if (__builtin_expect(__atomic_load_n(&p->gate_writers, __ATOMIC_ACQUIRE) == 0, 1)) {
 			c64_vm_gate_held = true;
@@ -115,8 +118,14 @@ void c64_gate_leave_shared(c64_thread *t) {
 void c64_gate_exclusive(c64_process *p) {
 	pthread_mutex_lock(&p->gate_writer_lock);
 	__atomic_fetch_add(&p->gate_writers, 1u, __ATOMIC_SEQ_CST);
-	if (!__atomic_load_n(&p->vm->threaded, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&p->vm->threaded, __ATOMIC_ACQUIRE)) {
+		c64_files_drain_retired(p);
 		return;
+	}
+#ifndef C64_TSAN_ENABLED
+	if (c64_host_membarrier_ready())
+		c64_host_membarrier_private_expedited();
+#endif
 	/* Wait until every other thread has left the shared gate, interrupting any
 		executing guest slices with SIGURG so long slices drain promptly. */
 	unsigned spins = 0;
@@ -134,8 +143,10 @@ void c64_gate_exclusive(c64_process *p) {
 			}
 		}
 		pthread_mutex_unlock(&p->thread_lock);
-		if (!busy)
+		if (!busy) {
+			c64_files_drain_retired(p);
 			return;
+		}
 		++spins;
 		if (spins < 16) {
 			sched_yield();
@@ -394,14 +405,32 @@ typedef struct {
 	int tid;
 } startup;
 
+static const uint64_t C64_IDLE_JIT_TTL_NS = UINT64_C(30) * 1000000000u;
+
 static unsigned idle_jit_cap(unsigned live) {
 	uint64_t avail = c64_host_memory_available();
-	if ((avail && avail < (UINT64_C(512) << 20)) || live <= 2)
+	if (avail && avail < (UINT64_C(512) << 20))
+		return 1;
+	if ((avail && avail < (UINT64_C(2) << 30)) || live <= 2)
 		return 2;
-	if (avail && avail < (UINT64_C(2) << 30))
-		return 8;
-	return (unsigned)(sizeof(((c64_process *)nullptr)->jit_pool) /
-						sizeof(((c64_process *)nullptr)->jit_pool[0]));
+	return 4;
+}
+
+static unsigned jit_pool_evict_stale(c64_process *p, uint64_t now_ns, c64_jit *reclaim[16],
+									unsigned reclaim_n) {
+	unsigned kept = 0;
+	for (unsigned i = 0; i < p->jit_pool_count; ++i) {
+		if (now_ns > p->jit_pool_idle_ns[i] &&
+			now_ns - p->jit_pool_idle_ns[i] >= C64_IDLE_JIT_TTL_NS && reclaim_n < 16u) {
+			reclaim[reclaim_n++] = p->jit_pool[i];
+		} else {
+			p->jit_pool[kept] = p->jit_pool[i];
+			p->jit_pool_idle_ns[kept] = p->jit_pool_idle_ns[i];
+			++kept;
+		}
+	}
+	p->jit_pool_count = kept;
+	return reclaim_n;
 }
 
 static void *worker(void *opaque) {
@@ -472,17 +501,22 @@ static void *worker(void *opaque) {
 	}
 	unsigned cur_live = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED);
 	unsigned pool_cap = idle_jit_cap(cur_live > 1 ? cur_live - 1 : 0);
+	uint64_t now_ns = c64_monotonic_ns();
+	c64_jit *reclaim[16];
+	unsigned reclaim_n = 0;
+	if (!p->fork_child && !p->fork_pool_stale)
+		reclaim_n = jit_pool_evict_stale(p, now_ns, reclaim, reclaim_n);
 	if (t->engine && t->engine->jit && !__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) &&
 		!p->fork_pool_stale && !t->engine->jit->perf_map && !t->engine->jit->exact &&
 		p->jit_pool_count < pool_cap) {
 		t->engine->jit->engine = nullptr;
-		p->jit_pool[p->jit_pool_count++] = t->engine->jit;
+		p->jit_pool[p->jit_pool_count] = t->engine->jit;
+		p->jit_pool_idle_ns[p->jit_pool_count] = now_ns;
+		++p->jit_pool_count;
 		t->engine->jit = nullptr;
 	}
-	c64_jit *reclaim[16];
-	unsigned reclaim_n = 0;
 	if (!p->fork_child && !p->fork_pool_stale) {
-		while (p->jit_pool_count > pool_cap)
+		while (p->jit_pool_count > pool_cap && reclaim_n < 16u)
 			reclaim[reclaim_n++] = p->jit_pool[--p->jit_pool_count];
 	}
 	c64_engine_destroy(t->engine);
@@ -877,16 +911,29 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		p->jit_pool_count = 0;
 		p->fork_pool_stale = false;
 	}
-	if (p->jit_pool_count)
-		pooled = p->jit_pool[--p->jit_pool_count];
+	c64_jit *stale[16];
+	unsigned stale_n = 0;
+	if (p->jit_pool_count) {
+		if (!p->fork_child)
+			stale_n = jit_pool_evict_stale(p, c64_monotonic_ns(), stale, 0);
+		if (p->jit_pool_count)
+			pooled = p->jit_pool[--p->jit_pool_count];
+	}
 	pthread_mutex_unlock(&p->thread_lock);
+	for (unsigned si = 0; si < stale_n; ++si)
+		c64_jit_destroy(stale[si]);
+	if (stale_n)
+		(void)c64_arena_pool_trim(4);
 	if (c64_engine_create_thread_with_jit(cur->engine, pooled, &t->engine) != C64_OK) {
 		if (pooled) {
 			pthread_mutex_lock(&p->thread_lock);
-			if (p->jit_pool_count < sizeof(p->jit_pool) / sizeof(p->jit_pool[0]))
-				p->jit_pool[p->jit_pool_count++] = pooled;
-			else
+			if (p->jit_pool_count < sizeof(p->jit_pool) / sizeof(p->jit_pool[0])) {
+				p->jit_pool[p->jit_pool_count] = pooled;
+				p->jit_pool_idle_ns[p->jit_pool_count] = c64_monotonic_ns();
+				++p->jit_pool_count;
+			} else {
 				c64_jit_destroy(pooled);
+			}
 			pthread_mutex_unlock(&p->thread_lock);
 		}
 		free(t);

@@ -196,7 +196,10 @@ typedef enum {
 	C64_LIBM_SCALBNF,
 	C64_LIBM_LAST = C64_LIBM_SCALBNF,
 	/* General host-library thunks (full AAPCS64 context sync + reverse callbacks). */
-	C64_THUNK_HOST_BASE = 256
+	C64_THUNK_HOST_BASE = 256,
+	/* Flag bit on kind >= C64_THUNK_HOST_BASE for leaf host thunks (no guest
+		callbacks or VM remaps): only spills x0..x6,sp and reloads x0 on hit. */
+	C64_THUNK_HOST_LEAF = 0x8000u
 } c64_libc_kind;
 
 #endif

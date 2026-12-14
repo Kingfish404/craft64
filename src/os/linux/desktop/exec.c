@@ -140,6 +140,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	c64_byte_span *spans = nullptr;
 	char *new_exe_path = nullptr;
 	int new_exe_fd = -1;
+	int interp_fd = -1;
 	c64_status st = c64_elf_parse((c64_byte_span){main_bytes, main_size}, C64_PIE_BASE, &main_elf);
 	if (st != C64_OK) {
 		err = st == C64_ERR_NOMEM ? -ENOMEM : -ENOEXEC;
@@ -147,7 +148,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	if (main_elf.interpreter) {
 		c64_byte_span interp_span = {0};
-		err = c64_exec_load_cached_interp(p, main_elf.interpreter, &interp_span);
+		err = c64_exec_load_cached_interp(p, main_elf.interpreter, &interp_span, &interp_fd);
 		if (err)
 			goto fail;
 		st = c64_elf_parse(interp_span, C64_INTERP_BASE, &interp_elf);
@@ -163,7 +164,11 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		goto fail;
 	}
 	c64_image_info img = {0};
-	st = c64_elf_map_fd(new_vm, &main_elf, fd, interp_ptr, -1, &img);
+	st = c64_elf_map_fd(new_vm, &main_elf, fd, interp_ptr, interp_fd, &img);
+	if (interp_fd >= 0) {
+		close(interp_fd);
+		interp_fd = -1;
+	}
 	if (st == C64_OK)
 		st = c64_vm_map(new_vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
 	if (st != C64_OK) {
@@ -334,6 +339,8 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	return 0;
 fail:
+	if (interp_fd >= 0)
+		close(interp_fd);
 	if (new_cmdline_fd >= 0)
 		close(new_cmdline_fd);
 	free(cmdline_buf);

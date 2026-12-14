@@ -18,22 +18,41 @@
 #include <unistd.h>
 
 int c64_fast_pin_fd(c64_process *p, c64_thread *t, uint64_t guest, c64_file **out_file) {
+	if (guest >= C64_FD_LIMIT) {
+		*out_file = nullptr;
+		return -1;
+	}
+	c64_fd_slot *slots = c64_fd_slots(p);
 	if (__atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) <= 1) {
-		c64_file *f = c64_fd_get(p, guest);
+		c64_file *f = slots[guest].file;
 		*out_file = nullptr;
 		return f ? f->host : -1;
 	}
-	pthread_mutex_lock(&p->fd_lock);
-	c64_file *f = c64_fd_get(p, guest);
-	int host = -1;
-	if (f && f->host >= 0) {
-		host = f->host;
-		__atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
-		__atomic_store_n(&t->active_fast_file, f, __ATOMIC_RELEASE);
-		*out_file = f;
+	/* Runs inside shared exec_gate; retired c64_file objects cannot be freed
+		until all threads leave the gate, so atomic_inc_not_zero is UAF-free. */
+	c64_file *f = __atomic_load_n(&slots[guest].file, __ATOMIC_ACQUIRE);
+	if (!f) {
+		*out_file = nullptr;
+		return -1;
 	}
-	pthread_mutex_unlock(&p->fd_lock);
-	return host;
+	unsigned refs = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+	while (refs > 0) {
+		if (__atomic_compare_exchange_n(&f->refs, &refs, refs + 1u, true, __ATOMIC_ACQ_REL,
+										__ATOMIC_ACQUIRE)) {
+			int host = __atomic_load_n(&f->host, __ATOMIC_ACQUIRE);
+			if (host < 0) {
+				c64_file_release(p, f);
+				*out_file = nullptr;
+				return -1;
+			}
+			if (t)
+				__atomic_store_n(&t->active_fast_file, f, __ATOMIC_RELEASE);
+			*out_file = f;
+			return host;
+		}
+	}
+	*out_file = nullptr;
+	return -1;
 }
 
 void c64_fast_unpin_fd(c64_process *p, c64_thread *t, c64_file *f) {
@@ -175,8 +194,11 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		int host = c64_fast_pin_fd(p, t, a[0], &f);
 		if (host < 0)
 			return false;
-		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
-		c64_gate_leave_shared(t);
+		bool release = f != nullptr && !((int)a[3] & MSG_DONTWAIT);
+		if (release) {
+			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+			c64_gate_leave_shared(t);
+		}
 		int64_t rc;
 		C64_RETRY_INTR(rc, p,
 						nr == 206
@@ -186,8 +208,10 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 										a[4] ? (struct sockaddr *)&sa : nullptr,
 										a[4] ? &salen : nullptr));
 		c64_fast_unpin_fd(p, t, f);
-		c64_gate_enter_shared(p, t);
-		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		if (release) {
+			c64_gate_enter_shared(p, t);
+			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		}
 		if (nr == 207 && rc >= 0) {
 			if (a[4]) {
 				size_t copy = salen < scap ? salen : scap;
@@ -231,13 +255,18 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		int host = c64_fast_pin_fd(p, t, a[0], &f);
 		if (host < 0)
 			return false;
-		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
-		c64_gate_leave_shared(t);
+		bool release = f != nullptr && !((int)a[2] & MSG_DONTWAIT);
+		if (release) {
+			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
+			c64_gate_leave_shared(t);
+		}
 		int64_t rc;
 		C64_RETRY_INTR(rc, p, sendmsg(host, &hmsg, (int)a[2]));
 		c64_fast_unpin_fd(p, t, f);
-		c64_gate_enter_shared(p, t);
-		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		if (release) {
+			c64_gate_enter_shared(p, t);
+			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
+		}
 		a[0] = (uint64_t)rc;
 		c64_fast_yield_check(p, t, e);
 		return true;

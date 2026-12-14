@@ -286,6 +286,7 @@ uint64_t c64_thunk_gl_set_2u_v4(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_set_1u_v4(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_3u_i32(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_internalformativ(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_renderbuffer_storage_ms(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_shader_precision(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_active_var(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_active_ubo_name(c64_native_frame *f, void *host_sym);
