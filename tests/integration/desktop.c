@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -21,7 +22,9 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
+#include <sys/select.h>
 #include <sys/shm.h>
+#include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <stdint.h>
@@ -38,9 +41,39 @@ static unsigned ready;
 static int go;
 static atomic_int counter;
 static volatile sig_atomic_t delivered;
+static volatile sig_atomic_t delivered_pid;
+static volatile sig_atomic_t delivered_code;
 
 static void signal_handler(int sig) {
 	delivered = sig;
+}
+
+static void siginfo_handler(int sig, siginfo_t *info, void *ucontext) {
+	(void)ucontext;
+	delivered = sig;
+	delivered_pid = info ? (sig_atomic_t)info->si_pid : -1;
+	delivered_code = info ? (sig_atomic_t)info->si_code : -1;
+}
+
+static void mask_poison_handler(int sig) {
+	sigset_t b;
+	sigemptyset(&b);
+	sigaddset(&b, SIGUSR1);
+	(void)sigprocmask(SIG_BLOCK, &b, NULL);
+	delivered = sig;
+}
+
+static void *sigwait_worker(void *arg) {
+	atomic_int *ready_flag = arg;
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	siginfo_t si;
+	memset(&si, 0, sizeof(si));
+	atomic_store(ready_flag, 1);
+	int rc = sigwaitinfo(&set, &si);
+	assert(rc == SIGUSR1 && si.si_signo == SIGUSR1);
+	return (void *)(intptr_t)rc;
 }
 
 static void *work(void *arg) {
@@ -723,6 +756,122 @@ int main(int argc, char **argv) {
 		int cst = 0;
 		assert(waitpid(cpid, &cst, 0) == cpid && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
 
+		/* 3. ppoll / pselect / epoll_pwait with temporary sigmask + SA_SIGINFO preservation. */
+		struct sigaction sa_info, old_usr2;
+		memset(&sa_info, 0, sizeof(sa_info));
+		sa_info.sa_sigaction = siginfo_handler;
+		sa_info.sa_flags = SA_SIGINFO;
+		assert(sigemptyset(&sa_info.sa_mask) == 0);
+		assert(sigaction(SIGCHLD, &sa_info, NULL) == 0);
+		delivered = 0;
+		delivered_pid = 0;
+		delivered_code = 0;
+		pid_t cpid2 = fork();
+		assert(cpid2 >= 0);
+		if (cpid2 == 0)
+			_exit(0);
+		struct timespec ts5 = {.tv_sec = 5, .tv_nsec = 0};
+		errno = 0;
+		assert(ppoll(NULL, 0, &ts5, &empty_mask) == -1 && errno == EINTR);
+		assert(delivered == SIGCHLD && delivered_pid == (sig_atomic_t)cpid2 &&
+				delivered_code == CLD_EXITED);
+		assert(sigprocmask(SIG_SETMASK, NULL, &cur_mask) == 0 && sigismember(&cur_mask, SIGCHLD) == 1);
+		assert(waitpid(cpid2, &cst, 0) == cpid2 && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+		delivered = 0;
+		assert(sigprocmask(SIG_BLOCK, &block_usr1, NULL) == 0);
+		assert(raise(SIGUSR1) == 0);
+		errno = 0;
+		assert(pselect(0, NULL, NULL, NULL, &ts5, &empty_mask) == -1 && errno == EINTR);
+		assert(delivered == SIGUSR1);
+		assert(sigprocmask(SIG_SETMASK, NULL, &cur_mask) == 0 && sigismember(&cur_mask, SIGUSR1) == 1);
+
+		int epfd = epoll_create1(EPOLL_CLOEXEC);
+		assert(epfd >= 0);
+		struct epoll_event eev;
+		delivered = 0;
+		assert(raise(SIGUSR1) == 0);
+		errno = 0;
+		assert(epoll_pwait(epfd, &eev, 1, 5000, &empty_mask) == -1 && errno == EINTR);
+		assert(delivered == SIGUSR1);
+		assert(sigprocmask(SIG_SETMASK, NULL, &cur_mask) == 0 && sigismember(&cur_mask, SIGUSR1) == 1);
+		close(epfd);
+
+		/* 4. rt_sigprocmask inside handler + rt_sigreturn must not leave host sigmask stale,
+			and a single-threaded fork child's tight CPU loop must be interruptible by SIGALRM. */
+		struct sigaction sa_poison;
+		memset(&sa_poison, 0, sizeof(sa_poison));
+		sa_poison.sa_handler = mask_poison_handler;
+		assert(sigemptyset(&sa_poison.sa_mask) == 0);
+		assert(sigaction(SIGUSR2, &sa_poison, &old_usr2) == 0);
+		assert(sigprocmask(SIG_UNBLOCK, &block_usr1, NULL) == 0);
+		delivered = 0;
+		assert(raise(SIGUSR2) == 0);
+		assert(delivered == SIGUSR2);
+		delivered = 0;
+		pid_t sender = fork();
+		assert(sender >= 0);
+		if (sender == 0) {
+			(void)kill(getppid(), SIGUSR1);
+			_exit(0);
+		}
+		alarm(5);
+		while (delivered != SIGUSR1)
+			sched_yield();
+		alarm(0);
+		assert(waitpid(sender, &cst, 0) == sender && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+		pid_t loop_child = fork();
+		assert(loop_child >= 0);
+		if (loop_child == 0) {
+			struct sigaction sa_alrm;
+			memset(&sa_alrm, 0, sizeof(sa_alrm));
+			sa_alrm.sa_handler = signal_handler;
+			assert(sigemptyset(&sa_alrm.sa_mask) == 0);
+			assert(sigaction(SIGALRM, &sa_alrm, NULL) == 0);
+			delivered = 0;
+			alarm(1);
+			while (delivered != SIGALRM) {
+				__asm__ volatile("" ::: "memory");
+			}
+			_exit(0);
+		}
+		assert(waitpid(loop_child, &cst, 0) == loop_child && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+		/* 5. rt_sigtimedwait consumes external signal with real si_pid. */
+		assert(sigprocmask(SIG_BLOCK, &block_usr1, NULL) == 0);
+		pid_t tw_sender = fork();
+		assert(tw_sender >= 0);
+		if (tw_sender == 0) {
+			(void)kill(getppid(), SIGUSR1);
+			_exit(0);
+		}
+		siginfo_t tw_info;
+		memset(&tw_info, 0, sizeof(tw_info));
+		assert(sigtimedwait(&block_usr1, &tw_info, &ts5) == SIGUSR1);
+		assert(tw_info.si_signo == SIGUSR1 && tw_info.si_pid == tw_sender);
+		assert(waitpid(tw_sender, &cst, 0) == tw_sender && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+		/* 6. Multi-threaded kill(getpid(), SIGUSR1) wakes a worker thread in sigwaitinfo. */
+		atomic_int sw_ready = 0;
+		pthread_t sw_th;
+		assert(pthread_create(&sw_th, NULL, sigwait_worker, &sw_ready) == 0);
+		while (!atomic_load(&sw_ready))
+			sched_yield();
+		struct timespec tiny = {.tv_sec = 0, .tv_nsec = 10000000};
+		nanosleep(&tiny, NULL);
+		assert(kill(getpid(), SIGUSR1) == 0);
+		void *sw_ret = NULL;
+		assert(pthread_join(sw_th, &sw_ret) == 0 && (intptr_t)sw_ret == SIGUSR1);
+
+		/* 7. signalfd4 with full signal mask (including SIGURG) works cleanly. */
+		sigset_t all_sigs;
+		assert(sigfillset(&all_sigs) == 0);
+		int sfd = signalfd(-1, &all_sigs, SFD_NONBLOCK | SFD_CLOEXEC);
+		assert(sfd >= 0);
+		close(sfd);
+
+		assert(sigaction(SIGUSR2, &old_usr2, NULL) == 0);
 		assert(sigaction(SIGUSR1, &old_usr1, NULL) == 0);
 		assert(sigaction(SIGCHLD, &old_chld, NULL) == 0);
 		assert(sigprocmask(SIG_SETMASK, &saved_mask, NULL) == 0);

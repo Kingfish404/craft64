@@ -126,6 +126,12 @@ typedef enum {
 } rv_c_op;
 uint16_t rv_compressed(rv_c_op op, unsigned r, unsigned s, int imm);
 bool rv_expand_compressed(uint16_t half, uint32_t *word);
+uint16_t rv_try_compress(uint32_t word);
+bool rv_rvc_enabled(void);
+uint32_t rv_rvc_plan(const uint32_t *words, uint32_t word_count, const uint64_t *pin32_bits,
+					const uint64_t *align4_bits, uint16_t *comp_out, uint16_t *off_map);
+void rv_rvc_emit(const uint32_t *words, uint32_t start_word, uint32_t end_word,
+				const uint16_t *comp, const uint16_t *off_map, uint8_t *dst);
 typedef struct {
 	unsigned opcode, rd, f3, rs1, rs2, rs3, f7;
 	int32_t imm;

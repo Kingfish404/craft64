@@ -40,6 +40,7 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_FCVTZU:
 	case C64_H_FCVTAS:
 	case C64_H_FCVTAU:
+	case C64_H_FJCVTZS:
 	case C64_H_FMAX:
 	case C64_H_FMIN:
 	case C64_H_FMAXNM:
@@ -87,22 +88,20 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	if (h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_LDAPUR ||
 		h->id == C64_H_STLR || h->id == C64_H_STLUR ||
 		h->id == C64_H_LDXR || h->id == C64_H_LDAXR ||
-		h->id == C64_H_STXR || h->id == C64_H_STLXR)
+		h->id == C64_H_STXR || h->id == C64_H_STLXR ||
+		h->id == C64_H_LDADD || h->id == C64_H_LDCLR || h->id == C64_H_LDEOR ||
+		h->id == C64_H_LDSET || h->id == C64_H_SWP || h->id == C64_H_CAS)
 		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
+	if (h->id == C64_H_VLDR_LITERAL)
+		return h->size == 4 || h->size == 8 || h->size == 16;
 	if (h->size != 4 && h->size != 8)
 		return false;
 	switch (h->id) {
 	case C64_H_LDR_LITERAL:
-	case C64_H_LDADD:
-	case C64_H_LDCLR:
-	case C64_H_LDEOR:
-	case C64_H_LDSET:
 	case C64_H_LDSMAX:
 	case C64_H_LDSMIN:
 	case C64_H_LDUMAX:
 	case C64_H_LDUMIN:
-	case C64_H_SWP:
-	case C64_H_CAS:
 		return true;
 	default:
 		return false;
@@ -161,7 +160,8 @@ bool rv_vector_form(const c64_helper *h) {
 		h->id == C64_H_MOVI_D || h->id == C64_H_MOVI_H || h->id == C64_H_MOVI_MSL ||
 		h->id == C64_H_VFIMM_S || h->id == C64_H_VFIMM_D ||
 		h->id == C64_H_VFP_SIGN || h->id == C64_H_DUP_ELEMENT ||
-		h->id == C64_H_CNT || h->id == C64_H_VRBIT || h->id == C64_H_BIT || h->id == C64_H_BIF || h->id == C64_H_BSL ||
+		h->id == C64_H_CNT || h->id == C64_H_VRBIT || h->id == C64_H_VCLZ ||
+		h->id == C64_H_BIT || h->id == C64_H_BIF || h->id == C64_H_BSL ||
 		h->id == C64_H_VABS || h->id == C64_H_CMTST ||
 		h->id == C64_H_CMEQ || h->id == C64_H_CMEQ_ZERO || h->id == C64_H_CMHS ||
 		h->id == C64_H_CMHI || h->id == C64_H_CMGT || h->id == C64_H_CMGE ||

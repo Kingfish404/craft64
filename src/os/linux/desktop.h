@@ -23,6 +23,7 @@ typedef struct c64_thread {
 	bool host_sigmask_valid;
 	uint8_t altstack[24];
 	uint64_t pending, host_pending, wait_mask;
+	uint8_t host_info[64][128];
 	struct c64_queued_signal *signals;
 	bool exited, finished;
 	uint8_t gate_pad0[64];
@@ -77,7 +78,12 @@ int64_t c64_rseq_register(c64_thread *t, const uint64_t a[6]);
 bool c64_rseq_resume(c64_thread *t);
 bool c64_rseq_interrupt(c64_thread *t);
 void c64_desktop_clear_pending(c64_thread *t);
+void c64_desktop_init_signals(c64_process *p);
 void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset);
+bool c64_desktop_temp_mask_enter(c64_thread *t, uint64_t temp_mask, uint64_t *saved_guest,
+								uint64_t *saved_host, uint64_t *host_temp);
+int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t saved_guest,
+									uint64_t saved_host, int64_t rc);
 void c64_desktop_breakpoint(c64_thread *t);
 bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr);
 c64_desktop_handler c64_desktop_signal, c64_desktop_shm;

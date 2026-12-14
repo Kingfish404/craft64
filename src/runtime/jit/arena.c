@@ -102,6 +102,8 @@ static bool arena_pool_push(c64_rx_arena *a) {
 	if (!a->rw || a->fork_generation != arena_fork_generation || !c64_icache_fast() ||
 		c64_icache_syscall_blocked())
 		return false;
+	if (__atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED) >= C64_ARENA_POOL_CAP)
+		return false;
 	pthread_once(&arena_pool_exit_once, arena_pool_register_exit);
 	unsigned dirty_cells = a->cells;
 	a->owner = nullptr;
@@ -111,12 +113,23 @@ static bool arena_pool_push(c64_rx_arena *a) {
 	a->references = 0;
 	a->last_seen_epoch = 0;
 	a->state = C64_ARENA_ACTIVE;
+#ifdef MADV_REMOVE
+	/* Drop physical shmem pages from idle pooled arenas in place while keeping
+		the dual VA mapping intact to preserve stale-TLB immunity without holding
+		up to C64_ARENA_POOL_CAP * 2.8 MiB of dead RSS. */
+	(void)madvise(a->rw, a->code_bytes, MADV_REMOVE);
+#endif
+	if (dirty_cells) {
+		size_t dirty_bytes = (size_t)dirty_cells * sizeof(c64_bound_link);
+		if (dirty_bytes < 65536u || madvise(a->base, a->link_bytes, MADV_DONTNEED) != 0)
+			memset(a->base, 0, dirty_bytes);
+	}
 	pthread_mutex_lock(&arena_pool_lock);
-	bool stored = arena_pool_count < C64_ARENA_POOL_CAP;
+	unsigned count = __atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED);
+	bool stored = count < C64_ARENA_POOL_CAP;
 	if (stored) {
-		if (dirty_cells)
-			memset(a->base, 0, (size_t)dirty_cells * sizeof(c64_bound_link));
-		arena_pool[arena_pool_count++] = a;
+		arena_pool[count] = a;
+		__atomic_store_n(&arena_pool_count, count + 1u, __ATOMIC_RELAXED);
 	}
 	pthread_mutex_unlock(&arena_pool_lock);
 	return stored;
@@ -125,11 +138,14 @@ static bool arena_pool_push(c64_rx_arena *a) {
 static c64_rx_arena *arena_pool_pop(size_t link_bytes, size_t code_bytes) {
 	c64_rx_arena *a = nullptr;
 	pthread_mutex_lock(&arena_pool_lock);
-	for (unsigned i = arena_pool_count; i > 0; --i) {
+	unsigned count = __atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED);
+	for (unsigned i = count; i > 0; --i) {
 		c64_rx_arena *cand = arena_pool[i - 1];
 		if (cand->link_bytes == link_bytes && cand->code_bytes == code_bytes) {
 			a = cand;
-			arena_pool[i - 1] = arena_pool[--arena_pool_count];
+			--count;
+			arena_pool[i - 1] = arena_pool[count];
+			__atomic_store_n(&arena_pool_count, count, __ATOMIC_RELAXED);
 			break;
 		}
 	}
@@ -549,8 +565,9 @@ void c64_arena_pool_stats(size_t *count, size_t *bytes) {
 #if C64_NATIVE
 	size_t n = 0, total = 0;
 	pthread_mutex_lock(&arena_pool_lock);
-	n = arena_pool_count;
-	for (unsigned i = 0; i < arena_pool_count; ++i)
+	unsigned n_pool = __atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED);
+	n = n_pool;
+	for (unsigned i = 0; i < n_pool; ++i)
 		total += arena_pool[i]->link_bytes + arena_pool[i]->code_bytes;
 	pthread_mutex_unlock(&arena_pool_lock);
 	if (count)
@@ -570,8 +587,10 @@ size_t c64_arena_pool_trim(unsigned keep) {
 	c64_rx_arena *local[C64_ARENA_POOL_CAP];
 	unsigned n = 0;
 	pthread_mutex_lock(&arena_pool_lock);
-	while (arena_pool_count > keep)
-		local[n++] = arena_pool[--arena_pool_count];
+	unsigned count = __atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED);
+	while (count > keep)
+		local[n++] = arena_pool[--count];
+	__atomic_store_n(&arena_pool_count, count, __ATOMIC_RELAXED);
 	pthread_mutex_unlock(&arena_pool_lock);
 	size_t freed = 0;
 	for (unsigned i = 0; i < n; ++i) {

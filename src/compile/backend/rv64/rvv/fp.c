@@ -504,6 +504,47 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 		return true;
 	}
 
+	if (h->id == C64_H_FJCVTZS) {
+		unsigned fn = get_scalar_fp(e, h->rn, 8, F0);
+		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		if (!vc)
+			return true;
+		if (!e->fpcr_checked) {
+			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			e->fpcr_checked = true;
+		}
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, 1, 0, R_T1, fn, 0));
+		rv_shift_i(e, R_T0, R_T1, 52, C64_SHIFT_LSR);
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x7ff));
+		rv_li(e, R_T2, 1054u);
+		uint32_t in_range = rv_edge(e, rv_b(6, R_T0, R_T2, 0));
+		rv_li(e, R_T2, UINT64_C(0xc1e0000000000000));
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, R_T2, 0));
+		rv_bind(e, in_range, rv_offset(e));
+		rv_put(e, rv_float(RV_FCVT_TO_INT, 1, 1, R_A0, fn, 0));
+		rv_put(e, rv_float(RV_FCVT_FROM_INT, 1, 0, F1, R_A0, 0));
+		rv_put(e, rv_float(RV_FCOMPARE, 1, 2, R_T2, F1, fn));
+		rv_shift_i(e, R_T0, R_T1, 1, C64_SHIFT_LSL);
+		uint32_t not_zero = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		uint32_t pos_zero = rv_edge(e, rv_b(5, R_T1, 0, 0));
+		rv_addi(e, R_T2, 0, 0);
+		rv_bind(e, not_zero, rv_offset(e));
+		rv_bind(e, pos_zero, rv_offset(e));
+		rv_shift_i(e, R_T0, R_T2, 30, C64_SHIFT_LSL);
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, nzcv)));
+		rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
+		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
+		e->incoming_compare = false;
+		e->scalar_fp_pending = true;
+		e->fflags_pending = true;
+		if (h->rd < 31) {
+			rv_extend(e, R_A0, R_A0, 32, false);
+			rv_v_write_gpr(e, h->rd, R_A0);
+		}
+		return true;
+	}
+
 	if (h->id == C64_H_SCVTF || h->id == C64_H_UCVTF || h->id == C64_H_LANE_SCVTF ||
 		h->id == C64_H_LANE_UCVTF) {
 		unsigned fmt = h->size == 8 ? 1u : 0u;

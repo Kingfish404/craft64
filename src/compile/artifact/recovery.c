@@ -78,23 +78,33 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
 					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
-					!(h.id == C64_H_LDR_LITERAL && !a->key.exact &&
+					!( (h.id == C64_H_LDR_LITERAL || h.id == C64_H_VLDR_LITERAL) && !a->key.exact &&
 					(pc.value + h.offset) >= C64_APERTURE)) {
 					bool is_cache = h.id == C64_H_CVAU || h.id == C64_H_CVAC ||
 									h.id == C64_H_CIVAC || h.id == C64_H_IVAU;
 					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDAPR ||
 									h.id == C64_H_LDAPUR || h.id == C64_H_LDXR ||
-									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL;
-					unsigned n =
-						(h.id == C64_H_CAS || h.id == C64_H_STXR || h.id == C64_H_STLXR) ? 2u : 1u;
+									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL ||
+									h.id == C64_H_VLDR_LITERAL;
+					bool subword_lse = (h.id == C64_H_LDADD || h.id == C64_H_LDCLR ||
+										h.id == C64_H_LDEOR || h.id == C64_H_LDSET ||
+										h.id == C64_H_SWP || h.id == C64_H_CAS) &&
+										h.size < 4;
+					bool vldr16 = h.id == C64_H_VLDR_LITERAL && h.size == 16;
+					unsigned n = (h.id == C64_H_CAS || h.id == C64_H_STXR || h.id == C64_H_STLXR ||
+									subword_lse || vldr16)
+									? 2u
+									: 1u;
 					unsigned acc = is_load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
 					unsigned expect_op = is_load ? RV_LOAD
 										: (h.id == C64_H_STLR || h.id == C64_H_STLUR) && h.size < 4
 											? RV_STORE
 											: RV_AMO;
-					unsigned d_size = is_cache ? 1u : h.size;
+					unsigned d_size = is_cache ? 1u : vldr16 ? 8u : h.size;
 					unsigned expect_size = is_cache ? 1u
-						: (h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4 ? 4u : h.size;
+						: ((h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4) || subword_lse
+							? 4u
+							: d_size;
 					for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 						if (cursor >= a->deopt_count)
 							return false;
@@ -208,8 +218,9 @@ void c64_fault_map_destroy(c64_fault_map *map) {
 	*map = (c64_fault_map){0};
 }
 static uintptr_t map_fault_pc(uintptr_t base, uintptr_t cold_base, uint32_t split_off,
-								uint32_t off) {
-	return split_off && off >= split_off ? cold_base + (off - split_off) : base + off;
+								const uint16_t *off_map, uint32_t off) {
+	uint32_t moff = off_map ? (uint32_t)off_map[off / 4u] : off;
+	return split_off && moff >= split_off ? cold_base + (moff - split_off) : base + moff;
 }
 unsigned c64_artifact_fault_count(const c64_artifact *a) {
 	if (!a || a->deopt_count > C64_DEOPTS)
@@ -220,9 +231,9 @@ unsigned c64_artifact_fault_count(const c64_artifact *a) {
 	return n;
 }
 
-c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
-									uint32_t split_off, c64_fault_state *points, bool shared,
-									c64_fault_map *out) {
+c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
+									uint32_t split_off, const uint16_t *off_map,
+									c64_fault_state *points, bool shared, c64_fault_map *out) {
 	if (!out || !a)
 		return C64_ERR_ARGUMENT;
 	*out = (c64_fault_map){0};
@@ -261,9 +272,9 @@ c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintp
 			++pc_idx;
 		}
 		out->points[out->count++] = (c64_fault_state){
-			map_fault_pc(base, cold_base, split_off, d.offset),
-			map_fault_pc(base, cold_base, split_off, d.recovery),
-			map_fault_pc(base, cold_base, split_off, d.slow),
+			map_fault_pc(base, cold_base, split_off, off_map, d.offset),
+			map_fault_pc(base, cold_base, split_off, off_map, d.recovery),
+			map_fault_pc(base, cold_base, split_off, off_map, d.slow),
 			cur_pc,
 			d.instruction,
 			d.element,
@@ -272,6 +283,12 @@ c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintp
 			d.size};
 	}
 	return C64_OK;
+}
+
+c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
+									uint32_t split_off, c64_fault_state *points, bool shared,
+									c64_fault_map *out) {
+	return c64_fault_map_build_mapped(a, base, cold_base, split_off, nullptr, points, shared, out);
 }
 
 c64_status c64_fault_map_build(const c64_artifact *a, uintptr_t base, c64_fault_map *out) {

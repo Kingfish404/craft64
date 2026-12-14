@@ -181,8 +181,8 @@ c64_report_view c64_engine_run(c64_engine *e, c64_budget budget) {
 		return (c64_report_view){.kind = C64_EXIT_INTERNAL};
 	uint64_t retired = 0;
 	while (!budget.present || retired < budget.instructions) {
-		/* A budgeted run is a scheduling slice of a guest thread. */
-		if (budget.present && c64_interrupt_pending())
+		/* Leave promptly when a host signal or scheduling slice requests an interrupt. */
+		if (c64_interrupt_pending())
 			break;
 		uint64_t remaining = budget.present ? budget.instructions - retired : UINT64_MAX;
 		c64_report_view exit =

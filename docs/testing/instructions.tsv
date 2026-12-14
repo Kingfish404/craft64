@@ -1131,8 +1131,8 @@ D1	desktop.fcvtl.4s	0	0e217820	-	VFP_PRECISION	helper	-	-	1b58552b01ae82be0a13d0
 D1	desktop.crc32b	0	1ac24020	-	CRC32	helper	-	-	9237e5189fbed82dad32d6aa6482b0bf7b2f516f447cff8abee1587645642d68
 D1	desktop.crc32x	0	9ac24c20	-	CRC32	helper	-	-	e006b899d5f7eee07ed421610ab2d43f756677dc6770db1346330d65f6ea172b
 D1	desktop.crc32cw	0	1ac25820	-	CRC32	helper	-	-	22688c2bd199d1bae7e3abc7b76ece2197eff69e119a894fef8374e0a122f77f
-D1	desktop.cls.8b	0	0e204820	-	VCLZ	helper	-	-	c862cd4ba990d441b9bb5681daecc56da545c62fdf7ffae8ec7e2bc84ab313e9
-D1	desktop.clz.4s	0	6ea04820	-	VCLZ	helper	-	-	a9ec6a2ef2262b1138feb72502ed73fbdff52f430c3e11c85c2de198d7eff191
+D1	desktop.cls.8b	0	0e204820	-	VCLZ	RVV eligible / GC helper	-	-	c862cd4ba990d441b9bb5681daecc56da545c62fdf7ffae8ec7e2bc84ab313e9
+D1	desktop.clz.4s	0	6ea04820	-	VCLZ	RVV eligible / GC helper	-	-	a9ec6a2ef2262b1138feb72502ed73fbdff52f430c3e11c85c2de198d7eff191
 D1	desktop.saba.8b	0	0e227c20	-	ABA	RVV eligible / GC helper	-	-	c183939b0ec0ac4d6b15c517d5dc1a92afbcabf6cff5527ce5eddfe2bc231179
 D1	desktop.uaba.4s	0	6ea27c20	-	ABA	RVV eligible / GC helper	-	-	35cdead45b6d066bfd3edde445f3ff9b5e753154026c3413045496a1113a12e6
 D1	desktop.sabal.4s	0	0e625020	-	ABAL	RVV eligible / GC helper	-	-	8458f49336e80c6998c9c7e4bcb9eb9822a23035ed8af45050d0b288482ff5ac
@@ -1193,10 +1193,10 @@ D1	isa.cls.w	0	5ac01420	-	CLS	helper	-	-	92b24091a02feef4f54ee0837b179ae13648575
 D1	isa.cls.x	0	dac01420	-	CLS	helper	-	-	ed8f665ad0bd6afba74d6df7ee145fa664843ad2250e6e15bcf4bc6ecd12dcf6
 D1	isa.ldnp.x	0	a8410680	26	-	scalar IR	2,20,21,22,24,21,22,24	1	77834de8ef3b5bc5f8e39eea936547806e1a25c13bfa96c2dd31290b5fe122e0
 D1	isa.stnp.x	0	a8010a81	27	-	scalar IR	2,20,21,21,2,2,23,23	1	17decf24fe12e137155edb3a67ced63ee00990d9e2a34d6c525ca5d038d22e5f
-D1	isa.fjcvtzs.exact	0	1e7e0020	-	FJCVTZS	helper	-	-	5b6e24b8149abb91eacbb3ba4b43e70d61aeb66544b27b2d4871e8489d97ba06
-D1	isa.fjcvtzs.negzero	0	1e7e0020	-	FJCVTZS	helper	-	-	74eb27f9b02a86d7f05576c6bb1db958a23e919602524bb50e7903a0f29a819a
-D1	isa.fjcvtzs.frac	0	1e7e0020	-	FJCVTZS	helper	-	-	d42d1750f936a3bb727e371a00c4cc5495873c108290c703fde9f988cafbdeb4
-D1	isa.fjcvtzs.mod32	0	1e7e0020	-	FJCVTZS	helper	-	-	6ea768c5c5b295f360f915b6c2843a46ac232f4554cff3210cb7d262552242f2
+D1	isa.fjcvtzs.exact	0	1e7e0020	-	FJCVTZS	RVV eligible / GC helper	-	-	5b6e24b8149abb91eacbb3ba4b43e70d61aeb66544b27b2d4871e8489d97ba06
+D1	isa.fjcvtzs.negzero	0	1e7e0020	-	FJCVTZS	RVV eligible / GC helper	-	-	74eb27f9b02a86d7f05576c6bb1db958a23e919602524bb50e7903a0f29a819a
+D1	isa.fjcvtzs.frac	0	1e7e0020	-	FJCVTZS	RVV eligible / GC helper	-	-	d42d1750f936a3bb727e371a00c4cc5495873c108290c703fde9f988cafbdeb4
+D1	isa.fjcvtzs.mod32	0	1e7e0020	-	FJCVTZS	RVV eligible / GC helper	-	-	6ea768c5c5b295f360f915b6c2843a46ac232f4554cff3210cb7d262552242f2
 D1	isa.sdot.4s	0	4e829420	-	DOT	helper	-	-	9c2c37b1db1168b2ea20ce0de301988c321da60b0cccfb9a76fcb6e0d3809bc5
 D1	isa.udot.2s	0	2e829420	-	DOT	helper	-	-	858eeb426c136af351448b75315f4e09d396df8f8d63aea12b6ead2249ffe200
 D1	isa.sdot.elem.4s	0	4fa2e820	-	DOT_ELEM	helper	-	-	15817749c6f37758da625b413b98e73600995f6e1c4c100f2cdcc90c73ef908a

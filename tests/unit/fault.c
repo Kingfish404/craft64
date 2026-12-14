@@ -492,9 +492,12 @@ static void signed_pair(void) {
 		C64_REQUIRE(c64_jit_lookup(e, (c64_guest_pc){0x40000}, false, &b) == C64_OK &&
 					b->faults.count == 2);
 		for (unsigned g = 0; g < 2; ++g) {
+			const uint8_t *pc = (const uint8_t *)b->faults.points[g].host_pc;
+			uint16_t h0 = (uint16_t)((uint16_t)pc[0] | ((uint16_t)pc[1] << 8));
+			uint32_t insn = 0;
+			bool ok = (h0 & 3u) == 3u ? (insn = c64_load_le32(pc), true) : rv_expand_compressed(h0, &insn);
 			rv_decoded d;
-			C64_CHECK(rv_decode(c64_load_le32((const uint8_t *)b->faults.points[g].host_pc), &d) &&
-						d.opcode == RV_LOAD && d.f3 == 2 && d.rd == rv_core[g]);
+			C64_CHECK(ok && rv_decode(insn, &d) && d.opcode == RV_LOAD && d.f3 == 2 && d.rd == rv_core[g]);
 		}
 		c64_guest_context state = {.pc = {0x40000}};
 		state.x[1] = UINT64_C(0x5555555555555555);

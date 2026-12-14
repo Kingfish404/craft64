@@ -202,6 +202,50 @@ static int rv_v_alu_emit_perm_arith(rv_emitter *e, const c64_helper *h, unsigned
 		}
 		break;
 	}
+	case C64_H_VCLZ: {
+		bool is_clz = (h->word & rv_v_bit(29)) != 0;
+		unsigned bits = size * 8u;
+		if (rv_has(e, C64_ZVBB)) {
+			if (is_clz) {
+				rv_v_op(e, 18, MVV, d, n, 12); /* vclz.v */
+			} else {
+				unsigned t = rv_v_scratch(e, &reserved);
+				rv_v_op(e, 41, VI, t, n, bits - 1u); /* vsra.vi */
+				rv_v_op(e, 11, VV, t, n, t);         /* vxor.vv */
+				rv_v_op(e, 18, MVV, d, t, 12);       /* vclz.v */
+				rv_v_op(e, 0, VI, d, d, 31u);        /* vadd.vi d, d, -1 */
+			}
+			break;
+		}
+		if (d != 0 && (e->q_dirty & 1u))
+			rv_v_context_mem(e, true, 0);
+		reserved |= 1u;
+		unsigned v = rv_v_scratch(e, &reserved);
+		unsigned c = rv_v_scratch(e, &reserved);
+		unsigned hi = rv_v_scratch(e, &reserved);
+		unsigned t2 = rv_v_scratch(e, &reserved);
+		if (is_clz) {
+			rv_v_op(e, 23, VV, v, 0, n);
+		} else {
+			rv_v_op(e, 41, VI, v, n, bits - 1u);
+			rv_v_op(e, 11, VV, v, n, v);
+		}
+		e->q_loaded &= ~1u;
+		e->q_dirty &= ~1u;
+		rv_li(e, R_A0, bits);
+		rv_v_op(e, 23, VX, c, 0, R_A0);
+		for (unsigned step = bits >> 1; step >= 1u; step >>= 1) {
+			rv_v_op(e, 40, VI, hi, v, step);
+			rv_v_op(e, 25, VI, 0, hi, 0); /* vmsne.vi v0, hi, 0 */
+			rv_put(e, rv_vop(23, VV, v, v, hi) & ~rv_v_bit(25));
+			rv_v_op(e, 0, VI, t2, c, (32u - step) & 31u);
+			rv_put(e, rv_vop(23, VV, c, c, t2) & ~rv_v_bit(25));
+		}
+		rv_v_op(e, 2, VV, d, c, v);
+		if (!is_clz)
+			rv_v_op(e, 0, VI, d, d, 31u);
+		break;
+	}
 	case C64_H_VRBIT: {
 		if (rv_has(e, C64_ZVBB)) {
 			rv_v_op(e, 18, MVV, d, n, 10); /* vbrev.v */

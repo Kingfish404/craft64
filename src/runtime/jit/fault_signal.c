@@ -209,14 +209,44 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
 		map = c64_chain_fault_map(f->jit, pc);
 		p = c64_fault_find(map, pc);
 		if (p) {
-			uint32_t word = *(const uint32_t *)pc;
-			unsigned op = word & 127, mode = word >> 12 & 7;
-			unsigned rs = word >> 15 & 31;
-			bool vec = (op == RV_FLOAD || op == RV_FSTORE) && (mode == 0 || mode >= 5);
-			bool no_imm = vec || op == RV_AMO;
-			uint32_t imm =
-				p->access == C64_ACCESS_WRITE ? (word >> 25 << 5) | (word >> 7 & 31) : word >> 20;
-			first = (rs ? regs[rs] : 0) + (no_imm ? 0 : c64_sign_extend(imm, 12));
+			uint16_t h0 = 0;
+			memcpy(&h0, (const void *)pc, sizeof(h0));
+			if ((h0 & 3u) == 3u) {
+				uint16_t h1 = 0;
+				memcpy(&h1, (const void *)(pc + 2), sizeof(h1));
+				uint32_t word = (uint32_t)h0 | ((uint32_t)h1 << 16);
+				unsigned op = word & 127, mode = word >> 12 & 7;
+				unsigned rs = word >> 15 & 31;
+				bool vec = (op == RV_FLOAD || op == RV_FSTORE) && (mode == 0 || mode >= 5);
+				bool no_imm = vec || op == RV_AMO;
+				uint32_t imm =
+					p->access == C64_ACCESS_WRITE ? (word >> 25 << 5) | (word >> 7 & 31) : word >> 20;
+				first = (rs ? regs[rs] : 0) + (no_imm ? 0 : c64_sign_extend(imm, 12));
+			} else {
+				unsigned q = h0 & 3u, f3 = h0 >> 13;
+				unsigned rs = 0;
+				uint64_t imm = 0;
+				if (q == 0u) {
+					rs = 8u + ((h0 >> 7) & 7u);
+					bool is_w = (f3 & 3u) == 2u;
+					imm = (((uint64_t)(h0 >> 10) & 7u) << 3) |
+						(is_w ? ((((uint64_t)(h0 >> 6) & 1u) << 2) | (((uint64_t)(h0 >> 5) & 1u) << 6))
+								: (((uint64_t)(h0 >> 5) & 3u) << 6));
+				} else if (q == 2u) {
+					rs = R_SP;
+					if (f3 < 4u) {
+						bool is_w = f3 == 2u;
+						imm = (((uint64_t)(h0 >> 12) & 1u) << 5) |
+							(is_w ? ((((uint64_t)(h0 >> 4) & 7u) << 2) | (((uint64_t)(h0 >> 2) & 3u) << 6))
+									: ((((uint64_t)(h0 >> 5) & 3u) << 3) | (((uint64_t)(h0 >> 2) & 7u) << 6)));
+					} else {
+						bool is_w = f3 == 6u;
+						imm = is_w ? ((((uint64_t)(h0 >> 9) & 15u) << 2) | (((uint64_t)(h0 >> 7) & 3u) << 6))
+									: ((((uint64_t)(h0 >> 10) & 7u) << 3) | (((uint64_t)(h0 >> 7) & 7u) << 6));
+					}
+				}
+				first = (rs ? regs[rs] : 0) + imm;
+			}
 			/* Some RV64 Linux 6.6 kernels report si_addr == pc for BUS_ADRALN. */
 			bool aligned_pc =
 				sig == SIGBUS && info->si_code == BUS_ADRALN && (uintptr_t)info->si_addr == pc;

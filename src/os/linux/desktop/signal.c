@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 static bool trace_crash(void) {
@@ -111,12 +112,45 @@ static bool is_forwardable_host_sig(unsigned sig) {
 }
 
 static void host_async_signal(int sig, siginfo_t *info, void *context) {
-	(void)info;
 	c64_thread *t = c64_current_thread;
 	if (t && sig > 0 && sig <= 64) {
-		__atomic_fetch_or(&t->host_pending, UINT64_C(1) << (unsigned)(sig - 1), __ATOMIC_RELEASE);
+		uint64_t bit = UINT64_C(1) << (unsigned)(sig - 1);
+		if (info && !(__atomic_load_n(&t->host_pending, __ATOMIC_RELAXED) & bit))
+			memcpy(t->host_info[sig - 1], info, sizeof(*info));
+		__atomic_fetch_or(&t->host_pending, bit, __ATOMIC_RELEASE);
 		c64_signal_interrupt(context);
 	}
+}
+
+static unsigned dequeue_host_pending(c64_thread *t, uint64_t mask, siginfo_t *info) {
+	uint64_t hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & mask;
+	while (hp) {
+		unsigned sig = (unsigned)__builtin_ctzll(hp) + 1;
+		uint64_t bit = UINT64_C(1) << (sig - 1);
+		siginfo_t snap;
+		memcpy(&snap, t->host_info[sig - 1], sizeof(snap));
+		if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
+			if (snap.si_signo == (int)sig) {
+				*info = snap;
+			} else {
+				memset(info, 0, sizeof(*info));
+				info->si_signo = (int)sig;
+				info->si_code = SI_USER;
+			}
+			return sig;
+		}
+		hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & mask;
+	}
+	return 0;
+}
+
+static bool is_ignored_signal_locked(const c64_process *p, unsigned sig) {
+	if (!sig || sig > 64)
+		return true;
+	uint64_t handler = c64_load_le64(p->actions[sig - 1]);
+	if (handler == 1)
+		return true;
+	return !handler && (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT);
 }
 
 static void sync_host_sigaction(unsigned sig, uint64_t handler) {
@@ -132,6 +166,17 @@ static void sync_host_sigaction(unsigned sig, uint64_t handler) {
 		sa.sa_handler = handler == 1 ? SIG_IGN : SIG_DFL;
 	}
 	(void)sigaction((int)sig, &sa, nullptr);
+}
+
+void c64_desktop_init_signals(c64_process *p) {
+	for (unsigned s = 1; s <= 64; ++s) {
+		if (!is_forwardable_host_sig(s) || c64_load_le64(p->actions[s - 1]) != 0)
+			continue;
+		struct sigaction sa;
+		if (sigaction((int)s, nullptr, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO) &&
+			sa.sa_handler == SIG_IGN)
+			c64_store_le64(p->actions[s - 1], 1);
+	}
 }
 
 void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset) {
@@ -293,23 +338,86 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 void c64_desktop_deliver(c64_thread *t) {
 	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
 	siginfo_t info;
-	uint64_t hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & ~mask;
-	if (hp) {
-		unsigned sig = (unsigned)__builtin_ctzll(hp) + 1;
-		uint64_t bit = UINT64_C(1) << (sig - 1);
-		if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
-			memset(&info, 0, sizeof(info));
-			info.si_signo = (int)sig;
-			info.si_code = SI_USER;
-			(void)deliver(t, sig - 1, false, false, 0, 0, &info);
-			return;
-		}
+	unsigned sig = dequeue_host_pending(t, ~mask, &info);
+	if (sig) {
+		(void)deliver(t, sig - 1, false, false, 0, 0, &info);
+		return;
 	}
 	pthread_mutex_lock(&t->process->thread_lock);
-	unsigned sig = dequeue(t, ~mask, &info);
+	sig = dequeue(t, ~mask, &info);
 	pthread_mutex_unlock(&t->process->thread_lock);
 	if (sig)
 		(void)deliver(t, sig - 1, false, false, 0, 0, &info);
+}
+
+bool c64_desktop_temp_mask_enter(c64_thread *t, uint64_t temp_mask, uint64_t *saved_guest,
+								uint64_t *saved_host, uint64_t *host_temp) {
+	c64_process *p = t->process;
+	uint64_t unmaskable = (UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1));
+	uint64_t mask = temp_mask & ~unmaskable;
+	uint64_t unblocked = ~mask & ~unmaskable;
+	uint64_t wake = UINT64_C(1) << (SIGURG - 1);
+	*saved_host = 0;
+	(void)syscall(SYS_rt_sigprocmask, SIG_BLOCK, &wake, saved_host, sizeof(*saved_host));
+	*host_temp = mask & ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
+						(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
+	pthread_mutex_lock(&p->thread_lock);
+	*saved_guest = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&t->sigmask, mask, __ATOMIC_RELEASE);
+	t->wait_mask = unblocked;
+	/* Discard any already-pending ignored signals so they do not falsely abort wait. */
+	uint64_t pend = (__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) |
+					__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE)) &
+					unblocked;
+	bool ready = false;
+	while (pend) {
+		unsigned sig = (unsigned)__builtin_ctzll(pend) + 1;
+		uint64_t bit = UINT64_C(1) << (sig - 1);
+		if (!is_ignored_signal_locked(p, sig)) {
+			ready = true;
+			break;
+		}
+		siginfo_t discard;
+		(void)dequeue_host_pending(t, bit, &discard);
+		(void)dequeue(t, bit, &discard);
+		pend &= ~bit;
+	}
+	pthread_mutex_unlock(&p->thread_lock);
+	return ready;
+}
+
+int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t saved_guest,
+									uint64_t saved_host, int64_t rc) {
+	c64_process *p = t->process;
+	uint64_t unmaskable = (UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1));
+	uint64_t unblocked = ~(temp_mask & ~unmaskable) & ~unmaskable;
+	pthread_mutex_lock(&p->thread_lock);
+	t->wait_mask = 0;
+	pthread_mutex_unlock(&p->thread_lock);
+	(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &saved_host, nullptr, sizeof(saved_host));
+	t->host_sigmask_valid = false;
+	for (;;) {
+		siginfo_t info;
+		unsigned sig = dequeue_host_pending(t, unblocked, &info);
+		if (!sig) {
+			pthread_mutex_lock(&p->thread_lock);
+			sig = dequeue(t, unblocked, &info);
+			pthread_mutex_unlock(&p->thread_lock);
+		}
+		if (!sig)
+			break;
+		bool invoked = false;
+		uint64_t prev_x0 = t->engine->context.x[0];
+		t->engine->context.x[0] = (uint64_t)rc;
+		(void)deliver_signal(t, sig - 1, false, false, 0, 0, &info, saved_guest, &invoked);
+		if (invoked)
+			return (int64_t)t->engine->context.x[0];
+		t->engine->context.x[0] = prev_x0;
+		if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+			break;
+	}
+	set_mask(t, saved_guest);
+	return rc;
 }
 
 void c64_desktop_breakpoint(c64_thread *t) {
@@ -345,7 +453,7 @@ static int64_t restore(c64_thread *t) {
 
 static int64_t timed_wait(c64_thread *t, const uint64_t a[6]) {
 	uint64_t mask;
-	struct timespec timeout;
+	struct timespec timeout = {0}, deadline = {0};
 	siginfo_t info;
 	c64_process *p = t->process;
 	if (a[3] != sizeof(mask))
@@ -355,27 +463,76 @@ static int64_t timed_wait(c64_thread *t, const uint64_t a[6]) {
 		return -EFAULT;
 	if (a[2] && (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000))
 		return -EINVAL;
-	/* Block the internal wake signal before checking the guest queue. A wake
-		racing entry into rt_sigtimedwait then remains pending in the kernel. */
-	uint64_t wake = UINT64_C(1) << (SIGURG - 1), old;
-	if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &wake, &old, sizeof(old)) < 0)
+	bool has_deadline = false;
+	if (a[2] && (timeout.tv_sec > 0 || timeout.tv_nsec > 0) &&
+		clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+		deadline.tv_sec += timeout.tv_sec;
+		deadline.tv_nsec += timeout.tv_nsec;
+		if (deadline.tv_nsec >= 1000000000) {
+			deadline.tv_sec += 1;
+			deadline.tv_nsec -= 1000000000;
+		}
+		has_deadline = true;
+	}
+	/* Block the internal wake signal and wait set before checking guest queues.
+		A signal or wake racing entry into rt_sigtimedwait stays pending in the kernel. */
+	uint64_t wake = UINT64_C(1) << (SIGURG - 1), old = 0;
+	uint64_t block_host = (mask | wake) & ~((UINT64_C(1) << (SIGSEGV - 1)) |
+											(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
+	if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &block_host, &old, sizeof(old)) < 0)
 		return -errno;
-	pthread_mutex_lock(&p->thread_lock);
-	t->wait_mask = mask;
-	int64_t sig = dequeue(t, mask, &info);
-	pthread_mutex_unlock(&p->thread_lock);
-	bool host_wait = !sig;
-	if (host_wait) {
+	int64_t sig = 0;
+	for (;;) {
+		pthread_mutex_lock(&p->thread_lock);
+		t->wait_mask = mask;
+		sig = (int64_t)dequeue_host_pending(t, mask, &info);
+		if (!sig)
+			sig = (int64_t)dequeue(t, mask, &info);
+		pthread_mutex_unlock(&p->thread_lock);
+		if (sig)
+			break;
+		struct timespec rem = timeout;
+		if (has_deadline) {
+			struct timespec now;
+			if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+				if (now.tv_sec > deadline.tv_sec ||
+					(now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+					sig = -EAGAIN;
+					break;
+				}
+				rem.tv_sec = deadline.tv_sec - now.tv_sec;
+				rem.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+				if (rem.tv_nsec < 0) {
+					rem.tv_sec -= 1;
+					rem.tv_nsec += 1000000000;
+				}
+			}
+		}
 		uint64_t host_mask = mask | wake;
 		sig = c64_host_result(syscall(SYS_rt_sigtimedwait, &host_mask, &info,
-										a[2] ? &timeout : nullptr, sizeof(mask)));
+										a[2] ? &rem : nullptr, sizeof(mask)));
+		if (sig == SIGURG) {
+			sig = (int64_t)dequeue_host_pending(t, mask, &info);
+			if (!sig) {
+				pthread_mutex_lock(&p->thread_lock);
+				sig = (int64_t)dequeue(t, mask, &info);
+				pthread_mutex_unlock(&p->thread_lock);
+			}
+			if (sig)
+				break;
+			if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) || c64_interrupt_requested(p)) {
+				sig = -EINTR;
+				break;
+			}
+			continue;
+		}
+		if (sig == -EINTR && !__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) &&
+			!c64_interrupt_requested(p))
+			continue;
+		break;
 	}
 	pthread_mutex_lock(&p->thread_lock);
 	t->wait_mask = 0;
-	if (host_wait && sig == SIGURG) {
-		unsigned queued = dequeue(t, mask, &info);
-		sig = queued ? (int64_t)queued : -EINTR;
-	}
 	pthread_mutex_unlock(&p->thread_lock);
 	(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, nullptr, sizeof(old));
 	t->host_sigmask_valid = false;
@@ -394,8 +551,12 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 		}
 		pthread_mutex_lock(&p->thread_lock);
 		int64_t ret = c64_sigaction(p, a);
-		if (ret == 0 && a[1] && a[0] >= 1 && a[0] <= 64)
-			sync_host_sigaction((unsigned)a[0], c64_load_le64(p->actions[a[0] - 1]));
+		if (ret == 0 && a[1] && a[0] >= 1 && a[0] <= 64) {
+			uint64_t handler = c64_load_le64(p->actions[a[0] - 1]);
+			sync_host_sigaction((unsigned)a[0], handler);
+			if (handler > 1 && is_forwardable_host_sig((unsigned)a[0]))
+				__atomic_store_n(&p->vm->async_signals, true, __ATOMIC_RELEASE);
+		}
 		pthread_mutex_unlock(&p->thread_lock);
 		return ret;
 	}
@@ -406,67 +567,60 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 		if (!c64_desktop_read(p, a[0], &mask, sizeof(mask)))
 			return -EFAULT;
 		c64_thread *t = c64_current_thread;
-		mask &= ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
+		uint64_t unmaskable = (UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1));
+		mask &= ~unmaskable;
 		uint64_t saved = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
-		uint64_t unblocked = ~mask & ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
-		uint64_t wake = UINT64_C(1) << (SIGURG - 1), old_host;
-		if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &wake, &old_host, sizeof(old_host)) < 0)
+		uint64_t unblocked = ~mask & ~unmaskable;
+		uint64_t wake = UINT64_C(1) << (SIGURG - 1);
+		uint64_t host_temp = (mask | wake) & ~((UINT64_C(1) << (SIGSEGV - 1)) |
+												(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
+		if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &host_temp, nullptr, sizeof(host_temp)) < 0)
 			return -errno;
+		t->host_sigmask_valid = false;
 		pthread_mutex_lock(&p->thread_lock);
 		__atomic_store_n(&t->sigmask, mask, __ATOMIC_RELEASE);
-		t->wait_mask = unblocked;
-		siginfo_t info = {0};
-		unsigned sig = 0;
-		uint64_t hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & unblocked;
-		if (hp) {
-			unsigned cand = (unsigned)__builtin_ctzll(hp) + 1;
-			uint64_t bit = UINT64_C(1) << (cand - 1);
-			if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
-				sig = cand;
-				info.si_signo = (int)sig;
-				info.si_code = SI_USER;
-			}
-		}
-		if (!sig)
-			sig = dequeue(t, unblocked, &info);
 		pthread_mutex_unlock(&p->thread_lock);
-		if (!sig) {
-			uint64_t host_mask = unblocked | wake;
-			long rc = syscall(SYS_rt_sigtimedwait, &host_mask, &info, nullptr, sizeof(mask));
-			if (rc > 0 && rc != SIGURG)
-				sig = (unsigned)rc;
-			else {
-				hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & unblocked;
-				if (hp) {
-					unsigned cand = (unsigned)__builtin_ctzll(hp) + 1;
-					uint64_t bit = UINT64_C(1) << (cand - 1);
-					if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
-						sig = cand;
-						info.si_signo = (int)sig;
-						info.si_code = SI_USER;
+		for (;;) {
+			siginfo_t info = {0};
+			pthread_mutex_lock(&p->thread_lock);
+			t->wait_mask = unblocked;
+			unsigned sig = dequeue_host_pending(t, unblocked, &info);
+			if (!sig)
+				sig = dequeue(t, unblocked, &info);
+			pthread_mutex_unlock(&p->thread_lock);
+			if (!sig) {
+				uint64_t host_mask = unblocked | wake;
+				long rc = syscall(SYS_rt_sigtimedwait, &host_mask, &info, nullptr, sizeof(mask));
+				if (rc > 0 && rc != SIGURG)
+					sig = (unsigned)rc;
+				else {
+					sig = dequeue_host_pending(t, unblocked, &info);
+					if (!sig) {
+						pthread_mutex_lock(&p->thread_lock);
+						sig = dequeue(t, unblocked, &info);
+						pthread_mutex_unlock(&p->thread_lock);
 					}
 				}
-				if (!sig) {
-					pthread_mutex_lock(&p->thread_lock);
-					sig = dequeue(t, unblocked, &info);
-					pthread_mutex_unlock(&p->thread_lock);
-				}
 			}
-		}
-		pthread_mutex_lock(&p->thread_lock);
-		t->wait_mask = 0;
-		pthread_mutex_unlock(&p->thread_lock);
-		(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old_host, nullptr, sizeof(old_host));
-		t->host_sigmask_valid = false;
-		/* Deliver while t->sigmask is still the temporary sigsuspend mask, saving
-			the caller's original mask in uc_sigmask (restored on rt_sigreturn) and
-			recording -EINTR as the saved syscall return value in the frame. */
-		if (sig) {
+			pthread_mutex_lock(&p->thread_lock);
+			t->wait_mask = 0;
+			pthread_mutex_unlock(&p->thread_lock);
+			if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+				break;
+			if (!sig)
+				continue;
+			/* Deliver while t->sigmask is still the temporary sigsuspend mask, saving
+				the caller's original mask in uc_sigmask (restored on rt_sigreturn) and
+				recording -EINTR as the saved syscall return value in the frame. */
 			bool invoked = false;
+			uint64_t prev_x0 = t->engine->context.x[0];
 			t->engine->context.x[0] = (uint64_t)(int64_t)-EINTR;
 			(void)deliver_signal(t, sig - 1, false, false, 0, 0, &info, saved, &invoked);
 			if (invoked)
 				return (int64_t)t->engine->context.x[0];
+			t->engine->context.x[0] = prev_x0;
+			if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+				break;
 		}
 		set_mask(t, saved);
 		return -EINTR;
@@ -518,8 +672,27 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 	}
 	info.si_signo = (int)sig;
 	pthread_mutex_lock(&p->thread_lock);
-	c64_thread *t = p->threads;
-	if (nr != 138) {
+	c64_thread *t = nullptr;
+	if (nr == 129 || nr == 138) {
+		/* Process-directed signal: prefer a thread waiting for sig, then an
+			unblocked thread (preferring the caller for synchronous self-delivery),
+			then any live thread. */
+		uint64_t bit = sig ? UINT64_C(1) << (sig - 1) : 0;
+		c64_thread *unblocked_cand = nullptr;
+		for (c64_thread *cand = p->threads; cand; cand = cand->next) {
+			if (bit && (cand->wait_mask & bit)) {
+				t = cand;
+				break;
+			}
+			if (bit && !(__atomic_load_n(&cand->sigmask, __ATOMIC_ACQUIRE) & bit)) {
+				if (!unblocked_cand || cand == c64_current_thread)
+					unblocked_cand = cand;
+			}
+		}
+		if (!t)
+			t = unblocked_cand ? unblocked_cand : (c64_current_thread ? c64_current_thread : p->threads);
+	} else {
+		t = p->threads;
 		while (t && t->tid != tid)
 			t = t->next;
 	}

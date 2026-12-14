@@ -85,5 +85,10 @@ unsigned c64_artifact_fault_count(const c64_artifact *a);
 c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
 									uint32_t split_off, c64_fault_state *points, bool shared,
 									c64_fault_map *out);
+c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
+									uint32_t split_off, const uint16_t *off_map,
+									c64_fault_state *points, bool shared, c64_fault_map *out);
 c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out);
+c64_status c64_block_fault_map_mapped(const c64_artifact *a, const c64_executable *rx,
+									const uint16_t *off_map, c64_fault_map *out);
 #endif

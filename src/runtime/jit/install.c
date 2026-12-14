@@ -1,7 +1,8 @@
 #include "runtime/jit/jit.h"
 #include <string.h>
 
-c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out) {
+c64_status c64_block_fault_map_mapped(const c64_artifact *a, const c64_executable *rx,
+									const uint16_t *off_map, c64_fault_map *out) {
 	uint32_t split_off = rx->cold_base && rx->cold_size ? rx->size : 0;
 	unsigned n = c64_artifact_fault_count(a);
 	c64_fault_state *points = nullptr;
@@ -10,8 +11,12 @@ c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, 
 		if (!points)
 			return C64_ERR_NOMEM;
 	}
-	return c64_fault_map_build_into(a, (uintptr_t)rx->base, (uintptr_t)rx->cold_base, split_off,
-									points, rx->slab != nullptr, out);
+	return c64_fault_map_build_mapped(a, (uintptr_t)rx->base, (uintptr_t)rx->cold_base, split_off,
+									off_map, points, rx->slab != nullptr, out);
+}
+
+c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out) {
+	return c64_block_fault_map_mapped(a, rx, nullptr, out);
 }
 
 static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact *a, c64_jit_block *block,
@@ -52,9 +57,11 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 		}
 		pc = c64_trace_step(pc, word, &lr);
 	}
-	c64_status st = c64_publish_links(a, e->jit, locally_compiled, &block->rx);
+	uint16_t off_map[C64_CODE_WORDS + 1];
+	bool compressed = false;
+	c64_status st = c64_publish_links_mapped(a, e->jit, locally_compiled, &block->rx, off_map, &compressed);
 	if (st == C64_OK) {
-		st = c64_block_fault_map(a, &block->rx, &block->faults);
+		st = c64_block_fault_map_mapped(a, &block->rx, compressed ? off_map : nullptr, &block->faults);
 		if (st == C64_OK) {
 			block->key = c64_block_meta_from_key(&r->key);
 			block->kills_flags = a->kills_entry_flags;

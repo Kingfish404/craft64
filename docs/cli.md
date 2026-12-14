@@ -67,6 +67,7 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_TEST_WORKER` | Recognized private test configuration. The launcher removes it and the compiler channel variable from guest envp. Use the worker-path option to select a production executable. |
 | `CRAFT64_JIT_REGION_DIAGNOSTICS`, `CRAFT64_JIT_HOT_MESH_DIAGNOSTICS` | Presence prints compilation batch PC, candidate count and outcome, or demand-discovered successor PCs and dead-flag edge masks, respectively. |
 | `CRAFT64_JIT_PERF_MAP`, `CRAFT64_JIT_PERF_DUMP` | On RV64, emit `/tmp/perf-<pid>.map` with RX address, hex byte length and guest-PC symbol. With both switches set, also write `/tmp/perf-<pid>-<start>.bin`. Named slabs stay mapped for the life of the JIT. |
+| `CRAFT64_RVC` | Enable (`1`, default) or disable (`0`) publish-time RV64C 16-bit instruction compression for private and shared RX code blocks. |
 
 The test-only ISA and VA selectors belong to the cross harness. Production selection queries host capabilities. [CPU configurations](testing/cross.md)
 

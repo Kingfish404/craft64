@@ -88,8 +88,13 @@ static c64_status map_range_impl(c64_vm *vm, c64_guest_range range, unsigned per
 		range.size.value <= (UINT64_C(64) << 20)) {
 		void *h = mmap(nullptr, range.size.value, PROT_READ | PROT_WRITE,
 						MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (h != MAP_FAILED)
+		if (h != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+			if (range.size.value >= (UINT64_C(2) << 20))
+				(void)madvise(h, range.size.value, MADV_HUGEPAGE);
+#endif
 			anon_host = h;
+		}
 	}
 #endif
 	bool slim = direct_backed || slim_zero;

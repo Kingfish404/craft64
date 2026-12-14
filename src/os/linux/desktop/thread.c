@@ -587,6 +587,7 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 	sigset_t saved;
 	pthread_sigmask(SIG_SETMASK, nullptr, &saved);
 	memcpy(&main.sigmask, &saved, sizeof(main.sigmask));
+	c64_desktop_init_signals(p);
 	sigset_t interrupt;
 	sigemptyset(&interrupt);
 	sigaddset(&interrupt, SIGURG);

@@ -93,22 +93,25 @@ static inline uint8_t *shared_split_ptr(uint8_t *hot, uint8_t *cold, size_t hot_
 	return cold && off >= hot_n ? cold + (off - hot_n) : hot + off;
 }
 
-static size_t shared_loop_padding(const c64_artifact *a, uintptr_t base) {
+static size_t shared_loop_padding(const c64_artifact *a, const uint16_t *off_map, uintptr_t base) {
 	for (unsigned i = 0; i < a->reloc_count; ++i) {
 		const c64_reloc *r = &a->relocs[i];
-		if (r->kind != C64_RELOC_BRANCH || r->target >= r->offset ||
-			r->offset - r->target >= C64_PAGE_SIZE)
+		if (r->kind != C64_RELOC_BRANCH || r->target >= r->offset)
 			continue;
-		uintptr_t head = base + r->target, tail = base + r->offset;
+		uint32_t toff = off_map ? (uint32_t)off_map[r->target / 4u] : r->target;
+		uint32_t ooff = off_map ? (uint32_t)off_map[r->offset / 4u] : r->offset;
+		if (ooff - toff >= C64_PAGE_SIZE)
+			continue;
+		uintptr_t head = base + toff, tail = base + ooff;
 		size_t pad = 0;
-		if ((a->key.flags & C64_ZICOND) && r->offset - r->target <= 64) {
+		if ((a->key.flags & C64_ZICOND) && ooff - toff <= 64) {
 			pad = (0 - head) & 31u;
 			head += pad;
 			tail += pad;
 		}
 		if (head / C64_PAGE_SIZE != tail / C64_PAGE_SIZE)
 			pad += (0 - head) & (C64_PAGE_SIZE - 1);
-		return pad;
+		return pad & ~(size_t)3u;
 	}
 	return 0;
 }
@@ -595,7 +598,12 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		return C64_OK;
 	}
 
-	size_t n = (size_t)a->word_count * 4u;
+	uint16_t comp[C64_CODE_WORDS];
+	uint16_t off_map[C64_CODE_WORDS + 1];
+	bool use_rvc = rv_rvc_enabled();
+	size_t raw_n = (size_t)a->word_count * 4u;
+	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, false, comp, off_map) : raw_n;
+	const uint16_t *omap = use_rvc ? off_map : nullptr;
 	c64_shared_arena *sa = srx->active_arena;
 	if (!sa || shared_hot_avail(sa) < n || sa->max_cells - sa->cells < a->link_count ||
 		__atomic_load_n(&sa->block_count, __ATOMIC_RELAXED) >= C64_SHARED_ARENA_MAX_BLOCKS) {
@@ -617,19 +625,21 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	size_t rx_off = sa->hot_off + sa->used;
 	uint8_t *rx_base = sa->rx + rx_off;
 	uint8_t *rw_base = sa->rw + rx_off;
-	size_t padding = shared_loop_padding(a, (uintptr_t)rx_base);
+	size_t padding = shared_loop_padding(a, omap, (uintptr_t)rx_base);
 	if (padding <= avail - n) {
 		rx_base += padding;
 		rw_base += padding;
 	} else
 		padding = 0;
 
-	bool split = a->cold_offset && a->cold_offset < n && !(a->cold_offset & 3u);
+	bool split = a->cold_offset && a->cold_offset < raw_n && !(a->cold_offset & 3u);
+	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
+	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;
 	if (split && sa->hot_off) {
-		size_t cold_cand = n - (size_t)a->cold_offset;
+		size_t cold_cand = n - mapped_cold_off;
 		size_t hot_start = sa->hot_off + sa->used + padding;
-		size_t hot_end = hot_start + (size_t)a->cold_offset;
+		size_t hot_end = hot_start + mapped_cold_off;
 		bool lo_ok = cold_cand <= sa->hot_off - sa->cold_used &&
 					hot_end - (sa->hot_off - sa->cold_used - cold_cand) <= 1048570u;
 		bool hi_ok = !lo_ok && cold_cand <= sa->code_bytes - sa->hot_limit - sa->cold_hi_used &&
@@ -649,7 +659,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 			}
 		}
 	}
-	size_t hot_n = split ? (size_t)a->cold_offset : n;
+	size_t hot_n = split ? mapped_cold_off : n;
 	size_t cold_n = split ? n - hot_n : 0;
 	size_t cold_off = 0;
 	if (split)
@@ -658,22 +668,31 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	uint8_t *cold_rx = split ? sa->rx + cold_off : nullptr;
 	uint8_t *cold_rw = split ? sa->rw + cold_off : nullptr;
 
-	memcpy(rw_base, a->words, hot_n);
-	if (cold_n)
-		memcpy(cold_rw, (const uint8_t *)a->words + hot_n, cold_n);
+	if (use_rvc) {
+		uint32_t split_w = split ? cold_word : a->word_count;
+		rv_rvc_emit(a->words, 0, split_w, comp, off_map, rw_base);
+		if (cold_n)
+			rv_rvc_emit(a->words, split_w, a->word_count, comp, off_map, cold_rw);
+	} else {
+		memcpy(rw_base, a->words, hot_n);
+		if (cold_n)
+			memcpy(cold_rw, (const uint8_t *)a->words + hot_n, cold_n);
+	}
 
 	c64_status st = C64_OK;
 	for (uint32_t i = 0; st == C64_OK && i < a->reloc_count; ++i) {
 		const c64_reloc *rl = &a->relocs[i];
 		uint32_t w;
-		if (split) {
-			uint8_t *src_rx = shared_split_ptr(rx_base, cold_rx, hot_n, rl->offset);
-			uint8_t *dst_rx = shared_split_ptr(rx_base, cold_rx, hot_n, rl->target);
+		if (split || use_rvc) {
+			uint32_t m_off = use_rvc ? (uint32_t)off_map[rl->offset / 4u] : rl->offset;
+			uint32_t m_tgt = use_rvc ? (uint32_t)off_map[rl->target / 4u] : rl->target;
+			uint8_t *src_rx = shared_split_ptr(rx_base, cold_rx, hot_n, m_off);
+			uint8_t *dst_rx = shared_split_ptr(rx_base, cold_rx, hot_n, m_tgt);
 			intptr_t delta = (intptr_t)((uintptr_t)dst_rx - (uintptr_t)src_rx);
 			if (!shared_relocate_split(a->words[rl->offset / 4], rl->kind, delta, &w))
 				st = C64_ERR_FORMAT;
 			else
-				c64_store_le32(shared_split_ptr(rw_base, cold_rw, hot_n, rl->offset), w);
+				c64_store_le32(shared_split_ptr(rw_base, cold_rw, hot_n, m_off), w);
 		} else if (!c64_relocate_word(a->words[rl->offset / 4], rl, &w)) {
 			st = C64_ERR_FORMAT;
 		} else {
@@ -690,9 +709,12 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	for (uint32_t i = 0; i < a->link_count; ++i) {
 		c64_direct_link l = a->links[i];
 		c64_bound_link *cell = &links[i];
-		uint8_t *jump_rx = shared_split_ptr(rx_base, cold_rx, hot_n, l.jump);
+		uint32_t m_addr = use_rvc ? (uint32_t)off_map[l.address / 4u] : l.address;
+		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
+		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
+		uint8_t *jump_rx = shared_split_ptr(rx_base, cold_rx, hot_n, m_jump);
 		bool in_place = rv_link_inline(a, l);
-		uint8_t *miss = shared_split_ptr(rx_base, cold_rx, hot_n, l.check) + (in_place ? 0 : 12);
+		uint8_t *miss = shared_split_ptr(rx_base, cold_rx, hot_n, m_check) + (in_place ? 0 : 12);
 		*cell = (c64_bound_link){
 			.count = UINT64_MAX,
 			.entry = miss,
@@ -703,7 +725,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 			.jump = (uint32_t *)(void *)jump_rx,
 		};
 		uintptr_t field = (uintptr_t)&cell->entry;
-		uint32_t anchor_off = in_place ? l.address : l.check;
+		uint32_t anchor_off = in_place ? m_addr : m_check;
 		uint8_t *anchor_rx = shared_split_ptr(rx_base, cold_rx, hot_n, anchor_off);
 		uint8_t *anchor_rw = shared_split_ptr(rw_base, cold_rw, hot_n, anchor_off);
 		intptr_t delta = (intptr_t)(field - (uintptr_t)anchor_rx);
@@ -734,8 +756,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	}
 	c64_fault_map fmap = {0};
 	uint32_t split_off = rx.cold_base && rx.cold_size ? rx.size : 0;
-	st = c64_fault_map_build_into(a, (uintptr_t)rx.base, (uintptr_t)rx.cold_base, split_off,
-								fpts, true, &fmap);
+	st = c64_fault_map_build_mapped(a, (uintptr_t)rx.base, (uintptr_t)rx.cold_base, split_off,
+									omap, fpts, true, &fmap);
 	if (st != C64_OK) {
 		pthread_mutex_unlock(&srx->lock);
 		return st;

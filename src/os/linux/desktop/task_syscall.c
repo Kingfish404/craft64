@@ -252,8 +252,11 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 										(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
 			if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &hmask, nullptr, 8) < 0)
 				return -errno;
-			if (t)
+			if (t) {
+				t->host_sigmask = hmask;
+				t->host_sigmask_valid = true;
 				__atomic_store_n(&t->sigmask, next, __ATOMIC_RELEASE);
+			}
 		}
 		return a[2] ? c64_copyout(p, a[2], &old, sizeof(old)) : 0;
 	}

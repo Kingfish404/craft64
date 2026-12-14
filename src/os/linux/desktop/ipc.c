@@ -196,24 +196,33 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 	if (!(int)a[2] || a[2] > C64_IO_LIMIT / sizeof(guest_event))
 		return -EINVAL;
 	struct timespec timeout;
-	uint64_t mask;
+	uint64_t mask = 0;
+	if (a[4] && a[5] != sizeof(mask))
+		return -EINVAL;
 	if ((nr == 441 && a[3] && !c64_desktop_read(p, a[3], &timeout, sizeof(timeout))) ||
 		(a[4] && !c64_desktop_read(p, a[4], &mask, sizeof(mask))))
 		return -EFAULT;
-	if (a[4])
-		mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
-					(UINT64_C(1) << (SIGBUS - 1)));
 	struct epoll_event stack_events[64];
 	struct epoll_event *events = a[2] <= 64 ? stack_events : calloc(a[2], sizeof(*events));
 	if (!events)
 		return -ENOMEM;
-	int64_t rc = c64_host_result(syscall(nr == 441 ? SYS_epoll_pwait2 : SYS_epoll_pwait, fd, events,
-										(int)a[2],
-										nr == 441 ? (long)(uintptr_t)(a[3] ? &timeout : nullptr)
-													: (long)(int)a[3],
-										a[4] ? &mask : nullptr, a[5]));
+	c64_thread *t = c64_current_thread;
+	bool use_mask = a[4] != 0 && t != nullptr;
+	uint64_t saved_guest = 0, saved_host = 0, host_mask = mask;
+	bool skip_wait = false;
+	if (use_mask) {
+		skip_wait = c64_desktop_temp_mask_enter(t, mask, &saved_guest, &saved_host, &host_mask);
+	} else if (a[4]) {
+		host_mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
+						(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
+	}
+	int64_t rc = skip_wait ? -EINTR
+							: c64_host_result(syscall(nr == 441 ? SYS_epoll_pwait2 : SYS_epoll_pwait, fd,
+														events, (int)a[2],
+														nr == 441 ? (long)(uintptr_t)(a[3] ? &timeout : nullptr)
+																: (long)(int)a[3],
+														a[4] ? &host_mask : nullptr, a[5]));
 	if (rc > 0) {
-		c64_thread *t = c64_current_thread;
 		bool gated = t && !c64_vm_gate_held;
 		if (gated)
 			c64_gate_enter_shared(p, t);
@@ -235,6 +244,8 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 	}
 	if (events != stack_events)
 		free(events);
+	if (use_mask)
+		return c64_desktop_temp_mask_leave(t, mask, saved_guest, saved_host, rc);
 	return rc;
 }
 
@@ -246,17 +257,16 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 	struct timespec timeout;
 	if (timeaddr && !c64_desktop_read(p, timeaddr, &timeout, sizeof(timeout)))
 		return -EFAULT;
-	uint64_t sig[2] = {a[3], a[4]}, mask;
+	uint64_t sig[2] = {a[3], a[4]}, mask = 0;
 	if (select) {
 		sig[0] = 0;
 		if (a[5] && !c64_desktop_read(p, a[5], sig, sizeof(sig)))
 			return -EFAULT;
 	}
+	if (sig[0] && sig[1] != sizeof(mask))
+		return -EINVAL;
 	if (sig[0] && !c64_desktop_read(p, sig[0], &mask, sizeof(mask)))
 		return -EFAULT;
-	if (sig[0])
-		mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
-					(UINT64_C(1) << (SIGBUS - 1)));
 	uint64_t sets[3][C64_FD_LIMIT / 64] = {{0}};
 	size_t bytes = ((nfds + 63) / 64) * 8;
 	struct pollfd guest[C64_FD_LIMIT], host[C64_FD_LIMIT];
@@ -289,37 +299,53 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 			invalid = true;
 		}
 	}
-	struct timespec zero = {0};
-	int64_t ret = c64_host_result(syscall(SYS_ppoll, host, nfds,
-											invalid    ? &zero
-											: timeaddr ? &timeout
-													: nullptr,
-											sig[0] ? &mask : nullptr, sig[1]));
-	if (ret < 0)
-		return ret;
-	memset(sets, 0, sizeof(sets));
-	ret = 0;
-	for (unsigned i = 0; i < nfds; ++i) {
-		short ev = guest[i].fd >= 0 && host[i].fd < 0 ? POLLNVAL : host[i].revents;
-		guest[i].revents = ev;
-		if (!select) {
-			ret += ev != 0;
-			continue;
-		}
-		const short modes[] = {POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI};
-		const short requests[] = {POLLIN, POLLOUT, POLLPRI};
-		for (unsigned k = 0; k < 3; ++k)
-			if ((ev & modes[k]) && (guest[i].events & requests[k])) {
-				sets[k][i / 64] |= UINT64_C(1) << (i % 64);
-				++ret;
-			}
+	c64_thread *t = c64_current_thread;
+	bool use_mask = sig[0] != 0 && t != nullptr;
+	uint64_t saved_guest = 0, saved_host = 0, host_mask = mask;
+	bool skip_wait = false;
+	if (use_mask) {
+		skip_wait = c64_desktop_temp_mask_enter(t, mask, &saved_guest, &saved_host, &host_mask);
+	} else if (sig[0]) {
+		host_mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
+						(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
 	}
-	if (select) {
-		for (unsigned k = 0; k < 3; ++k)
-			if (a[k + 1] && c64_copyout(p, a[k + 1], sets[k], bytes))
-				return -EFAULT;
-	} else if (c64_copyout(p, a[0], guest, nfds * sizeof(*guest)))
-		return -EFAULT;
+	struct timespec zero = {0};
+	int64_t ret = skip_wait ? -EINTR
+							: c64_host_result(syscall(SYS_ppoll, host, nfds,
+														invalid    ? &zero
+														: timeaddr ? &timeout
+																: nullptr,
+														sig[0] ? &host_mask : nullptr, sig[1]));
+	if (ret >= 0) {
+		memset(sets, 0, sizeof(sets));
+		ret = 0;
+		for (unsigned i = 0; i < nfds; ++i) {
+			short ev = guest[i].fd >= 0 && host[i].fd < 0 ? POLLNVAL : host[i].revents;
+			guest[i].revents = ev;
+			if (!select) {
+				ret += ev != 0;
+				continue;
+			}
+			const short modes[] = {POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI};
+			const short requests[] = {POLLIN, POLLOUT, POLLPRI};
+			for (unsigned k = 0; k < 3; ++k)
+				if ((ev & modes[k]) && (guest[i].events & requests[k])) {
+					sets[k][i / 64] |= UINT64_C(1) << (i % 64);
+					++ret;
+				}
+		}
+		if (select) {
+			for (unsigned k = 0; k < 3; ++k)
+				if (a[k + 1] && c64_copyout(p, a[k + 1], sets[k], bytes)) {
+					ret = -EFAULT;
+					break;
+				}
+		} else if (c64_copyout(p, a[0], guest, nfds * sizeof(*guest))) {
+			ret = -EFAULT;
+		}
+	}
+	if (use_mask)
+		return c64_desktop_temp_mask_leave(t, mask, saved_guest, saved_host, ret);
 	return ret;
 }
 
@@ -345,8 +371,11 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		return poll_call(c, a, nr == 72);
 	case 74: {
 		uint64_t mask;
+		if (a[2] != sizeof(mask))
+			return -EINVAL;
 		if (!c64_desktop_read(p, a[1], &mask, sizeof(mask)))
 			return -EFAULT;
+		mask &= ~(UINT64_C(1) << (SIGURG - 1));
 		fd = (int)a[0] == -1 ? -1 : c64_desktop_fd(c, a[0]);
 		if (fd < 0 && (int)a[0] != -1)
 			return -EBADF;

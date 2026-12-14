@@ -83,6 +83,8 @@ static inline uint32_t *c64_slab_rw_word(const c64_rx_slab *s, uint32_t *rx_p) {
 c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links);
 c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes);
 void c64_slab_release(c64_rx_slab *s);
+uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
+							uint16_t *comp_out, uint16_t *off_map);
 #endif
 
 #endif

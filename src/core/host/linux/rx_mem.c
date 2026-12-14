@@ -110,6 +110,10 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 		munmap(base, total_bytes);
 		return false;
 	}
+#ifdef MADV_HUGEPAGE
+	if (code_bytes >= (2u << 20))
+		(void)madvise(base + link_bytes, code_bytes, MADV_HUGEPAGE);
+#endif
 	*out_base = base;
 	*out_rx = base + link_bytes;
 	*out_rw = rw;

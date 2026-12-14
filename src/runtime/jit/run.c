@@ -362,7 +362,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 
 	for (;;) {
 		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-		bool async_irq = open_budget && !exact && (threaded || j->keep_async_irq);
+		bool async_sig = __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE);
+		bool async_irq = open_budget && !exact && (threaded || async_sig || j->keep_async_irq);
 		bool real_open = open_budget && !async_irq;
 		j->open_budget = real_open;
 		j->async_irq = async_irq;

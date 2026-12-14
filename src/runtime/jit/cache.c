@@ -1140,8 +1140,9 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	}
 	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+	bool async_sig = __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE);
 	if (!j->exact && (j->open_budget || j->async_irq)) {
-		j->async_irq = threaded || j->keep_async_irq;
+		j->async_irq = threaded || async_sig || j->keep_async_irq;
 		j->open_budget = !j->async_irq;
 	}
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);

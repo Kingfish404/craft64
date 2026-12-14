@@ -175,6 +175,8 @@ c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *block, unsigned count,
 c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count);
 c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_compiled,
 							c64_executable *out);
+c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool locally_compiled,
+									c64_executable *out, uint16_t *off_map, bool *compressed);
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target);
 uintptr_t c64_slab_base(const c64_rx_slab *slab);
 bool c64_slab_is_single(const c64_rx_slab *slab);

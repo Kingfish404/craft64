@@ -63,8 +63,16 @@ static inline bool fast_rseq_check(c64_thread *t) {
 	return c64_rseq_resume(t);
 }
 
+static inline bool fast_signal_pending(c64_thread *t) {
+	uint64_t pend = __atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) |
+					__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE);
+	if (!pend)
+		return false;
+	return (pend & ~__atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE)) != 0;
+}
+
 void c64_fast_yield_check(c64_process *p, c64_thread *t, c64_engine *e) {
-	if (!fast_rseq_check(t) || __atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) ||
+	if (!fast_rseq_check(t) || fast_signal_pending(t) ||
 		__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
 		e->fast_syscall_yield = true;
 }
@@ -77,7 +85,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	(void)svc;
 	c64_thread *t = opaque;
 	c64_process *p = t->process;
-	if (__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) ||
+	if (fast_signal_pending(t) ||
 		__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
 		return false;
 	uint64_t *a = e->context.x;
@@ -716,6 +724,8 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 				a[0] = (uint64_t)(int64_t)-errno;
 				return true;
 			}
+			t->host_sigmask = hmask;
+			t->host_sigmask_valid = true;
 			__atomic_store_n(&t->sigmask, next, __ATOMIC_RELEASE);
 		}
 		if (dptr) {

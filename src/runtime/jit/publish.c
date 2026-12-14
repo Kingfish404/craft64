@@ -81,24 +81,99 @@ static void bind_conditional(const c64_rx_slab *s, const c64_executable *rx) {
 }
 /* Align short backward loop heads to a 32-byte fetch line on OoO RVA23 cores
 	and keep short loops from straddling a 4 KiB page boundary. */
-static size_t loop_padding(const c64_artifact *a, uintptr_t base) {
+static size_t loop_padding(const c64_artifact *a, const uint16_t *off_map, uintptr_t base) {
 	for (unsigned i = 0; i < a->reloc_count; ++i) {
 		const c64_reloc *r = &a->relocs[i];
-		if (r->kind != C64_RELOC_BRANCH || r->target >= r->offset ||
-			r->offset - r->target >= C64_PAGE_SIZE)
+		if (r->kind != C64_RELOC_BRANCH || r->target >= r->offset)
 			continue;
-		uintptr_t head = base + r->target, tail = base + r->offset;
+		uint32_t toff = off_map ? (uint32_t)off_map[r->target / 4u] : r->target;
+		uint32_t ooff = off_map ? (uint32_t)off_map[r->offset / 4u] : r->offset;
+		if (ooff - toff >= C64_PAGE_SIZE)
+			continue;
+		uintptr_t head = base + toff, tail = base + ooff;
 		size_t pad = 0;
-		if ((a->key.flags & C64_ZICOND) && r->offset - r->target <= 64) {
+		if ((a->key.flags & C64_ZICOND) && ooff - toff <= 64) {
 			pad = (0 - head) & 31u;
 			head += pad;
 			tail += pad;
 		}
 		if (head / C64_PAGE_SIZE != tail / C64_PAGE_SIZE)
 			pad += (0 - head) & (C64_PAGE_SIZE - 1);
-		return pad;
+		return pad & ~(size_t)3u;
 	}
 	return 0;
+}
+
+static inline void rvc_bit_set(uint64_t *bits, uint32_t idx, uint32_t limit) {
+	if (idx < limit)
+		bits[idx >> 6] |= UINT64_C(1) << (idx & 63u);
+}
+
+static inline void rvc_bit_clear(uint64_t *bits, uint32_t idx, uint32_t limit) {
+	if (idx < limit)
+		bits[idx >> 6] &= ~(UINT64_C(1) << (idx & 63u));
+}
+
+uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
+							uint16_t *comp_out, uint16_t *off_map) {
+	uint32_t wc = a->word_count;
+	size_t nwords = ((size_t)wc + 63u) >> 6;
+	uint64_t pin32_bits[(C64_CODE_WORDS + 63) / 64];
+	uint64_t align4_bits[(C64_CODE_WORDS + 63) / 64];
+	memset(pin32_bits, 0, nwords * sizeof(uint64_t));
+	memset(align4_bits, 0, nwords * sizeof(uint64_t));
+	for (uint32_t i = 0; i < a->reloc_count; ++i) {
+		const c64_reloc *r = &a->relocs[i];
+		rvc_bit_set(pin32_bits, r->offset / 4u, wc);
+		if (r->kind == C64_RELOC_BRANCH && r->target < r->offset)
+			rvc_bit_set(align4_bits, r->target / 4u, wc);
+	}
+	if (a->cold_offset && a->cold_offset < wc * 4u && !(a->cold_offset & 3u))
+		rvc_bit_set(align4_bits, a->cold_offset / 4u, wc);
+	for (uint32_t i = 0; i < a->link_count; ++i) {
+		c64_direct_link l = a->links[i];
+		if (l.target.value == UINT64_MAX) {
+			uint32_t w = l.address / 4u;
+			rvc_bit_set(pin32_bits, w, wc);
+			rvc_bit_set(pin32_bits, w + 1u, wc);
+			continue;
+		}
+		bool compact = l.address == l.jump;
+		bool in_place = rv_link_inline(a, l);
+		uint32_t anchor_w = (in_place ? l.address : l.check) / 4u;
+		rvc_bit_set(pin32_bits, anchor_w, wc);
+		rvc_bit_set(pin32_bits, anchor_w + 1u, wc);
+		if (compact && !in_place)
+			rvc_bit_set(pin32_bits, anchor_w + 2u, wc);
+		uint32_t jump_w = l.jump / 4u;
+		rvc_bit_set(pin32_bits, jump_w, wc);
+		if (patchable_links) {
+			if (i == 0 && jump_w > 0 && (a->words[jump_w - 1u] & 127u) == RV_BRANCH)
+				rvc_bit_set(align4_bits, jump_w - 1u, wc);
+			else
+				rvc_bit_set(align4_bits, jump_w, wc);
+		}
+		if (!compact) {
+			uint32_t addr_w = l.address / 4u;
+			rvc_bit_set(pin32_bits, addr_w, wc);
+			if (patchable_links)
+				rvc_bit_set(align4_bits, addr_w, wc);
+		}
+	}
+	for (uint32_t i = 0; i < a->link_count; ++i) {
+		c64_direct_link l = a->links[i];
+		if (l.target.value == UINT64_MAX) {
+			rvc_bit_clear(align4_bits, l.address / 4u + 1u, wc);
+			continue;
+		}
+		bool compact = l.address == l.jump;
+		bool in_place = rv_link_inline(a, l);
+		uint32_t anchor_w = (in_place ? l.address : l.check) / 4u;
+		rvc_bit_clear(align4_bits, anchor_w + 1u, wc);
+		if (compact && !in_place)
+			rvc_bit_clear(align4_bits, anchor_w + 2u, wc);
+	}
+	return rv_rvc_plan(a->words, wc, pin32_bits, align4_bits, comp_out, off_map);
 }
 static bool relocate_split_word(uint32_t word, uint32_t kind, intptr_t delta, uint32_t *out) {
 	rv_decoded d;
@@ -198,11 +273,13 @@ c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count) {
 #endif
 }
 
-c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_compiled,
-							c64_executable *out) {
+c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool locally_compiled,
+									c64_executable *out, uint16_t *off_map, bool *compressed) {
 	if (!out)
 		return C64_ERR_ARGUMENT;
 	*out = (c64_executable){0};
+	if (compressed)
+		*compressed = false;
 	if (!locally_compiled) {
 		c64_status valid = c64_artifact_validate(a);
 		if (valid != C64_OK)
@@ -217,7 +294,13 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
 		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
-	size_t n = a->word_count * 4;
+	uint16_t comp[C64_CODE_WORDS];
+	bool use_rvc = off_map != nullptr && rv_rvc_enabled();
+	size_t raw_n = (size_t)a->word_count * 4u;
+	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, true, comp, off_map) : raw_n;
+	const uint16_t *omap = use_rvc ? off_map : nullptr;
+	if (compressed)
+		*compressed = use_rvc;
 	bool batch = j && j->batching;
 	c64_rx_slab *s = batch ? j->building : nullptr;
 	if (!s) {
@@ -255,19 +338,21 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	size_t rx_off = ar ? ar->hot_off + ar->used : 0;
 	uint8_t *rx_base = ar ? ar->rx + rx_off : (uint8_t *)s + s->header + s->used;
 	uint8_t *rw_base = ar ? ar->rw + rx_off : rx_base;
-	size_t padding = (batch || ar) ? loop_padding(a, (uintptr_t)rx_base) : 0;
+	size_t padding = (batch || ar) ? loop_padding(a, omap, (uintptr_t)rx_base) : 0;
 	if (st == C64_OK && padding <= avail - n) {
 		rx_base += padding;
 		rw_base += padding;
 	} else
 		padding = 0;
-	bool split = st == C64_OK && ar && a->cold_offset && a->cold_offset < n &&
+	bool split = st == C64_OK && ar && a->cold_offset && a->cold_offset < raw_n &&
 				!(a->cold_offset & 3);
+	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
+	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;
 	if (split && ar->hot_off) {
-		size_t cold_cand = n - (size_t)a->cold_offset;
+		size_t cold_cand = n - mapped_cold_off;
 		size_t hot_start = ar->hot_off + ar->used + padding;
-		size_t hot_end = hot_start + (size_t)a->cold_offset;
+		size_t hot_end = hot_start + mapped_cold_off;
 		bool lo_ok = cold_cand <= ar->hot_off - ar->cold_used &&
 					hot_end - (ar->hot_off - ar->cold_used - cold_cand) <= 1048570u;
 		bool hi_ok = !lo_ok && cold_cand <= ar->code_bytes - ar->hot_limit - ar->cold_hi_used &&
@@ -287,7 +372,7 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 			}
 		}
 	}
-	size_t hot_n = split ? (size_t)a->cold_offset : n;
+	size_t hot_n = split ? mapped_cold_off : n;
 	size_t cold_n = split ? n - hot_n : 0;
 	size_t cold_off = 0;
 	if (split)
@@ -297,21 +382,30 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	uint8_t *cold_rx = split ? ar->rx + cold_off : nullptr;
 	uint8_t *cold_rw = split ? ar->rw + cold_off : nullptr;
 	if (st == C64_OK) {
-		memcpy(rw_base, a->words, hot_n);
-		if (cold_n)
-			memcpy(cold_rw, (const uint8_t *)a->words + hot_n, cold_n);
+		if (use_rvc) {
+			uint32_t split_w = split ? cold_word : a->word_count;
+			rv_rvc_emit(a->words, 0, split_w, comp, off_map, rw_base);
+			if (cold_n)
+				rv_rvc_emit(a->words, split_w, a->word_count, comp, off_map, cold_rw);
+		} else {
+			memcpy(rw_base, a->words, hot_n);
+			if (cold_n)
+				memcpy(cold_rw, (const uint8_t *)a->words + hot_n, cold_n);
+		}
 	}
 	for (uint32_t i = 0; st == C64_OK && i < a->reloc_count; ++i) {
 		const c64_reloc *r = &a->relocs[i];
 		uint32_t w;
-		if (split) {
-			uint8_t *src_rx = split_ptr(rx_base, cold_rx, hot_n, r->offset);
-			uint8_t *dst_rx = split_ptr(rx_base, cold_rx, hot_n, r->target);
+		if (split || use_rvc) {
+			uint32_t m_off = use_rvc ? (uint32_t)off_map[r->offset / 4u] : r->offset;
+			uint32_t m_tgt = use_rvc ? (uint32_t)off_map[r->target / 4u] : r->target;
+			uint8_t *src_rx = split_ptr(rx_base, cold_rx, hot_n, m_off);
+			uint8_t *dst_rx = split_ptr(rx_base, cold_rx, hot_n, m_tgt);
 			intptr_t delta = (intptr_t)((uintptr_t)dst_rx - (uintptr_t)src_rx);
 			if (!relocate_split_word(a->words[r->offset / 4], r->kind, delta, &w))
 				st = C64_ERR_FORMAT;
 			else
-				c64_store_le32(split_ptr(rw_base, cold_rw, hot_n, r->offset), w);
+				c64_store_le32(split_ptr(rw_base, cold_rw, hot_n, m_off), w);
 		} else if (!c64_relocate_word(a->words[r->offset / 4], r, &w))
 			st = C64_ERR_FORMAT;
 		else
@@ -322,10 +416,13 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	for (uint32_t i = 0; st == C64_OK && i < a->link_count; ++i) {
 		c64_direct_link l = a->links[i];
 		c64_bound_link *cell = &links[i];
+		uint32_t m_addr = use_rvc ? (uint32_t)off_map[l.address / 4u] : l.address;
+		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
+		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
 			*cell = (c64_bound_link){.count = 0, .pc = 1, .miss = (void *)(uintptr_t)1, .is_pic = true};
-			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, l.address);
-			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, l.address);
+			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
+			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
 			int low = (int)((delta + 2048) & 4095) - 2048;
 			unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;
@@ -333,21 +430,21 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 			c64_store_le32(anchor_rw + 4, rv_i(RV_IMM, R_T1, 0, R_T1, low));
 			continue;
 		}
-		intptr_t delta_words = ((intptr_t)l.address - (intptr_t)l.jump) / 4;
-		uint8_t *jump_rx = split_ptr(rx_base, cold_rx, hot_n, l.jump);
-		uint8_t *jump_rw = split_ptr(rw_base, cold_rw, hot_n, l.jump);
+		intptr_t delta_words = ((intptr_t)m_addr - (intptr_t)m_jump) / 4;
+		uint8_t *jump_rx = split_ptr(rx_base, cold_rx, hot_n, m_jump);
+		uint8_t *jump_rw = split_ptr(rw_base, cold_rw, hot_n, m_jump);
 		*cell = (c64_bound_link){.count = UINT64_MAX, .pc = l.target.value,
 								.admit_delta = (int16_t)delta_words,
 								.jump = (uint32_t *)(void *)jump_rx};
 		bool compact = l.address == l.jump;
 		bool in_place = rv_link_inline(a, l);
 		if (compact) {
-			cell->miss = split_ptr(rx_base, cold_rx, hot_n, l.check) + (in_place ? 0 : 12);
+			cell->miss = split_ptr(rx_base, cold_rx, hot_n, m_check) + (in_place ? 0 : 12);
 			cell->entry = cell->miss;
 			cell->needs_flags_kill = (a->deferred_edges & (1u << i)) != 0;
 		}
 		uintptr_t field = compact ? (uintptr_t)&cell->entry : (uintptr_t)cell;
-		uint32_t anchor_off = in_place ? l.address : l.check;
+		uint32_t anchor_off = in_place ? m_addr : m_check;
 		uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, anchor_off);
 		uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, anchor_off);
 		intptr_t delta = (intptr_t)(field - (uintptr_t)anchor_rx);
@@ -401,8 +498,14 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 	return st;
 #else
 	(void)j;
+	(void)off_map;
 	return C64_ERR_ENGINE_UNAVAILABLE;
 #endif
+}
+
+c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_compiled,
+							c64_executable *out) {
+	return c64_publish_links_mapped(a, j, locally_compiled, out, nullptr, nullptr);
 }
 
 c64_status c64_publish(const c64_artifact *a, c64_executable *out) {
