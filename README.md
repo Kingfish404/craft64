@@ -10,7 +10,7 @@ Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates
 
 | Area | Highlights |
 | --- | --- |
-| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–9.0 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, SVE) — **73** scalar IDs, **350** helpers, **1,190** oracle observations |
+| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, ARMv8.2–9.0 (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, PAC, SVE/SVE2) — **73** scalar IDs, **366** helpers, **1,358** oracle observations |
 | Host targets | RV64GC/LP64D (e.g. C920, JH7110), RVA22 (e.g. K1, P550), and RVA23 (e.g. K3) with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128/256`); portable interpreter on x86-64 Linux |
 | JIT & memory | Superblock chaining, dynamic `512→16K` block cache, O(1) lazy `execve` slab rebind, 64K chain table, Probation-CLOCK arena GC, lock-free `/dev/shm` cross-process cache, 32 GiB Direct-VA + 4,096-entry `hi_tlb`, W^X slabs, parallel AOT |
 | Desktop & GPU | Full Linux compatibility by default (`--desktop`; `--sandbox` for isolated single-task mode): threads/fork/exec/IPC/epoll/futex, native host thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `liblz4`, `libbrotli`, `liblzma`, `libbz2`, `libwebp`, `libxxhash`, `libcrypto`, `libpixman`), Host EGL/GLES3/Vulkan thunks (**495** symbols), Mesa `virpipe` passthrough |
@@ -103,7 +103,7 @@ CRaft64 is a compatibility runtime, not a security sandbox—untrusted guests mu
   author       = {Jin, Yu},
   title        = {{CRaft64}: An {AArch64} {Linux} Userspace Compatibility Runtime for {RV64} {Linux}},
   year         = {2026},
-  version      = {0.2.0},
+  version      = {0.3.0},
   publisher    = {GitHub},
   url          = {https://github.com/Kingfish404/craft64}
 }

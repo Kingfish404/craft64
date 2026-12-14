@@ -518,7 +518,6 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 					e->fused = true;
 					e->flag_op = found;
 					e->edge_flags = true;
-					e->dead_flags[found] = true;
 				} else {
 					e->flag_mode[found] = 1;
 				}

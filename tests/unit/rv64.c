@@ -968,6 +968,88 @@ static void rvv_to_scalar_fp_fflags_drain(void) {
 	c64_engine_destroy(ref);
 }
 
+static void edge_flags_dead_select_preserves_operands(void) {
+	c64_test_begin("edge-deferred flags with dead SELECT consumer keeps operands live");
+	const uint32_t prog[] = {
+		0x2b2143bfu, /* 0x40000: cmn w29, w1, uxtw */
+		0xda9e57bfu, /* 0x40004: csneg xzr, x29, x30, pl (dead SELECT consumer) */
+		0xb4000080u, /* 0x40008: cbz x0, +16 -> 0x40018 (target kills flags -> C64_DEAD_TAKEN) */
+		0x1adf529du, /* 0x4000c: crc32cb w29, w20, wzr (stops trace before sbc) */
+		0xda0500c7u, /* 0x40010: sbc x7, x6, x5 (observes carry from cmn) */
+		0xd4200000u, /* 0x40014: brk #0 */
+		0x2b020020u, /* 0x40018: adds w0, w1, w2 */
+		0xd4200000u, /* 0x4001c: brk #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+	C64_REQUIRE(ref);
+	c64_frozen fr = {0};
+	c64_jit dummy = {.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_ZBA | C64_DEAD_TAKEN};
+	ref->jit = &dummy;
+	C64_REQUIRE(c64_jit_freeze(ref, (c64_guest_pc){0x40000}, &fr) == C64_OK);
+	ref->jit = nullptr;
+	fr.key.flags |= C64_DEAD_TAKEN;
+	C64_CHECK(fr.key.count == 3u);
+	c64_artifact *art = calloc(1, sizeof(*art));
+	C64_REQUIRE(art);
+	c64_guest_pc succ[2];
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&fr, art, succ, &sc) == C64_OK);
+	uint32_t flag_left_off = (uint32_t)offsetof(c64_native_frame, flag_left);
+	uint32_t flag_right_off = (uint32_t)offsetof(c64_native_frame, flag_right);
+	bool saw_left_store = false, saw_right_store = false;
+	for (uint32_t i = 0; i < art->word_count; ++i) {
+		uint32_t w = art->words[i];
+		if ((w & 0x7fu) != 0x23u || ((w >> 12) & 7u) != 3u) /* sd */
+			continue;
+		unsigned rs1 = (w >> 15) & 31u;
+		unsigned rs2 = (w >> 20) & 31u;
+		uint32_t imm = ((w >> 7) & 31u) | (((w >> 25) & 127u) << 5);
+		if (rs1 != 8u) /* R_FRAME = s0 (x8) */
+			continue;
+		if (imm == flag_left_off) {
+			C64_CHECK(rs2 != 0u);
+			saw_left_store = true;
+		} else if (imm == flag_right_off) {
+			C64_CHECK(rs2 != 0u);
+			saw_right_store = true;
+		}
+	}
+	C64_CHECK(saw_left_store && saw_right_store);
+	free(art);
+	if (c64_native_available()) {
+		c64_engine *jit = nullptr;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.va_mode = C64_VA_PORTABLE;
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		for (unsigned pass = 0; pass < 4u; ++pass) {
+			bool threaded = pass >= 2u;
+			__atomic_store_n(&ref->vm->threaded, threaded, __ATOMIC_RELEASE);
+			__atomic_store_n(&jit->vm->threaded, threaded, __ATOMIC_RELEASE);
+			for (unsigned branch = 0; branch < 2u; ++branch) {
+				c64_guest_context *rc = c64_engine_context(ref);
+				memset(rc, 0, sizeof(*rc));
+				rc->pc.value = 0x40000;
+				rc->x[0] = branch;
+				rc->x[1] = UINT64_C(0x2687ede591b26a88);
+				rc->x[5] = UINT64_C(0xa210f8d442e8687f);
+				rc->x[6] = UINT64_C(0x7f6e97c4d191fb42);
+				rc->x[29] = UINT64_C(0x00000000ffffffff);
+				*c64_engine_context(jit) = *rc;
+				c64_report_view rr = c64_engine_run(ref, (c64_budget){true, 32});
+				c64_report_view jr = c64_engine_run(jit, (c64_budget){true, 32});
+				C64_CHECK(rr.kind == C64_EXIT_BREAKPOINT && jr.kind == C64_EXIT_BREAKPOINT);
+				C64_CHECK(jit->context.x[7] == ref->context.x[7]);
+				C64_CHECK(jit->context.nzcv == ref->context.nzcv);
+			}
+		}
+		c64_engine_destroy(jit);
+	}
+	c64_engine_destroy(ref);
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -982,4 +1064,5 @@ void c64_test_rv64(void) {
 	helper_flag_before_edge_flags();
 	vector_across_portable_slow_and_ivau();
 	rvv_to_scalar_fp_fflags_drain();
+	edge_flags_dead_select_preserves_operands();
 }

@@ -851,8 +851,9 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 	}
 	if (t->tag == C64_INDIRECT) {
 		if (e->edge_flags) {
-			if (e->locations[t->value - 1] == R_A4) {
-				rv_move(e, R_A0, R_A4);
+			int tloc = e->locations[t->value - 1];
+			if (tloc == R_A3 || tloc == R_A4) {
+				rv_move(e, R_A0, (unsigned)tloc);
 				rv_defer_flags(e, &u->ops[e->flag_op]);
 				rv_move(e, R_A1, R_A0);
 			} else {
