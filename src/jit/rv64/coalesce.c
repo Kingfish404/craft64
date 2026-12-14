@@ -260,29 +260,25 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 	}
 	uint16_t fault_cand[RV_VALUES];
 	memset(fault_cand, 0, u->count * sizeof(*fault_cand));
+	bool any_fault_cand = false;
 	if (e->chain && !u->vector_prefix) {
-		for (uint32_t w = 0; w < u->count; ++w) {
-			const c64_ir_op *pw = &u->ops[w];
-			if (pw->tag != C64_IR_WRITE || e->dead_write[w] || pw->type != C64_I32 ||
-				!e->art->host[pw->reg])
-				continue;
-			unsigned g = pw->reg;
-			bool ok = true;
-			uint32_t w2 = 0;
-			for (uint32_t j = w + 1; j < u->count; ++j) {
-				const c64_ir_op *q = &u->ops[j];
-				if (q->tag == C64_IR_IMPORT && !e->omit[q->dst - 1] && q->reg == g &&
-					q->type != C64_I32) {
-					ok = false;
-					break;
+		uint16_t next_w[32] = {0};
+		uint32_t bad_imp = 0;
+		for (uint32_t w = u->count; w--;) {
+			const c64_ir_op *q = &u->ops[w];
+			if (q->tag == C64_IR_IMPORT) {
+				if (!e->omit[q->dst - 1] && q->type != C64_I32)
+					bad_imp |= UINT32_C(1) << q->reg;
+			} else if (q->tag == C64_IR_WRITE && !e->dead_write[w]) {
+				unsigned g = q->reg;
+				uint32_t bit = UINT32_C(1) << g;
+				if (q->type == C64_I32 && e->art->host[g] && next_w[g] && !(bad_imp & bit)) {
+					fault_cand[w] = next_w[g];
+					any_fault_cand = true;
 				}
-				if (q->tag == C64_IR_WRITE && !e->dead_write[j] && q->reg == g) {
-					w2 = j;
-					break;
-				}
+				next_w[g] = (uint16_t)w;
+				bad_imp &= ~bit;
 			}
-			if (ok && w2 > w)
-				fault_cand[w] = (uint16_t)w2;
 		}
 		uint32_t ctx_hi_zero = 0;
 		for (uint32_t i = 0; i < u->count; ++i) {
@@ -304,6 +300,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 	}
+	bool has_i32_cmp = false;
 	for (;;) {
 		for (uint32_t v = 0; v < u->values; ++v)
 			e->low_only[v] = u->ops[u->definitions[v]].type == C64_I32;
@@ -318,6 +315,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		}
 		for (uint32_t i = u->count; i--;) {
 			const c64_ir_op *p = &u->ops[i];
+			if (p->tag == C64_IR_FLAGS && p->mode == 1 && p->type == C64_I32)
+				has_i32_cmp = true;
 			if (e->dead_write[i] || e->dead_flags[i] || (p->dst && e->omit[p->dst - 1]))
 				continue;
 			if (e->ccmp_flag[i] > 0) {
@@ -393,18 +392,23 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			if (e->address_base[i])
 				e->low_only[e->address_base[i] - 1] = false;
 		}
+		if (!cand_zext && !any_fault_cand)
+			break;
 		uint32_t drop = 0;
 		bool dropped_fault = false;
+		uint16_t active_fw[32] = {0};
 		for (uint32_t i = 0; i < u->count; ++i) {
 			const c64_ir_op *p = &u->ops[i];
-			if (p->tag == C64_IR_IMPORT && !e->omit[p->dst - 1] && !e->low_only[p->dst - 1]) {
+			if (fault_cand[i]) {
+				active_fw[p->reg] = (uint16_t)(i + 1);
+			} else if (p->tag == C64_IR_IMPORT && !e->omit[p->dst - 1] && !e->low_only[p->dst - 1]) {
 				if (cand_zext & (UINT32_C(1) << p->reg))
 					drop |= UINT32_C(1) << p->reg;
-				for (uint32_t w = 0; w < i; ++w) {
-					if (fault_cand[w] > i && u->ops[w].reg == p->reg) {
-						fault_cand[w] = 0;
-						dropped_fault = true;
-					}
+				uint16_t fw1 = active_fw[p->reg];
+				if (fw1 && fault_cand[fw1 - 1] > i) {
+					fault_cand[fw1 - 1] = 0;
+					active_fw[p->reg] = 0;
+					dropped_fault = true;
 				}
 			}
 		}
@@ -420,8 +424,9 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			(cmp32_sign_b && fp->b && e->low_only[fp->b - 1]))
 			e->nonneg32_guards |= cmp32_nn_guard;
 	}
-	memcpy(e->fault_zext_end, fault_cand, u->count * sizeof(*fault_cand));
-	if (e->chain && !u->vector_prefix) {
+	if (any_fault_cand)
+		memcpy(e->fault_zext_end, fault_cand, u->count * sizeof(*fault_cand));
+	if (e->chain && !u->vector_prefix && has_i32_cmp) {
 		/* A 32-bit load whose only uses are a fault-deferred W write and signed
 			32-bit compares can emit `lw` directly, eliminating `sext.w`. */
 		for (uint32_t ldef = 0; ldef < u->count; ++ldef) {
@@ -491,21 +496,25 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 	if (e->chain) {
 		/* Drop fault_zext_end and deferred_zext for writes whose source is
 			already zero-extended in its destination register. */
-		for (uint32_t w = 0; w < u->count; ++w) {
-			if (e->fault_zext_end[w] && is_zext_ok(e, u, u->ops[w].a))
-				e->fault_zext_end[w] = 0;
+		if (any_fault_cand) {
+			for (uint32_t w = 0; w < u->count; ++w) {
+				if (e->fault_zext_end[w] && is_zext_ok(e, u, u->ops[w].a))
+					e->fault_zext_end[w] = 0;
+			}
 		}
-		uint32_t need_def = 0;
-		for (uint32_t w = 0; w < u->count; ++w) {
-			const c64_ir_op *pw = &u->ops[w];
-			if (pw->tag != C64_IR_WRITE || e->dead_write[w])
-				continue;
-			uint32_t bit = UINT32_C(1) << pw->reg;
-			if ((e->deferred_zext & bit) && !is_zext_ok(e, u, pw->a))
-				need_def |= bit;
+		if (e->deferred_zext) {
+			uint32_t need_def = 0;
+			for (uint32_t w = 0; w < u->count; ++w) {
+				const c64_ir_op *pw = &u->ops[w];
+				if (pw->tag != C64_IR_WRITE || e->dead_write[w])
+					continue;
+				uint32_t bit = UINT32_C(1) << pw->reg;
+				if ((e->deferred_zext & bit) && !is_zext_ok(e, u, pw->a))
+					need_def |= bit;
+			}
+			e->deferred_zext &= need_def;
+			e->deferred_zext_iter1 &= need_def;
 		}
-		e->deferred_zext &= need_def;
-		e->deferred_zext_iter1 &= need_def;
 	}
 	word_imports(e, u);
 	if (has_mem)

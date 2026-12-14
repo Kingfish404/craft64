@@ -13,6 +13,7 @@ enum {
 	C64_CACHE_WAYS = 8,
 	C64_THREAD_CACHE_SETS = 1024,
 	C64_THREAD_CACHE_WAYS = 8,
+	C64_INCOMING_SCALE = 4,
 	C64_ARENA_LIMIT = 1024,
 	C64_THREAD_ARENA_LIMIT = 32
 };
@@ -59,7 +60,10 @@ typedef struct c64_bound_link {
 	uint32_t *jump, *rw_jump;
 	struct c64_bound_link *next, **previous;
 } c64_bound_link;
-static_assert(offsetof(c64_bound_link, entry) == 8 && offsetof(c64_bound_link, pc) == 16);
+static_assert(offsetof(c64_bound_link, count) == 0 && offsetof(c64_bound_link, entry) == 8 &&
+				offsetof(c64_bound_link, pc) == 16 &&
+				offsetof(c64_bound_link, fixed_entry) == 24 &&
+				offsetof(c64_bound_link, miss) == 32);
 typedef struct {
 	uintptr_t start, limit;
 	uint64_t low_min_page, low_max_page;
@@ -103,7 +107,7 @@ typedef struct c64_jit {
 	c64_rx_slab *building;
 	struct c64_backend *backend;
 	bool batching, open_budget, async_irq, keep_async_irq, desktop, no_guard, icache_dirty,
-		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, is_worker;
+		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed, is_worker;
 	unsigned batch_cap, unguards, negative_count;
 	uint32_t neg_slots[64];
 	bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;

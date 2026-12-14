@@ -5,6 +5,7 @@ thread_local bool c64_vm_gate_held;
 #include <string.h>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 /* Only mapped descriptors participate in alias rings. Futex pins can retain
@@ -160,9 +161,21 @@ c64_status c64_vm_create(uint8_t va_bits, c64_vm **out) {
 	return C64_OK;
 }
 
+void c64_vm_close_ro_files(c64_vm *vm) {
+	if (!vm)
+		return;
+#ifdef __linux__
+	for (unsigned i = 0; i < vm->ro_file_count; ++i)
+		if (vm->ro_files[i].fd >= 0)
+			close(vm->ro_files[i].fd);
+#endif
+	vm->ro_file_count = 0;
+}
+
 void c64_vm_destroy(c64_vm *vm) {
 	if (!vm)
 		return;
+	c64_vm_close_ro_files(vm);
 	c64_direct_close(vm, false);
 	c64_pages_free(vm->pages, vm->count);
 	free(vm->pages);
@@ -184,6 +197,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	copy->mutation = source->mutation;
 	copy->code_epoch = source->code_epoch;
 	copy->exec_map_epoch = source->exec_map_epoch;
+	copy->has_high_va = __atomic_load_n(&source->has_high_va, __ATOMIC_ACQUIRE);
 	copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
 	if (source->count) {
 		copy->pages = calloc(source->count, sizeof(*copy->pages));
@@ -207,6 +221,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 		p->alias_next = nullptr;
 		p->direct_only = slim;
 		p->heap_data = false;
+		p->anon_mmap = false;
 		p->private_file = false;
 		p->zero_clean = zero;
 		p->shm_base = 0;
@@ -294,6 +309,8 @@ c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file
 		c64_page *p = vm->pages[i];
 		p->static_code = (p->permissions & C64_PERM_EXEC) && !(p->permissions & C64_PERM_WRITE);
 	}
+	if (vm->count)
+		c64_vm_note_page_num(vm, vm->pages[vm->count - 1]->number);
 	*out = vm;
 	return C64_OK;
 nomem:

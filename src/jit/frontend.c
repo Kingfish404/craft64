@@ -19,13 +19,38 @@ bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile
 	return c64_trace_decode(pc, word, profile, d) == C64_DECODED;
 }
 
-/* A diamond needs a conditional branch and a join inside this trace.
-	Skip the extra decode pass for straight-line traces and loop latches. */
-static bool may_have_diamond(const c64_frozen *r) {
+/* A diamond needs a conditional branch whose target lands at least two
+	instructions later inside this trace. Check raw branch targets first so
+	straight-line traces and exiting conditional branches skip the extra decode pass. */
+static bool find_intra_diamond(const c64_frozen *r, c64_guest_pc pcs[C64_BLOCK_INSNS]) {
+	bool has_cond = false;
 	for (uint32_t i = 0; i + 2 < r->key.count; ++i) {
 		uint32_t w = r->key.source[i];
-		if ((w & 0x7c000000u) == 0x34000000u || (w >> 24) == 0x54u)
-			return true;
+		if ((w & 0x7c000000u) == 0x34000000u || (w >> 24) == 0x54u) {
+			has_cond = true;
+			break;
+		}
+	}
+	if (!has_cond)
+		return false;
+	c64_guest_pc scan_pc = r->key.pc;
+	uint64_t scan_lr = 0;
+	for (uint32_t k = 0; k < r->key.count; ++k) {
+		pcs[k] = scan_pc;
+		scan_pc = c64_trace_step(scan_pc, r->key.source[k], &scan_lr);
+	}
+	for (uint32_t k = 0; k + 2 < r->key.count; ++k) {
+		uint32_t w = r->key.source[k];
+		uint64_t tgt;
+		if ((w & 0x7e000000u) == 0x34000000u || (w & 0xff000010u) == 0x54000000u)
+			tgt = pcs[k].value + (c64_sign_extend((w >> 5) & 0x7ffffu, 19) << 2);
+		else if ((w & 0x7e000000u) == 0x36000000u)
+			tgt = pcs[k].value + (c64_sign_extend((w >> 5) & 0x3fffu, 14) << 2);
+		else
+			continue;
+		for (uint32_t j = k + 2; j < r->key.count; ++j)
+			if (pcs[j].value == tgt)
+				return true;
 	}
 	return false;
 }
@@ -55,15 +80,9 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	c64_guest_pc pc = r->key.pc;
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and
 		reused afterward so plan_diamonds sees their definition before the branch. */
+	c64_guest_pc pcs[C64_BLOCK_INSNS];
 	if (unit.trace && !r->key.exact && (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) &&
-		r->key.count >= 4 && may_have_diamond(r)) {
-		c64_guest_pc pcs[C64_BLOCK_INSNS];
-		c64_guest_pc scan_pc = r->key.pc;
-		uint64_t scan_lr = 0;
-		for (uint32_t k = 0; k < r->key.count; ++k) {
-			pcs[k] = scan_pc;
-			scan_pc = c64_trace_step(scan_pc, r->key.source[k], &scan_lr);
-		}
+		r->key.count >= 4 && find_intra_diamond(r, pcs)) {
 		uint32_t first_diamond = UINT32_MAX;
 		bool has_simd = false;
 		uint32_t written = 0, pre_read = 0, hoist_mask = 0;
@@ -257,7 +276,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	c64_ir_fold(&unit);
 	*count = (unsigned)c64_ir_successors(&term, successors);
 	out->key = r->key;
-	return rv_lower(&unit, out, seal);
+	return rv_lower_inplace(&unit, out, seal);
 }
 
 c64_status c64_jit_compile(const c64_frozen *r, c64_artifact *out, c64_guest_pc successors[2],

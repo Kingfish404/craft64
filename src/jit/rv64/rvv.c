@@ -62,6 +62,10 @@ bool rv_vector_form(const c64_helper *h) {
 	if ((h->id == C64_H_UMINV || h->id == C64_H_UMAXV || h->id == C64_H_UMINP || h->id == C64_H_UMAXP) &&
 		!(h->word & (1u << 29)))
 		return false;
+	if ((h->word & (1u << 28)) &&
+		(h->id == C64_H_QXTN || h->id == C64_H_QSHRN ||
+		h->id == C64_H_QDMULH || h->id == C64_H_QDMULH_ELEM || h->id == C64_H_USHL))
+		return false;
 	if (h->id == C64_H_XTN || h->id == C64_H_SHRN || h->id == C64_H_ADDHN ||
 		h->id == C64_H_QXTN || h->id == C64_H_QSHRN)
 		return true;
@@ -86,7 +90,7 @@ bool rv_vector_form(const c64_helper *h) {
 		h->id == C64_H_MOVI_D || h->id == C64_H_MOVI_H || h->id == C64_H_MOVI_MSL ||
 		h->id == C64_H_VFIMM_S || h->id == C64_H_VFIMM_D ||
 		h->id == C64_H_VFP_SIGN || h->id == C64_H_DUP_ELEMENT ||
-		h->id == C64_H_CNT || h->id == C64_H_BIT || h->id == C64_H_BIF || h->id == C64_H_BSL ||
+		h->id == C64_H_CNT || h->id == C64_H_VRBIT || h->id == C64_H_BIT || h->id == C64_H_BIF || h->id == C64_H_BSL ||
 		h->id == C64_H_VABS || h->id == C64_H_CMTST ||
 		h->id == C64_H_CMEQ || h->id == C64_H_CMEQ_ZERO || h->id == C64_H_CMHS ||
 		h->id == C64_H_CMHI || h->id == C64_H_CMGT || h->id == C64_H_CMGE ||
@@ -134,7 +138,9 @@ bool rv_vector_word(uint32_t w) {
 	if (mode == 7)
 		return w == rv_vset(1) || w == rv_vset(2) || w == rv_vset(4) || w == rv_vset(8) ||
 				w == rv_v_half_config(1) || w == rv_v_half_config(2) || w == rv_v_half_config(4) ||
-				w == rv_v_m1_half_config(1) || w == rv_v_m1_half_config(2) || w == rv_v_m1_half_config(4);
+				w == rv_v_m1_half_config(1) || w == rv_v_m1_half_config(2) || w == rv_v_m1_half_config(4) ||
+				w == rv_v_one_config(1) || w == rv_v_one_config(2) || w == rv_v_one_config(4) ||
+				w == rv_v_one_config(8);
 	if (!(w & rv_v_bit(25)))
 		return (mode == VI || mode == VV) && fn == 23; /* vmerge.vim / vmerge.vvm */
 	switch (mode) {
@@ -198,8 +204,14 @@ void rv_v_flush_scalar_one(rv_emitter *e, unsigned q) {
 	}
 }
 void rv_v_flush_fflags_nx(rv_emitter *e) {
-	if (!e->fflags_pending)
+	if (!e->fflags_pending) {
+		if (e->scalar_fp_pending) {
+			rv_put(e, rv_csr(0, 2, 0, 1));
+			e->scalar_fp_pending = false;
+			e->rvv_fp_pending = false;
+		}
 		return;
+	}
 	rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
 	uint32_t exact = rv_edge(e, rv_b(0, R_T0, 0, 0));
 	rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
@@ -255,17 +267,19 @@ static void snapshot(rv_emitter *e) {
 			rv_put(e, rv_vmem(true, sz, q, R_T0));
 		}
 }
-void rv_vector_pin(rv_emitter *e, uint32_t mask) {
-	if (!mask)
+void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask) {
+	uint32_t all = mask | ro_mask;
+	if (!all)
 		return;
 	rv_put(e, rv_vset(1));
 	for (unsigned q = 0; q < 32; ++q)
-		if (mask & rv_v_bit(q)) {
+		if (all & rv_v_bit(q)) {
 			rv_addi(e, R_T0, rv_ctx(e), rv_v_vec_offset(q));
 			rv_put(e, rv_vmem(false, 1, q, R_T0));
 		}
 	e->loop_q_pin = mask;
-	e->q_loaded = mask;
+	e->loop_q_ro = ro_mask;
+	e->q_loaded = all;
 	e->q_dirty = mask;
 	e->q_size = 0;
 }
@@ -274,8 +288,9 @@ void rv_vector_loop_sync(rv_emitter *e) {
 		register written via fa0..fa7 is visible in ctx->v[] before reload_q. */
 	for (unsigned q = 0; q < 8; ++q)
 		rv_v_flush_scalar_one(e, q);
+	uint32_t all_pin = e->loop_q_pin | e->loop_q_ro;
 	uint32_t flush_q = e->q_dirty & ~e->loop_q_pin;
-	uint32_t reload_q = e->loop_q_pin & ~e->q_loaded;
+	uint32_t reload_q = all_pin & ~e->q_loaded;
 	if (flush_q || reload_q) {
 		if (!e->q_size)
 			rv_v_config(e, 1);
@@ -296,7 +311,7 @@ void rv_vector_loop_sync(rv_emitter *e) {
 		e->scalar_fp_pending = false;
 		e->rvv_fp_pending = false;
 	}
-	e->q_loaded = e->loop_q_pin;
+	e->q_loaded = all_pin;
 	e->q_dirty = e->loop_q_pin;
 	e->q_size = 0;
 	e->f_loaded = 0;
@@ -341,8 +356,9 @@ void rv_v_load(rv_emitter *e, unsigned q) {
 	}
 }
 unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved) {
-	uint32_t clean = ~(*reserved | e->q_loaded | e->q_dirty | e->loop_q_pin);
-	uint32_t nonpin = ~(*reserved | e->loop_q_pin);
+	uint32_t all_pin = e->loop_q_pin | e->loop_q_ro;
+	uint32_t clean = ~(*reserved | e->q_loaded | e->q_dirty | all_pin);
+	uint32_t nonpin = ~(*reserved | all_pin);
 	unsigned q = clean  ? (unsigned)__builtin_ctz(clean)
 				: nonpin ? (unsigned)__builtin_ctz(nonpin)
 						: (unsigned)__builtin_ctz(~*reserved);

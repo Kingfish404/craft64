@@ -110,7 +110,12 @@ esac
 
 run_target() {
 	if [[ -n "$RV64_HOST" ]]; then
-		ssh -- "$RV64_HOST" bash -s -- "$@"
+		local cmd="bash -s --"
+		local arg
+		for arg in "$@"; do
+			cmd+=" $(printf '%q' "$arg")"
+		done
+		ssh -- "$RV64_HOST" "$cmd"
 	else
 		bash -s -- "$@"
 	fi
@@ -143,8 +148,8 @@ else
 	if [[ -f "/proc/sys/fs/binfmt_misc/$entry_name" ]]; then
 		printf -- '-1\n' | $sudo_cmd tee "/proc/sys/fs/binfmt_misc/$entry_name" >/dev/null
 	fi
-	if [[ "$use_systemd" -eq 1 && -f "/etc/binfmt.d/$entry_name.conf" ]]; then
-		$sudo_cmd rm -f "/etc/binfmt.d/$entry_name.conf"
+	if [[ "$use_systemd" -eq 1 ]]; then
+		$sudo_cmd rm -f "/etc/binfmt.d/zz-$entry_name.conf" "/etc/binfmt.d/$entry_name.conf"
 	fi
 fi
 if [[ "$purge" -eq 1 ]]; then

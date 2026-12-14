@@ -297,6 +297,8 @@ uint64_t c64_thunk_gl_info_log(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_loc(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_u32_by_name(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_bind_attrib_loc(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_bind_frag_data_loc_indexed(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_prog_res_loc_index(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_uvec1(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_uvec2(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_uvec3(c64_native_frame *f, void *host_sym);

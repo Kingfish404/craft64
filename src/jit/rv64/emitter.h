@@ -17,8 +17,10 @@ typedef struct {
 	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
 	uint8_t fp_batch_f_dirty, fp_batch_f_double;
 	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
-		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
-	uint32_t loop_q_pin;
+		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp, sfp_batch_active, sfp_batch_defer_flag;
+	uint32_t sfp_batch_origin, loop_q_pin, loop_q_ro, last_simd;
+	uint8_t sfp_batch_f_dirty, sfp_batch_f_double, sfp_batch_written, sfp_batch_tiny,
+		sfp_batch_tiny_dbl;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg;
@@ -38,10 +40,10 @@ typedef struct {
 	c64_value a0_val;
 	c64_condition pred_cond;
 	unsigned tramp_count;
-	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
 	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
 		and cold records are initialized by their producers. */
 	uint8_t instrumentation[C64_CODE_WORDS];
+	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
 	struct rv_side_exit {
 		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
 		uint64_t target;
@@ -109,7 +111,7 @@ static inline bool rv_no_budget_count(const rv_emitter *e) {
 }
 void rv_vector_emit(rv_emitter *e, unsigned origin);
 void rv_vector_flush(rv_emitter *e);
-void rv_vector_pin(rv_emitter *e, uint32_t mask);
+void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
 void rv_vector_loop_sync(rv_emitter *e);
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);
 void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty);

@@ -62,7 +62,8 @@ c64_status c64_thunk_vm_unmap_host(c64_vm *vm, uint64_t guest_va, size_t mapped_
 	thread's engine. */
 void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc);
 
-/* Graphics library descriptors provided by graphics_thunk.c. */
+/* CPU and graphics library descriptors provided by cpu_thunk.c / graphics_thunk.c. */
+const c64_host_lib_desc *c64_cpu_lib_descs(size_t *count);
 const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count);
 
 /* Host dynamic loader wrapper (dl.c for dynamic builds, dl_static.c for -static). */

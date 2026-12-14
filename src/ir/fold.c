@@ -129,36 +129,25 @@ uint64_t c64_ir_evaluate(const c64_ir_op *op, uint64_t a, uint64_t b, uint32_t n
 	return r & mask;
 }
 
-static void fold_constants(c64_ir *u) {
-	for (uint32_t i = 0; i < u->count; ++i) {
-		c64_ir_op *p = &u->ops[i];
-		if (p->tag <= C64_IR_IMPORT || p->tag >= C64_IR_LOAD || p->tag == C64_IR_SELECT)
-			continue;
-		const c64_ir_op *a = &u->ops[u->definitions[p->a - 1]];
-		const c64_ir_op *b = p->b ? &u->ops[u->definitions[p->b - 1]] : nullptr;
-		if (a->tag != C64_IR_CONST || (b && b->tag != C64_IR_CONST))
-			continue;
-		uint64_t value = c64_ir_evaluate(p, a->imm, b ? b->imm : 0, 0);
-		*p = (c64_ir_op){.tag = C64_IR_CONST,
-						.type = p->type,
-						.dst = p->dst,
-						.imm = value,
-						.origin = p->origin,
-						.effect_in = p->effect_in,
-						.effect_out = p->effect_out};
-	}
-}
-
 static bool same_expression(const c64_ir_op *a, const c64_ir_op *b) {
 	return a->tag == b->tag && a->type == b->type && a->a == b->a && a->b == b->b && a->imm == b->imm &&
 			a->mode == b->mode && a->bits == b->bits;
+}
+
+static inline uint32_t expr_sig(const c64_ir_op *op) {
+	uint32_t h = (uint32_t)op->tag | ((uint32_t)op->type << 6) | ((uint32_t)op->mode << 8) |
+				((uint32_t)op->bits << 12);
+	h ^= (uint32_t)op->a * UINT32_C(0x9e3779b1);
+	h ^= (uint32_t)op->b * UINT32_C(0x85ebca77);
+	h ^= (uint32_t)op->imm ^ (uint32_t)(op->imm >> 32);
+	return h;
 }
 
 /* The input has been verified. During compaction definitions maps each old
 	SSA ID to the surviving definition. Rebuild the dense index after the
 	terminator has consumed the last old ID. */
 void c64_ir_fold(c64_ir *u) {
-	fold_constants(u);
+	uint32_t sig[16] = {0};
 	uint32_t count = 0, values = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_op op = u->ops[i];
@@ -220,9 +209,11 @@ void c64_ir_fold(c64_ir *u) {
 				op.a = op.b = 0;
 				op.imm = 0;
 			} else {
-				/* A bounded local search avoids a hash table on short units. */
-				for (uint32_t j = count; j && count - j < 16; --j)
-					if (same_expression(&op, &u->ops[j - 1])) {
+				/* A bounded local search with a 16-entry signature ring avoids scanning full ops. */
+				uint32_t s = expr_sig(&op);
+				uint32_t lim = count > 16 ? count - 16 : 0;
+				for (uint32_t j = count; j > lim; --j)
+					if (sig[(j - 1) & 15u] == s && same_expression(&op, &u->ops[j - 1])) {
 						keep = j - 1;
 						break;
 					}
@@ -234,6 +225,7 @@ void c64_ir_fold(c64_ir *u) {
 				continue;
 			op.dst = ++values;
 		}
+		sig[count & 15u] = expr_sig(&op);
 		u->ops[count++] = op;
 	}
 	if (u->term.value)

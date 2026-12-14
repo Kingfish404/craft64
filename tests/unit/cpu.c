@@ -232,7 +232,8 @@ static void classifier(void) {
 	C64_CHECK(h.effects.read_vec == 7 && h.effects.write_vec == 1 &&
 				(h.effects.write_state & C64_H_FPSR));
 	C64_REQUIRE(c64_helper_classify(0x4f005420, &h) && h.id == C64_H_ORR_IMM && h.size == 4);
-	const uint32_t invalid[] = {0x4ee29c20, 0x4e030c20, 0x0f405420, 0x4ef1b820, 0x085f7820,
+	C64_CHECK(c64_helper_classify(0x4e030c20, &h) && h.id == C64_H_DUP && h.size == 1);
+	const uint32_t invalid[] = {0x4ee29c20, 0x4e100c20, 0x0f405420, 0x4ef1b820, 0x085f7820,
 								0x3ce20820, 0xec400420, 0x1ee22820, 0x1e180020, 0x4c417000};
 	for (size_t i = 0; i < C64_COUNT(invalid); ++i)
 		C64_CHECK(!c64_helper_classify(invalid[i], &h));
@@ -391,4 +392,78 @@ void c64_test_cpu(void) {
 		C64_CHECK(e->context.v[8].hi == UINT64_C(0x40000000bf000000));
 		c64_engine_destroy(e);
 	}
+	{
+		c64_test_begin("advertised AT_HWCAP/AT_HWCAP2 ISA parity guard");
+		/* Representative encodings covering every advertised extension and every
+			previously-missing EL0 family (scalar ASIMD, BASE uxtx/ldtr, MOPS N/T,
+			SVE FP16/BF16/pred/trig, SVE2 widening/narrowing/complex/indexed/FP). */
+		static const uint32_t words[] = {
+			0x0b226461u, /* add w1, w3, w2, uxtx #1 */
+			0xf8401861u, /* ldtr x1, [x3, #1] */
+			0xf8001862u, /* sttr x2, [x3, #1] */
+			0x7e7f2fdeu, /* uqsub h30, h30, h31 */
+			0x5e214820u, /* sqxtn b0, h1 */
+			0x7f189420u, /* uqshrn b0, h1, #8 */
+			0x5e62b420u, /* sqdmulh h0, h1, h2 */
+			0x5ee24420u, /* sshl d0, d1, d2 */
+			0x6e605820u, /* rbit v0.16b, v1.16b */
+			0x6e229c20u, /* pmul v0.16b, v1.16b, v2.16b */
+			0x5e62d020u, /* sqdmull s0, h1, h2 */
+			0x5e62dc20u, /* fmulx s0, s1, s2 */
+			0x5ee1f820u, /* frecpx s0, s1 */
+			0x7e616820u, /* fcvtxn s0, d1 */
+			0x4ea1c820u, /* urecpe v0.4s, v1.4s */
+			0x6e21e820u, /* frint32z v0.4s, v1.4s */
+			0x4e030c20u, /* dup v0.16b, w1 (non-pow2 imm5) */
+			0x19c21461u, /* setpt [x1]!, x3!, x2 */
+			0x1d025461u, /* cpypwtwn [x1]!, [x2]!, x3! */
+			0x25a10810u, /* whilehi p0.s, w0, w1 */
+			0x24a10400u, /* cmphs p0.s, p1/z, z0.s, #4 */
+			0x25e12010u, /* ctermne x0, x1 */
+			0x04e2a820u, /* adr z0.d, [z1.d, z2.d, lsl #2] */
+			0x04a0b820u, /* fexpa z0.s, z1.s */
+			0x64e24820u, /* bfmlalb z0.s, z1.h, z2.h[1] */
+			0x65938020u, /* ftmad z0.s, z0.s, z1.s, #3 */
+			0x65402461u, /* faddv h1, p1, z3.h */
+			0x64690061u, /* fmla z1.h, z3.h, z1.h[5] */
+			0x655aa461u, /* fcvtzs z1.h, p1/m, z3.h */
+			0x650aa461u, /* fcvtx z1.s, p1/m, z3.d */
+			0x651ca461u, /* flogb z1.s, p1/m, z3.s */
+			0x64a94861u, /* fmlalb z1.s, z3.h, z1.h[3] */
+			0x04468521u, /* sqshl z1.s, p1/m, z1.s, #9 */
+			0x449c8441u, /* suqadd z1.s, p1/m, z1.s, z2.s */
+			0x45a26061u, /* addhnb z1.h, z3.s, z2.s */
+			0x45692861u, /* sqrshrnb z1.s, z3.d, #23 */
+			0x4549a061u, /* sshllb z1.d, z3.s, #9 */
+			0x4580dc41u, /* cadd z1.s, z1.s, z2.s, #270 */
+			0x44821461u, /* cdot z1.s, z3.b, z2.b, #90 */
+			0x44ba7c61u, /* sqrdcmlah z1.h, z3.h, z2.h[3], #270 */
+			0x44ba2861u, /* sqdmlalb z1.s, z3.h, z2.h[7] */
+			0x4480a461u, /* urecpe z1.s, p1/m, z3.s */
+		};
+		const c64_guest_profile p = c64_profile_default();
+		for (size_t i = 0; i < C64_COUNT(words); ++i) {
+			c64_decoded d;
+			c64_helper h;
+			bool ok = c64_decode((c64_guest_pc){0x1000}, words[i], &p, &d) == C64_DECODED ||
+					c64_helper_classify(words[i], &h);
+			C64_CHECK(ok);
+		}
+	}
+}
+
+int c64_check_isa_words(void) {
+	const c64_guest_profile p = c64_profile_default();
+	unsigned word;
+	int missing = 0;
+	while (scanf("%x", &word) == 1) {
+		c64_decoded d;
+		c64_helper h;
+		int ok = (c64_decode((c64_guest_pc){0x1000}, (uint32_t)word, &p, &d) == C64_DECODED) ||
+				c64_helper_classify((uint32_t)word, &h);
+		printf("%08x %d\n", word, ok);
+		if (!ok)
+			++missing;
+	}
+	return missing ? 1 : 0;
 }

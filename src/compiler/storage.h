@@ -53,6 +53,9 @@ void c64_shm_close(void);
 bool c64_shm_active(void);
 bool c64_shm_exists(const c64_block_key *key);
 c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a);
+c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bool exact,
+									const c64_digest *profile, const uint8_t *page_data,
+									c64_artifact *a);
 static inline bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 	return c64_shm_lookup(r, a) == C64_CACHE_HIT;
 }

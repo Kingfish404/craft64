@@ -258,9 +258,6 @@ static bool resolve(c64_helper *h, shape layout) {
 		if (h->id == C64_H_MOPS_CPY) {
 			if (((w >> 22) & 3u) == 3u)
 				return false;
-			unsigned op2 = (w >> 12) & 15u;
-			if ((op2 & 3u) != 0u)
-				return false;
 			if (h->rd == 31 || h->rn == 31 || h->rm == 31 || h->rd == h->rn || h->rd == h->rm ||
 				h->rn == h->rm)
 				return false;
@@ -269,7 +266,7 @@ static bool resolve(c64_helper *h, shape layout) {
 		}
 		if (h->id == C64_H_MOPS_SET) {
 			unsigned op2 = (w >> 12) & 15u;
-			if ((op2 & 3u) != 0u || op2 >= 12u)
+			if (op2 >= 12u)
 				return false;
 			if (h->rd == 31 || h->rn == 31 || h->rd == h->rn || h->rd == h->rm || h->rn == h->rm)
 				return false;
@@ -411,6 +408,12 @@ static bool resolve(c64_helper *h, shape layout) {
 			if (h->id == C64_H_VFRINTM && (w & (1u << 29)) && (w & (1u << 23)) && !(w & (1u << 12)))
 				return false;
 			if (w & (1u << 28)) {
+				if (h->id == C64_H_VFDIV && (w & (1u << 29)))
+					return false;
+				if (h->id == C64_H_VSCVTF && !(w & (1u << 23)))
+					return false;
+				if (h->id == C64_H_VUCVTF && (!(w & (1u << 23)) || (w & (1u << 13))))
+					return false;
 				if (h->length != 16)
 					return false;
 				h->length = h->size;
@@ -425,10 +428,13 @@ static bool resolve(c64_helper *h, shape layout) {
 			return false;
 		if (h->id == C64_H_MLA_ELEM && !(w & (1u << 29)) && !(w & (1u << 13)))
 			return false;
-		if (h->id == C64_H_SQRDMLAH_ELEM && (w & (1u << 28))) {
+		if (h->id == C64_H_SQDMULL_ELEM && ((w >> 14) & 3u) == 3u)
+			return false;
+		if ((h->id == C64_H_SQRDMLAH_ELEM || h->id == C64_H_QDMULH_ELEM ||
+			h->id == C64_H_SQDMULL_ELEM) && (w & (1u << 28))) {
 			if (h->length != 16)
 				return false;
-			h->length = (uint8_t)(1u << size);
+			h->length = (uint8_t)(h->id == C64_H_SQDMULL_ELEM ? (2u << size) : (1u << size));
 		}
 		unsigned index = ((w >> 10) & 2u) | ((w >> 21) & 1u);
 		if (size == 1) {
@@ -454,12 +460,39 @@ static bool resolve(c64_helper *h, shape layout) {
 		return true;
 	}
 	case NARROW:
+		if (h->id == C64_H_FCVTXN) {
+			h->size = 4;
+			if (w & (1u << 28)) {
+				if (h->length != 16)
+					return false;
+				h->length = 4;
+			}
+			return true;
+		}
+		if (h->id == C64_H_SQDMULL) {
+			if ((size != 1 && size != 2) || ((w >> 13) & 3u) == 3u)
+				return false;
+			h->size = (uint8_t)(1u << size);
+			if (w & (1u << 28)) {
+				if (h->length != 16)
+					return false;
+				h->length = (uint8_t)(2u * h->size);
+			}
+			return true;
+		}
 		if (size == 3)
 			return false;
 		if (h->id == C64_H_QXTN) {
 			unsigned op = (w >> 13) & 3u;
 			if (op != 2 && !(op == 1 && (w & (1u << 29))))
 				return false;
+			if (w & (1u << 28)) {
+				if (h->length != 16)
+					return false;
+				h->size = (uint8_t)(1u << size);
+				h->length = h->size;
+				return true;
+			}
 		}
 		h->size = (uint8_t)(1u << size);
 		return true;
@@ -487,10 +520,17 @@ static bool resolve(c64_helper *h, shape layout) {
 		[[fallthrough]];
 	case LANES:
 		h->size = (uint8_t)(1u << size);
-		if ((h->id == C64_H_SUQADD || h->id == C64_H_SQABS_NEG) && (w & (1u << 28))) {
+		if ((h->id == C64_H_SUQADD || h->id == C64_H_SQABS_NEG || h->id == C64_H_UQADD_SUB ||
+			h->id == C64_H_QDMULH || h->id == C64_H_QSHL) && (w & (1u << 28))) {
 			if (h->length != 16)
 				return false;
 			h->length = h->size;
+			return true;
+		}
+		if (h->id == C64_H_USHL && (w & (1u << 28))) {
+			if (h->length != 16 || size != 3)
+				return false;
+			h->length = 8;
 			return true;
 		}
 		return h->size < h->length;
@@ -520,9 +560,11 @@ static bool resolve(c64_helper *h, shape layout) {
 		h->lane_index = (uint8_t)(imm / (2 * bytes));
 		return true;
 	}
-	case DUP_SIZE:
-		h->size = h->rm;
-		return h->size == 1 || h->size == 2 || h->size == 4 || (h->size == 8 && h->length == 16);
+	case DUP_SIZE: {
+		unsigned bytes = h->rm & (0u - h->rm);
+		h->size = (uint8_t)bytes;
+		return bytes == 1 || bytes == 2 || bytes == 4 || (bytes == 8 && h->length == 16);
+	}
 	case SHIFT_IMM:
 	case WIDEN_SHIFT:
 	case NARROW_SHIFT: {
@@ -534,10 +576,13 @@ static bool resolve(c64_helper *h, shape layout) {
 			return false;
 		unsigned width = imm >= 64 ? 64 : imm >= 32 ? 32 : imm >= 16 ? 16 : 8;
 		bool scalar = h->id == C64_H_QSHL_IMM_SCALAR || h->id == C64_H_SHR_D ||
-						h->id == C64_H_SRA_D || h->id == C64_H_SLI_D;
-		if (scalar)
+						h->id == C64_H_SRA_D || h->id == C64_H_SLI_D ||
+						(h->id == C64_H_QSHRN && (w & (1u << 28)));
+		if (scalar) {
+			if (h->id == C64_H_QSHRN && (h->length != 16 || width == 64))
+				return false;
 			h->length = (uint8_t)(width / 8);
-		else if (width == 64 && (h->length == 8 || layout != SHIFT_IMM))
+		} else if (width == 64 && (h->length == 8 || layout != SHIFT_IMM))
 			return false;
 		h->size = (uint8_t)(width / 8);
 		h->shift = (uint8_t)(h->id == C64_H_SHL || h->id == C64_H_QSHL_IMM ||
@@ -563,7 +608,7 @@ typedef struct {
 typedef struct {
 	uint16_t start, count;
 } helper_bucket;
-enum { HELPER_BUCKETS = 4096, HELPER_ENTRIES_CAP = 8192 };
+enum { HELPER_BUCKETS = 4096, HELPER_ENTRIES_CAP = 16384 };
 static_assert(C64_HELPER_COUNT <= UINT16_MAX);
 static helper_bucket helper_buckets[HELPER_BUCKETS];
 static helper_bucket_entry helper_entries[HELPER_ENTRIES_CAP];
@@ -644,10 +689,12 @@ bool c64_helper_classify(uint32_t w, c64_helper *out) {
 						.size = 1,
 						.length = (w & (1u << 30)) ? 16 : 8,
 						.effects = {.read_state = f->reads, .write_state = f->writes}};
-		if (h.length == 16 && (h.id == C64_H_XTN || h.id == C64_H_ADDHN || h.id == C64_H_SHRN ||
-								h.id == C64_H_QXTN || h.id == C64_H_QSHRN))
+		if (h.length == 16 && !(w & (1u << 28)) &&
+			(h.id == C64_H_XTN || h.id == C64_H_ADDHN || h.id == C64_H_SHRN ||
+			h.id == C64_H_QXTN || h.id == C64_H_QSHRN))
 			h.effects.read_vec |= bit(h.rd);
-		if (h.id == C64_H_VFP_PRECISION || h.id == C64_H_VFIX_FCVT || h.id == C64_H_FADDP_SCALAR)
+		if (h.id == C64_H_VFP_PRECISION || h.id == C64_H_VFIX_FCVT || h.id == C64_H_FADDP_SCALAR ||
+			h.id == C64_H_FCVTXN)
 			h.features |= C64_FEATURE_FP;
 		if (!resolve(&h, f->layout) || (h.id == C64_H_VFIX_FCVT && h.size == h.length))
 			continue;

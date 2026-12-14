@@ -22,7 +22,7 @@ typedef struct c64_thread {
 	uint64_t clear_child_tid, robust_head, sigmask, host_sigmask;
 	bool host_sigmask_valid;
 	uint8_t altstack[24];
-	uint64_t pending, wait_mask;
+	uint64_t pending, host_pending, wait_mask;
 	struct c64_queued_signal *signals;
 	bool exited, finished;
 	uint8_t gate_pad0[64];
@@ -50,7 +50,9 @@ static inline bool c64_interrupt_requested(c64_process *p) {
 	if (!t)
 		return false;
 	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
-	return (__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) & ~mask) != 0;
+	uint64_t pend = __atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) |
+					__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE);
+	return (pend & ~mask) != 0;
 }
 /* Retry host I/O interrupted by craft64's internal SIGURG gate signal when no
 	guest exit or deliverable guest signal is pending. */
@@ -75,6 +77,7 @@ int64_t c64_rseq_register(c64_thread *t, const uint64_t a[6]);
 bool c64_rseq_resume(c64_thread *t);
 bool c64_rseq_interrupt(c64_thread *t);
 void c64_desktop_clear_pending(c64_thread *t);
+void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset);
 void c64_desktop_breakpoint(c64_thread *t);
 bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr);
 c64_desktop_handler c64_desktop_signal, c64_desktop_shm;

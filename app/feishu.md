@@ -67,26 +67,99 @@ if [ -z "$gpu_mode" ]; then
   fi
 fi
 
-# Seed GPU settings only for a new profile. Preserve existing user and server choices.
-if [ "$gpu_mode" != "sw" ] && [ "${FEISHU_GPU:-1}" != "0" ] && command -v python3 >/dev/null 2>&1; then
-	python3 - <<'PY'
-import json
+# Resolve the active XDG config directory (important for remote-desktop sessions
+# that override XDG_CONFIG_HOME) and configure GPU + slow-core watchdog overrides.
+suppress_watchdog="${FEISHU_SUPPRESS_WATCHDOG:-1}"
+enable_hw_gpu=0
+if [ "$gpu_mode" != "sw" ] && [ "${FEISHU_GPU:-1}" != "0" ]; then
+  enable_hw_gpu=1
+fi
+if [ "$enable_hw_gpu" = "1" ] || [ "$suppress_watchdog" != "0" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    ENABLE_HW_GPU="$enable_hw_gpu" SUPPRESS_WATCHDOG="$suppress_watchdog" python3 - <<'PY' 2>/dev/null || true
+import glob, json, os
 from pathlib import Path
 
-cfg = Path.home() / ".config" / "LarkShell"
-local = cfg / "Local State"
-remote = cfg / "Remote_Feature_Default"
-if not local.exists() and not remote.exists():
-	cfg.mkdir(parents=True, exist_ok=True)
-	with local.open("x") as f:
-		json.dump({"hardware_acceleration_mode": {"enabled": True}}, f)
-	with remote.open("x") as f:
-		json.dump({"content": {"disabled": [], "enabled": ["lark.linux_enable_gpu_by_default"]},
-			"header": "269485321,1797043596,2066528917"}, f)
+xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+cfg = Path(xdg_cfg) / "LarkShell"
+cfg.mkdir(parents=True, exist_ok=True)
+hw_gpu = os.environ.get("ENABLE_HW_GPU") == "1"
+suppress = os.environ.get("SUPPRESS_WATCHDOG") != "0"
+
+if hw_gpu:
+	local = cfg / "Local State"
+	ls = {}
+	if local.exists():
+		try:
+			ls = json.loads(local.read_text())
+		except Exception:
+			ls = {}
+	ls["hardware_acceleration_mode"] = {"enabled": True}
+	local.write_text(json.dumps(ls))
+
+want_en = []
+want_dis = []
+if hw_gpu:
+	want_en.append("lark.linux_enable_gpu_by_default")
+if suppress:
+	want_en.extend([
+		"lark.core.disable_page_recovery_toolbar",
+		"lark.core.pc.mock_fg_from_cmd",
+	])
+	want_dis.extend([
+		"lark.core.blank_paint_toast",
+		"lark.pc.enable_frame_self_heartbeat_atomic_detect",
+		"lark.unresponsive.dialog",
+	])
+
+targets = [cfg / "Remote_Feature_Default"] + [Path(p) for p in sorted(glob.glob(str(cfg / "Remote_Feature_*")))]
+seen = set()
+patched = False
+for p in targets:
+	if not p.exists():
+		continue
+	rp = p.resolve()
+	if rp in seen:
+		continue
+	seen.add(rp)
+	try:
+		rf = json.loads(rp.read_text())
+	except Exception:
+		rf = {"content": {"disabled": [], "enabled": []}, "header": "269485321,1797043596,2066528917"}
+	c = rf.setdefault("content", {})
+	en = [x for x in c.get("enabled", []) if x not in want_dis]
+	dis = [x for x in c.get("disabled", []) if x not in want_en]
+	for x in want_en:
+		if x not in en:
+			en.append(x)
+	for x in want_dis:
+		if x not in dis:
+			dis.append(x)
+	c["enabled"] = en
+	c["disabled"] = dis
+	rp.write_text(json.dumps(rf))
+	patched = True
+
+if not patched:
+	(cfg / "Remote_Feature_Default").write_text(json.dumps({
+		"content": {"disabled": want_dis, "enabled": want_en},
+		"header": "269485321,1797043596,2066528917",
+	}))
 PY
+  fi
 fi
 
 extra_flags=(--no-sandbox --disable-dev-shm-usage)
+if [ "$suppress_watchdog" != "0" ]; then
+  en_fgs="lark.core.disable_page_recovery_toolbar"
+  if [ "$enable_hw_gpu" = "1" ]; then
+    en_fgs="$en_fgs,lark.linux_enable_gpu_by_default"
+  fi
+  extra_flags+=(
+    --enable-fgs="$en_fgs"
+    --disable-fgs="lark.core.blank_paint_toast,lark.pc.enable_frame_self_heartbeat_atomic_detect,lark.unresponsive.dialog"
+  )
+fi
 case "$gpu_mode" in
   thunk)
     export CRAFT64_GRAPHICS_THUNKS=1
@@ -164,8 +237,9 @@ ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feis
 - **CRITICAL — `--ipc-connection-timeout=120` (`FEISHU_IPC_TIMEOUT=120`, launcher default)**: Raises Chromium's `ChildThreadImpl::EnsureConnected()` IPC handshake timeout from 15 s to 120 s so `jsruntime_service` does not self-terminate with `exit(0)` during concurrent 7–8 process cold startup on 8-core RV64 boards.
 - **Memory requirement**: Feishu's 7–8 process tree (`browser`, `monitor`, `gpu-process`, `NetworkService`, `StorageService`, `backend`, `jsruntime_service`, `renderer`) settles at **~7.5–10.5 GiB RSS** (with adaptive worker JIT caches on 16 GiB hosts leaving >5 GiB available). Hosts should have at least 16 GiB RAM (32 GiB recommended for concurrent heavy apps).
 - **Software compositor anti-starvation flags (default in `sw` mode)**: In CPU software-compositing mode (`--disable-gpu`), Feishu's 60 FPS loading spinner sprite sheet (`7500x300`) can saturate 4 software rasterizer threads and starve the renderer main thread during `passport` / Messenger bootstrap on lower-clocked RV64 cores (e.g., SpacemiT K1 1.6 GHz). Passing `--num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0` cuts compositor overhead and prevents infinite loading.
-- **Slow-core first-load watchdog banner on K1**: On lower-clocked RV64 cores (e.g., SpacemiT K1 1.6 GHz), cold-booting the initial passport or Messenger JS bundle can display Feishu's non-fatal toast banner (`检测到页面出现异常 重新加载`) before initial bundle evaluation finishes. Wait for the sidebar and chat list to finish painting (or click **重新加载** once warm if needed).
-- **User Data & Cache**: `$HOME/.config/LarkShell/` (profile, local storage, logs).
+- **Slow-core first-load watchdog banner (`FEISHU_SUPPRESS_WATCHDOG=1`, launcher default)**: On RV64 cores, cold-evaluating initial Messenger / Calendar / Docs JS bundles can exceed `AhaPageLoadMetricsMonitor`'s `maybe_load_error_timeout_in_seconds` watchdog (`OnPageLoadMaybeLoadError`) and pop up a non-fatal recovery banner (`检测到页面出现异常 重新加载` / `This page is experiencing an issue.`) even with zero crashes. Because Lark's server re-syncs `Remote_Feature_<uid>` after sign-in and older vs. newer Feishu versions use different FG keys (`lark.core.blank_paint_toast` in 7.x vs. inverted `lark.core.disable_page_recovery_toolbar` in 8.x), the launcher resolves `${XDG_CONFIG_HOME:-$HOME/.config}/LarkShell/`, seeds `lark.core.pc.mock_fg_from_cmd` into local `Remote_Feature_*` files at startup, and passes `--enable-fgs` / `--disable-fgs` overrides so suppression persists across server FG updates and newly opened tabs (set `FEISHU_SUPPRESS_WATCHDOG=0` to opt out).
+- **Guest ANGLE pass-through over host EGL/GLES**: Under `CRAFT64_GRAPHICS_THUNKS=1`, CRaft64 preserves Feishu's bundled `libEGL.so` / `libGLESv2.so` (ANGLE) as the Chromium frontend while thunking ANGLE's backend `libEGL.so.1` / `libGLESv2.so.2` calls to host hardware EGL/GLES 3.2. This satisfies Chromium's Passthrough command decoder (`GL_ANGLE_robust_client_memory`, `ANGLEGetDisplayPlatform`), prevents PowerVR dual-source LCD glyph rendering glitches, and enables zero-copy native X11 `eglSwapBuffers` (`pb=0`).
+- **User Data & Cache**: `${XDG_CONFIG_HOME:-$HOME/.config}/LarkShell/` (profile, local storage, logs).
 
 ## 5. Desktop Registration
 

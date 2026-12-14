@@ -271,6 +271,42 @@ static uint64_t integer_lane(const c64_helper *h, uint64_t n, uint64_t m, uint64
 	case C64_H_BSL: return (n & d) | (m & ~d);
 	case C64_H_BIF: return (d & m) | (n & ~m);
 	case C64_H_CNT: return (unsigned)__builtin_popcount((unsigned)n);
+	case C64_H_VRBIT: {
+		uint64_t v = n & 0xffu;
+		v = ((v & 0xf0u) >> 4) | ((v & 0x0fu) << 4);
+		v = ((v & 0xccu) >> 2) | ((v & 0x33u) << 2);
+		return ((v & 0xaau) >> 1) | ((v & 0x55u) << 1);
+	}
+	case C64_H_PMUL: {
+		uint64_t prod = 0;
+		for (unsigned bit = 0; bit < 8; ++bit)
+			if (m & (UINT64_C(1) << bit))
+				prod ^= n << bit;
+		return prod & 0xffu;
+	}
+	case C64_H_URECPE: {
+		uint32_t v = (uint32_t)n;
+		if (h->word & (1u << 29)) {
+			if ((v & 0xc0000000u) == 0)
+				return 0xffffffffu;
+			uint64_t a = (v & 0x80000000u) ? (4u * (uint64_t)(v >> 24) + 2u)
+											: (2u * (uint64_t)(v >> 23) + 1u);
+			uint64_t q = (UINT64_C(1) << 28) / a;
+			uint64_t b = 1u;
+			while ((b + 1u) * (b + 1u) <= q)
+				++b;
+			while ((b + 1u) * (b + 1u) * a < (UINT64_C(1) << 28))
+				++b;
+			while (b * b * a >= (UINT64_C(1) << 28))
+				--b;
+			return ((b + 1u) >> 1) << 23;
+		}
+		if ((v & 0x80000000u) == 0)
+			return 0xffffffffu;
+		uint64_t a = 2u * (uint64_t)(v >> 23) + 1u;
+		uint64_t b = (UINT64_C(1) << 19) / a;
+		return ((b + 1u) >> 1) << 23;
+	}
 	case C64_H_CMGE_D_ZERO: return n >> 63 ? 0 : UINT64_MAX;
 	case C64_H_USHR_D: return h->shift == 64 ? 0 : n >> h->shift;
 	case C64_H_BIT: return (d & ~m) | (n & m);
@@ -467,10 +503,79 @@ c64_exit_kind c64_neon(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 		c->v[h->rd] = result;
 		return C64_EXIT_BLOCK;
 	}
+	if (h->id == C64_H_FCVTXN) {
+		bool scalar = (h->word & (1u << 28)) != 0;
+		unsigned count = scalar ? 1u : 2u;
+		unsigned start = (!scalar && h->length == 16) ? 2u : 0u;
+		result.lo = start ? d.lo : 0;
+		for (unsigned i = 0; i < count; ++i)
+			put_lane(&result, start + i, 4, c64_fp_fcvtxn(c, lane(n, i, 8)));
+		c->v[h->rd] = result;
+		return C64_EXIT_BLOCK;
+	}
+	if (h->id == C64_H_SQDMULL || h->id == C64_H_SQDMULL_ELEM) {
+		bool scalar = (h->word & (1u << 28)) != 0;
+		bool elem = h->id == C64_H_SQDMULL_ELEM;
+		unsigned width = h->size, bits = width * 8u;
+		unsigned count = scalar ? 1u : 8u / width;
+		unsigned start = (!scalar && h->length == 16) ? count : 0u;
+		unsigned op = elem ? ((h->word >> 14) & 3u) : ((h->word >> 13) & 3u);
+		uint64_t eb = elem ? lane(m, h->lane_index, width) : 0;
+		for (unsigned i = 0; i < count; ++i) {
+			int64_t sa = (int64_t)c64_sign_extend(lane(n, start + i, width), bits);
+			int64_t sb = (int64_t)c64_sign_extend(elem ? eb : lane(m, start + i, width), bits);
+			int64_t p = sa * sb;
+			int64_t prod;
+			uint64_t value;
+			if (width == 4) {
+				if (p == (INT64_C(1) << 62)) {
+					c->fpsr |= 1u << 27;
+					prod = INT64_MAX;
+				} else
+					prod = p * 2;
+				if (op == 2u) {
+					value = (uint64_t)prod;
+				} else {
+					int64_t sd = (int64_t)lane(d, i, 8);
+					int64_t res = 0;
+					bool ov = op == 1u ? __builtin_sub_overflow(sd, prod, &res)
+										: __builtin_add_overflow(sd, prod, &res);
+					if (ov) {
+						c->fpsr |= 1u << 27;
+						value = (sd >= 0) ? (uint64_t)INT64_MAX : (uint64_t)INT64_MIN;
+					} else
+						value = (uint64_t)res;
+				}
+			} else {
+				prod = p * 2;
+				if (prod > INT32_MAX) {
+					c->fpsr |= 1u << 27;
+					prod = INT32_MAX;
+				}
+				int64_t total = prod;
+				if (op != 2u) {
+					int64_t sd = (int64_t)c64_sign_extend(lane(d, i, 4), 32);
+					total = op == 1u ? sd - prod : sd + prod;
+				}
+				if (total < INT32_MIN) {
+					c->fpsr |= 1u << 27;
+					value = (uint64_t)(int64_t)INT32_MIN;
+				} else if (total > INT32_MAX) {
+					c->fpsr |= 1u << 27;
+					value = (uint64_t)(int64_t)INT32_MAX;
+				} else
+					value = (uint64_t)total;
+			}
+			put_lane(&result, i, 2u * width, value);
+		}
+		c->v[h->rd] = result;
+		return C64_EXIT_BLOCK;
+	}
 	if (h->id == C64_H_XTN || h->id == C64_H_ADDHN || h->id == C64_H_SHRN ||
 		h->id == C64_H_QXTN || h->id == C64_H_QSHRN) {
-		unsigned size = h->size, bits = size * 8, count = 8 / size;
-		unsigned start = h->length == 16 ? count : 0;
+		bool scalar = (h->word & (1u << 28)) != 0;
+		unsigned size = h->size, bits = size * 8, count = scalar ? 1u : 8u / size;
+		unsigned start = (!scalar && h->length == 16) ? count : 0u;
 		result.lo = start ? d.lo : 0;
 		for (unsigned i = 0; i < count; ++i) {
 			uint64_t value = lane(n, i, 2 * size);
@@ -941,6 +1046,19 @@ c64_exit_kind c64_neon(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 		case C64_H_VFP_SIGN: {
 			uint64_t sign = UINT64_C(1) << (size * 8 - 1);
 			value = h->word & (1u << 29) ? a ^ sign : a & ~sign;
+			break;
+		}
+		case C64_H_VFRINT3264: {
+			c64_helper_id op = (h->word & (1u << 12))
+									? (lane_unsign ? C64_H_FRINT64X : C64_H_FRINT64Z)
+									: (lane_unsign ? C64_H_FRINT32X : C64_H_FRINT32Z);
+			value = c64_fp_round(c, op, size, a);
+			break;
+		}
+		case C64_H_FMULX:
+		case C64_H_FMULX_ELEM: {
+			uint64_t rhs = h->id == C64_H_FMULX_ELEM ? lane(m, h->lane_index, size) : b;
+			value = c64_fp_mulx(c, size, a, rhs);
 			break;
 		}
 		case C64_H_VFRINTM: {

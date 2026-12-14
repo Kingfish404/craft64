@@ -37,4 +37,4 @@ craft64-binfmt verify /path/to/aarch64-binary
 sudo craft64-binfmt unregister --systemd
 ```
 
-If another handler such as `qemu-aarch64` is already enabled for AArch64 ELFs, `craft64-binfmt status` prints a warning to stderr; disable the competing entry before relying on transparent dispatch.
+If another handler such as `qemu-aarch64` is already enabled for AArch64 ELFs, `craft64-binfmt status` prints a warning to stderr; `craft64-binfmt register --systemd` installs `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 after `/usr/lib/binfmt.d/qemu-aarch64.conf` across reboots (Linux `binfmt_misc` matches LIFO), or disable the competing entry before relying on transparent dispatch.

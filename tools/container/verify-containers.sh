@@ -9,6 +9,7 @@
 # Options:
 #   --engine LIST      Comma-separated: auto,podman,docker,distrobox,nspawn,chroot,all (default: auto)
 #   --images LIST      Comma-separated OCI images for podman/docker (default: alpine,ubuntu:24.04)
+#   --mirror PREFIX    Optional registry prefix for unqualified images (e.g. mirror.example/library)
 #   --build            Also test zero-emulator ARM64 container image builds
 #   --rootfs DIR       ARM64 rootfs directory for nspawn/chroot verification
 #   --name NAME        binfmt_misc entry name (default: craft64-aarch64)
@@ -18,12 +19,13 @@ set -euo pipefail
 RV64_HOST="${RV64_HOST:-}"
 ENGINES="auto"
 IMAGES="alpine,ubuntu:24.04"
+MIRROR=""
 TEST_BUILD=0
 ROOTFS=""
 ENTRY_NAME="craft64-aarch64"
 
 usage() {
-	sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -41,6 +43,11 @@ while [[ $# -gt 0 ]]; do
 	--images)
 		[[ $# -ge 2 ]] || die "missing value for --images"
 		IMAGES="$2"
+		shift 2
+		;;
+	--mirror)
+		[[ $# -ge 2 ]] || die "missing value for --mirror"
+		MIRROR="${2%/}"
 		shift 2
 		;;
 	--build)
@@ -69,19 +76,25 @@ done
 
 run_target() {
 	if [[ -n "$RV64_HOST" ]]; then
-		ssh -- "$RV64_HOST" bash -s -- "$@"
+		local cmd="bash -s --"
+		local arg
+		for arg in "$@"; do
+			cmd+=" $(printf '%q' "$arg")"
+		done
+		ssh -- "$RV64_HOST" "$cmd"
 	else
 		bash -s -- "$@"
 	fi
 }
 
-run_target "$ENGINES" "$IMAGES" "$TEST_BUILD" "$ROOTFS" "$ENTRY_NAME" <<'REMOTE'
+run_target "$ENGINES" "$IMAGES" "$MIRROR" "$TEST_BUILD" "$ROOTFS" "$ENTRY_NAME" <<'REMOTE'
 set -euo pipefail
 engines_csv=$1
 images_csv=$2
-test_build=$3
-rootfs_dir=$4
-entry_name=$5
+mirror_prefix=$3
+test_build=$4
+rootfs_dir=$5
+entry_name=$6
 
 pass=0
 fail=0
@@ -148,6 +161,15 @@ want_engine() {
 	esac
 }
 
+resolve_img() {
+	local img=$1
+	if [[ -n "$mirror_prefix" && "$img" != */* ]]; then
+		printf '%s/%s\n' "$mirror_prefix" "$img"
+	else
+		printf '%s\n' "$img"
+	fi
+}
+
 IFS=',' read -r -a image_list <<< "$images_csv"
 
 if want_engine podman; then
@@ -163,8 +185,9 @@ if want_engine podman; then
 				bad "missing /etc/subuid or /etc/subgid mapping for $user_name"
 			fi
 		fi
-		for img in "${image_list[@]}"; do
-			[[ -n "$img" ]] || continue
+		for raw_img in "${image_list[@]}"; do
+			[[ -n "$raw_img" ]] || continue
+			img=$(resolve_img "$raw_img")
 			log "podman run --arch arm64 $img"
 			out=$(podman run --rm --arch arm64 "$img" /bin/sh -c '
 				m=$(uname -m)
@@ -181,9 +204,10 @@ if want_engine podman; then
 			fi
 		done
 		if [[ "$test_build" -eq 1 ]]; then
+			build_base=$(resolve_img "alpine")
 			tmp_ctx=$(mktemp -d /tmp/craft64-podman-build.XXXXXXXX)
-			cat > "$tmp_ctx/Containerfile" <<'EOF'
-FROM alpine
+			cat > "$tmp_ctx/Containerfile" <<EOF
+FROM $build_base
 RUN uname -m > /etc/craft64-built-arch && grep -qx aarch64 /etc/craft64-built-arch
 EOF
 			if podman build --arch arm64 -t craft64-verify-arm64:local "$tmp_ctx" >/dev/null 2>&1 &&
@@ -205,8 +229,9 @@ if want_engine docker; then
 		bad "docker requested but not installed"
 	else
 		log "checking docker ($(docker --version))"
-		for img in "${image_list[@]}"; do
-			[[ -n "$img" ]] || continue
+		for raw_img in "${image_list[@]}"; do
+			[[ -n "$raw_img" ]] || continue
+			img=$(resolve_img "$raw_img")
 			out=$(docker run --rm --platform linux/arm64 "$img" /bin/sh -c '
 				if [ -e /usr/bin/craft64-static ] || [ -e /usr/local/bin/craft64-static ] || [ -e /usr/bin/qemu-aarch64-static ]; then
 					echo "unexpected-emulator-in-container"
@@ -221,9 +246,10 @@ if want_engine docker; then
 			fi
 		done
 		if [[ "$test_build" -eq 1 ]]; then
+			build_base=$(resolve_img "alpine")
 			tmp_ctx=$(mktemp -d /tmp/craft64-docker-build.XXXXXXXX)
-			cat > "$tmp_ctx/Dockerfile" <<'EOF'
-FROM alpine
+			cat > "$tmp_ctx/Dockerfile" <<EOF
+FROM $build_base
 RUN uname -m > /etc/craft64-built-arch && grep -qx aarch64 /etc/craft64-built-arch
 EOF
 			if docker buildx build --platform linux/arm64 --load -t craft64-verify-arm64:local "$tmp_ctx" >/dev/null 2>&1 &&

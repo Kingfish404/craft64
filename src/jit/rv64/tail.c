@@ -179,8 +179,8 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 		rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
 	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
 				e->art->link_count + (call ? 2u : 1u) <= C64_LINKS) {
-		/* Monomorphic inline cache (PIC) for indirect BR/BLR: 5-instruction L1D
-			fast path with cold chain-table lookup and cell refill on miss. */
+		/* Two-slot bimorphic inline cache (PIC) for indirect BR/BLR with
+			deduplicated pic_log and 0-store megamorphic bypass after 8 warmup misses. */
 		rv_capsule_transfer(e, false);
 		if (rv_has(e, C64_ASYNC_IRQ)) {
 			reject(e, &miss, 0, R_T3, 0);
@@ -194,9 +194,9 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 			.target = {UINT64_MAX}, .address = pic_off, .check = pic_off, .jump = pic_off};
 		rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
 		rv_put(e, rv_i(RV_IMM, R_T1, 0, R_T1, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* c64_bound_link.pc */
-		uint32_t pic_miss = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8)); /* c64_bound_link.entry */
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* c64_bound_link.pc (slot 0) */
+		uint32_t pic_miss0 = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8)); /* c64_bound_link.entry (slot 0) */
 		uint32_t pic_hit = rv_offset(e);
 		if (call) {
 			uint32_t push = rv_offset(e);
@@ -236,9 +236,21 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 		} else {
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 		}
-		rv_bind(e, pic_miss, rv_offset(e));
+		/* Slot 1 bimorphic check (4 insns, 0 stores on hit). */
+		rv_bind(e, pic_miss0, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 32)); /* c64_bound_link.miss (slot 1 pc) */
+		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T2, R_A1, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 24)); /* c64_bound_link.fixed_entry (slot 1 entry) */
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
+
+		/* Both slots missed: resolve target in chain table into R_T2. */
+		rv_bind(e, pic_miss1, rv_offset(e));
 		rv_move(e, R_A0, R_T1);
 		(void)lookup(e, &miss, false, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 16)); /* slot 0 pc */
+		rv_addi(e, R_T1, 0, 1);
+		uint32_t has_slot0 = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+		/* First population of this PIC cell: record once in pic_log[], then fill slot 0. */
 		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
 		uint32_t pic_nojit = rv_edge(e, rv_b(0, R_T1, 0, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 8));
@@ -259,10 +271,33 @@ static void edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool cal
 		rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T0, 8));
 		rv_bind(e, pic_nojit, rv_offset(e));
 		rv_bind(e, pic_logged, rv_offset(e));
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 16));    /* invalidate pc first (signal-safe) */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 8));  /* refill entry */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 16)); /* publish pc */
+		uint32_t fill_slot0 = rv_offset(e);
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 16));    /* invalidate pc0 first (signal-safe) */
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 8));  /* refill entry0 */
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 16)); /* publish pc0 */
 		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
+
+		/* Slot 0 already populated (and already in pic_log): check slot 1. */
+		rv_bind(e, has_slot0, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 32)); /* slot 1 pc */
+		rv_addi(e, R_T1, 0, 1);
+		uint32_t has_slot1 = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+		uint32_t fill_slot1 = rv_offset(e);
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 32));    /* invalidate pc1 first (signal-safe) */
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 24)); /* refill entry1 */
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 32)); /* publish pc1 */
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
+
+		/* Both slots occupied: allow up to 8 warmup replacements, then freeze (0 stores). */
+		rv_bind(e, has_slot1, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 0)); /* c64_bound_link.count */
+		rv_put(e, rv_i(RV_IMM, R_T1, 3, R_T0, 8));  /* sltiu t1, t0, 8 */
+		rv_bind(e, rv_edge(e, rv_b(0, R_T1, 0, 0)), pic_hit);
+		rv_addi(e, R_T0, R_T0, 1);
+		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 1));
+		rv_bind(e, rv_edge(e, rv_b(1, R_T1, 0, 0)), fill_slot1);
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), fill_slot0);
 		if (miss.count) {
 			bind_misses(e, &miss);
 			rv_li(e, R_A2, u->entry.value);

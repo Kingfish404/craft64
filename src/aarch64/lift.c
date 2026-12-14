@@ -45,6 +45,8 @@ c64_value c64_lift_binary(c64_builder *b, c64_ir_tag tag, c64_ir_type t, c64_val
 c64_value c64_lift_extended(c64_builder *b, const c64_decoded *d, c64_ir_type t) {
 	c64_value v = c64_lift_read(b, d->rm);
 	uint8_t bits = (uint8_t)(8u << ((unsigned)d->extend & 3));
+	if (bits > c64_ir_width(t))
+		bits = (uint8_t)c64_ir_width(t);
 	v = c64_ir_emit(
 		b, (c64_ir_op){
 				.tag = C64_IR_EXTEND, .type = t, .a = v, .bits = bits, .mode = d->extend >= C64_SXTB});

@@ -14,6 +14,9 @@ static inline uint32_t rv_v_half_config(unsigned size) {
 static inline uint32_t rv_v_m1_half_config(unsigned size) {
 	return (rv_vset(size) & ~(31u << 15)) | ((8u / size) << 15);
 }
+static inline uint32_t rv_v_one_config(unsigned size) {
+	return (rv_vset(size) & ~(31u << 15)) | (1u << 15);
+}
 static inline uint32_t rv_v_two_s_config(void) { return rv_v_m1_half_config(4); }
 static inline int rv_v_vec_offset(unsigned q) {
 	return (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));

@@ -253,11 +253,12 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 	}
 
 	/* 8. Predicated integer shifts by immediate (0x04008000, bit21=0, bit20=0) */
-	if ((w & 0xff20e000u) == 0x04008000u && ((w >> 19) & 3u) == 0u) {
-		unsigned op = (w >> 16) & 7u;
-		if (op == 2u || op >= 5u)
+	if ((w & 0xff30e000u) == 0x04008000u) {
+		unsigned op = (w >> 16) & 15u;
+		if (op != 0u && op != 1u && op != 3u && op != 4u && op != 6u && op != 7u &&
+			op != 12u && op != 13u && op != 15u)
 			return C64_EXIT_UNSUPPORTED;
-		bool is_left = (op == 3u);
+		bool is_left = (op == 3u || op == 6u || op == 7u || op == 15u);
 		unsigned tsz_imm = (((w >> 22) & 3u) << 5) | ((w >> 5) & 31u);
 		unsigned ssz = 0, sh = 0;
 		if (!sve_decode_tszh_imm(tsz_imm, &ssz, &sh, is_left))
@@ -283,7 +284,7 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 				r = sh >= sbits ? 0u : (a >> sh);
 			} else if (op == 3u) { /* LSL */
 				r = sh >= sbits ? 0u : (a << sh);
-			} else { /* ASRD: arithmetic shift right for divide (round toward 0) */
+			} else if (op == 4u) { /* ASRD: arithmetic shift right for divide (round toward 0) */
 				int64_t sa = (int64_t)c64_sign_extend(a, sbits);
 				if (sa >= 0)
 					r = sh >= sbits ? 0u : ((uint64_t)sa >> sh);
@@ -293,8 +294,80 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 					uint64_t mag = (uint64_t)(-(sa + 1)) + 1u;
 					r = (uint64_t)(-(int64_t)(mag >> sh));
 				}
+			} else if (op == 6u) { /* SVE2 SQSHL */
+				int64_t sa = (int64_t)c64_sign_extend(a, sbits);
+				int64_t smin = sbits == 64u ? INT64_MIN : -(INT64_C(1) << (sbits - 1u));
+				int64_t smax = sbits == 64u ? INT64_MAX : (INT64_C(1) << (sbits - 1u)) - 1;
+				if (sh == 0u)
+					r = (uint64_t)sa;
+				else if (sa > (smax >> sh))
+					r = (uint64_t)smax;
+				else if (sa < (smin >> sh))
+					r = (uint64_t)smin;
+				else
+					r = (uint64_t)sa << sh;
+			} else if (op == 7u) { /* SVE2 UQSHL */
+				uint64_t umax = c64_low_mask(sbits);
+				r = sh == 0u ? a : (a > (umax >> sh) ? umax : (a << sh));
+			} else if (op == 15u) { /* SVE2 SQSHLU */
+				int64_t sa = (int64_t)c64_sign_extend(a, sbits);
+				uint64_t umax = c64_low_mask(sbits);
+				if (sa < 0)
+					r = 0u;
+				else
+					r = sh == 0u ? (uint64_t)sa
+								: ((uint64_t)sa > (umax >> sh) ? umax : ((uint64_t)sa << sh));
+			} else if (op == 12u) { /* SVE2 SRSHR */
+				int64_t sa = (int64_t)c64_sign_extend(a, sbits);
+				if (sh >= sbits)
+					r = 0u;
+				else {
+					uint64_t q = sa >= 0 ? ((uint64_t)sa >> sh) : ~((~(uint64_t)sa) >> sh);
+					uint64_t rb = ((uint64_t)sa >> (sh - 1u)) & 1u;
+					r = q + rb;
+				}
+			} else { /* SVE2 URSHR (op == 13) */
+				if (sh > sbits)
+					r = 0u;
+				else if (sh == sbits)
+					r = (a >> (sbits - 1u)) & 1u;
+				else
+					r = (a >> sh) + ((a >> (sh - 1u)) & 1u);
 			}
 			z_put(&res, i, ssz, r);
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 9b. Predicated shifts by wide 64-bit element (0x04188000) */
+	if ((w & 0xff3ce000u) == 0x04188000u && esz < 8u) {
+		unsigned op = (w >> 16) & 3u;
+		if (op == 2u)
+			return C64_EXIT_UNSUPPORTED;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rd) | vec_bit(rn);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vd = c->v[rd], vm = c->v[rn], res = vd;
+		uint16_t p = e->sve_p[pg];
+		for (unsigned i = 0; i < count; ++i) {
+			if (!p_active(p, i, esz))
+				continue;
+			uint64_t a = z_lane(vd, i, esz);
+			uint64_t sh = z_lane(vm, (i * esz) / 8u, 8u);
+			uint64_t r;
+			if (op == 0u) { /* ASR */
+				int64_t sa = (int64_t)c64_sign_extend(a, bits);
+				r = sh >= bits ? (sa < 0 ? UINT64_MAX : 0u)
+								: (sa >= 0 ? ((uint64_t)sa >> sh) : ~((~(uint64_t)sa) >> sh));
+			} else if (op == 1u) /* LSR */
+				r = sh >= bits ? 0u : (a >> sh);
+			else /* LSL */
+				r = sh >= bits ? 0u : (a << sh);
+			z_put(&res, i, esz, r);
 		}
 		c->v[rd] = res;
 		return C64_EXIT_BLOCK;
@@ -623,25 +696,25 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 		return C64_EXIT_BLOCK;
 	}
 
-	/* 18. CNT[BHWD], INC[BHWD], DEC[BHWD] (scalar & vector) & SQINC/UQINC/SQDEC/UQDEC */
-	if ((w & 0xff20f000u) == 0x0420e000u || (w & 0xff30f800u) == 0x0430c000u ||
-		(w & 0xff20e000u) == 0x0420c000u) {
+	/* 18. CNT[BHWD], INC[BHWD], DEC[BHWD] & SQINC/UQINC/SQDEC/UQDEC (scalar & vector) */
+	if ((w & 0xff20e000u) == 0x0420e000u || (w & 0xff20e000u) == 0x0420c000u) {
 		bool is_vec = ((w >> 13) & 1u) == 0u;
+		bool is_sat = (w & (1u << 12)) != 0 || (is_vec && ((w >> 20) & 1u) == 0u);
 		unsigned op_top = (w >> 20) & 3u;
 		unsigned op_lo = (w >> 10) & 3u;
 		unsigned pat = (w >> 5) & 31u;
 		unsigned imm4 = ((w >> 16) & 15u) + 1u;
-		bool is_cnt = !is_vec && op_top == 2u && op_lo == 0u;
-		bool is_incdec_scalar = !is_vec && op_top == 3u && (op_lo == 0u || op_lo == 1u);
-		bool is_incdec_vec = is_vec && op_top == 3u && (op_lo == 0u || op_lo == 1u);
-		bool is_sat_scalar = !is_vec && (op_top == 2u && op_lo >= 2u);
-		(void)is_sat_scalar;
-		if (is_cnt || is_incdec_scalar || is_incdec_vec) {
-			if (is_incdec_vec && esz == 1u)
+		bool is_cnt = !is_vec && !is_sat && op_top == 2u && op_lo == 0u;
+		bool is_incdec_scalar = !is_vec && !is_sat && op_top == 3u && (op_lo == 0u || op_lo == 1u);
+		bool is_incdec_vec = is_vec && !is_sat && op_top == 3u && (op_lo == 0u || op_lo == 1u);
+		bool is_sat_scalar = !is_vec && ((w & (1u << 12)) != 0);
+		bool is_sat_vec = is_vec && ((w >> 20) & 1u) == 0u;
+		if (is_cnt || is_incdec_scalar || is_incdec_vec || is_sat_scalar || is_sat_vec) {
+			if ((is_incdec_vec || is_sat_vec) && esz == 1u)
 				return C64_EXIT_UNSUPPORTED;
 			*ok = true;
 			if (!e) {
-				if (is_incdec_vec) {
+				if (is_incdec_vec || is_sat_vec) {
 					h->effects.read_vec |= vec_bit(rd);
 					h->effects.write_vec |= vec_bit(rd);
 				} else {
@@ -657,6 +730,28 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 			} else if (is_incdec_scalar) {
 				uint64_t cur = c64_gpr(c, rd);
 				c64_set_gpr(c, rd, op_lo == 0u ? cur + delta : cur - delta);
+			} else if (is_sat_scalar) {
+				bool sf = ((w >> 20) & 1u) != 0;
+				bool uns = (op_lo & 1u) != 0;
+				bool is_dec = (op_lo & 2u) != 0;
+				unsigned gbits = sf ? 64u : 32u;
+				uint64_t cur = sf ? c64_gpr(c, rd) : (uint32_t)c64_gpr(c, rd);
+				uint64_t r = uns ? (is_dec ? sve_uqsub(cur, delta) : sve_uqadd(cur, delta, gbits))
+								: (is_dec ? sve_sqsub(cur, delta, gbits) : sve_sqadd(cur, delta, gbits));
+				if (!sf)
+					r = uns ? (uint32_t)r : c64_sign_extend(r, 32u);
+				c64_set_gpr(c, rd, r);
+			} else if (is_sat_vec) {
+				bool uns = (op_lo & 1u) != 0;
+				bool is_dec = (op_lo & 2u) != 0;
+				c64_vector128 vd = c->v[rd], res = {0};
+				for (unsigned i = 0; i < count; ++i) {
+					uint64_t a = z_lane(vd, i, esz);
+					uint64_t r = uns ? (is_dec ? sve_uqsub(a, delta) : sve_uqadd(a, delta, bits))
+									: (is_dec ? sve_sqsub(a, delta, bits) : sve_sqadd(a, delta, bits));
+					z_put(&res, i, esz, r);
+				}
+				c->v[rd] = res;
 			} else {
 				c64_vector128 vd = c->v[rd], res = {0};
 				for (unsigned i = 0; i < count; ++i) {
@@ -1030,6 +1125,223 @@ c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, boo
 		} else {
 			c->v[rd] = (c64_vector128){.lo = val, .hi = 0};
 		}
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 29. Predicate ZIP1/2, UZP1/2, TRN1/2 (0x05204000) & REV (0x05344000) */
+	if ((w & 0xff30e210u) == 0x05204000u) {
+		unsigned op = (w >> 10) & 7u;
+		if (op < 6u) {
+			*ok = true;
+			if (!e)
+				return C64_EXIT_BLOCK;
+			uint16_t pn = e->sve_p[rn & 15u], pm = e->sve_p[rm & 15u], res = 0;
+			unsigned half = count / 2u;
+			for (unsigned i = 0; i < count; ++i) {
+				bool v = false;
+				switch (op) {
+				case 0: v = p_active((i & 1u) ? pm : pn, i / 2u, esz); break;
+				case 1: v = p_active((i & 1u) ? pm : pn, half + i / 2u, esz); break;
+				case 2: v = p_active(i < half ? pn : pm, 2u * (i % half), esz); break;
+				case 3: v = p_active(i < half ? pn : pm, 2u * (i % half) + 1u, esz); break;
+				case 4: v = p_active((i & 1u) ? pm : pn, i & ~1u, esz); break;
+				case 5: v = p_active((i & 1u) ? pm : pn, (i & ~1u) + 1u, esz); break;
+				default: break;
+				}
+				p_set(&res, i, esz, v);
+			}
+			e->sve_p[rd & 15u] = res;
+			return C64_EXIT_BLOCK;
+		}
+	}
+	if ((w & 0xff3ffe10u) == 0x05344000u) {
+		*ok = true;
+		if (!e)
+			return C64_EXIT_BLOCK;
+		uint16_t pn = e->sve_p[rn & 15u], res = 0;
+		for (unsigned i = 0; i < count; ++i)
+			p_set(&res, i, esz, p_active(pn, count - 1u - i, esz));
+		e->sve_p[rd & 15u] = res;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 30. ADR Zd.<T>, [Zn.<T>, Zm.<T>, {lsl|uxtw|sxtw #sh}] (0x0420a000) */
+	if ((w & 0xff20f000u) == 0x0420a000u) {
+		unsigned sh = (w >> 10) & 3u;
+		unsigned lane_sz = sz_bits == 2u ? 4u : 8u;
+		unsigned lcnt = 16u / lane_sz;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
+		for (unsigned i = 0; i < lcnt; ++i) {
+			uint64_t base = z_lane(vn, i, lane_sz);
+			uint64_t idx = z_lane(vm, i, lane_sz);
+			if (sz_bits == 0u)
+				idx = c64_sign_extend(idx, 32u);
+			else if (sz_bits == 1u)
+				idx = (uint32_t)idx;
+			z_put(&res, i, lane_sz, base + (idx << sh));
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 31. FCPY / FMOV Zd.<T>, Pg/M, #immVFP (0x0510c000) */
+	if ((w & 0xff30e000u) == 0x0510c000u && esz >= 4u) {
+		unsigned pg4 = (w >> 16) & 15u;
+		unsigned imm8 = (w >> 5) & 255u;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rd);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		uint64_t fp = sve_fp_imm8(imm8, esz);
+		c64_vector128 res = c->v[rd];
+		uint16_t p = e->sve_p[pg4];
+		for (unsigned i = 0; i < count; ++i)
+			if (p_active(p, i, esz))
+				z_put(&res, i, esz, fp);
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 32. FTSSEL (0x0420b000) & FEXPA (0x0420b800) */
+	if ((w & 0xff20fc00u) == 0x0420b000u && esz >= 4u) {
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
+		uint64_t one = esz == 4u ? UINT64_C(0x3f800000) : UINT64_C(0x3ff0000000000000);
+		uint64_t sign = UINT64_C(1) << (bits - 1u);
+		for (unsigned i = 0; i < count; ++i) {
+			uint64_t a = z_lane(vn, i, esz), b = z_lane(vm, i, esz);
+			uint64_t v = (b & 1u) ? one : a;
+			if (b & 2u)
+				v ^= sign;
+			z_put(&res, i, esz, v);
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+	if ((w & 0xff3ffc00u) == 0x0420b800u && esz >= 4u) {
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn = c->v[rn], res = {0};
+		unsigned fbits = esz == 4u ? 23u : 52u;
+		uint64_t emask = esz == 4u ? 0xffu : 0x7ffu;
+		for (unsigned i = 0; i < count; ++i) {
+			uint64_t a = z_lane(vn, i, esz);
+			unsigned idx = (unsigned)(a & 63u);
+			uint64_t exp = (a >> 6) & emask;
+			double f = exp2((double)idx / 64.0) - 1.0;
+			uint64_t frac = idx == 0u ? 0u : (uint64_t)llrint(f * (double)(UINT64_C(1) << fbits));
+			z_put(&res, i, esz, (exp << fbits) | (frac & c64_low_mask(fbits)));
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 33. SVE2 unpred MUL/PMUL/SMULH/UMULH (0x04206000) & 2-reg TBL/EXT/SPLICE */
+	if ((w & 0xff20f000u) == 0x04206000u) {
+		unsigned op = (w >> 10) & 3u;
+		if (op == 1u && esz != 1u)
+			return C64_EXIT_UNSUPPORTED;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
+		for (unsigned i = 0; i < count; ++i) {
+			uint64_t a = z_lane(vn, i, esz), b = z_lane(vm, i, esz), v;
+			if (op == 0u)
+				v = a * b;
+			else if (op == 1u)
+				v = sve_poly_mul(a, b, 8u) & 0xffu;
+			else
+				v = sve_mulh(a, b, bits, op == 3u);
+			z_put(&res, i, esz, v);
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+	if ((w & 0xff20fc00u) == 0x05202800u) { /* SVE2 2-reg TBL */
+		unsigned rn2 = (rn + 1u) & 31u;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rn2) | vec_bit(rm);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn1 = c->v[rn], vn2 = c->v[rn2], vm = c->v[rm], res = {0};
+		for (unsigned i = 0; i < count; ++i) {
+			uint64_t idx = z_lane(vm, i, esz);
+			uint64_t v = idx < count ? z_lane(vn1, (unsigned)idx, esz)
+						: idx < 2u * count ? z_lane(vn2, (unsigned)(idx - count), esz)
+											: 0u;
+			z_put(&res, i, esz, v);
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+	if ((w & 0xffe0e000u) == 0x05600000u) { /* SVE2 2-reg EXT */
+		unsigned rn2 = (rn + 1u) & 31u;
+		unsigned imm8 = (((w >> 16) & 31u) << 3) | ((w >> 10) & 7u);
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rn2);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn1 = c->v[rn], vn2 = c->v[rn2], res = {0};
+		unsigned off = imm8 >= 16u ? 0u : imm8;
+		for (unsigned i = 0; i < 16u; ++i) {
+			unsigned pos = i + off;
+			uint64_t v = pos < 16u ? z_lane(vn1, pos, 1u) : z_lane(vn2, pos - 16u, 1u);
+			z_put(&res, i, 1u, v);
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+	if ((w & 0xff3fe000u) == 0x052d8000u) { /* SVE2 2-reg SPLICE */
+		unsigned rn2 = (rn + 1u) & 31u;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn) | vec_bit(rn2);
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		c64_vector128 vn1 = c->v[rn], vn2 = c->v[rn2], res = {0};
+		uint16_t p = e->sve_p[pg];
+		int first = -1, last = -1;
+		for (unsigned i = 0; i < count; ++i) {
+			if (p_active(p, i, esz)) {
+				if (first < 0)
+					first = (int)i;
+				last = (int)i;
+			}
+		}
+		unsigned out_i = 0;
+		if (first >= 0) {
+			for (unsigned i = (unsigned)first; i <= (unsigned)last; ++i)
+				z_put(&res, out_i++, esz, z_lane(vn1, i, esz));
+		}
+		for (unsigned j = 0; out_i < count; ++j)
+			z_put(&res, out_i++, esz, z_lane(vn2, j, esz));
+		c->v[rd] = res;
 		return C64_EXIT_BLOCK;
 	}
 

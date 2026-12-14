@@ -196,11 +196,17 @@ static void clear_pics(c64_jit *j) {
 	if (!n)
 		return;
 	if (n <= C64_PIC_LOG_CAP && j->pic_log) {
-		for (uint64_t i = 0; i < n; ++i)
+		for (uint64_t i = 0; i < n; ++i) {
+			j->pic_log[i]->count = 0;
 			j->pic_log[i]->pc = 1;
+			j->pic_log[i]->miss = (void *)(uintptr_t)1;
+		}
 	} else {
-		for (c64_bound_link *l = j->pic_head; l; l = l->next)
+		for (c64_bound_link *l = j->pic_head; l; l = l->next) {
+			l->count = 0;
 			l->pc = 1;
+			l->miss = (void *)(uintptr_t)1;
+		}
 	}
 	j->pic_log_len = 0;
 }
@@ -219,7 +225,8 @@ static inline void table_page_mark(c64_jit *j, size_t idx) {
 }
 
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
-	return (unsigned)((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (j->set_count - 1u);
+	return (unsigned)((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) &
+			(j->set_count * C64_INCOMING_SCALE - 1u);
 }
 
 static void refresh(c64_jit *j, uint64_t pc, const c64_jit_block *b) {
@@ -587,10 +594,12 @@ void c64_chain_sync(c64_engine *e) {
 	c64_jit *j = e->jit;
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
+	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 	bool mode_match =
 		((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
 		((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
+		((j->flags & C64_HI_VA) != 0) == hi_va &&
 		(j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) == e->vm->direct.flags;
 	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
 	if (mode_match && j->mapping_epoch == e->vm->mapping_epoch && j->code_epoch == vm_code)
@@ -623,7 +632,7 @@ void c64_chain_sync(c64_engine *e) {
 			if (bk->blocks[i]->key.mapping_epoch >= j->rebind_epoch)
 				bk->blocks[i]->published = false;
 	}
-	for (unsigned s = 0; s < j->set_count; ++s) {
+	for (unsigned s = 0; s < j->set_count * C64_INCOMING_SCALE; ++s) {
 		for (c64_bound_link *l = j->incoming[s]; l; l = l->next) {
 			l->count = UINT64_MAX;
 			l->entry = l->miss;
@@ -641,7 +650,8 @@ void c64_chain_sync(c64_engine *e) {
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
-				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u);
+				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
+				(hi_va ? C64_HI_VA : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
@@ -763,7 +773,9 @@ static void reactivate_wire_links(c64_jit *j, c64_jit_block *mb) {
 	for (unsigned k = 0; k < mb->rx.link_count; ++k) {
 		c64_bound_link *l = &mb->rx.links[k];
 		if (l->is_pic) {
+			l->count = 0;
 			l->pc = 1;
+			l->miss = (void *)(uintptr_t)1;
 			l->previous = &j->pic_head;
 			l->next = j->pic_head;
 			if (j->pic_head)

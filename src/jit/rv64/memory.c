@@ -369,8 +369,8 @@ static bool reg_live_at(const rv_emitter *e, uint32_t op_idx, unsigned reg) {
 	time, avoiding indirect trampoline calls and frame spills on hit. */
 static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bool save_a4) {
 	const c64_ir_op *p = &e->unit->ops[c->op];
-	if (!e->chain || e->art->key.exact || e->stride_proven || p->alignment != 1 ||
-		e->cold_count > 32 || e->art->word_count >= C64_CODE_WORDS - 256 ||
+	if (!e->chain || e->art->key.exact || !rv_has(e, C64_HI_VA) || e->stride_proven ||
+		p->alignment != 1 || e->cold_count > 32 || e->art->word_count >= C64_CODE_WORDS - 256 ||
 		e->art->reloc_count >= C64_RELOCS - 32)
 		return false;
 	bool store = p->tag == C64_IR_STORE;

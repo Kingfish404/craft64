@@ -106,34 +106,112 @@ podman run --rm --arch arm64 craft64-demo-arm64:local
 rm -rf "$tmpdir"
 ```
 
-## Passing `craft64` Runtime Environment Variables
+## Passing `craft64` Runtime Environment Variables & Performance Tuning
 
-Environment variables prefixed with `CRAFT64_` are honored directly by `craft64-static` inside the container:
+### 1. Host-Shared `/dev/shm` JIT Cache (Fast Container Restarts & CI)
+
+Bind-mounting a single host-owned `/dev/shm` directory lets completely separate rootless Podman containers reuse compiled JIT blocks (91–99% hit rate measured on SpacemiT K1/K3, cutting warm Node.js startup by 1.56×–2.30×):
+
+```sh
+mkdir -p -m 700 /dev/shm/craft64-containers
+podman run --rm --arch arm64 \
+	-v /dev/shm/craft64-containers:/dev/shm/craft64-0:rw \
+	node:20-alpine node -p 'process.arch + " " + process.version'
+```
+
+### 2. Minimum Memory for Single Long-Lived Services
+
+When a container runs one long-lived service as PID 1 with Podman's default 64 MiB `/dev/shm` and no host-mounted cache, `craft64-static` automatically skips creating an ephemeral SHM cache (saving ~64 MiB RSS / Private Dirty). If the service runs under an entrypoint wrapper (`--init` or shell) and does not share `/dev/shm` with other containers, pass `-e CRAFT64_SHARED_CACHE=off` explicitly:
+
+```sh
+podman run -d --name my-node-svc --arch arm64 \
+	-e CRAFT64_SHARED_CACHE=off \
+	-p 127.0.0.1:8080:8080 \
+	node:20-alpine node server.js
+```
+
+### 3. Avoid `podman run --rm` in Tight Loops (`podman exec` is 6×–15× Faster)
+
+On RV64 hosts, `podman create` alone takes ~3 seconds (Go CLI + storage layer setup), whereas `craft64-static` executes an Alpine command in 26–61 ms warm. For repeated CLI invocations, keep a single container running with `--init` and run commands via `podman exec`:
+
+```sh
+podman run -d --init --name arm64-work --arch arm64 --shm-size=256m alpine:latest sleep infinity
+podman exec arm64-work uname -m
+# Cleanly stops immediately on SIGTERM thanks to --init:
+podman rm -f arm64-work
+```
+
+### 4. Debugging Environment Variables
+
+Pass `CRAFT64_*` flags directly to `podman run` so they apply to PID 1 and inherited in-process `execve` children:
 
 ```sh
 # Trace guest Linux syscalls for a failing binary inside a container:
 podman run --rm --arch arm64 -e CRAFT64_SYSCALL_TRACE=1 alpine /bin/true
 
+# Inspect cross-container SHM cache hit rate on exit:
+podman run --rm --arch arm64 -e CRAFT64_SHARED_CACHE_STATS=1 alpine uname -m
+
 # Force the interpreter to isolate a JIT issue:
 podman run --rm --arch arm64 -e CRAFT64_ENGINE=interp alpine uname -m
+```
 
-# Disable disk artifact cache explicitly:
-podman run --rm --arch arm64 -e CRAFT64_ARTIFACT_CACHE=off alpine uname -m
+### 5. Using Registry Mirrors
+
+When direct access to `docker.io` is slow or restricted, verify a registry mirror returns HTTP `401` (registry auth challenge) or `200` (JSON manifest) rather than an HTML page, then pull with an explicit mirror prefix:
+
+```sh
+curl -s -o /dev/null -m 8 -w '%{http_code}\n' \
+	-H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json' \
+	'https://<mirror>/v2/library/alpine/manifests/latest'
+
+podman pull --arch arm64 <mirror>/library/alpine:latest
+```
+
+### 6. Persistent User Service (`systemd --user`)
+
+Podman 5.x deprecated `podman generate systemd`. Write a minimal user unit in `~/.config/systemd/user/<app>.service` and enable user linger:
+
+```ini
+[Unit]
+Description=<app> (ARM64 container via CRaft64 binfmt_misc)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=3
+ExecStartPre=-/usr/bin/podman rm -f <app>
+ExecStart=/usr/bin/podman run --init --name <app> --arch arm64 -e CRAFT64_SHARED_CACHE=off -p 127.0.0.1:8080:8080 <image>
+ExecStop=/usr/bin/podman stop -t 5 <app>
+ExecStopPost=-/usr/bin/podman rm -f <app>
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+loginctl enable-linger "$(id -un)"
+systemctl --user daemon-reload
+systemctl --user enable --now <app>.service
 ```
 
 ## Automated Verification
 
 ```sh
 ./tools/container/verify-containers.sh --engine podman --images alpine,ubuntu:24.04 --build
+# Or with a registry mirror:
+./tools/container/verify-containers.sh --engine podman --mirror <mirror>/library --images alpine,ubuntu:24.04 --build
 ```
 
 ## Known Pitfalls
 
 - **Do not pass host `CRAFT64_ROOTFS`**: Leaving `CRAFT64_ROOTFS` unset lets `craft64-static` bind automatically to the container's own `/` (`lib/ld-linux-aarch64.so.1` or `lib/ld-musl-aarch64.so.1`). Passing a host path like `$HOME/Applications/desktop-rootfs` breaks container isolation.
+- **PID 1 ignores unhandled `SIGTERM`**: Just like native Linux containers, running `/bin/sleep` or a bare shell script as PID 1 causes `podman stop` to wait 10 s before `SIGKILL`. Pass `--init` to forward signals cleanly.
 - **Image architecture cache mismatch**: If you previously pulled `alpine:latest` for native `riscv64`, Podman may reuse the cached manifest tag unless `--arch arm64` (or `podman pull --arch arm64 alpine:latest`) is specified explicitly.
 - **Rootless `crun` vs `runc` seccomp on older RV64 distros**: If `podman run` fails immediately with `EPERM` or `SIGSYS` inside the JIT, verify with `--security-opt seccomp=unconfined` whether the host seccomp JSON lacks `riscv_flush_icache` or `memfd_create`.
-- **Small default `/dev/shm` (64 MiB)**: Increase with `--shm-size=512m` for heavy builds or long-lived multi-process containers.
-- **Rootless lingering services**: If running background ARM64 containers via Podman systemd user units (`quadlet`), enable user linger once with `loginctl enable-linger "$(id -un)"`.
+- **Upgrading `craft64-static` while containers exist**: Re-run `./tools/container/setup-binfmt.sh` so the kernel refreshes the `F`-pinned inode, then restart running containers so `ps -eo args | grep craft64-static` shows no `(deleted)`.
 
 ## Cleanup
 

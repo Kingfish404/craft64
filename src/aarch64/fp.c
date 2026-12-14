@@ -506,6 +506,91 @@ uint64_t c64_fp_recip_step(c64_guest_context *c, unsigned size, uint64_t a, uint
 	return finish(c, res, f, raised);
 }
 
+uint64_t c64_fp_mulx(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b) {
+	format f = layout(size);
+	a = operand(c, a, f);
+	b = operand(c, b, f);
+	if (snan(a, f))
+		return quiet_nan(c, a, f);
+	if (snan(b, f))
+		return quiet_nan(c, b, f);
+	if (nan_bits(a, f))
+		return quiet_nan(c, a, f);
+	if (nan_bits(b, f))
+		return quiet_nan(c, b, f);
+	uint64_t ma = a & ~f.sign, mb = b & ~f.sign;
+	if ((!ma && mb == f.exponent) || (!mb && ma == f.exponent)) {
+		uint64_t two = size == 4 ? UINT64_C(0x40000000) : UINT64_C(0x4000000000000000);
+		return ((a ^ b) & f.sign) | two;
+	}
+	return c64_fp_arithmetic(c, C64_H_FMUL, size, a, b, 0);
+}
+
+uint64_t c64_fp_recipx(c64_guest_context *c, unsigned size, uint64_t bits) {
+	format f = layout(size);
+	bits = operand(c, bits, f);
+	if (nan_bits(bits, f))
+		return quiet_nan(c, bits, f);
+	uint64_t sign = bits & f.sign;
+	unsigned frac_bits = fraction_bits(size);
+	uint64_t exp_mask = f.exponent >> frac_bits;
+	uint64_t exp = (bits & f.exponent) >> frac_bits;
+	if (exp == exp_mask)
+		return sign;
+	uint64_t out_exp = exp == 0 ? (exp_mask - 1u) : (~exp & exp_mask);
+	return sign | (out_exp << frac_bits);
+}
+
+uint64_t c64_fp_fcvtxn(c64_guest_context *c, uint64_t bits) {
+	format from = layout(8), to = layout(4);
+	bits = operand(c, bits, from);
+	bool negative = (bits & from.sign) != 0;
+	uint64_t sign = negative ? to.sign : 0, fraction = bits & from.fraction;
+	uint64_t exp = (bits & from.exponent) >> 52;
+	if (exp == 0x7ffu) {
+		if (!fraction)
+			return sign | to.exponent;
+		if (snan(bits, from))
+			c->fpsr |= IOC;
+		if (c->fpcr & DN)
+			return to.exponent | to.quiet;
+		return sign | to.exponent | to.quiet | (fraction >> 29);
+	}
+	if (!exp && !fraction)
+		return sign;
+	int exponent = exp ? (int)exp - 1023 : -1022;
+	uint64_t hidden = UINT64_C(1) << 52;
+	if (exp)
+		fraction |= hidden;
+	while (fraction < hidden) {
+		fraction <<= 1;
+		--exponent;
+	}
+	bool tiny = exponent < -126;
+	if (tiny && (c->fpcr & FZ)) {
+		c->fpsr |= UFC;
+		return sign;
+	}
+	unsigned discard = (unsigned)(29 + (tiny ? -126 - exponent : 0));
+	uint64_t whole = discard < 64u ? (fraction >> discard) : 0;
+	uint64_t rem = discard < 64u ? (fraction & c64_low_mask(discard)) : fraction;
+	bool inexact = rem != 0;
+	if (inexact)
+		whole |= 1u;
+	if (tiny) {
+		if (inexact)
+			c->fpsr |= UFC | IXC;
+		return sign | whole;
+	}
+	if (exponent > 127) {
+		c->fpsr |= OFC | IXC;
+		return sign | UINT64_C(0x7f7fffff);
+	}
+	if (inexact)
+		c->fpsr |= IXC;
+	return sign | ((uint64_t)(exponent + 127) << 23) | (whole & to.fraction);
+}
+
 uint32_t c64_fp_compare(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b, bool signaling) {
 	format f = layout(size);
 	a = operand(c, a, f);
@@ -775,6 +860,7 @@ c64_exit_kind c64_fp(c64_engine *e, const c64_helper *h, c64_fault *fault) {
 	case C64_H_FCVT_H_S:
 	case C64_H_FCVT_H_D: result = c64_fp_precision(c, h->size, 2, a); break;
 	case C64_H_BFCVT: result = c64_bf16_convert(c, (uint32_t)a); break;
+	case C64_H_FRECPX: result = c64_fp_recipx(c, h->size, a); break;
 	case C64_H_LANE_SCVTF:
 	case C64_H_LANE_UCVTF:
 	case C64_H_LANE_FIXED_SCVTF:

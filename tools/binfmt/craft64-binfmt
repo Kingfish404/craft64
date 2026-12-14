@@ -174,8 +174,9 @@ cmd_register() {
 	registration_line > "$BINFMT_DIR/register"
 	if [ "$SYSTEMD" -eq 1 ]; then
 		mkdir -p "$SYSTEMD_DIR"
-		cmd_systemd_conf > "$SYSTEMD_DIR/$NAME.conf"
-		chmod 644 "$SYSTEMD_DIR/$NAME.conf"
+		rm -f "$SYSTEMD_DIR/$NAME.conf"
+		cmd_systemd_conf > "$SYSTEMD_DIR/zz-$NAME.conf"
+		chmod 644 "$SYSTEMD_DIR/zz-$NAME.conf"
 	fi
 	printf 'craft64-binfmt: registered %s -> %s (flags=%s)\n' "$NAME" "$INTERPRETER" "$FLAGS"
 }
@@ -188,9 +189,13 @@ cmd_unregister() {
 	else
 		printf 'craft64-binfmt: %s was not registered\n' "$NAME"
 	fi
-	if [ "$SYSTEMD" -eq 1 ] && [ -f "$SYSTEMD_DIR/$NAME.conf" ]; then
-		rm -f "$SYSTEMD_DIR/$NAME.conf"
-		printf 'craft64-binfmt: removed %s/%s.conf\n' "$SYSTEMD_DIR" "$NAME"
+	if [ "$SYSTEMD" -eq 1 ]; then
+		for f in "$SYSTEMD_DIR/zz-$NAME.conf" "$SYSTEMD_DIR/$NAME.conf"; do
+			if [ -f "$f" ]; then
+				rm -f "$f"
+				printf 'craft64-binfmt: removed %s\n' "$f"
+			fi
+		done
 	fi
 }
 

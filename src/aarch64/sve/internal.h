@@ -277,6 +277,7 @@ static const sve_dtype sve_dtypes[16] = {
 c64_exit_kind c64_sve_dispatch_int(c64_engine *e, c64_helper *h, uint32_t w, bool *ok);
 c64_exit_kind c64_sve_dispatch_pred(c64_engine *e, c64_helper *h, uint32_t w, bool *ok);
 c64_exit_kind c64_sve_dispatch_sve2(c64_engine *e, c64_helper *h, uint32_t w, bool *ok);
+c64_exit_kind c64_sve_dispatch_sve2_ext(c64_engine *e, c64_helper *h, uint32_t w, bool *ok);
 c64_exit_kind c64_sve_dispatch_fp(c64_engine *e, c64_helper *h, uint32_t w, bool *ok);
 c64_exit_kind c64_sve_dispatch_mem(c64_engine *e, c64_helper *h, uint32_t w,
 									c64_fault *fault, bool *ok);

@@ -748,6 +748,7 @@ static uint64_t thunk_egl_query_string(c64_native_frame *f, void *host_sym) {
 				"EGL_ANGLE_platform_angle",
 				"EGL_ANGLE_platform_angle_opengl",
 				"EGL_ANGLE_platform_angle_opengles",
+				"EGL_ANGLE_platform_angle_device_type_egl_angle",
 			};
 			append_ext_list(egl_client_ext_buf, sizeof(egl_client_ext_buf), s, extras,
 							sizeof(extras) / sizeof(*extras));

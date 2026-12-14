@@ -40,6 +40,8 @@ typedef struct {
 c64_status c64_elf_parse(c64_byte_span file, uint64_t dynamic_bias, c64_elf *out);
 void c64_elf_destroy(c64_elf *elf);
 c64_status c64_elf_map(c64_vm *vm, const c64_elf *main, const c64_elf *interp, c64_image_info *out);
+c64_status c64_elf_map_fd(c64_vm *vm, const c64_elf *main, int main_fd, const c64_elf *interp,
+						int interp_fd, c64_image_info *out);
 c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte_span *args,
 						size_t argc, const c64_byte_span *env, size_t envc,
 						const uint8_t random[16], uint64_t *sp, uint64_t *random_address);

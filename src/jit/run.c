@@ -95,7 +95,7 @@ static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
 	j->set_next = calloc(sets, sizeof(*j->set_next));
 	j->set_ref = calloc(sets, sizeof(*j->set_ref));
 	j->set_tags = calloc(total, sizeof(*j->set_tags));
-	j->incoming = calloc(sets, sizeof(*j->incoming));
+	j->incoming = calloc((size_t)sets * C64_INCOMING_SCALE, sizeof(*j->incoming));
 	j->pic_log = malloc(C64_PIC_LOG_CAP * sizeof(*j->pic_log));
 	return j->blocks && j->set_next && j->set_ref && j->set_tags && j->incoming && j->pic_log;
 }
@@ -205,16 +205,16 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	if (!e || !parent)
 		return C64_ERR_ARGUMENT;
 	uint64_t avail = c64_host_memory_available();
-	unsigned sets = C64_THREAD_CACHE_SETS;
+	unsigned sets = C64_THREAD_CACHE_SETS * 2u;
 	unsigned arena_limit = C64_THREAD_ARENA_LIMIT;
 	if (avail >= (UINT64_C(6) << 30)) {
 		sets = C64_THREAD_CACHE_SETS * 16u;
-		arena_limit = C64_THREAD_ARENA_LIMIT * 8u;
+		arena_limit = C64_THREAD_ARENA_LIMIT * 4u;
 	} else if (avail >= (UINT64_C(4) << 30)) {
 		sets = C64_THREAD_CACHE_SETS * 8u;
-		arena_limit = C64_THREAD_ARENA_LIMIT * 4u;
+		arena_limit = C64_THREAD_ARENA_LIMIT * 3u;
 	} else if (avail >= (UINT64_C(2) << 30)) {
-		sets = C64_THREAD_CACHE_SETS * 2u;
+		sets = C64_THREAD_CACHE_SETS * 8u;
 		arena_limit = C64_THREAD_ARENA_LIMIT * 2u;
 	}
 	c64_jit *j = calloc(1, sizeof(*j));
@@ -377,10 +377,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		c64_jit_block *b = nullptr;
 		void *entry = nullptr;
 		bool fast_stores = !exact && (open_budget || threaded);
+		bool hi_va = !exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 		if (!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
 			((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
+			((j->flags & C64_HI_VA) != 0) == hi_va &&
 			(j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) ==
 				e->vm->direct.flags &&
 			j->mapping_epoch == e->vm->mapping_epoch &&

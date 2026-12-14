@@ -1119,6 +1119,7 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glBindBufferBase", "v:uuu", nullptr, false},
 	{"glBindBufferRange", "v:uuull", nullptr, false},
 	{"glBufferData", nullptr, thunk_gl_buffer_data, false},
+	{"glBufferStorageEXT", nullptr, thunk_gl_buffer_data, false},
 	{"glBufferSubData", nullptr, thunk_gl_buffer_sub_data, false},
 	{"glCopyBufferSubData", "v:uulll", nullptr, false},
 	{"glMapBufferRange", nullptr, thunk_gl_map_buffer_range, false},
@@ -1209,6 +1210,8 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glIsFramebuffer", "u:u", nullptr, false},
 	{"glBindFramebuffer", "v:uu", nullptr, false},
 	{"glFramebufferTexture2D", "v:uuuui", nullptr, false},
+	{"glFramebufferTexture2DMultisampleEXT", "v:uuuuii", nullptr, false},
+	{"glFramebufferTexture3DOES", "v:uuuuii", nullptr, false},
 	{"glFramebufferTextureLayer", "v:uuuii", nullptr, false},
 	{"glFramebufferTexture", "v:uuui", nullptr, false},
 	{"glFramebufferRenderbuffer", "v:uuuu", nullptr, false},
@@ -1219,6 +1222,7 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glBlitFramebuffer", "v:iiiiiiiiuu", nullptr, false},
 	{"glDrawBuffers", nullptr, c64_thunk_gl_del_objs, false},
 	{"glInvalidateFramebuffer", nullptr, c64_thunk_gl_u_i_u32p, false},
+	{"glDiscardFramebufferEXT", nullptr, c64_thunk_gl_u_i_u32p, false},
 	{"glInvalidateSubFramebuffer", nullptr, c64_thunk_gl_invalidate_sub_fb, false},
 	{"glGenRenderbuffers", nullptr, c64_thunk_gl_gen_objs, false},
 	{"glDeleteRenderbuffers", nullptr, c64_thunk_gl_del_objs, false},
@@ -1256,6 +1260,11 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glGetUniformLocation", nullptr, c64_thunk_gl_get_loc, false},
 	{"glGetAttribLocation", nullptr, c64_thunk_gl_get_loc, false},
 	{"glBindAttribLocation", nullptr, c64_thunk_gl_bind_attrib_loc, false},
+	{"glBindFragDataLocationEXT", nullptr, c64_thunk_gl_bind_attrib_loc, false},
+	{"glBindFragDataLocationIndexedEXT", nullptr, c64_thunk_gl_bind_frag_data_loc_indexed, false},
+	{"glGetFragDataIndexEXT", nullptr, c64_thunk_gl_get_loc, false},
+	{"glGetProgramResourceLocationIndexEXT", nullptr, c64_thunk_gl_get_prog_res_loc_index, false},
+	{"glClipControlEXT", "v:uu", nullptr, false},
 	{"glGetUniformBlockIndex", nullptr, c64_thunk_gl_get_u32_by_name, false},
 	{"glUniformBlockBinding", "v:uuu", nullptr, false},
 	{"glGetUniformIndices", "v:uipw", nullptr, false},
@@ -1376,5 +1385,15 @@ const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name) {
 	for (size_t i = 0; i < sizeof(gl_syms) / sizeof(*gl_syms); ++i)
 		if (!strcmp(gl_syms[i].name, name))
 			return &gl_syms[i];
+	/* Resolve ABI-identical EXT/OES/KHR extension aliases of core GLES 3.2
+		entry points (used by guest ANGLE's GLES-over-EGL loader). */
+	size_t len = strlen(name);
+	if (len > 5u && (!strcmp(name + len - 3u, "EXT") || !strcmp(name + len - 3u, "OES") ||
+					!strcmp(name + len - 3u, "KHR"))) {
+		size_t base_len = len - 3u;
+		for (size_t i = 0; i < sizeof(gl_syms) / sizeof(*gl_syms); ++i)
+			if (strlen(gl_syms[i].name) == base_len && !memcmp(gl_syms[i].name, name, base_len))
+				return &gl_syms[i];
+	}
 	return nullptr;
 }

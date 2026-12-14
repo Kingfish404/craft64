@@ -519,6 +519,33 @@ uint64_t c64_thunk_gl_bind_attrib_loc(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 
+uint64_t c64_thunk_gl_bind_frag_data_loc_indexed(c64_native_frame *f, void *host_sym) {
+	uint32_t prog = (uint32_t)f->ctx->x[0];
+	uint32_t color = (uint32_t)f->ctx->x[1];
+	uint32_t idx = (uint32_t)f->ctx->x[2];
+	char nbuf[512];
+	const char *name = nullptr;
+	if (!c64_gfx_read_cstr(f, f->ctx->x[3], nbuf, sizeof(nbuf), &name))
+		return 0;
+	void (*fn)(uint32_t, uint32_t, uint32_t, const char *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(prog, color, idx, name);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_get_prog_res_loc_index(c64_native_frame *f, void *host_sym) {
+	uint32_t prog = (uint32_t)f->ctx->x[0];
+	uint32_t iface = (uint32_t)f->ctx->x[1];
+	char nbuf[512];
+	const char *name = nullptr;
+	if (!c64_gfx_read_cstr(f, f->ctx->x[2], nbuf, sizeof(nbuf), &name))
+		return 0;
+	int32_t (*fn)(uint32_t, uint32_t, const char *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	f->ctx->x[0] = (uint64_t)(int64_t)fn(prog, iface, name);
+	return 1;
+}
+
 static uint64_t gl_uniform_vec_common(c64_native_frame *f, void *host_sym, size_t elem_count) {
 	int32_t loc = (int32_t)f->ctx->x[0];
 	int32_t count = (int32_t)f->ctx->x[1];

@@ -269,6 +269,26 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 	}
 	for (unsigned pass = 0; pass < (self ? 2u : 1u); ++pass) {
+		if (!pass && self && u->vector_prefix && rv_has(e, C64_GUARD) && !e->art->key.exact) {
+			bool reads_fpcr = false, writes_fpcr = false;
+			for (uint32_t i = 0; i < u->instructions; ++i) {
+				if (u->origins[i].opcode != C64_OP_SIMD)
+					continue;
+				c64_helper h;
+				if (!c64_helper_classify(u->origins[i].word, &h) ||
+					(h.effects.write_state & C64_H_FPCR)) {
+					writes_fpcr = true;
+					break;
+				}
+				if (h.effects.read_state & C64_H_FPCR)
+					reads_fpcr = true;
+			}
+			if (reads_fpcr && !writes_fpcr) {
+				rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
+				exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+				e->fpcr_checked = true;
+			}
+		}
 		if (pass) {
 			e->pass1_guards = count;
 			e->loop = rv_offset(e);
@@ -526,7 +546,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
 	bool reads_fpsr = false;
-	uint32_t vec_written = 0, scalar_touched = 0;
+	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
@@ -542,6 +562,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		bool is_128 = (h.count && h.size == 16) ||
 						(!h.count && h.length == 16 && rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
 		if (is_128) {
+			vec_read |= h.effects.read_vec;
 			if (!h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL)
 				scalar_touched |= h.effects.write_vec;
 			else
@@ -551,15 +572,21 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	}
 	e->loop_defers_fflags = !reads_fpsr;
 	uint32_t pin = vec_written & ~scalar_touched;
+	uint32_t ro_pin = vec_read & ~vec_written & ~scalar_touched;
 	unsigned pinned = 0;
-	uint32_t kept = 0;
+	uint32_t kept = 0, kept_ro = 0;
 	for (unsigned q = 0; q < 32 && pinned < 16; ++q)
 		if (pin & (UINT32_C(1) << q)) {
 			kept |= UINT32_C(1) << q;
 			++pinned;
 		}
-	if (kept)
-		rv_vector_pin(e, kept);
+	for (unsigned q = 0; q < 32 && pinned < 16; ++q)
+		if (ro_pin & (UINT32_C(1) << q)) {
+			kept_ro |= UINT32_C(1) << q;
+			++pinned;
+		}
+	if (kept || kept_ro)
+		rv_vector_pin(e, kept, kept_ro);
 }
 
 static bool diamond_val_bad(const c64_ir *u, c64_value v, uint32_t op, uint32_t first_dst) {

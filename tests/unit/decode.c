@@ -238,12 +238,12 @@ static void arithmetic(void) {
 				for (unsigned op = 0; op < 4; ++op) {
 					const uint32_t w = 0x0b3f03ff | (sf << 31) | (op << 29) | (option << 13) | (amount << 10);
 					const bool x_source = option == 3 || option == 7;
-					const bool valid = amount <= 4 && (sf != 0 || !x_source);
+					const bool valid = amount <= 4;
 					c64_decoded d;
 					C64_REQUIRE(decode(w, &d) == (valid ? C64_DECODED : C64_DECODE_UNALLOCATED));
 					if (!valid) continue;
 					C64_CHECK((unsigned)d.extend == option && d.amount == amount &&
-								d.rm.width == (x_source ? 64 : 32) && d.rm.role == C64_REG_ZR);
+								d.rm.width == (sf != 0 && x_source ? 64 : 32) && d.rm.role == C64_REG_ZR);
 					C64_CHECK(d.rn.role == C64_REG_SP && d.rd.role == ((op & 1) ? C64_REG_ZR : C64_REG_SP));
 				}
 			}
@@ -375,12 +375,12 @@ static void memory_operands(void) {
 				C64_CHECK(d.form_id == (unsigned)d.info->opcode + 100 * (1u << scale));
 			}
 			static const int offsets[] = {-256, -1, 0, 255};
-			static const c64_address_mode modes[] = {C64_ADDR_UNSCALED, C64_ADDR_POST, C64_ADDR_NONE, C64_ADDR_PRE};
+			static const c64_address_mode modes[] = {C64_ADDR_UNSCALED, C64_ADDR_POST, C64_ADDR_UNSCALED, C64_ADDR_PRE};
 			for (unsigned mode = 0; mode < 4; ++mode) {
 				for (size_t i = 0; i < C64_COUNT(offsets); ++i) {
 					uint32_t w = base | (mode << 10) | (((uint32_t)offsets[i] & 511) << 12);
-					C64_REQUIRE(decode(w, &d) == (valid && mode != 2 ? C64_DECODED : C64_DECODE_UNALLOCATED));
-					if (!valid || mode == 2) continue;
+					C64_REQUIRE(decode(w, &d) == (valid ? C64_DECODED : C64_DECODE_UNALLOCATED));
+					if (!valid) continue;
 					check_single(&d, op, scale);
 					C64_CHECK(d.address_mode == modes[mode] && c64_displacement(&d.imm) == offsets[i]);
 					C64_CHECK(d.imm.bits == 9 && d.imm.shift == 0 && d.imm.is_signed);
@@ -525,7 +525,7 @@ static void rejected_words(void) {
 		0x1b200000, 0x1ba00000, 0xbb000000, 0x9b428020, 0x9bc2fc20,
 		0x3ac02000, 0x1ac03000, 0x5ac10000, 0x5ac00c00, 0x5ac01400,
 		0xf8c00000, 0xf9c00000, 0xb9c00000, 0x38200000, 0x38200400,
-		0x38200c00, 0x38200800, 0x38000800, 0x3d400000, 0x2d400000,
+		0x38200c00, 0x38200800, 0x38201800, 0x3d400000, 0x2d400000,
 		0x68400000, 0x69000000, 0xe9400000, 0x58000000, 0xd5033fbf, 0xffffffff
 	};
 	for (size_t i = 0; i < C64_COUNT(words); ++i) {

@@ -217,7 +217,7 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 	}
 	if (st == C64_OK) {
 		c64_vm *vm = c64_engine_memory(loader->initial);
-		st = c64_elf_map(vm, main, interp, &loader->image);
+		st = c64_elf_map_fd(vm, main, loader->exe_fd, interp, loader->interp_fd, &loader->image);
 		if (st == C64_OK && interp && loader->run.desktop && !loader->run.services.clock)
 			c64_vm_register_libc_memory(vm, interp->file.data, interp->file.size, C64_INTERP_BASE);
 	}

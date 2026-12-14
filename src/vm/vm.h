@@ -13,6 +13,7 @@ typedef struct c64_page {
 	bool shared_writable;
 	bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */
 	bool heap_data;     /* Lazy heap-allocated 4 KiB payload in shared_host; free() on release. */
+	bool anon_mmap;     /* Contiguous host MAP_PRIVATE|MAP_ANONYMOUS backing in shared_host. */
 	bool private_file; /* Read-only demand-paged host MAP_PRIVATE file page. */
 	bool direct_only;  /* No trailing data[]. Backed by a Direct-VA alias or lazy storage. */
 	bool zero_clean;   /* Anonymous page known to be zero (skip Direct-VA copy). */
@@ -194,7 +195,14 @@ typedef struct {
 	uint64_t last;
 } c64_code_inval;
 
-enum { C64_CODE_INVAL_SLOTS = 1024 };
+typedef struct {
+	uint64_t start_page;
+	uint64_t end_page;
+	uint64_t file_off;
+	int fd;
+} c64_vm_ro_file;
+
+enum { C64_CODE_INVAL_SLOTS = 1024, C64_VM_RO_FILES = 8 };
 
 struct c64_vm {
 	c64_page **pages; /* Sorted by guest page number. */
@@ -218,12 +226,17 @@ struct c64_vm {
 	uint64_t thunk_bloom[8];
 	uint64_t ifunc_bloom[4];
 	bool has_aliased;
+	bool has_high_va;
 	uint32_t shared_ino_counts[2048];
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
 	void *before_direct_unmap_ctx;
+	c64_vm_ro_file ro_files[C64_VM_RO_FILES];
+	unsigned ro_file_count;
 	c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
 };
+
+void c64_vm_close_ro_files(c64_vm *vm);
 
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);
 
@@ -247,12 +260,13 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy);
 bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm);
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range);
 static inline bool c64_page_shared(const c64_page *p) {
-	return !p->direct_only && !p->private_file && p->shared_host;
+	return !p->direct_only && !p->private_file && !p->anon_mmap && p->shared_host;
 }
 /* A waiter may release its pin outside the execution gate. Never change
 	the address of an inline or lazy payload while that pin is held. */
 static inline bool c64_page_can_promote(const c64_page *p) {
-	return (!p->shared_host || p->heap_data) && __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1;
+	return (!p->shared_host || p->heap_data || p->anon_mmap) &&
+			__atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1;
 }
 /* A file page mapped at more than one guest address. Writes through any member
 	must publish a new version to all of them. */
@@ -272,6 +286,10 @@ static inline uint8_t c64_direct_perm_bits(unsigned perm, bool aliased) {
 }
 static inline bool c64_in_aperture(uint64_t page_number) {
 	return page_number < C64_APERTURE / C64_PAGE_SIZE;
+}
+static inline void c64_vm_note_page_num(c64_vm *vm, uint64_t last_page_num) {
+	if (!c64_in_aperture(last_page_num) && !__atomic_load_n(&vm->has_high_va, __ATOMIC_RELAXED))
+		__atomic_store_n(&vm->has_high_va, true, __ATOMIC_RELEASE);
 }
 extern const uint8_t c64_zero_page[C64_PAGE_SIZE];
 /* Slim pages outside the aperture have no inline storage. Readers can use

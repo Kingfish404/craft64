@@ -1,60 +1,124 @@
 #include "jit/rv64/emitter.h"
 #include <string.h>
 
+typedef struct {
+	uint16_t next_clob[5][RV_VALUES + 1];
+	uint16_t next_simd[C64_BLOCK_INSNS + 1];
+	uint16_t t2_c_ops[RV_VALUES];
+	uint32_t t2_c_count;
+} rv_scratch_info;
+
+static void build_scratch_info(const rv_emitter *e, const c64_ir *u, rv_scratch_info *si) {
+	si->t2_c_count = 0;
+	if (!e->chain)
+		return;
+	if (u->vector_prefix) {
+		uint16_t ns = UINT16_MAX;
+		si->next_simd[u->instructions] = UINT16_MAX;
+		for (uint32_t k = u->instructions; k--;) {
+			if (u->origins[k].opcode == C64_OP_SIMD)
+				ns = (uint16_t)k;
+			si->next_simd[k] = ns;
+		}
+	}
+	bool direct = rv_has(e, C64_DIRECT_VA);
+	bool skip_gen =
+		(rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
+	bool a4_always = u->vector_prefix || rv_has(e, C64_BIASED);
+	bool no_zbb = !rv_has(e, C64_ZBB);
+	uint16_t n0 = UINT16_MAX, n1 = UINT16_MAX, n2 = UINT16_MAX, n3 = UINT16_MAX, n4 = UINT16_MAX;
+	si->next_clob[0][u->count] = UINT16_MAX;
+	si->next_clob[1][u->count] = UINT16_MAX;
+	si->next_clob[2][u->count] = UINT16_MAX;
+	si->next_clob[3][u->count] = UINT16_MAX;
+	si->next_clob[4][u->count] = UINT16_MAX;
+	for (uint32_t i = u->count; i--;) {
+		const c64_ir_op *p = &u->ops[i];
+		if (!((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])) {
+			bool memory = p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE;
+			if (memory) {
+				if (!direct) {
+					n0 = n1 = n2 = n3 = n4 = (uint16_t)i;
+				} else if (a4_always || !e->guarded[i] ||
+							(p->alignment > 1 && !e->aligned[i]) ||
+							(p->tag == C64_IR_STORE && !skip_gen)) {
+					n4 = (uint16_t)i;
+				}
+			}
+			bool deferred = (e->fused && i == e->flag_op) || e->flag_mode[i] == 2;
+			bool side_clobber = p->tag == C64_IR_SIDE_EXIT && !p->mode && !e->side_flag[i];
+			bool flag_clobber = p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS && !deferred;
+			if (flag_clobber || side_clobber) {
+				n1 = (uint16_t)i;
+				n2 = (uint16_t)i;
+			} else if (p->tag == C64_IR_SELECT) {
+				n1 = (uint16_t)i;
+				if (e->side_flag[i] <= 0)
+					n2 = (uint16_t)i;
+			}
+			if (p->tag == C64_IR_SELECT || p->tag == C64_IR_SIDE_EXIT ||
+				(p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS) ||
+				p->tag == C64_IR_UNARY ||
+				(p->tag == C64_IR_BITFIELD && p->mode == C64_FIELD_INSERT) ||
+				(no_zbb &&
+				(p->tag == C64_IR_ROR ||
+					(p->tag == C64_IR_SHIFT && p->mode == C64_SHIFT_ROR)))) {
+				n3 = (uint16_t)i;
+				n4 = (uint16_t)i;
+			}
+			if (p->c)
+				si->t2_c_ops[si->t2_c_count++] = (uint16_t)i;
+		}
+		si->next_clob[0][i] = n0;
+		si->next_clob[1][i] = n1;
+		si->next_clob[2][i] = n2;
+		si->next_clob[3][i] = n3;
+		si->next_clob[4][i] = n4;
+	}
+}
+
 /* The short-lived integer scratch registers are available between clobbers.
 	Always leave the full helper ABI and terminal recovery operands intact. */
-static bool scratch_fits(const rv_emitter *e, const c64_ir *u, unsigned reg, uint32_t def,
-						c64_value v) {
+static bool scratch_fits(const rv_emitter *e, const c64_ir *u, const rv_scratch_info *si,
+						unsigned reg, uint32_t def, c64_value v) {
 	if (!e->chain || (reg >= R_A5 && reg <= R_A7) || reg == R_T3)
 		return true;
 	uint32_t end = e->last[v - 1];
 	if (u->vector_prefix) {
 		uint32_t from = u->ops[def].origin;
 		uint32_t to = end < u->count ? u->ops[end].origin : u->instructions - 1;
-		for (uint32_t k = from + 1; k <= to; ++k)
-			if (u->origins[k].opcode == C64_OP_SIMD)
-				return false;
+		if (si->next_simd[from + 1] <= to)
+			return false;
 	}
-	bool direct = rv_has(e, C64_DIRECT_VA);
-	bool argument = reg == R_A1 || reg == R_A2;
-	bool temp_arg = reg == R_A3 || reg == R_A4;
-	if (temp_arg && end >= u->count)
+	unsigned idx;
+	switch (reg) {
+	case R_T2: idx = 0; break;
+	case R_A1: idx = 1; break;
+	case R_A2: idx = 2; break;
+	case R_A3:
+		if (end >= u->count)
+			return false;
+		idx = 3;
+		break;
+	default: /* R_A4 */
+		if (end >= u->count)
+			return false;
+		idx = 4;
+		break;
+	}
+	if (si->next_clob[idx][def] <= end)
 		return false;
-	for (uint32_t i = def; i < u->count && i <= end; ++i) {
-		const c64_ir_op *p = &u->ops[i];
-		if ((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])
-			continue;
-		bool memory = p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE;
-		if (memory) {
-			if (!direct)
-				return false;
-			if (reg == R_A4) {
-				bool skip_gen = (rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) &&
-								!e->art->key.exact;
-				if (u->vector_prefix || rv_has(e, C64_BIASED) || !e->guarded[i] ||
-					(p->alignment > 1 && !e->aligned[i]) ||
-					(p->tag == C64_IR_STORE && !skip_gen))
-					return false;
-			}
-		}
-		bool deferred = (e->fused && i == e->flag_op) || e->flag_mode[i] == 2;
-		bool side_clobber = p->tag == C64_IR_SIDE_EXIT && !p->mode && !e->side_flag[i];
-		bool flag_clobber = p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS && !deferred;
-		bool sel_clobber = p->tag == C64_IR_SELECT && (reg == R_A1 || e->side_flag[i] <= 0);
-		if (argument && (sel_clobber || flag_clobber || side_clobber))
-			return false;
-		if (temp_arg) {
-			if (p->tag == C64_IR_SELECT || p->tag == C64_IR_SIDE_EXIT ||
-				(p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS) ||
-				p->tag == C64_IR_UNARY ||
-				(p->tag == C64_IR_BITFIELD && p->mode == C64_FIELD_INSERT) ||
-				(!rv_has(e, C64_ZBB) &&
-				(p->tag == C64_IR_ROR ||
-					(p->tag == C64_IR_SHIFT && p->mode == C64_SHIFT_ROR))))
+	if (reg == R_T2 && si->t2_c_count) {
+		for (uint32_t k = si->t2_c_count; k--;) {
+			uint32_t i = si->t2_c_ops[k];
+			if (i < def)
+				continue;
+			if (i > end)
+				break;
+			c64_value cv = u->ops[i].c;
+			if (cv != v && e->locations[cv - 1] <= 0)
 				return false;
 		}
-		if (reg == R_T2 && p->c && p->c != v && e->locations[p->c - 1] <= 0)
-			return false;
 	}
 	return true;
 }
@@ -72,6 +136,8 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 	bool self = false;
 	for (size_t i = 0; i < n; ++i)
 		self |= targets[i].value == u->entry.value;
+	if (skip_gen && !self)
+		return;
 	unsigned sp_stores = 0;
 	uint32_t vec_writes = 0;
 	if (u->vector_prefix) {
@@ -875,6 +941,8 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 		}
 		rv_coalesce(e, u);
 	}
+	rv_scratch_info si;
+	build_scratch_info(e, u, &si);
 	c64_value owner[RV_LOCAL_REGS] = {0};
 	bool no_evict[RV_LOCAL_REGS] = {0};
 	for (uint32_t i = 0; i < u->count; ++i) {
@@ -900,7 +968,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 						break;
 					}
 				if (sidx < size) {
-					if (owner[sidx] == src && scratch_fits(e, u, (unsigned)sloc, i, v)) {
+					if (owner[sidx] == src && scratch_fits(e, u, &si, (unsigned)sloc, i, v)) {
 						e->locations[v - 1] = sloc;
 						if (until[sidx] < vend)
 							until[sidx] = vend;
@@ -941,7 +1009,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 		}
 		unsigned slot = 0;
 		while (slot < limit &&
-				(until[slot] > i || (slot < size && !scratch_fits(e, u, pool[slot], i, v))))
+				(until[slot] > i || (slot < size && !scratch_fits(e, u, &si, pool[slot], i, v))))
 			++slot;
 		if (slot >= size && e->chain) {
 			/* Furthest-end + use-count eviction into FP scratch: evict a long-lived
@@ -954,7 +1022,7 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 			unsigned v_uses = e->uses[v - 1];
 			for (unsigned s = 0; s < size; ++s) {
 				c64_value cand = owner[s];
-				if (!cand || no_evict[s] || until[s] <= i || !scratch_fits(e, u, pool[s], i, v))
+				if (!cand || no_evict[s] || until[s] <= i || !scratch_fits(e, u, &si, pool[s], i, v))
 					continue;
 				unsigned cu = e->uses[cand - 1];
 				uint32_t ce = e->last[cand - 1];

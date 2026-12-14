@@ -210,5 +210,6 @@ uint32_t rv_vop(unsigned fn, unsigned mode, unsigned vd, unsigned vs2, unsigned 
 
 enum { RV_VALUES = 16 * C64_BLOCK_INSNS };
 c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal);
+c64_status rv_lower_inplace(c64_ir *u, c64_artifact *a, bool seal);
 c64_status rv_compile(const c64_ir *u, c64_artifact *a);
 #endif

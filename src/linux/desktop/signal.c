@@ -3,6 +3,7 @@
 #ifdef __linux__
 #include "base/endian.h"
 #include "cpu/session.h"
+#include "jit/frontend.h"
 #include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -88,6 +89,59 @@ typedef struct c64_queued_signal {
 } queued_signal;
 static_assert(sizeof(siginfo_t) == 128);
 
+static bool is_forwardable_host_sig(unsigned sig) {
+	if (!sig || sig > 64)
+		return false;
+	switch (sig) {
+	case SIGKILL:
+	case SIGSTOP:
+	case SIGSEGV:
+	case SIGBUS:
+	case SIGILL:
+	case SIGFPE:
+	case SIGTRAP:
+	case SIGURG:
+	case SIGABRT:
+	case 32:
+	case 33:
+		return false;
+	default:
+		return true;
+	}
+}
+
+static void host_async_signal(int sig, siginfo_t *info, void *context) {
+	(void)info;
+	c64_thread *t = c64_current_thread;
+	if (t && sig > 0 && sig <= 64) {
+		__atomic_fetch_or(&t->host_pending, UINT64_C(1) << (unsigned)(sig - 1), __ATOMIC_RELEASE);
+		c64_signal_interrupt(context);
+	}
+}
+
+static void sync_host_sigaction(unsigned sig, uint64_t handler) {
+	if (!is_forwardable_host_sig(sig))
+		return;
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sigemptyset(&sa.sa_mask);
+	if (handler > 1) {
+		sa.sa_sigaction = host_async_signal;
+		sa.sa_flags = SA_SIGINFO;
+	} else {
+		sa.sa_handler = handler == 1 ? SIG_IGN : SIG_DFL;
+	}
+	(void)sigaction((int)sig, &sa, nullptr);
+}
+
+void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset) {
+	for (unsigned s = 0; s < 64; ++s) {
+		uint64_t handler = c64_load_le64(p->actions[s]);
+		if (exec_reset ? (handler > 1) : (handler != 0))
+			sync_host_sigaction(s + 1, 0);
+	}
+}
+
 void c64_desktop_clear_pending(c64_thread *t) {
 	while (t->signals) {
 		queued_signal *s = t->signals;
@@ -95,6 +149,7 @@ void c64_desktop_clear_pending(c64_thread *t) {
 		free(s);
 	}
 	t->pending = 0;
+	__atomic_store_n(&t->host_pending, 0, __ATOMIC_RELEASE);
 }
 
 static int enqueue(c64_thread *t, unsigned sig, const siginfo_t *info) {
@@ -146,8 +201,10 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 	}
 	memcpy(action, p->actions[index], sizeof(action));
 	uint64_t flags = c64_load_le64(action + 8);
-	if (flags & (unsigned)SA_RESETHAND)
+	if (flags & (unsigned)SA_RESETHAND) {
 		memset(p->actions[index], 0, sizeof(action));
+		sync_host_sigaction(index + 1, 0);
+	}
 	pthread_mutex_unlock(&p->thread_lock);
 	if (sync && ((mask & bit) || handler == 1))
 		handler = 0;
@@ -156,24 +213,30 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 	if (!handler) {
 		if (index + 1 == SIGCHLD || index + 1 == SIGURG || index + 1 == SIGWINCH || index + 1 == SIGCONT)
 			return true;
-		if (trace_crash())
+		if (trace_crash()) {
+			uint32_t insn = 0;
+			(void)c64_desktop_read(p, t->engine->context.pc.value, &insn, sizeof(insn));
 			c64_crash_log(
 				"craft64-crash: pid=%d tid=%d fatal_sig=%u sync=%d si_code=%d addr=0x%" PRIx64
-				" pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
+				" pc=0x%" PRIx64 " insn=0x%08" PRIx32 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
 				(int)getpid(), t->tid, index + 1, (int)sync, si_code, fault_addr,
-				t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp);
+				t->engine->context.pc.value, insn, t->engine->context.x[30], t->engine->context.sp);
+		}
 		c64_desktop_exit_group(p, (uint8_t)(129 + index));
 		return true;
 	}
-	if (sync && trace_crash())
+	if (sync && trace_crash()) {
+		uint32_t insn = 0;
+		(void)c64_desktop_read(p, t->engine->context.pc.value, &insn, sizeof(insn));
 		c64_crash_log(
 			"craft64-crash: pid=%d tid=%d handle_sig=%u handler=0x%" PRIx64 " si_code=%d addr=0x%" PRIx64
-			" pc=0x%" PRIx64 " lr=0x%" PRIx64 " sp=0x%" PRIx64
+			" pc=0x%" PRIx64 " insn=0x%08" PRIx32 " lr=0x%" PRIx64 " sp=0x%" PRIx64
 			" x0=0x%" PRIx64 " x1=0x%" PRIx64 " x2=0x%" PRIx64 " x3=0x%" PRIx64 "\n",
 			(int)getpid(), t->tid, index + 1, handler, si_code, fault_addr,
-			t->engine->context.pc.value, t->engine->context.x[30], t->engine->context.sp,
+			t->engine->context.pc.value, insn, t->engine->context.x[30], t->engine->context.sp,
 			t->engine->context.x[0], t->engine->context.x[1],
 			t->engine->context.x[2], t->engine->context.x[3]);
+	}
 	c64_guest_context *ctx = &t->engine->context;
 	uint64_t top = ctx->sp, alt = c64_load_le64(t->altstack), size = c64_load_le64(t->altstack + 16);
 	if ((flags & SA_ONSTACK) && !c64_load_le32(t->altstack + 8) && ctx->sp - alt >= size)
@@ -220,6 +283,18 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 void c64_desktop_deliver(c64_thread *t) {
 	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
 	siginfo_t info;
+	uint64_t hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & ~mask;
+	if (hp) {
+		unsigned sig = (unsigned)__builtin_ctzll(hp) + 1;
+		uint64_t bit = UINT64_C(1) << (sig - 1);
+		if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
+			memset(&info, 0, sizeof(info));
+			info.si_signo = (int)sig;
+			info.si_code = SI_USER;
+			(void)deliver(t, sig - 1, false, false, 0, 0, &info);
+			return;
+		}
+	}
 	pthread_mutex_lock(&t->process->thread_lock);
 	unsigned sig = dequeue(t, ~mask, &info);
 	pthread_mutex_unlock(&t->process->thread_lock);
@@ -309,6 +384,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 		}
 		pthread_mutex_lock(&p->thread_lock);
 		int64_t ret = c64_sigaction(p, a);
+		if (ret == 0 && a[1] && a[0] >= 1 && a[0] <= 64)
+			sync_host_sigaction((unsigned)a[0], c64_load_le64(p->actions[a[0] - 1]));
 		pthread_mutex_unlock(&p->thread_lock);
 		return ret;
 	}
@@ -360,7 +437,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			return -EINVAL;
 		if (syscall(SYS_rt_sigpending, &pending, sizeof(pending)) < 0)
 			return -errno;
-		pending |= __atomic_load_n(&c64_current_thread->pending, __ATOMIC_ACQUIRE);
+		pending |= __atomic_load_n(&c64_current_thread->pending, __ATOMIC_ACQUIRE) |
+					__atomic_load_n(&c64_current_thread->host_pending, __ATOMIC_ACQUIRE);
 		pending &= ~(UINT64_C(1) << (SIGURG - 1));
 		return c64_copyout(p, a[0], &pending, sizeof(pending));
 	}

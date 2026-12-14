@@ -676,7 +676,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		goto fail;
 	}
 	c64_image_info img = {0};
-	st = c64_elf_map(new_vm, &main_elf, interp_ptr, &img);
+	st = c64_elf_map_fd(new_vm, &main_elf, fd, interp_ptr, -1, &img);
 	if (st == C64_OK)
 		st = c64_vm_map(new_vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
 	if (st != C64_OK) {
@@ -759,6 +759,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	pthread_mutex_unlock(&p->fd_lock);
 	c64_sparse_destroy(p);
+	c64_desktop_reset_host_signals(p, true);
 	for (unsigned s = 0; s < 64; ++s)
 		if (c64_load_le64(p->actions[s]) > 1)
 			memset(p->actions[s], 0, sizeof(p->actions[s]));

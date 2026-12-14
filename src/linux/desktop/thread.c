@@ -259,7 +259,8 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 		t->engine->fast_syscall_opaque = t;
 	}
 	while (!t->exited && !__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE)) {
-		if (__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) ||
+			__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE)) {
 			c64_desktop_deliver(t);
 			if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
 				break;
@@ -395,10 +396,8 @@ typedef struct {
 
 static unsigned idle_jit_cap(unsigned live) {
 	uint64_t avail = c64_host_memory_available();
-	if (avail && avail < (UINT64_C(512) << 20))
+	if ((avail && avail < (UINT64_C(512) << 20)) || live <= 2)
 		return 2;
-	if (live <= 2)
-		return 4;
 	if (avail && avail < (UINT64_C(2) << 30))
 		return 8;
 	return (unsigned)(sizeof(((c64_process *)nullptr)->jit_pool) /
@@ -631,8 +630,10 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 	futex_thread_detach(p, &main);
 	pthread_sigmask(SIG_SETMASK, &saved, nullptr);
 	pthread_mutex_lock(&signal_lock);
-	if (!--users)
+	if (!--users) {
 		sigaction(SIGURG, &old_urgent, nullptr);
+		c64_desktop_reset_host_signals(p, false);
+	}
 	pthread_mutex_unlock(&signal_lock);
 	c64_current_thread = previous;
 	p->vm->before_direct_unmap = nullptr;

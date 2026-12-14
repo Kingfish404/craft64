@@ -350,7 +350,7 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	rv_bind(e, miss, rv_offset(e));
 }
 
-c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
+static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a, bool seal) {
 	if (u && u->count > RV_VALUES)
 		return C64_ERR_CAPACITY;
 #ifndef NDEBUG
@@ -376,39 +376,40 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
 	e.chain = (a->key.flags & C64_CHAIN) != 0;
 	if (a->key.exact)
 		memset(e.instrumentation, 0, sizeof(e.instrumentation));
-	memset(e.uses, 0, u->values * sizeof(*e.uses));
-	memset(e.locations, 0, u->values * sizeof(*e.locations));
-	memset(e.omit, 0, u->values * sizeof(*e.omit));
-	memset(e.patterns, 0, u->count * sizeof(*e.patterns));
-	memset(e.sel_fold, 0, u->count * sizeof(*e.sel_fold));
-	memset(e.address_base, 0, u->count * sizeof(*e.address_base));
-	memset(e.displacement, 0, u->count * sizeof(*e.displacement));
-	memset(e.canonical_import, 0, u->values * sizeof(*e.canonical_import));
-	memset(e.low_only, 0, u->values * sizeof(*e.low_only));
-	memset(e.dead_write, 0, u->count * sizeof(*e.dead_write));
-	memset(e.word_store, 0, u->count * sizeof(*e.word_store));
-	memset(e.aligned, 0, u->count * sizeof(*e.aligned));
-	memset(e.signed_load, 0, u->count * sizeof(*e.signed_load));
-	memset(e.dead_flags, 0, u->count * sizeof(*e.dead_flags));
-	memset(e.guarded, 0, u->count * sizeof(*e.guarded));
-	memset(e.checked_val, 0, u->values * sizeof(*e.checked_val));
-	memset(e.side_flag, 0, u->count * sizeof(*e.side_flag));
-	memset(e.ccmp_flag, 0, u->count * sizeof(*e.ccmp_flag));
-	memset(e.fault_zext_end, 0, u->count * sizeof(*e.fault_zext_end));
-	memset(e.dead_const_end, 0, u->count * sizeof(*e.dead_const_end));
-	memset(e.flag_mode, 0, u->count * sizeof(*e.flag_mode));
+	uint32_t nvals = u->values;
+	uint32_t nops = u->count;
+	for (uint32_t v = 0; v < nvals; ++v) {
+		e.uses[v] = 0;
+		e.locations[v] = 0;
+		e.omit[v] = false;
+		e.canonical_import[v] = false;
+		e.low_only[v] = false;
+		e.checked_val[v] = false;
+	}
+	for (uint32_t i = 0; i < nops; ++i) {
+		e.patterns[i].valid = false;
+		e.sel_fold[i].op = 0;
+		e.address_base[i] = 0;
+		e.displacement[i] = 0;
+		e.dead_write[i] = false;
+		e.word_store[i] = false;
+		e.aligned[i] = false;
+		e.signed_load[i] = false;
+		e.dead_flags[i] = false;
+		e.guarded[i] = false;
+		e.side_flag[i] = 0;
+		e.ccmp_flag[i] = 0;
+		e.fault_zext_end[i] = 0;
+		e.dead_const_end[i] = 0;
+		e.flag_mode[i] = 0;
+	}
 	for (unsigned i = 0; i < 32; ++i)
 		a->host[i] = 0;
 	if (e.chain)
 		rv_capsule_plan(&e, u);
 	c64_ir_upper_bits(u, e.upper);
-	c64_ir machine = *u;
-	c64_ir_op ops[RV_VALUES];
-	if (e.chain) {
-		machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
-		machine_views(&machine, e.upper);
-		e.unit = u = &machine;
-	}
+	if (e.chain && u_mut)
+		machine_views(u_mut, e.upper);
 	rv_allocate(&e, u);
 	if (e.status != C64_OK)
 		return e.status;
@@ -439,6 +440,21 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
 	rv_addi(&e, R_SP, R_SP, (int)e.frame_bytes);
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
 	return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
+}
+
+c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
+	if (u && u->count > RV_VALUES)
+		return C64_ERR_CAPACITY;
+	if (!u || !a || !(a->key.flags & C64_CHAIN))
+		return rv_lower_impl(nullptr, u, a, seal);
+	c64_ir machine = *u;
+	c64_ir_op ops[RV_VALUES];
+	machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
+	return rv_lower_impl(&machine, &machine, a, seal);
+}
+
+c64_status rv_lower_inplace(c64_ir *u, c64_artifact *a, bool seal) {
+	return rv_lower_impl(u, u, a, seal);
 }
 
 c64_status rv_compile(const c64_ir *u, c64_artifact *a) {

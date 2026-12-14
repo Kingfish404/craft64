@@ -102,8 +102,7 @@ c64_exit_kind c64_sve_dispatch_pred(c64_engine *e, c64_helper *h, uint32_t w, bo
 		unsigned op_hi = (w >> 11) & 7u;
 		unsigned op_lo = (w >> 4) & 1u;
 		bool sf = (w & (1u << 12)) != 0;
-		bool is_cmp = (op_hi == 0u || op_hi == 1u || op_hi == 2u || op_hi == 3u) &&
-						((w & (1u << 10)) != 0 || op_hi == 0u || op_hi == 2u || op_hi == 3u);
+		bool is_cmp = (op_hi <= 3u);
 		bool is_rw = (op_hi == 6u) && sf && ((w & (1u << 10)) == 0);
 		if (is_cmp || is_rw) {
 			*ok = true;
@@ -180,6 +179,24 @@ c64_exit_kind c64_sve_dispatch_pred(c64_engine *e, c64_helper *h, uint32_t w, bo
 			sve_pred_test(c, 0xffffu, res, esz);
 			return C64_EXIT_BLOCK;
 		}
+	}
+
+	/* 3b. CTERMEQ / CTERMNE (0x25a02000 / 0x25e02000) */
+	if ((w & 0xffa0fc0fu) == 0x25a02000u) {
+		bool sf = (w & (1u << 22)) != 0;
+		bool ne = (w & (1u << 4)) != 0;
+		*ok = true;
+		if (!e) {
+			h->effects.read_gpr |= gpr_bit(rn) | gpr_bit(rm);
+			h->effects.read_state |= C64_H_NZCV;
+			h->effects.write_state |= C64_H_NZCV;
+			return C64_EXIT_BLOCK;
+		}
+		uint64_t a = sf ? c64_gpr(c, rn) : (uint32_t)c64_gpr(c, rn);
+		uint64_t b = sf ? c64_gpr(c, rm) : (uint32_t)c64_gpr(c, rm);
+		bool term = ne ? (a != b) : (a == b);
+		c->nzcv = (c->nzcv & 0x60000000u) | (term ? 0x80000000u : 0x10000000u);
+		return C64_EXIT_BLOCK;
 	}
 
 	/* 4. PTEST (0x2550c000) */
@@ -411,6 +428,51 @@ c64_exit_kind c64_sve_dispatch_pred(c64_engine *e, c64_helper *h, uint32_t w, bo
 		c64_set_gpr(c, rd, cnt);
 		return C64_EXIT_BLOCK;
 	}
+	if ((w & 0xff3cf200u) == 0x25288000u) { /* SQINCP / UQINCP / SQDECP / UQDECP */
+		unsigned op = (w >> 16) & 3u;
+		unsigned mode = (w >> 10) & 3u;
+		if (mode == 1u || (mode == 0u && esz == 1u))
+			return C64_EXIT_UNSUPPORTED;
+		bool is_gpr = mode >= 2u;
+		bool is_64 = mode == 3u;
+		bool uns = (op & 1u) != 0;
+		bool is_dec = (op & 2u) != 0;
+		*ok = true;
+		if (!e) {
+			if (is_gpr) {
+				h->effects.read_gpr |= gpr_bit(rd);
+				h->effects.write_gpr |= gpr_bit(rd);
+			} else {
+				h->effects.read_vec |= vec_bit(rd);
+				h->effects.write_vec |= vec_bit(rd);
+			}
+			return C64_EXIT_BLOCK;
+		}
+		uint16_t pm = e->sve_p[rn & 15u];
+		uint64_t cnt = 0;
+		for (unsigned i = 0; i < count; ++i)
+			if (p_active(pm, i, esz))
+				++cnt;
+		if (is_gpr) {
+			unsigned gbits = is_64 ? 64u : 32u;
+			uint64_t cur = is_64 ? c64_gpr(c, rd) : (uint32_t)c64_gpr(c, rd);
+			uint64_t r = uns ? (is_dec ? sve_uqsub(cur, cnt) : sve_uqadd(cur, cnt, gbits))
+							: (is_dec ? sve_sqsub(cur, cnt, gbits) : sve_sqadd(cur, cnt, gbits));
+			if (!is_64)
+				r = uns ? (uint32_t)r : c64_sign_extend(r, 32u);
+			c64_set_gpr(c, rd, r);
+		} else {
+			c64_vector128 vd = c->v[rd], res = {0};
+			for (unsigned i = 0; i < count; ++i) {
+				uint64_t a = z_lane(vd, i, esz);
+				uint64_t r = uns ? (is_dec ? sve_uqsub(a, cnt) : sve_uqadd(a, cnt, bits))
+								: (is_dec ? sve_sqsub(a, cnt, bits) : sve_sqadd(a, cnt, bits));
+				z_put(&res, i, esz, r);
+			}
+			c->v[rd] = res;
+		}
+		return C64_EXIT_BLOCK;
+	}
 	if ((w & 0xff3ef600u) == 0x252c8000u) { /* INCP / DECP scalar & vector */
 		bool is_dec = (w & (1u << 16)) != 0;
 		bool is_gpr = (w & (1u << 11)) != 0;
@@ -551,7 +613,7 @@ c64_exit_kind c64_sve_dispatch_pred(c64_engine *e, c64_helper *h, uint32_t w, bo
 		sve_pred_test(c, p_g, res, esz);
 		return C64_EXIT_BLOCK;
 	}
-	if ((w & 0xff20c000u) == 0x2420c000u) { /* CMPHS/HI/LO/LS with uimm7 */
+	if ((w & 0xff200000u) == 0x24200000u) { /* CMPHS/HI/LO/LS with uimm7 */
 		bool is_lo = (w & (1u << 13)) != 0;
 		bool o2 = (w & (1u << 4)) != 0;
 		uint64_t imm = (w >> 14) & 127u;

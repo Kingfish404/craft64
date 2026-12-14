@@ -113,26 +113,26 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	if (p->tag != C64_IR_SELECT && (p->tag != C64_IR_WRITE || e->art->host[p->reg] == R_A1))
 		e->pred_flag_op = 0;
 	unsigned result = R_A0;
-	struct rv_pattern pattern = e->patterns[p - e->unit->ops];
+	const struct rv_pattern *pattern = &e->patterns[op_idx];
 	unsigned f;
 	int imm;
-	if (pattern.valid) {
-		unsigned a = rv_input(e, pattern.a, R_T0);
-		unsigned b = pattern.b ? rv_input(e, pattern.b, R_T1) : pattern.immediate;
-		if (pattern.op == RV_CZERO_EQZ) {
-			if (pattern.immediate == 0)
+	if (pattern->valid) {
+		unsigned a = rv_input(e, pattern->a, R_T0);
+		unsigned b = pattern->b ? rv_input(e, pattern->b, R_T1) : pattern->immediate;
+		if (pattern->op == RV_CZERO_EQZ) {
+			if (pattern->immediate == 0)
 				rv_put(e, rv_i(RV_IMM, R_T1, 7, b, 1));
 			else
-				rv_put(e, rv_scalar(RV_BEXTI, R_T1, b, pattern.immediate));
+				rv_put(e, rv_scalar(RV_BEXTI, R_T1, b, pattern->immediate));
 			b = R_T1;
 		}
-		if (p->type == C64_I32 && (pattern.op == RV_MIN || pattern.op == RV_MAX)) {
+		if (p->type == C64_I32 && (pattern->op == RV_MIN || pattern->op == RV_MAX)) {
 			rv_extend(e, R_T0, a, 32, true);
 			rv_extend(e, R_T1, b, 32, true);
 			a = R_T0;
 			b = R_T1;
 		}
-		rv_put(e, rv_scalar(pattern.op, rd, a, b));
+		rv_put(e, rv_scalar(pattern->op, rd, a, b));
 		result = rd;
 	} else if (p->tag == C64_IR_AND && e->unit->ops[e->unit->definitions[p->b - 1]].tag == C64_IR_CONST &&
 				(e->unit->ops[e->unit->definitions[p->b - 1]].imm == UINT16_MAX ||
@@ -145,11 +145,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		rv_put(e, rv_i(p->type == C64_I32 && f == 0 ? RV_IMMW : RV_IMM, rd, f, a, imm));
 		result = rd;
 	} else {
-		c64_value base = e->address_base[p - e->unit->ops];
-		const struct rv_sel_fold sf = e->sel_fold[p - e->unit->ops];
-		bool sf_inc1 = sf.op == RV_SF_ADD &&
-						e->unit->ops[e->unit->definitions[sf.delta - 1]].tag == C64_IR_CONST &&
-						e->unit->ops[e->unit->definitions[sf.delta - 1]].imm == 1;
+		c64_value base = e->address_base[op_idx];
+		const struct rv_sel_fold *sf = &e->sel_fold[op_idx];
+		bool sf_inc1 = sf->op == RV_SF_ADD &&
+						e->unit->ops[e->unit->definitions[sf->delta - 1]].tag == C64_IR_CONST &&
+						e->unit->ops[e->unit->definitions[sf->delta - 1]].imm == 1;
 		unsigned a = 0;
 		bool const_mem = false;
 		e->const_mem_disp = 0;
@@ -187,8 +187,8 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		bool const_write = p->tag == C64_IR_WRITE && r && !e->locations[p->a - 1] &&
 							e->unit->ops[e->unit->definitions[p->a - 1]].tag == C64_IR_CONST;
 		if (!const_mem && !const_write)
-			a = rv_input(e, base ? base : sf.op ? sf.base : p->a, R_T0);
-		unsigned b = rv_input(e, sf.op ? (sf_inc1 ? 0 : sf.delta) : p->b, R_T1);
+			a = rv_input(e, base ? base : sf->op ? sf->base : p->a, R_T0);
+		unsigned b = rv_input(e, sf->op ? (sf_inc1 ? 0 : sf->delta) : p->b, R_T1);
 		uint32_t start = e->art->word_count;
 		switch (p->tag) {
 		case C64_IR_IMPORT:
@@ -268,11 +268,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	if (p->dst) {
 		if (e->locations[p->dst - 1] == R_A1)
 			e->pred_flag_op = 0;
-		bool andn_clean = pattern.valid &&
-							(pattern.op == RV_ANDN || pattern.op == RV_CZERO_EQZ) &&
-							val_upper_zero(e, pattern.a);
+		bool andn_clean = pattern->valid &&
+							(pattern->op == RV_ANDN || pattern->op == RV_CZERO_EQZ) &&
+							val_upper_zero(e, pattern->a);
 		bool dirty_bitwise = false;
-		if (!pattern.valid && p->type == C64_I32 && !e->low_only[p->dst - 1]) {
+		if (!pattern->valid && p->type == C64_I32 && !e->low_only[p->dst - 1]) {
 			if (p->tag == C64_IR_AND)
 				dirty_bitwise = !val_upper_zero(e, p->a) && !val_upper_zero(e, p->b);
 			else if (p->tag == C64_IR_OR || p->tag == C64_IR_XOR ||
@@ -281,7 +281,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 				dirty_bitwise = !val_upper_zero(e, p->a) || !val_upper_zero(e, p->b);
 		}
 		bool nonneg_add32 = false;
-		if (p->type == C64_I32 && p->tag == C64_IR_ADD && !pattern.valid && p->a && p->b) {
+		if (p->type == C64_I32 && p->tag == C64_IR_ADD && !pattern->valid && p->a && p->b) {
 			uint32_t da = e->unit->definitions[p->a - 1];
 			const c64_ir_op *oa = &e->unit->ops[da];
 			const c64_ir_op *db = &e->unit->ops[e->unit->definitions[p->b - 1]];
@@ -292,11 +292,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		}
 		if (p->type == C64_I32 && !e->low_only[p->dst - 1] && !nonneg_add32 &&
 			(!narrow_result(p) || dirty_bitwise ||
-			(pattern.valid &&
-				(pattern.op == RV_ORN || pattern.op == RV_XNOR ||
-				((pattern.op == RV_ANDN || pattern.op == RV_CZERO_EQZ) && !andn_clean) ||
-				pattern.op == RV_MIN || pattern.op == RV_MAX || pattern.op == RV_SH1ADD ||
-				pattern.op == RV_SH2ADD || pattern.op == RV_SH3ADD || pattern.op == RV_RORIW)))) {
+			(pattern->valid &&
+				(pattern->op == RV_ORN || pattern->op == RV_XNOR ||
+				((pattern->op == RV_ANDN || pattern->op == RV_CZERO_EQZ) && !andn_clean) ||
+				pattern->op == RV_MIN || pattern->op == RV_MAX || pattern->op == RV_SH1ADD ||
+				pattern->op == RV_SH2ADD || pattern->op == RV_SH3ADD || pattern->op == RV_RORIW)))) {
 			rv_extend(e, rd, result, 32, false);
 			result = rd;
 		}
@@ -403,6 +403,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			for (uint32_t i = 0; i < u->instructions; ++i)
 				if (u->origins[i].opcode == C64_OP_SIMD)
 					last_simd = i + 1;
+		e->last_simd = last_simd;
 		uint32_t op = 0;
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			e->origin_pc[i] = rv_offset(e);
@@ -442,7 +443,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				}
 				if ((u->ops[op].tag == C64_IR_LOAD || u->ops[op].tag == C64_IR_STORE) &&
 					(!rv_has(e, C64_DIRECT_VA) ||
-					(!e->loop_q_pin && i >= last_simd && (e->q_loaded || e->q_dirty || e->q_size)))) {
+					(!e->loop_q_pin && !e->loop_q_ro && i >= last_simd &&
+					(e->q_loaded || e->q_dirty || e->q_size)))) {
 					e->a0_val = 0;
 					rv_vector_flush(e);
 				}
@@ -483,7 +485,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 		if (u->vector_prefix) {
-			if (e->loop_q_pin || e->loop_defers_fflags)
+			if (e->loop_q_pin || e->loop_q_ro || e->loop_defers_fflags)
 				rv_vector_loop_sync(e);
 			else
 				rv_vector_flush(e);

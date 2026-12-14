@@ -58,6 +58,9 @@ uint32_t c64_fp_compare(c64_guest_context *c, unsigned size, uint64_t a, uint64_
 uint64_t c64_fp_round(c64_guest_context *c, c64_helper_id id, unsigned size, uint64_t bits);
 uint64_t c64_fp_recip(c64_guest_context *c, unsigned size, uint64_t bits, bool rsqrt);
 uint64_t c64_fp_recip_step(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b, bool rsqrt);
+uint64_t c64_fp_mulx(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b);
+uint64_t c64_fp_recipx(c64_guest_context *c, unsigned size, uint64_t bits);
+uint64_t c64_fp_fcvtxn(c64_guest_context *c, uint64_t bits);
 uint64_t c64_fp_lane_convert(c64_guest_context *ctx, const c64_helper *h, uint64_t a,
 							bool to_integer, bool unsign);
 uint64_t c64_fp_int_convert(c64_guest_context *ctx, unsigned fp_size, unsigned int_size,

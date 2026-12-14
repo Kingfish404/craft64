@@ -131,8 +131,8 @@ static bool extended_register(c64_decoded *d, uint8_t width) {
 	d->extend = (c64_extend)((d->word >> 13) & 7);
 	d->amount = (uint8_t)((d->word >> 10) & 7);
 	const bool x_source = d->extend == C64_UXTX || d->extend == C64_SXTX;
-	if (d->amount > 4 || (width == 32 && x_source)) return false;
-	d->rm = reg(d->word >> 16, x_source ? 64 : 32, false);
+	if (d->amount > 4) return false;
+	d->rm = reg(d->word >> 16, width == 64 && x_source ? 64 : 32, false);
 	arithmetic_alias(d);
 	return true;
 }
@@ -189,13 +189,13 @@ static bool memory_single(c64_decoded *d) {
 		d->form_id = (uint16_t)(d->info->opcode + 1000);
 		return true;
 	}
-	if (mode == 2) return false;  /* Unprivileged access has a different contract. */
+	/* At EL0, unprivileged LDTR/STTR (mode == 2) shares LDUR/STUR semantics. */
 	static const c64_address_mode modes[] = {
-		C64_ADDR_UNSCALED, C64_ADDR_POST, C64_ADDR_NONE, C64_ADDR_PRE
+		C64_ADDR_UNSCALED, C64_ADDR_POST, C64_ADDR_UNSCALED, C64_ADDR_PRE
 	};
 	d->address_mode = modes[mode];
 	d->imm = immediate((w >> 12) & 511, 9, 0, true);
-	if (mode != 0 && d->rn.role == C64_REG_GPR && d->rn.index == d->rd.index)
+	if ((mode == 1 || mode == 3) && d->rn.role == C64_REG_GPR && d->rn.index == d->rd.index)
 		d->overlaps = C64_OVERLAP_WRITEBACK;
 	return true;
 }

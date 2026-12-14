@@ -707,13 +707,45 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	case C64_H_UQADD_SUB: {
 		bool unsign = (h->word & rv_v_bit(29)) != 0;
 		bool sub = (h->word & rv_v_bit(13)) != 0;
+		bool scalar = (h->word & rv_v_bit(28)) != 0;
 		rv_put(e, rv_csr(0, 5, 0, 0x009)); /* vxsat = 0 */
-		if (h->length == 8) {
+		if (scalar) {
+			rv_put(e, rv_v_one_config(size));
+			e->q_size = 0;
+		} else if (h->length == 8) {
 			rv_put(e, rv_v_m1_half_config(size));
 			e->q_size = 0;
 		}
 		rv_v_op(e, sub ? (unsign ? 34u : 35u) : (unsign ? 32u : 33u), VV, d, n, m);
 		rv_v_flush_vxsat_or(e, 0);
+		if (scalar && size < 8) {
+			rv_v_config(e, size);
+			rv_v_op(e, 16, MVV, R_A0, d, 0);
+			rv_extend(e, R_A0, R_A0, 8u * size, false);
+			rv_v_config(e, 8);
+			rv_v_op(e, 23, VI, d, 0, 0);
+			rv_v_op(e, 16, MVX, d, 0, R_A0);
+		}
+		break;
+	}
+	case C64_H_VRBIT: {
+		unsigned t1 = rv_v_scratch(e, &reserved), t2 = rv_v_scratch(e, &reserved);
+		/* Reverse bits in each 8-bit lane: swap nibbles, 2-bit pairs, adjacent bits. */
+		rv_v_op(e, 40, VI, t1, n, 4);
+		rv_v_op(e, 37, VI, t2, n, 4);
+		rv_v_op(e, 10, VV, d, t1, t2);
+		rv_li(e, R_A0, 0x33u);
+		rv_v_op(e, 40, VI, t1, d, 2);
+		rv_v_op(e, 9, VX, t1, t1, R_A0);
+		rv_v_op(e, 9, VX, t2, d, R_A0);
+		rv_v_op(e, 37, VI, t2, t2, 2);
+		rv_v_op(e, 10, VV, d, t1, t2);
+		rv_li(e, R_A0, 0x55u);
+		rv_v_op(e, 40, VI, t1, d, 1);
+		rv_v_op(e, 9, VX, t1, t1, R_A0);
+		rv_v_op(e, 9, VX, t2, d, R_A0);
+		rv_v_op(e, 37, VI, t2, t2, 1);
+		rv_v_op(e, 10, VV, d, t1, t2);
 		break;
 	}
 	case C64_H_UHADD: {

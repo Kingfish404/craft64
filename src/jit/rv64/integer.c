@@ -164,10 +164,10 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 		return bitfield(e, p, rd, a, b);
 	case C64_IR_SELECT: {
 		uint32_t op = (uint32_t)(p - e->unit->ops);
-		const struct rv_sel_fold sf = e->sel_fold[op];
-		bool invert_cond = !sf.op && p->mode == C64_INCREMENT && a == b && p->condition < C64_AL;
+		const struct rv_sel_fold *sf = &e->sel_fold[op];
+		bool invert_cond = !sf->op && p->mode == C64_INCREMENT && a == b && p->condition < C64_AL;
 		bool swap_sel = false;
-		if (!sf.op && !p->imm && p->mode == C64_SELECT && e->side_flag[op] > 0 &&
+		if (!sf->op && !p->imm && p->mode == C64_SELECT && e->side_flag[op] > 0 &&
 			p->condition < C64_AL &&
 			!(e->pred_flag_op == (uint32_t)e->side_flag[op] && e->pred_cond == p->condition)) {
 			if (e->pred_flag_op == (uint32_t)e->side_flag[op] &&
@@ -234,10 +234,10 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 				rv_alu(e, R_T3, 0, R_T3, R_A0, 0);
 			}
 		}
-		if (sf.op) {
-			const c64_ir_op *dq = &e->unit->ops[e->unit->definitions[sf.delta - 1]];
-			if (sf.op == RV_SF_ADD && dq->tag == C64_IR_CONST && dq->imm == 1) {
-				if (sf.invert) {
+		if (sf->op) {
+			const c64_ir_op *dq = &e->unit->ops[e->unit->definitions[sf->delta - 1]];
+			if (sf->op == RV_SF_ADD && dq->tag == C64_IR_CONST && dq->imm == 1) {
+				if (sf->invert) {
 					rv_alu(e, rd, 0, a, rv_bool(e), 0);
 				} else {
 					rv_put(e, rv_i(RV_IMM, R_A0, 4, rv_bool(e), 1));
@@ -245,9 +245,9 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 				}
 				return rd;
 			}
-			rv_put(e, rv_scalar(sf.invert ? RV_CZERO_EQZ : RV_CZERO_NEZ, R_A0, b, rv_bool(e)));
-			unsigned f = sf.op == RV_SF_OR ? 6u : sf.op == RV_SF_XOR ? 4u : 0u;
-			unsigned hi = sf.op == RV_SF_SUB ? 32u : 0u;
+			rv_put(e, rv_scalar(sf->invert ? RV_CZERO_EQZ : RV_CZERO_NEZ, R_A0, b, rv_bool(e)));
+			unsigned f = sf->op == RV_SF_OR ? 6u : sf->op == RV_SF_XOR ? 4u : 0u;
+			unsigned hi = sf->op == RV_SF_SUB ? 32u : 0u;
 			rv_alu(e, rd, f, a, R_A0, hi);
 			return rd;
 		}

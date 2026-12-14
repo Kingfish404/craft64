@@ -152,6 +152,7 @@ cross-build: ## Cross-compile RV64GC library, CLI, worker and unit tests
 check: run-tests ## Run host unit, CLI, transport, corpus and name checks
 	@./tests/oracle/check-corpus.sh
 	@./tests/integration/wire.sh $(TEST)
+	@./tools/check/isa-coverage.sh
 	@./tools/check/names.sh
 
 sanitize: ## Run host test suite under ASan + UBSan

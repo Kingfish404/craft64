@@ -220,6 +220,9 @@ static c64_status build_map(const c64_artifact *a, uintptr_t base, uintptr_t col
 		if (!out->points)
 			return C64_ERR_NOMEM;
 	}
+	uint32_t pc_idx = 0;
+	c64_guest_pc cur_pc = a->key.pc;
+	uint64_t cur_lr = 0;
 	for (uint32_t i = 0; i < a->deopt_count; ++i) {
 		c64_deopt d = a->deopts[i];
 		if (d.reason != C64_DEOPT_MEMORY)
@@ -229,11 +232,20 @@ static c64_status build_map(const c64_artifact *a, uintptr_t base, uintptr_t col
 			c64_fault_map_destroy(out);
 			return C64_ERR_FORMAT;
 		}
+		if (d.instruction < pc_idx) {
+			pc_idx = 0;
+			cur_pc = a->key.pc;
+			cur_lr = 0;
+		}
+		while (pc_idx < d.instruction) {
+			cur_pc = c64_trace_step(cur_pc, a->key.source[pc_idx], &cur_lr);
+			++pc_idx;
+		}
 		out->points[out->count++] = (c64_fault_state){
 			map_fault_pc(base, cold_base, split_off, d.offset),
 			map_fault_pc(base, cold_base, split_off, d.recovery),
 			map_fault_pc(base, cold_base, split_off, d.slow),
-			c64_key_pc(&a->key, d.instruction),
+			cur_pc,
 			d.instruction,
 			d.element,
 			a->key.source[d.instruction],

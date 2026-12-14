@@ -171,6 +171,10 @@ enum {
 	ARENA_CODE_BYTES = 2304u << 10,
 	THREAD_ARENA_LINK_BYTES = 64u << 10,
 	THREAD_ARENA_CODE_BYTES = 256u << 10,
+	THREAD_ARENA_LARGE_LINK_BYTES = 256u << 10,
+	THREAD_ARENA_LARGE_CODE_BYTES = 1024u << 10,
+	ARENA_RW_KEEP = 4,
+	ARENA_RW_BATCH_LIMIT = 16,
 	ARENA_ACTIVE = 0,
 	ARENA_SEALED = 1,
 	ARENA_PROBATION = 2
@@ -340,11 +344,11 @@ static void evict_arenas(c64_jit *j) {
 	unsigned soft_cap, hard_limit;
 	if (is_worker) {
 		if (avail >= (UINT64_C(8) << 30)) {
-			soft_cap = 128u;
-			hard_limit = 256u;
-		} else if (avail >= (UINT64_C(4) << 30)) {
 			soft_cap = 64u;
 			hard_limit = 128u;
+		} else if (avail >= (UINT64_C(4) << 30)) {
+			soft_cap = 48u;
+			hard_limit = 96u;
 		} else if (avail >= (UINT64_C(2) << 30)) {
 			soft_cap = 32u;
 			hard_limit = 64u;
@@ -434,13 +438,14 @@ static void evict_arenas(c64_jit *j) {
 		if (j->arena_count >= before)
 			break;
 	}
-	/* Release writable code aliases on older sealed arenas (keeping the 4 most
-		recent arenas writable for +/-1 MiB direct jump patching) to enforce
-		stricter W^X and avoid double-counting memfd RX/RW mappings in RSS. */
-	if (j->rw_arena_count > 4u) {
+	/* Release writable code aliases in batches on older sealed arenas (keeping
+		the 4 most recent arenas writable for +/-1 MiB direct jump patching) to
+		enforce stricter W^X while avoiding per-arena multi-core TLB shootdowns
+		and preserving arena-pool recyclability for short-lived worker threads. */
+	if (j->rw_arena_count > ARENA_RW_BATCH_LIMIT) {
 		unsigned keep = 0;
 		c64_rx_arena *cutoff = j->arena_tail;
-		while (cutoff && keep < 4u) {
+		while (cutoff && keep < ARENA_RW_KEEP) {
 			cutoff = cutoff->prev;
 			++keep;
 		}
@@ -470,8 +475,11 @@ static void evict_arenas(c64_jit *j) {
 static c64_rx_arena *new_arena(c64_jit *j) {
 	evict_arenas(j);
 	bool is_worker = j && j->is_worker;
-	size_t link_bytes = is_worker ? THREAD_ARENA_LINK_BYTES : ARENA_LINK_BYTES;
-	size_t code_bytes = is_worker ? THREAD_ARENA_CODE_BYTES : ARENA_CODE_BYTES;
+	bool large_worker = is_worker && j->arena_count >= 2u;
+	size_t link_bytes = is_worker ? (large_worker ? THREAD_ARENA_LARGE_LINK_BYTES : THREAD_ARENA_LINK_BYTES)
+								: ARENA_LINK_BYTES;
+	size_t code_bytes = is_worker ? (large_worker ? THREAD_ARENA_LARGE_CODE_BYTES : THREAD_ARENA_CODE_BYTES)
+								: ARENA_CODE_BYTES;
 	c64_rx_arena *a = arena_pool_pop(link_bytes, code_bytes);
 	if (!a) {
 		size_t total_bytes = link_bytes + code_bytes;
@@ -513,8 +521,8 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 		a->link_bytes = link_bytes;
 		a->code_bytes = code_bytes;
 		if (code_bytes > (1024u << 10)) {
-			a->hot_off = 1024u << 10;
-			a->hot_limit = 1344u << 10;
+			a->hot_off = 768u << 10;
+			a->hot_limit = 1536u << 10;
 		} else {
 			a->hot_off = 0;
 			a->hot_limit = 0;
@@ -1136,7 +1144,7 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 		c64_direct_link l = a->links[i];
 		c64_bound_link *cell = &links[i];
 		if (l.target.value == UINT64_MAX) {
-			*cell = (c64_bound_link){.pc = 1, .is_pic = true};
+			*cell = (c64_bound_link){.count = 0, .pc = 1, .miss = (void *)(uintptr_t)1, .is_pic = true};
 			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, l.address);
 			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, l.address);
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
