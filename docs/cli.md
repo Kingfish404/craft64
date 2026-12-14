@@ -5,7 +5,7 @@ The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Put each option va
 | Option | Values and effect |
 | --- | --- |
 | `--engine` | `auto` (default), `interp` or `jit`. Auto selects the native engine on RV64 Linux and the interpreter on other supported development hosts. |
-| `--rootfs` | Directory for guest files and the ELF interpreter. The main executable is opened at the host program path. |
+| `--rootfs` | Directory for guest files and the ELF interpreter. The main executable is opened at the host program path. An explicit guest rootfs directory is mounted read-only under `--desktop` (host `/tmp` stays writable via overlay; container executions rooted at `/` remain natively writable). |
 | `--desktop` | Full Linux compatibility mode (default): local executor, writable host paths, rootfs overlay, host sockets, IPC, threads, fork and exec. |
 | `--sandbox` | Single-task deterministic sandbox mode (58-syscall isolated personality without host filesystem writes or threading). |
 | `--x86-64-runner` | Native host runner (`PATH`, command name in `PATH`, or `off`) for `EM_X86_64` child binaries (such as `felix86` or `box64`). Pre-opened above guest fds so delegation also works inside `srt-bwrap` containers, with automatic stripping of ARM64 `LD_LIBRARY_PATH` and incompatible `LD_PRELOAD`. |
@@ -50,8 +50,10 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_JIT_PRETRANSLATE` | Default pretranslation mode (`off`, `entry` or `aot`). Overridden by `--jit-pretranslate`. |
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |
 | `CRAFT64_ARTIFACT_CACHE_BYTES` | Unsigned allocation budget, default 268435456. Zero disables disk storage. Invalid text leaves the default. |
-| `CRAFT64_SHARED_CACHE` | In-memory `/dev/shm` shared translation cache directory, `off`/`0` to disable, or unset/empty to use `/dev/shm/craft64-<euid>` automatically when `--artifact-cache` is default. |
+| `CRAFT64_SHARED_CACHE` | In-memory `/dev/shm` shared translation cache directory, `off`/`0` to disable, or unset/empty to use `/dev/shm/craft64-<euid>` automatically when `--artifact-cache` is default. The target directory must be owned by `geteuid()` with mode `0700`; an explicit path that fails this check is skipped with a diagnostic on stderr. |
 | `CRAFT64_SHARED_CACHE_MB` | Optional `/dev/shm` shared translation cache capacity in MiB (up to 4096 MiB; automatic default scales with available RAM up to 3072 MiB on hosts with >=22 GiB available). |
+| `CRAFT64_AOT_BUNDLE` | Optional path to a single-file read-only `mmap` persistent AOT bundle (`.c64b`), `off`/`0` to disable, or unset to auto-load `${XDG_CACHE_HOME:-$HOME/.cache}/craft64/aot-<fingerprint>.c64b` when present. |
+| `CRAFT64_AOT_SAVE` | Set to `1` (default cache path) or an absolute file path to atomically save a compacted `.c64b` persistent AOT bundle from the active `/dev/shm` cache on clean process exit. |
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
 | `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
 | `CRAFT64_X86_64_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_X86_64` child binaries. Overridden by `--x86-64-runner`. |

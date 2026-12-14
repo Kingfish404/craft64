@@ -7,6 +7,7 @@ FLAGS="POCF"
 INTERPRETER=""
 STATIC=0
 SYSTEMD=0
+DISABLE_COMPETING=0
 BINFMT_DIR="${CRAFT64_BINFMT_PROC:-/proc/sys/fs/binfmt_misc}"
 SYSTEMD_DIR="${CRAFT64_BINFMT_D:-/etc/binfmt.d}"
 
@@ -23,6 +24,7 @@ Commands:
   systemd-conf Print a systemd-binfmt(8) drop-in configuration
   status       Inspect current binfmt_misc registration state
   register     Register craft64 in /proc/sys/fs/binfmt_misc (requires root)
+  reload       Re-register craft64 to refresh an F-pinned binary inode (requires root)
   unregister   Remove craft64 from /proc/sys/fs/binfmt_misc (requires root)
   verify       Execute an AArch64 ELF directly to verify kernel dispatch
 
@@ -31,7 +33,8 @@ Options:
   --static             Prefer craft64-static and verify no PT_INTERP (for OCI containers)
   --flags FLAGS        Subset of POCF (default: POCF)
   --name NAME          Registration entry name (default: craft64-aarch64)
-  --systemd            Also install or remove /etc/binfmt.d/<name>.conf
+  --systemd            Also install or remove /etc/binfmt.d/zz-<name>.conf
+  --disable-competing  Disable competing AArch64 handlers (e.g. qemu-aarch64)
   --help               Show this help
 EOF
 }
@@ -118,12 +121,52 @@ $(registration_line)
 EOF
 }
 
+warn_deleted_procs() {
+	interp_path=$1
+	[ -n "$interp_path" ] || return 0
+	[ -d /proc ] || return 0
+	stale=""
+	for exe_link in /proc/[0-9]*/exe; do
+		target=$(readlink "$exe_link" 2>/dev/null || true)
+		case "$target" in
+			"$interp_path (deleted)")
+				pid=${exe_link#/proc/}
+				pid=${pid%/exe}
+				stale="${stale:+$stale,}$pid"
+				;;
+		esac
+	done
+	if [ -n "$stale" ]; then
+		printf 'warning: stale (deleted) interpreter processes still running (%s); restart containers/apps: pid=%s\n' \
+			"$interp_path" "$stale" >&2
+	fi
+}
+
+disable_competing_handlers() {
+	for entry in "$BINFMT_DIR"/*; do
+		base=$(basename "$entry")
+		case "$base" in
+			register|status|"$NAME"|"*") continue ;;
+		esac
+		if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qi '7f454c46020101.*b700' "$entry"; then
+			printf '0\n' > "$entry"
+			printf 'craft64-binfmt: disabled competing handler %s\n' "$base"
+			if [ "$SYSTEMD" -eq 1 ]; then
+				mkdir -p "$SYSTEMD_DIR"
+				ln -sfn /dev/null "$SYSTEMD_DIR/$base.conf"
+				printf 'craft64-binfmt: masked %s/%s.conf -> /dev/null\n' "$SYSTEMD_DIR" "$base"
+			fi
+		fi
+	done
+}
+
 cmd_status() {
 	if [ ! -d "$BINFMT_DIR" ] || [ ! -e "$BINFMT_DIR/status" ]; then
 		printf 'binfmt_misc: not mounted at %s\n' "$BINFMT_DIR"
 		exit 3
 	fi
 	printf 'binfmt_misc: %s\n' "$(cat "$BINFMT_DIR/status")"
+	reg_interp=""
 	if [ -f "$BINFMT_DIR/$NAME" ]; then
 		printf 'entry %s: registered\n' "$NAME"
 		sed 's/^/  /' "$BINFMT_DIR/$NAME"
@@ -148,6 +191,9 @@ cmd_status() {
 			printf 'warning: competing AArch64 handler active: %s\n' "$base" >&2
 		fi
 	done
+	if [ -n "$reg_interp" ]; then
+		warn_deleted_procs "$reg_interp"
+	fi
 	[ -f "$BINFMT_DIR/$NAME" ] || exit 1
 }
 
@@ -172,6 +218,9 @@ cmd_register() {
 		printf -- '-1\n' > "$BINFMT_DIR/$NAME"
 	fi
 	registration_line > "$BINFMT_DIR/register"
+	if [ "$DISABLE_COMPETING" -eq 1 ]; then
+		disable_competing_handlers
+	fi
 	if [ "$SYSTEMD" -eq 1 ]; then
 		mkdir -p "$SYSTEMD_DIR"
 		rm -f "$SYSTEMD_DIR/$NAME.conf"
@@ -179,6 +228,26 @@ cmd_register() {
 		chmod 644 "$SYSTEMD_DIR/zz-$NAME.conf"
 	fi
 	printf 'craft64-binfmt: registered %s -> %s (flags=%s)\n' "$NAME" "$INTERPRETER" "$FLAGS"
+	warn_deleted_procs "$INTERPRETER"
+}
+
+cmd_reload() {
+	ensure_root
+	if [ -f "$BINFMT_DIR/$NAME" ]; then
+		if [ -z "$INTERPRETER" ]; then
+			INTERPRETER=$(awk '/^interpreter / {print $2; exit}' "$BINFMT_DIR/$NAME")
+		fi
+		if [ -z "${FLAGS_EXPLICIT:-}" ]; then
+			reg_flags=$(awk '/^flags:/ {print $2; exit}' "$BINFMT_DIR/$NAME")
+			if [ -n "$reg_flags" ]; then
+				FLAGS=$reg_flags
+			fi
+		fi
+	fi
+	if [ "$SYSTEMD" -eq 0 ] && [ -f "$SYSTEMD_DIR/zz-$NAME.conf" ]; then
+		SYSTEMD=1
+	fi
+	cmd_register
 }
 
 cmd_unregister() {
@@ -219,6 +288,7 @@ case "$CMD" in
 	verify) cmd_verify "$@" ;;
 esac
 
+FLAGS_EXPLICIT=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--interpreter)
@@ -228,12 +298,14 @@ while [ $# -gt 0 ]; do
 			STATIC=1; shift ;;
 		--flags)
 			[ $# -ge 2 ] || die "missing argument for --flags"
-			FLAGS=$2; shift 2 ;;
+			FLAGS=$2; FLAGS_EXPLICIT=1; shift 2 ;;
 		--name)
 			[ $# -ge 2 ] || die "missing argument for --name"
 			NAME=$2; shift 2 ;;
 		--systemd)
 			SYSTEMD=1; shift ;;
+		--disable-competing)
+			DISABLE_COMPETING=1; shift ;;
 		-h|--help)
 			usage; exit 0 ;;
 		*)
@@ -246,6 +318,7 @@ case "$CMD" in
 	systemd-conf) cmd_systemd_conf ;;
 	status) cmd_status ;;
 	register) cmd_register ;;
+	reload) cmd_reload ;;
 	unregister) cmd_unregister ;;
 	*) die "unknown command: $CMD" ;;
 esac

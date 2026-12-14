@@ -138,10 +138,16 @@ uint64_t c64_host_memory_available(void) {
 }
 
 /* An eagerly backed request must fit the host address space and physical
-	backing. The allocator can still report pressure after this admission check. */
+	backing. Use the 2 s cached MemAvailable/RLIMIT_AS floor for routine
+	requests so mmap/brk loops do not hammer /proc/meminfo and prlimit64, and
+	fall back to an exact live probe whenever the request exceeds half the
+	cached headroom. */
 bool c64_host_memory_fits(uint64_t bytes) {
 	if (bytes > SIZE_MAX)
 		return false;
+	uint64_t cached = c64_host_memory_available();
+	if (bytes <= cached / 2u)
+		return true;
 #ifdef RLIMIT_AS
 	struct rlimit limit;
 	if (getrlimit(RLIMIT_AS, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&

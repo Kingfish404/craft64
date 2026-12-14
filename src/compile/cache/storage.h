@@ -61,6 +61,9 @@ static inline bool c64_shm_get(c64_frozen *r, c64_artifact *a) {
 	return c64_shm_lookup(r, a) == C64_CACHE_HIT;
 }
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a);
+bool c64_shm_open_bundle(const char *path);
+void c64_shm_close_bundle(void);
+bool c64_shm_save_bundle(const char *path);
 void c64_shm_prefork(void);
 void c64_shm_postfork_parent(void);
 void c64_shm_fork_child(void);

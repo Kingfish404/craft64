@@ -265,6 +265,107 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_bind(e, miss[i], rv_offset(e));
 }
 
+static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_done) {
+	/* Inline RVV e8/m4 fast path for single-page Direct-VA memcpy/memmove/memset/bzero/memcmp
+		(32..256 B, or 1..256 B for MOPS). Eliminates C thunk spill/reload and validation overhead
+		while keeping <32 B on the 2-insn guest scalar fast path. */
+	bool is_cpy = kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE;
+	bool is_bzero = kind == C64_LIBC_BZERO;
+	bool is_cmp = kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP;
+	bool two_src = is_cpy || is_cmp;
+	unsigned nreg = is_bzero ? rv_core[1] : rv_core[2];
+	uint32_t fail[8];
+	unsigned nfail = 0;
+	rv_put(e, rv_i(RV_IMM, R_T0, 3, nreg, 257)); /* sltiu t0, n, 257 */
+	fail[nfail++] = rv_edge(e, rv_b(0, R_T0, 0, 0)); /* beqz t0, fail */
+	if (is_cpy) {
+		rv_alu(e, R_T0, 0, rv_core[0], rv_core[1], 32); /* sub t0, dst, src */
+		fail[nfail++] = rv_edge(e, rv_b(6, R_T0, nreg, 0)); /* bltu (dst-src), n, fail */
+	}
+	/* x0 < C64_APERTURE and (x0 & 4095) + n <= 4096 */
+	rv_shift_i(e, R_T0, rv_core[0], C64_APERTURE_BITS, C64_SHIFT_LSR);
+	fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	rv_shift_i(e, R_T0, rv_core[0], 52, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
+	rv_alu(e, R_T0, 0, R_T0, nreg, 0); /* add t0, (x0 & 4095), n */
+	rv_li(e, R_T1, 4097);
+	fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_T1, 0)); /* bgeu t0, 4097, fail */
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+	rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
+	rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+	rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0)); /* lbu t1, permissions[x0 >> 12] */
+	if (is_cmp) {
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_READ));
+		fail[nfail++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
+	} else {
+		rv_addi(e, R_T1, R_T1, -(int)(C64_PERM_READ | C64_PERM_WRITE));
+		fail[nfail++] = rv_edge(e, rv_b(1, R_T1, 0, 0)); /* needs RW, !EXEC, !aliased */
+	}
+	if (two_src) {
+		rv_shift_i(e, R_T0, rv_core[1], C64_APERTURE_BITS, C64_SHIFT_LSR);
+		fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		rv_shift_i(e, R_T0, rv_core[1], 52, C64_SHIFT_LSL);
+		rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
+		rv_alu(e, R_T0, 0, R_T0, nreg, 0);
+		rv_li(e, R_T1, 4097);
+		fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_T1, 0));
+		rv_shift_i(e, R_T0, rv_core[1], 12, C64_SHIFT_LSR);
+		rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_READ));
+		fail[nfail++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
+	}
+	rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+	rv_alu(e, R_A0, 0, rv_core[0], R_A4, 0); /* a0 = host x0 */
+	rv_move(e, R_A2, nreg);                  /* a2 = remaining n */
+	uint32_t vset_e8m4 = (0xc2u << 20) | (R_A2 << 15) | (7u << 12) | (R_T0 << 7) | RV_VECTOR;
+	if (is_cpy) {
+		rv_alu(e, R_A1, 0, rv_core[1], R_A4, 0); /* a1 = host src */
+		uint32_t loop = rv_offset(e);
+		rv_put(e, vset_e8m4);
+		rv_put(e, rv_vmem(false, 1, 0, R_A1));
+		rv_put(e, rv_vmem(true, 1, 0, R_A0));
+		rv_alu(e, R_A1, 0, R_A1, R_T0, 0);
+		rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
+		rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
+		rv_bind(e, rv_edge(e, rv_b(1, R_A2, 0, 0)), loop);
+	} else if (is_cmp) {
+		rv_alu(e, R_A1, 0, rv_core[1], R_A4, 0); /* a1 = host s2 */
+		uint32_t loop = rv_offset(e);
+		rv_put(e, vset_e8m4);
+		rv_put(e, rv_vmem(false, 1, 0, R_A0));
+		rv_put(e, rv_vmem(false, 1, 4, R_A1));
+		rv_put(e, rv_vop(25, VV, 8, 0, 4));     /* vmsne.vv v8, v0, v4 */
+		rv_put(e, rv_vop(16, MVV, R_T1, 8, 17)); /* vfirst.m t1, v8 */
+		uint32_t diff = rv_edge(e, rv_b(5, R_T1, 0, 0)); /* bge t1, zero, diff */
+		rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
+		rv_alu(e, R_A1, 0, R_A1, R_T0, 0);
+		rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
+		rv_bind(e, rv_edge(e, rv_b(1, R_A2, 0, 0)), loop);
+		rv_move(e, rv_core[0], 0);
+		uint32_t cmp_eq = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, diff, rv_offset(e));
+		rv_alu(e, R_A0, 0, R_A0, R_T1, 0);
+		rv_alu(e, R_A1, 0, R_A1, R_T1, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_A1, 0));
+		rv_alu(e, rv_core[0], 0, R_T0, R_T1, 32);
+		rv_bind(e, cmp_eq, rv_offset(e));
+	} else {
+		unsigned fill_reg = is_bzero ? 0u : rv_core[1];
+		uint32_t loop = rv_offset(e);
+		rv_put(e, vset_e8m4);
+		rv_put(e, rv_vop(23, VX, 0, 0, fill_reg)); /* vmv.v.x v0, c */
+		rv_put(e, rv_vmem(true, 1, 0, R_A0));
+		rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
+		rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
+		rv_bind(e, rv_edge(e, rv_b(1, R_A2, 0, 0)), loop);
+	}
+	*fast_done = rv_edge(e, rv_j(0, 0));
+	for (unsigned i = 0; i < nfail; ++i)
+		rv_bind(e, fail[i], rv_offset(e));
+}
+
 static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST) {
 		rv_libm_thunk_prefix(e, kind);
@@ -274,6 +375,7 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	bool is_full = !is_leaf_host && kind >= C64_THUNK_HOST_BASE;
 	uint32_t skip = UINT32_MAX;
 	uint32_t zero_ret = UINT32_MAX;
+	uint32_t rvv_done = UINT32_MAX;
 	if (e->unit->libc_thunk_mops) {
 		if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET)
 			zero_ret = rv_edge(e, rv_b(0, rv_core[2], 0, 0)); /* beqz x2, zero_ret */
@@ -299,6 +401,11 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_put(e, rv_i(RV_IMM, R_T0, 3, rv_core[1], 16)); /* sltiu t0, x1, 16 */
 		skip = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
+	if ((kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET ||
+		kind == C64_LIBC_BZERO || kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP) &&
+		rv_has(e, C64_RVV) && rv_has(e, C64_DIRECT_VA) && !rv_has(e, C64_BIASED) &&
+		!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES))
+		rv_emit_rvv_small_mem(e, kind, &rvv_done);
 	const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
 	unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
 	for (unsigned i = 0; i < nsave; ++i)
@@ -346,6 +453,8 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_T6, 0));
 	else if (!is_full)
 		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_FRAME, offsetof(c64_native_frame, thunk_ret)));
+	if (rvv_done != UINT32_MAX)
+		rv_bind(e, rvv_done, rv_offset(e));
 	if (libc_thunk_writes_mem(kind))
 		rv_addi(e, R_T4, R_T4, 1);
 	if (zero_ret != UINT32_MAX)

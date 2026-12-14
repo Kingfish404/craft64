@@ -335,8 +335,59 @@ static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a)
 		pthread_join(th[i], nullptr);
 		C64_CHECK(args[i].ok);
 	}
+	/* Persistent single-file read-only mmap AOT bundle round-trip and validation. */
+	char bundle_path[256];
+	snprintf(bundle_path, sizeof(bundle_path), "%s/aot-test.c64b", shm_dir);
+	C64_REQUIRE(c64_shm_save_bundle(bundle_path));
 	c64_shm_close();
 	C64_CHECK(!c64_shm_active());
+	C64_REQUIRE(c64_shm_open_bundle(bundle_path));
+	C64_CHECK(c64_shm_active());
+	C64_CHECK(c64_shm_exists(&r1.key));
+	C64_CHECK(c64_shm_exists(&r2.key));
+	c64_frozen bq1 = r1;
+	c64_artifact bg1 = {0};
+	C64_REQUIRE(c64_shm_lookup(&bq1, &bg1) == C64_CACHE_HIT);
+	C64_CHECK(bg1.word_count == a1.word_count &&
+				memcmp(bg1.words, a1.words, (size_t)a1.word_count * sizeof(bg1.words[0])) == 0);
+	c64_shm_close_bundle();
+	C64_CHECK(!c64_shm_active());
+	int bfd = open(bundle_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	C64_REQUIRE(bfd >= 0);
+	uint8_t b0 = 0;
+	C64_REQUIRE(pread(bfd, &b0, 1, 0) == 1);
+	b0 ^= 0xff;
+	C64_REQUIRE(pwrite(bfd, &b0, 1, 0) == 1);
+	close(bfd);
+	C64_CHECK(!c64_shm_open_bundle(bundle_path));
+	C64_CHECK(!c64_shm_active());
+	/* Reject insecure (0777) explicit cache dir and report owner_or_mode on stderr. */
+	char bad_dir[] = "/tmp/craft64-shm-bad-XXXXXX";
+	if (mkdtemp(bad_dir)) {
+		C64_REQUIRE(chmod(bad_dir, 0777) == 0);
+		int errp[2];
+		C64_REQUIRE(pipe(errp) == 0);
+		pid_t bpid = fork();
+		C64_REQUIRE(bpid >= 0);
+		if (bpid == 0) {
+			close(errp[0]);
+			(void)dup2(errp[1], STDERR_FILENO);
+			close(errp[1]);
+			c64_shm_close();
+			bool opened = c64_shm_open_dir(bad_dir, UINT64_C(8) << 20);
+			fflush(stderr);
+			_exit(opened ? 1 : 0);
+		}
+		close(errp[1]);
+		char diag[512] = {0};
+		ssize_t dn = read(errp[0], diag, sizeof(diag) - 1);
+		close(errp[0]);
+		int bst = 0;
+		C64_REQUIRE(waitpid(bpid, &bst, 0) == bpid && WIFEXITED(bst) && WEXITSTATUS(bst) == 0);
+		C64_CHECK(dn > 0 && strstr(diag, "shm_cache skipped") != nullptr &&
+					strstr(diag, "reason=owner_or_mode") != nullptr);
+		(void)rmdir(bad_dir);
+	}
 	/* Clean up temporary test directory. */
 	DIR *d = opendir(shm_dir);
 	if (d) {

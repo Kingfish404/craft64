@@ -678,6 +678,55 @@ int main(int argc, char **argv) {
 		assert(found_lo);
 		close(s);
 	}
+	{
+		/* rt_sigsuspend must deliver signals unblocked by the temporary mask
+			before restoring the caller's saved mask, without clobbering handler
+			argument x0 (sig) and without livelocking on blocked SIGCHLD. */
+		sigset_t saved_mask, block_usr1, block_chld, empty_mask, cur_mask;
+		assert(sigemptyset(&empty_mask) == 0);
+		assert(sigemptyset(&block_usr1) == 0 && sigaddset(&block_usr1, SIGUSR1) == 0);
+		assert(sigemptyset(&block_chld) == 0 && sigaddset(&block_chld, SIGCHLD) == 0);
+		assert(sigprocmask(SIG_SETMASK, NULL, &saved_mask) == 0);
+
+		struct sigaction sa, old_usr1, old_chld;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = signal_handler;
+		assert(sigemptyset(&sa.sa_mask) == 0);
+		assert(sigaction(SIGUSR1, &sa, &old_usr1) == 0);
+		assert(sigaction(SIGCHLD, &sa, &old_chld) == 0);
+
+		/* 1. Already-pending blocked SIGUSR1 unblocked by sigsuspend. */
+		delivered = 0;
+		assert(sigprocmask(SIG_BLOCK, &block_usr1, NULL) == 0);
+		assert(raise(SIGUSR1) == 0);
+		assert(delivered == 0);
+		errno = 0;
+		assert(sigsuspend(&empty_mask) == -1 && errno == EINTR);
+		assert(delivered == SIGUSR1);
+		assert(sigprocmask(SIG_SETMASK, NULL, &cur_mask) == 0);
+		assert(sigismember(&cur_mask, SIGUSR1) == 1);
+
+		/* 2. Blocked SIGCHLD from forked child (busybox sh 'true & wait' pattern). */
+		delivered = 0;
+		assert(sigprocmask(SIG_BLOCK, &block_chld, NULL) == 0);
+		pid_t cpid = fork();
+		assert(cpid >= 0);
+		if (cpid == 0)
+			_exit(0);
+		alarm(5);
+		errno = 0;
+		assert(sigsuspend(&empty_mask) == -1 && errno == EINTR);
+		alarm(0);
+		assert(delivered == SIGCHLD);
+		assert(sigprocmask(SIG_SETMASK, NULL, &cur_mask) == 0);
+		assert(sigismember(&cur_mask, SIGCHLD) == 1);
+		int cst = 0;
+		assert(waitpid(cpid, &cst, 0) == cpid && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+
+		assert(sigaction(SIGUSR1, &old_usr1, NULL) == 0);
+		assert(sigaction(SIGCHLD, &old_chld, NULL) == 0);
+		assert(sigprocmask(SIG_SETMASK, &saved_mask, NULL) == 0);
+	}
 	puts("Desktop threads, fork/exec, descriptor passing, shared mappings and epoll passed");
 	return 0;
 }

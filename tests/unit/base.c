@@ -424,11 +424,26 @@ static void image_hash(void) {
 	if (c64_host_sha256(parts, C64_COUNT(parts), &accelerated))
 		C64_CHECK(!memcmp(digest.bytes, accelerated.bytes, 32));
 }
+
+static void host_memory_queries(void) {
+	c64_test_begin("host memory availability and cached fits fast-path");
+	uint64_t avail = c64_host_memory_available();
+	C64_CHECK(avail >= 4096u);
+	C64_CHECK(c64_host_memory_fits(0));
+	C64_CHECK(c64_host_memory_fits(4096u));
+	C64_CHECK(!c64_host_memory_fits(UINT64_MAX));
+	/* Repeated queries within TTL stay consistent and fast. */
+	for (unsigned i = 0; i < 64u; ++i)
+		C64_CHECK(c64_host_memory_fits(4096u));
+	C64_CHECK(c64_host_memory_available() >= 4096u);
+}
+
 void c64_test_base(void) {
 	types_and_arithmetic();
 	endian_and_arena();
 	hashing();
 	image_hash();
+	host_memory_queries();
 	profiles();
 	contexts();
 	cli_options();

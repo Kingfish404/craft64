@@ -3,11 +3,22 @@
 typedef struct {
 	uint32_t edge[8];
 	unsigned count;
+	bool has_way1;
+	uint32_t way1_br, way1_hit;
 } misses;
 static void reject(rv_emitter *e, misses *m, unsigned f, unsigned a, unsigned b) {
 	m->edge[m->count++] = rv_edge(e, rv_b(f, a, b, 0));
 }
 static void bind_misses(rv_emitter *e, const misses *m) {
+	if (m->has_way1) {
+		rv_bind(e, m->way1_br, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1,
+						(int)(sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
+		uint32_t w1_miss = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
+		rv_addi(e, R_T1, R_T1, (int)sizeof(c64_chain_entry));
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), m->way1_hit);
+		rv_bind(e, w1_miss, rv_offset(e));
+	}
 	for (unsigned i = 0; i < m->count; ++i)
 		rv_bind(e, m->edge[i], rv_offset(e));
 }
@@ -40,12 +51,14 @@ static c64_direct_link *lookup(rv_emitter *e, misses *m, bool known, uint64_t pc
 	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
 	rv_shift_i(e, R_T2, R_A1, RV_CHAIN_BITS, C64_SHIFT_LSR);
 	rv_alu(e, R_T2, 4, R_T2, R_A1, 0);
-	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_BITS - 2, C64_SHIFT_LSL);
-	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_BITS, C64_SHIFT_LSR);
-	rv_shift_i(e, R_T2, R_T2, 5, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T2, R_T2, 6, C64_SHIFT_LSL);
 	rv_alu(e, R_T1, 0, R_T1, R_T2, 0);
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, pc)));
-	reject(e, m, 1, R_T0, R_A1);
+	m->has_way1 = true;
+	m->way1_br = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
+	m->way1_hit = rv_offset(e);
 	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
 	reject(e, m, 0, R_T2, 0);
 	if (rv_has(e, C64_ASYNC_IRQ)) {
@@ -177,7 +190,8 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		rv_put(e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
 		rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
 		rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
-	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
+	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET) &&
+				!rv_has(e, C64_ASYNC_IRQ) &&
 				e->art->link_count + (call ? 2u : 1u) <= C64_LINKS) {
 		/* Two-slot bimorphic inline cache (PIC) for indirect BR/BLR with
 			deduplicated pic_log and 0-store megamorphic bypass after 8 warmup misses. */

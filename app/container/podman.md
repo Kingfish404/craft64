@@ -110,14 +110,17 @@ rm -rf "$tmpdir"
 
 ### 1. Host-Shared `/dev/shm` JIT Cache (Fast Container Restarts & CI)
 
-Bind-mounting a single host-owned `/dev/shm` directory lets completely separate rootless Podman containers reuse compiled JIT blocks (91-99% hit rate measured on SpacemiT K1/K3, cutting warm Node.js startup by 1.56x-2.30x):
+Bind-mounting a single host-owned `0700` `/dev/shm` directory with an explicit `CRAFT64_SHARED_CACHE` path lets completely separate rootless Podman containers reuse compiled JIT blocks regardless of guest UID (91-99% hit rate measured on SpacemiT K1/K3, cutting warm Node.js startup by 1.56x-2.30x):
 
 ```sh
 mkdir -p -m 700 /dev/shm/craft64-containers
 podman run --rm --arch arm64 \
-	-v /dev/shm/craft64-containers:/dev/shm/craft64-0:rw \
+	-v /dev/shm/craft64-containers:/dev/shm/craft64-cache:rw \
+	-e CRAFT64_SHARED_CACHE=/dev/shm/craft64-cache \
 	node:20-alpine node -p 'process.arch + " " + process.version'
 ```
+
+For images that run as a non-root user (such as `USER node` / UID 1000) in rootless Podman, add `--userns=keep-id` so the bind-mounted `0700` directory UID matches `geteuid()` inside the container. Avoid hardcoding `/dev/shm/craft64-0` unless the container runs as UID 0; if an explicit `CRAFT64_SHARED_CACHE` directory fails the `geteuid()` + `0700` safety check, `craft64-static` skips it and logs `craft64: shm_cache skipped ... reason=owner_or_mode` to stderr.
 
 ### 2. Minimum Memory for Single Long-Lived Services
 
@@ -211,7 +214,8 @@ systemctl --user enable --now <app>.service
 - **PID 1 ignores unhandled `SIGTERM`**: Just like native Linux containers, running `/bin/sleep` or a bare shell script as PID 1 causes `podman stop` to wait 10 s before `SIGKILL`. Pass `--init` to forward signals cleanly.
 - **Image architecture cache mismatch**: If you previously pulled `alpine:latest` for native `riscv64`, Podman may reuse the cached manifest tag unless `--arch arm64` (or `podman pull --arch arm64 alpine:latest`) is specified explicitly.
 - **Rootless `crun` vs `runc` seccomp on older RV64 distros**: If `podman run` fails immediately with `EPERM` or `SIGSYS` inside the JIT, verify with `--security-opt seccomp=unconfined` whether the host seccomp JSON lacks `riscv_flush_icache` or `memfd_create`.
-- **Upgrading `craft64-static` while containers exist**: Re-run `./tools/container/setup-binfmt.sh` so the kernel refreshes the `F`-pinned inode, then restart running containers so `ps -eo args | grep craft64-static` shows no `(deleted)`.
+- **Upgrading `craft64-static` while containers exist**: Because `binfmt_misc` flag `F` pins the interpreter inode at registration time, always replace the binary atomically (stage `.new` + `mv -f`) and run `sudo craft64-binfmt reload` (or `./tools/container/setup-binfmt.sh --disable-competing`) so the kernel refreshes the pinned inode. Then run `craft64-binfmt status` and restart any container still listed under `stale (deleted) interpreter processes`.
+- **Release ISA packages (`release-rva23` vs `release-rva22`)**: `release-rva23` compiles static scalar code with `rv64gc_zba_zbb_zbs_zicond` only and probes vector/crypto extensions (`RVV`, `Zvbb`, `Zvbc`, `Zkn`) at runtime, so the same `craft64-static` binary runs safely on both SpacemiT K1 (`X60`) and K3 (`X100`). `--desktop` (`CRAFT64_DESKTOP=1`) is enabled by default.
 
 ## Cleanup
 

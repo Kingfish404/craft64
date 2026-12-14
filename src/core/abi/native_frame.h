@@ -10,6 +10,8 @@ enum {
 	C64_GUARD_EXIT = 128,
 	RV_CHAIN_BITS = 16,
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
+	RV_CHAIN_WAYS = 2,
+	RV_CHAIN_SET_BITS = RV_CHAIN_BITS - 1,
 	RV_SHADOW_DEPTH = 128,
 	C64_HI_TLB_BITS = 12,
 	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
@@ -19,7 +21,8 @@ enum {
 };
 
 static inline size_t rv_chain_slot(uint64_t pc) {
-	return (size_t)(((pc >> 2) ^ (pc >> (2 + RV_CHAIN_BITS))) & (RV_CHAIN_SIZE - 1));
+	return (size_t)((((pc >> 2) ^ (pc >> (2 + RV_CHAIN_BITS))) &
+					((RV_CHAIN_SIZE / RV_CHAIN_WAYS) - 1u)) << 1);
 }
 
 typedef struct {
@@ -35,6 +38,16 @@ typedef struct {
 	uint64_t kills_flags;
 } c64_chain_entry;
 static_assert(sizeof(c64_chain_entry) == 32 || sizeof(void *) != 8);
+
+static inline const c64_chain_entry *rv_chain_find(const c64_chain_entry *table, uint64_t pc) {
+	size_t idx = rv_chain_slot(pc);
+	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
+		const c64_chain_entry *ce = &table[idx + w];
+		if (ce->entry && ce->pc == pc)
+			return ce;
+	}
+	return nullptr;
+}
 
 struct c64_rx_slab;
 struct c64_bound_link;

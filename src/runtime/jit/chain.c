@@ -1,4 +1,5 @@
 #include "runtime/jit/jit.h"
+#include "runtime/jit/shared_rx.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -60,9 +61,12 @@ const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc) {
 		if (m)
 			return m;
 	}
-	if (j->bucket_count && j->buckets[0].start == 0)
-		return lookup_fault_in_bucket(&j->buckets[0], pc);
-	return nullptr;
+	if (j->bucket_count && j->buckets[0].start == 0) {
+		const c64_fault_map *m = lookup_fault_in_bucket(&j->buckets[0], pc);
+		if (m)
+			return m;
+	}
+	return c64_shared_rx_fault_map(j->shared, pc);
 }
 
 static void remove_bucket(c64_jit *j, size_t bi) {
@@ -227,6 +231,38 @@ static inline void table_page_mark(c64_jit *j, size_t idx) {
 	size_t pg = (idx * sizeof(c64_chain_entry)) >> 12;
 	j->table_pages[pg >> 6] |= UINT64_C(1) << (pg & 63u);
 }
+static inline const c64_chain_entry *table_find(const c64_jit *j, uint64_t pc) {
+	size_t idx = slot(pc);
+	if (!table_page_live(j, idx))
+		return nullptr;
+	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
+		const c64_chain_entry *ce = &j->table[idx + w];
+		if (ce->entry && ce->pc == pc)
+			return ce;
+	}
+	return nullptr;
+}
+static inline void table_insert(c64_jit *j, uint64_t pc, c64_chain_entry ce) {
+	size_t idx = slot(pc);
+	table_page_mark(j, idx);
+	c64_chain_entry *set = &j->table[idx];
+	if (set[0].pc == pc || !set[0].entry) {
+		set[0] = ce;
+	} else if (set[1].pc == pc || !set[1].entry) {
+		set[1] = ce;
+	} else {
+		set[1] = set[0];
+		set[0] = ce;
+	}
+}
+static inline void table_clear_entry(c64_jit *j, uint64_t pc, const void *base) {
+	size_t idx = slot(pc);
+	if (!table_page_live(j, idx))
+		return;
+	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w)
+		if (j->table[idx + w].entry == base)
+			j->table[idx + w] = (c64_chain_entry){0};
+}
 
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
 	return (unsigned)((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) &
@@ -261,20 +297,19 @@ static void unlink_block(c64_jit *j, const c64_jit_block *b) {
 			}
 		}
 	}
-	if (active) {
-		size_t sidx = slot(b->key.pc.value);
-		if (table_page_live(j, sidx)) {
-			c64_chain_entry *cell = &j->table[sidx];
-			if (cell->entry == b->rx.base)
-				*cell = (c64_chain_entry){0};
-		}
-	}
+	if (active)
+		table_clear_entry(j, b->key.pc.value, b->rx.base);
 }
 
 /* A slab occupies one contiguous address range within its arena bucket. Retire
 	all its direct-linked members together and compact only that bucket. */
 size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 	if (!b->rx.base) {
+		c64_jit_clear_slot(j, b);
+		return 0;
+	}
+	if (b->shared) {
+		unlink_block(j, b);
 		c64_jit_clear_slot(j, b);
 		return 0;
 	}
@@ -389,12 +424,7 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 			uint64_t pc = b->key.pc.value;
 			b->published = false;
 			refresh(j, pc, nullptr);
-			size_t sidx = slot(pc);
-			if (table_page_live(j, sidx)) {
-				c64_chain_entry *cell = &j->table[sidx];
-				if (cell->entry == b->rx.base)
-					*cell = (c64_chain_entry){0};
-			}
+			table_clear_entry(j, pc, b->rx.base);
 		}
 	}
 }
@@ -426,26 +456,29 @@ static void publish_target(c64_jit *j, c64_jit_block *b, c64_page *page) {
 	uint64_t pc = b->key.pc.value;
 	refresh(j, pc, b);
 	b->published = true;
-	size_t sidx = slot(pc);
-	table_page_mark(j, sidx);
-	j->table[sidx] = (c64_chain_entry){.pc = pc, .count = b->key.count,
-										.entry = b->rx.base,
-										.kills_flags = b->kills_flags};
+	table_insert(j, pc,
+				(c64_chain_entry){.pc = pc, .count = b->key.count, .entry = b->rx.base,
+								.kills_flags = b->kills_flags});
 }
 void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 	if (!b->rx.base)
 		return;
 	c64_jit *j = e->jit;
 	uint64_t pc = b->key.pc.value;
-	size_t idx = slot(pc);
-	if (table_page_live(j, idx) && j->table[idx].entry == b->rx.base)
+	const c64_chain_entry *existing = table_find(j, pc);
+	if (existing && existing->entry == b->rx.base)
 		return;
 	if (b->published && b != &j->prefix) {
-		c64_slab_touch(j, b->rx.slab);
-		table_page_mark(j, idx);
-		j->table[idx] = (c64_chain_entry){.pc = pc, .count = b->key.count,
-											.entry = b->rx.base,
-											.kills_flags = b->kills_flags};
+		if (!b->shared)
+			c64_slab_touch(j, b->rx.slab);
+		table_insert(j, pc,
+					(c64_chain_entry){.pc = pc, .count = b->key.count, .entry = b->rx.base,
+									.kills_flags = b->kills_flags});
+		return;
+	}
+	if (b->shared) {
+		c64_page *page = c64_translate_page(e->vm, b->key.pc.value / C64_PAGE_SIZE);
+		publish_target(j, b, page);
 		return;
 	}
 	uintptr_t start = 0, limit = 0;
@@ -474,16 +507,12 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 			if (*head)
 				(*head)->previous = &l->next;
 			*head = l;
-			size_t tidx = slot(l->pc);
-			if (table_page_live(j, tidx)) {
-				const c64_chain_entry *target = &j->table[tidx];
-				if (target->entry && target->pc == l->pc &&
-					(!l->fixed_entry || l->fixed_entry == target->entry)) {
-					l->count = target->count;
-					l->entry = target->entry;
-					if (l->rw_jump && (!l->needs_flags_kill || target->kills_flags))
-						c64_link_patch(j, l, target->entry);
-				}
+			const c64_chain_entry *target = table_find(j, l->pc);
+			if (target && (!l->fixed_entry || l->fixed_entry == target->entry)) {
+				l->count = target->count;
+				l->entry = target->entry;
+				if (l->rw_jump && (!l->needs_flags_kill || target->kills_flags))
+					c64_link_patch(j, l, target->entry);
 			}
 		}
 	}
@@ -611,21 +640,29 @@ void c64_chain_sync(c64_engine *e) {
 		((j->flags & C64_HI_VA) != 0) == hi_va &&
 		(j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) == e->vm->direct.flags;
 	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
-	if (mode_match && j->mapping_epoch == e->vm->mapping_epoch && j->code_epoch == vm_code)
+	uint64_t srx_inval = c64_shared_rx_inval_epoch(j->shared);
+	if (mode_match && j->mapping_epoch == e->vm->mapping_epoch && j->code_epoch == vm_code &&
+		j->shared_inval_epoch == srx_inval)
 		return;
 	/* Pure data-page mmap/munmap/mprotect/brk does not change code_epoch or
 		direct-VA mode; skip the O(N) block-table rescan when direct-VA is
 		already settled and no new executable pages arrived for suspended slabs. */
 	bool suspended_check = j->has_suspended && j->exec_map_epoch != e->vm->exec_map_epoch;
 	if (mode_match && j->mapping_epoch != 0 && !suspended_check && j->code_epoch == vm_code &&
+		j->shared_inval_epoch == srx_inval &&
 		(j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded)) {
 		j->mapping_epoch = e->vm->mapping_epoch;
 		return;
+	}
+	if (j->shared && vm_code != j->code_epoch) {
+		c64_shared_rx_sync(j->shared, e->vm);
+		srx_inval = c64_shared_rx_inval_epoch(j->shared);
 	}
 	/* Surgical page-range invalidation: when a guest JIT (e.g. V8) modifies or
 		protects a few code pages, discard only overlapping slabs instead of
 		clearing and relinking every block in libcef.so. */
 	if (mode_match && j->mapping_epoch != 0 && !suspended_check && vm_code > j->code_epoch &&
+		j->shared_inval_epoch == srx_inval &&
 		vm_code - j->code_epoch <= C64_CODE_INVAL_SLOTS &&
 		(j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded) &&
 		invalidate_ranges(j, e->vm, (unsigned)(vm_code - j->code_epoch))) {
@@ -664,6 +701,7 @@ void c64_chain_sync(c64_engine *e) {
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
+	j->shared_inval_epoch = srx_inval;
 	/* A block contains no host page, TLB or bias pointer. Renew an installed
 		block's lease if its source page and code-generation modes match.
 		Suspended slabs from an earlier loader run re-verify every member's
@@ -798,10 +836,8 @@ static void reactivate_wire_links(c64_jit *j, c64_jit_block *mb) {
 		if (*head)
 			(*head)->previous = &l->next;
 		*head = l;
-		size_t tidx = slot(l->pc);
-		const c64_chain_entry *target = table_page_live(j, tidx) ? &j->table[tidx] : nullptr;
-		bool valid = target && target->entry && target->pc == l->pc &&
-					(!l->fixed_entry || l->fixed_entry == target->entry);
+		const c64_chain_entry *target = table_find(j, l->pc);
+		bool valid = target && (!l->fixed_entry || l->fixed_entry == target->entry);
 		l->count = valid ? target->count : UINT64_MAX;
 		l->entry = valid ? target->entry : l->miss;
 		if (l->rw_jump)
@@ -888,6 +924,8 @@ c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc) {
 		if (b->rx.base && b->key.pc.value == pc)
 			return b;
 	}
+	if (j->shared && c64_shared_rx_source(j->shared, pc, j->flags, &j->shared_scratch))
+		return &j->shared_scratch;
 	return nullptr;
 }
 

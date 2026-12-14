@@ -19,10 +19,13 @@ static_line=$("$tool" print --static --interpreter /usr/bin/craft64-static --fla
 "$tool" systemd-conf --static --interpreter /usr/bin/craft64-static --flags POCF | grep -qxF "$static_line"
 printf '%s\n' "$static_line" | grep -q ':/usr/bin/craft64-static:POCF$'
 
-# 2. Reject malformed flags, names and non-absolute interpreter paths.
+# 2. Reject malformed flags, names and non-absolute interpreter paths, and expose reload / --disable-competing.
 ! "$tool" print --flags XYZ >/dev/null 2>&1
 ! "$tool" print --interpreter relative/craft64 >/dev/null 2>&1
 ! "$tool" print --name bad/name >/dev/null 2>&1
+"$tool" --help >"$scratch/help.out"
+grep -q 'reload' "$scratch/help.out"
+grep -q -- '--disable-competing' "$scratch/help.out"
 
 # 3. Verify status inspection and competing AArch64 handler warning on a mock procfs tree.
 mock="$scratch/binfmt_misc"

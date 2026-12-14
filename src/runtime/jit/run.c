@@ -1,6 +1,7 @@
 #include "runtime/interpreter/interpreter.h"
 #include "core/host/linux/host.h"
 #include "runtime/jit/hi_tlb.h"
+#include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
 #include "core/base/monotonic.h"
 #include "compile/pool/compiler.h"
@@ -163,6 +164,10 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	}
 	j->backend->disk.dir = -1;
 	j->backend->process = run->compiler == C64_COMPILER_PROCESS;
+	if (!j->exact) {
+		j->shared = c64_shared_rx_create();
+		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+	}
 	bool want_shm = run->cache_mode == C64_CACHE_DEFAULT && !j->exact &&
 					run->pretranslate != C64_PRETRANSLATE_AOT;
 	j->use_shm = c64_shm_enable(want_shm);
@@ -251,6 +256,11 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 		return C64_ERR_NOMEM;
 	}
 	j->backend->disk.dir = -1;
+	if (parent->shared) {
+		c64_shared_rx_flush_global(parent->shared);
+		j->shared = c64_shared_rx_retain(parent->shared);
+		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+	}
 	c64_status st = acquire_trampoline(j);
 	if (st != C64_OK) {
 		c64_jit_destroy(j);
@@ -407,9 +417,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
 			uint64_t pc = e->context.pc.value;
-			const c64_chain_entry *ce = &j->table[rv_chain_slot(pc)];
-			if (ce->entry && ce->pc == pc && admitted >= ce->count)
+			const c64_chain_entry *ce = rv_chain_find(j->table, pc);
+			if (ce && admitted >= ce->count) {
 				entry = ce->entry;
+				if (c64_shared_rx_has_pending(j->shared))
+					c64_shared_rx_flush_pending(j->shared);
+			}
 		}
 		if (!entry) {
 			c64_status st = c64_jit_lookup(e, e->context.pc, false, &b);

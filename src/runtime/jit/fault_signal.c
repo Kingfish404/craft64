@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "core/base/interrupt.h"
 #include "runtime/jit/jit.h"
+#include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -287,7 +288,8 @@ void c64_signal_interrupt(void *opaque) {
 	uintptr_t pc = regs[REG_PC];
 	const c64_jit *j = f->jit;
 	bool generated = pc - (uintptr_t)j->trampoline.base < j->trampoline.size ||
-					c64_chain_fault_map(j, pc) != nullptr;
+					c64_chain_fault_map(j, pc) != nullptr ||
+					c64_shared_rx_contains(j->shared, pc);
 	if (generated) {
 		if (async_irq)
 			regs[R_T3] = 0;

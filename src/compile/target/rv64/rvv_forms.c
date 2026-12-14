@@ -212,13 +212,13 @@ bool rv_vector_word(uint32_t w) {
 				w == rv_v_half_config(1) || w == rv_v_half_config(2) || w == rv_v_half_config(4) ||
 				w == rv_v_m1_half_config(1) || w == rv_v_m1_half_config(2) || w == rv_v_m1_half_config(4) ||
 				w == rv_v_one_config(1) || w == rv_v_one_config(2) || w == rv_v_one_config(4) ||
-				w == rv_v_one_config(8);
+				w == rv_v_one_config(8) || ((w >> 31) == 0 && ((w >> 20) & 0x7ffu) == 0xc2u);
 	if (!(w & rv_v_bit(25)))
 		return (mode == VI || mode == VV) && fn == 23; /* vmerge.vim / vmerge.vvm */
 	switch (mode) {
 	case VV:
 		return fn == 0 || fn == 2 || (fn >= 4 && fn <= 7) || (fn >= 9 && fn <= 12) || fn == 14 ||
-				fn == 23 || fn == 24 || (fn >= 26 && fn <= 29) || (fn >= 32 && fn <= 35) ||
+				fn == 23 || (fn >= 24 && fn <= 29) || (fn >= 32 && fn <= 35) ||
 				fn == 37 || fn == 39 || (fn >= 40 && fn <= 43) || fn == 48 || fn == 49;
 	case VX:
 		return fn == 0 || fn == 3 || fn == 4 || fn == 7 || (fn >= 9 && fn <= 11) || fn == 23 ||

@@ -98,12 +98,17 @@ typedef struct {
 
 static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
 static shm_region shm = {.fd = -1};
-static int shm_state; /* 0 = uninit, 1 = active, -1 = disabled/failed */
+static shm_region aot_ro = {.fd = -1};
+static int shm_state;     /* 0 = uninit, 1 = active, -1 = disabled/failed */
+static int aot_ro_active; /* 0 = closed, 1 = read-only bundle mapped */
 static bool shm_stats_enabled;
 static bool shm_stats_registered;
+static bool aot_save_registered;
+static char aot_save_path[4096];
 static uint64_t shm_proc_hits;
 static uint64_t shm_proc_misses;
 static uint64_t shm_proc_puts;
+static uint64_t aot_proc_hits;
 static thread_local uint32_t shm_tls_hits;
 
 static size_t align8(size_t n) {
@@ -179,18 +184,20 @@ static void shm_stats_dump(void) {
 	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !shm.hdr)
 		return;
 	uint64_t hits = __atomic_load_n(&shm_proc_hits, __ATOMIC_RELAXED);
+	uint64_t ahits = __atomic_load_n(&aot_proc_hits, __ATOMIC_RELAXED);
 	uint64_t misses = __atomic_load_n(&shm_proc_misses, __ATOMIC_RELAXED);
 	uint64_t puts = __atomic_load_n(&shm_proc_puts, __ATOMIC_RELAXED);
-	if (!hits && !misses && !puts)
+	if (!hits && !ahits && !misses && !puts)
 		return;
 	uint64_t entries = __atomic_load_n(&shm.hdr->entries, __ATOMIC_RELAXED);
 	uint64_t total_hits = __atomic_load_n(&shm.hdr->hits, __ATOMIC_RELAXED);
 	uint64_t used = __atomic_load_n(&shm.hdr->alloc_pos, __ATOMIC_RELAXED);
 	fprintf(stderr,
-			"craft64: shm_cache pid=%d hits=%" PRIu64 " misses=%" PRIu64 " puts=%" PRIu64
-			" shared_entries=%" PRIu64 " shared_hits=%" PRIu64 " used=%" PRIu64 "/%" PRIu64
-			" KiB\n",
-			(int)getpid(), hits, misses, puts, entries, total_hits, used >> 10, shm.capacity >> 10);
+			"craft64: shm_cache pid=%d hits=%" PRIu64 " aot_hits=%" PRIu64 " misses=%" PRIu64
+			" puts=%" PRIu64 " shared_entries=%" PRIu64 " shared_hits=%" PRIu64 " used=%" PRIu64
+			"/%" PRIu64 " KiB\n",
+			(int)getpid(), hits, ahits, misses, puts, entries, total_hits, used >> 10,
+			shm.capacity >> 10);
 }
 
 static bool shm_lock_dir(int fd) {
@@ -212,6 +219,86 @@ static bool shm_valid_header(const c64_shm_header *h, uint64_t file_size, const 
 	return h->magic == SHM_MAGIC && h->version == SHM_VERSION && h->bucket_count == SHM_BUCKETS &&
 			h->fingerprint[0] == fp[0] && h->fingerprint[1] == fp[1] && h->data_offset == dstart &&
 			h->capacity == file_size;
+}
+
+static bool shm_valid_bundle_header(const c64_shm_header *h, uint64_t file_size,
+									const uint64_t fp[2]) {
+	uint64_t dstart = shm_data_start();
+	if (file_size < dstart || file_size > SHM_HARD_MAX_CAP)
+		return false;
+	return h->magic == SHM_MAGIC && h->version == SHM_VERSION && h->bucket_count == SHM_BUCKETS &&
+			h->fingerprint[0] == fp[0] && h->fingerprint[1] == fp[1] && h->data_offset == dstart &&
+			h->capacity == file_size && h->alloc_pos >= dstart && h->alloc_pos <= file_size;
+}
+
+static bool shm_bundle_file_ok(const struct stat *st) {
+	uid_t uid = geteuid();
+	return S_ISREG(st->st_mode) && (st->st_uid == uid || st->st_uid == 0) &&
+			!(st->st_mode & 0022) && st->st_nlink <= 1;
+}
+
+static bool shm_default_bundle_path(char out[static 4096], const uint64_t fp[2]) {
+	const char *xdg = secure_getenv("XDG_CACHE_HOME");
+	char base[3800];
+	if (xdg && xdg[0] == '/') {
+		if (!c64_format(base, sizeof(base), "%s/craft64", xdg))
+			return false;
+	} else {
+		const char *home = secure_getenv("HOME");
+		if (!home || home[0] != '/')
+			return false;
+		if (!c64_format(base, sizeof(base), "%s/.cache/craft64", home))
+			return false;
+	}
+	return c64_format(out, 4096, "%s/aot-%016" PRIx64 ".c64b", base, fp[0]);
+}
+
+static bool shm_open_bundle_locked(const char *path) {
+	if (!path || path[0] != '/')
+		return false;
+	uint64_t fp[2];
+	if (!shm_fingerprint(fp))
+		return false;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !shm_bundle_file_ok(&st) || st.st_size <= 0 ||
+		(uint64_t)st.st_size > SHM_HARD_MAX_CAP) {
+		close(fd);
+		return false;
+	}
+	uint64_t size = (uint64_t)st.st_size;
+	void *map = mmap(nullptr, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED)
+		return false;
+	const c64_shm_header *hdr = map;
+	if (!shm_valid_bundle_header(hdr, size, fp)) {
+		munmap(map, (size_t)size);
+		return false;
+	}
+	if (aot_ro.base) {
+		__atomic_store_n(&aot_ro_active, 0, __ATOMIC_RELEASE);
+		munmap(aot_ro.base, (size_t)aot_ro.capacity);
+	}
+	uint32_t *buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET);
+	aot_ro = (shm_region){
+		.base = map,
+		.hdr = map,
+		.buckets = buckets,
+		.pc_buckets = buckets + SHM_BUCKETS,
+		.data_offset = hdr->data_offset,
+		.capacity = size,
+		.fd = -1,
+	};
+	__atomic_store_n(&aot_ro_active, 1, __ATOMIC_RELEASE);
+	return true;
+}
+
+static void shm_aot_save_atexit(void) {
+	if (aot_save_path[0])
+		(void)c64_shm_save_bundle(aot_save_path);
 }
 
 static int shm_elevate_fd(int fd) {
@@ -338,14 +425,26 @@ static bool shm_try_attach(int dir_fd, const char *name, const uint64_t fp[2]) {
 static bool shm_open_in_dir(const char *dir, uint64_t max_bytes, bool explicit_enable) {
 	if (!dir || dir[0] != '/')
 		return false;
-	if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+	if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+		if (explicit_enable || shm_stats_enabled)
+			fprintf(stderr, "craft64: shm_cache skipped path=%s reason=mkdir_errno_%d\n", dir, errno);
 		return false;
+	}
 	int dir_fd = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
-	if (dir_fd < 0)
+	if (dir_fd < 0) {
+		if (explicit_enable || shm_stats_enabled)
+			fprintf(stderr, "craft64: shm_cache skipped path=%s reason=open_errno_%d\n", dir, errno);
 		return false;
+	}
 	struct stat dst;
 	if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != geteuid() ||
 		(dst.st_mode & 0777) != 0700) {
+		if (explicit_enable || shm_stats_enabled)
+			fprintf(stderr,
+					"craft64: shm_cache skipped path=%s reason=owner_or_mode "
+					"(need uid=%u mode=0700, got uid=%u mode=%04o)\n",
+					dir, (unsigned)geteuid(), (unsigned)dst.st_uid,
+					(unsigned)(dst.st_mode & 0777));
 		close(dir_fd);
 		return false;
 	}
@@ -626,9 +725,35 @@ bool c64_shm_enable(bool default_on) {
 				ok = shm_open_in_dir(path, req_bytes, explicit_enable);
 		}
 	}
+	uint64_t fp[2];
+	const char *b_env = secure_getenv("CRAFT64_AOT_BUNDLE");
+	if (b_env && (b_env[0] == '\0' || strcmp(b_env, "0") == 0 || strcmp(b_env, "off") == 0)) {
+		/* Explicitly disabled. */
+	} else if (b_env && b_env[0] == '/') {
+		(void)shm_open_bundle_locked(b_env);
+	} else if (shm_fingerprint(fp)) {
+		char def_path[4096];
+		if (shm_default_bundle_path(def_path, fp))
+			(void)shm_open_bundle_locked(def_path);
+	}
+	if (ok) {
+		const char *s_env = secure_getenv("CRAFT64_AOT_SAVE");
+		if (s_env && s_env[0] && strcmp(s_env, "0") != 0 && strcmp(s_env, "off") != 0) {
+			if (s_env[0] == '/') {
+				(void)c64_format(aot_save_path, sizeof(aot_save_path), "%s", s_env);
+			} else if (shm_fingerprint(fp)) {
+				(void)shm_default_bundle_path(aot_save_path, fp);
+			}
+			if (aot_save_path[0] && !aot_save_registered) {
+				aot_save_registered = true;
+				atexit(shm_aot_save_atexit);
+			}
+		}
+	}
+	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 	__atomic_store_n(&shm_state, ok ? 1 : -1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&shm_lock);
-	return ok;
+	return ok || has_aot;
 }
 
 bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
@@ -649,29 +774,117 @@ bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
 
 void c64_shm_close(void) {
 	pthread_mutex_lock(&shm_lock);
+	__atomic_store_n(&shm_state, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&aot_ro_active, 0, __ATOMIC_RELEASE);
 	if (shm.base)
 		munmap(shm.base, (size_t)shm.capacity);
 	if (shm.fd >= 0)
 		close(shm.fd);
 	shm = (shm_region){.fd = -1};
-	__atomic_store_n(&shm_state, 0, __ATOMIC_RELEASE);
+	if (aot_ro.base)
+		munmap(aot_ro.base, (size_t)aot_ro.capacity);
+	aot_ro = (shm_region){.fd = -1};
 	pthread_mutex_unlock(&shm_lock);
 }
 
+bool c64_shm_open_bundle(const char *path) {
+	pthread_mutex_lock(&shm_lock);
+	bool ok = shm_open_bundle_locked(path);
+	pthread_mutex_unlock(&shm_lock);
+	return ok;
+}
+
+void c64_shm_close_bundle(void) {
+	pthread_mutex_lock(&shm_lock);
+	__atomic_store_n(&aot_ro_active, 0, __ATOMIC_RELEASE);
+	if (aot_ro.base)
+		munmap(aot_ro.base, (size_t)aot_ro.capacity);
+	aot_ro = (shm_region){.fd = -1};
+	pthread_mutex_unlock(&shm_lock);
+}
+
+static bool write_all_fd(int fd, const uint8_t *buf, size_t n) {
+	size_t off = 0;
+	while (off < n) {
+		ssize_t w = write(fd, buf + off, n - off);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return false;
+		off += (size_t)w;
+	}
+	return true;
+}
+
+bool c64_shm_save_bundle(const char *path) {
+	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !path || path[0] != '/')
+		return false;
+	uint64_t alloc_pos = __atomic_load_n(&shm.hdr->alloc_pos, __ATOMIC_ACQUIRE);
+	uint64_t entries = __atomic_load_n(&shm.hdr->entries, __ATOMIC_ACQUIRE);
+	if (!entries || alloc_pos < shm.data_offset || alloc_pos > shm.capacity)
+		return false;
+	uint64_t save_bytes = (alloc_pos + 4095u) & ~UINT64_C(4095);
+	if (save_bytes > shm.capacity)
+		save_bytes = shm.capacity;
+	/* Ensure parent directories exist. */
+	char dir_buf[4096];
+	size_t plen = strlen(path);
+	if (plen >= sizeof(dir_buf) - 64u)
+		return false;
+	memcpy(dir_buf, path, plen + 1u);
+	for (char *p = dir_buf + 1; *p; ++p) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(dir_buf, 0700);
+			*p = '/';
+		}
+	}
+	char tmp[4160];
+	if (!c64_format(tmp, sizeof(tmp), "%s.tmp-%ju", path, (uintmax_t)getpid()))
+		return false;
+	int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return false;
+	alignas(64) uint8_t page0[4096];
+	memcpy(page0, shm.base, sizeof(page0));
+	c64_shm_header *hdr = (c64_shm_header *)(void *)page0;
+	hdr->capacity = save_bytes;
+	hdr->committed = save_bytes;
+	hdr->alloc_pos = alloc_pos;
+	hdr->full_flag = 0;
+	bool ok = write_all_fd(fd, page0, sizeof(page0)) &&
+			write_all_fd(fd, shm.base + sizeof(page0), (size_t)(save_bytes - sizeof(page0)));
+	close(fd);
+	if (ok && rename(tmp, path) == 0)
+		return true;
+	(void)unlink(tmp);
+	return false;
+}
+
 bool c64_shm_active(void) {
-	return __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	return __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1 ||
+			__atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 }
 
 bool c64_shm_exists(const c64_block_key *key) {
-	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !key || !key->count ||
-		key->count > C64_BLOCK_INSNS)
+	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
+	if ((!has_shm && !has_aot) || !key || !key->count || key->count > C64_BLOCK_INSNS)
 		return false;
 	uint64_t h = c64_memo_hash(key);
-	uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
-	return shm_find_in_chain(&shm, head, h, key) != nullptr;
+	if (has_shm) {
+		uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
+		if (shm_find_in_chain(&shm, head, h, key) != nullptr)
+			return true;
+	}
+	if (has_aot) {
+		uint32_t ahead = aot_ro.buckets[h & (SHM_BUCKETS - 1u)];
+		return shm_find_in_chain(&aot_ro, ahead, h, key) != nullptr;
+	}
+	return false;
 }
 
-static c64_cache_lookup shm_unpack_entry(const c64_shm_entry *e, c64_artifact *a) {
+static c64_cache_lookup shm_unpack_entry(const c64_shm_entry *e, bool from_aot, c64_artifact *a) {
 	a->key.count = e->built_count;
 	a->key.flags = e->built_flags;
 	a->word_count = e->word_count;
@@ -729,52 +942,69 @@ static c64_cache_lookup shm_unpack_entry(const c64_shm_entry *e, c64_artifact *a
 			};
 		}
 	}
-	if ((++shm_tls_hits & 255u) == 0u)
-		__atomic_fetch_add(&shm.hdr->hits, 256u, __ATOMIC_RELAXED);
-	if (shm_stats_enabled)
-		__atomic_fetch_add(&shm_proc_hits, 1, __ATOMIC_RELAXED);
+	if (!from_aot) {
+		if ((++shm_tls_hits & 255u) == 0u)
+			__atomic_fetch_add(&shm.hdr->hits, 256u, __ATOMIC_RELAXED);
+		if (shm_stats_enabled)
+			__atomic_fetch_add(&shm_proc_hits, 1, __ATOMIC_RELAXED);
+	} else if (shm_stats_enabled) {
+		__atomic_fetch_add(&aot_proc_hits, 1, __ATOMIC_RELAXED);
+	}
 	return C64_CACHE_HIT;
 }
 
 c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a) {
-	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !r || !a)
+	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
+	if ((!has_shm && !has_aot) || !r || !a)
 		return C64_CACHE_MISS;
 	const c64_block_key *k = &r->key;
 	if (!k->count || k->count > C64_BLOCK_INSNS)
 		return C64_CACHE_MISS;
 	uint64_t h = c64_memo_hash(k);
-	uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
-	const c64_shm_entry *e = shm_find_in_chain(&shm, head, h, k);
+	bool from_aot = false;
+	const c64_shm_entry *e = nullptr;
+	if (has_shm) {
+		uint32_t head = __atomic_load_n(&shm.buckets[h & (SHM_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
+		e = shm_find_in_chain(&shm, head, h, k);
+	}
+	if (!e && has_aot) {
+		uint32_t ahead = aot_ro.buckets[h & (SHM_BUCKETS - 1u)];
+		e = shm_find_in_chain(&aot_ro, ahead, h, k);
+		from_aot = e != nullptr;
+	}
 	if (!e) {
 		if (shm_stats_enabled)
 			__atomic_fetch_add(&shm_proc_misses, 1, __ATOMIC_RELAXED);
 		return C64_CACHE_MISS;
 	}
 	a->key = *k;
-	c64_cache_lookup lk = shm_unpack_entry(e, a);
+	c64_cache_lookup lk = shm_unpack_entry(e, from_aot, a);
 	if (lk == C64_CACHE_HIT) {
+		if (from_aot && aot_save_path[0])
+			(void)c64_shm_put(k, a);
 		r->key.count = e->built_count;
 		r->key.flags = e->built_flags;
 	}
 	return lk;
 }
 
-c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bool exact,
-									const c64_digest *profile, const uint8_t *page_data,
-									c64_artifact *a) {
-	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !profile || !page_data || !a ||
-		(pc & 3u) != 0)
-		return C64_CACHE_MISS;
+static c64_cache_lookup shm_lookup_pc_in(const shm_region *reg, bool from_aot, uint64_t pc,
+										uint32_t flags, uint32_t abi, bool exact,
+										const c64_digest *profile, const uint8_t *page_data,
+										c64_artifact *a) {
 	uint64_t h = shm_pc_hash(pc, flags, abi, exact, profile);
-	uint32_t off8 = __atomic_load_n(&shm.pc_buckets[h & (SHM_PC_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
+	uint32_t off8 = from_aot
+						? reg->pc_buckets[h & (SHM_PC_BUCKETS - 1u)]
+						: __atomic_load_n(&reg->pc_buckets[h & (SHM_PC_BUCKETS - 1u)], __ATOMIC_ACQUIRE);
 	uint64_t page_num = pc >> 12;
 	uint32_t page_off = (uint32_t)(pc & (C64_PAGE_SIZE - 1u));
 	for (unsigned step = 0; off8 && step < SHM_MAX_CHAIN; ++step) {
 		uint64_t off = (uint64_t)off8 << 3;
-		if (off < shm.data_offset || off > shm.capacity - sizeof(c64_shm_entry))
+		if (off < reg->data_offset || off > reg->capacity - sizeof(c64_shm_entry))
 			return C64_CACHE_MISS;
-		const c64_shm_entry *e = (const c64_shm_entry *)(const void *)(shm.base + off);
-		if (!shm_entry_valid(e, off, shm.capacity))
+		const c64_shm_entry *e = (const c64_shm_entry *)(const void *)(reg->base + off);
+		if (!shm_entry_valid(e, off, reg->capacity))
 			return C64_CACHE_MISS;
 		if (e->pc == pc && e->req_flags == flags && e->abi == abi && e->exact == (uint8_t)exact &&
 			memcmp(e->profile.bytes, profile->bytes, 32) == 0) {
@@ -803,12 +1033,36 @@ c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bo
 				a->key.exact = exact;
 				a->key.profile = *profile;
 				memcpy(a->key.source, e->payload, (size_t)e->built_count * sizeof(uint32_t));
-				return shm_unpack_entry(e, a);
+				c64_cache_lookup lk = shm_unpack_entry(e, from_aot, a);
+				if (lk == C64_CACHE_HIT && from_aot && aot_save_path[0]) {
+					c64_block_key rk = a->key;
+					rk.count = e->req_count;
+					rk.flags = e->req_flags;
+					memcpy(rk.source, e->payload, (size_t)e->req_count * sizeof(uint32_t));
+					(void)c64_shm_put(&rk, a);
+				}
+				return lk;
 			}
 		}
-		off8 = __atomic_load_n(&e->next_pc_off8, __ATOMIC_ACQUIRE);
+		off8 = from_aot ? e->next_pc_off8
+						: __atomic_load_n(&e->next_pc_off8, __ATOMIC_ACQUIRE);
 	}
 	return C64_CACHE_MISS;
+}
+
+c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bool exact,
+									const c64_digest *profile, const uint8_t *page_data,
+									c64_artifact *a) {
+	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
+	if ((!has_shm && !has_aot) || !profile || !page_data || !a || (pc & 3u) != 0)
+		return C64_CACHE_MISS;
+	c64_cache_lookup lk =
+		has_shm ? shm_lookup_pc_in(&shm, false, pc, flags, abi, exact, profile, page_data, a)
+				: C64_CACHE_MISS;
+	if (lk == C64_CACHE_MISS && has_aot)
+		lk = shm_lookup_pc_in(&aot_ro, true, pc, flags, abi, exact, profile, page_data, a);
+	return lk;
 }
 
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
@@ -947,6 +1201,8 @@ void c64_shm_fork_child(void) {
 	__atomic_store_n(&shm_proc_hits, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&shm_proc_misses, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&shm_proc_puts, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&aot_proc_hits, 0, __ATOMIC_RELAXED);
+	aot_save_path[0] = '\0';
 	shm_tls_hits = 0;
 }
 
@@ -961,6 +1217,15 @@ bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
 	return false;
 }
 void c64_shm_close(void) {}
+bool c64_shm_open_bundle(const char *path) {
+	(void)path;
+	return false;
+}
+void c64_shm_close_bundle(void) {}
+bool c64_shm_save_bundle(const char *path) {
+	(void)path;
+	return false;
+}
 bool c64_shm_active(void) {
 	return false;
 }

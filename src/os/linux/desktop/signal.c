@@ -187,8 +187,10 @@ static unsigned dequeue(c64_thread *t, uint64_t mask, siginfo_t *info) {
 	return sig;
 }
 
-static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code, uint64_t fault_addr,
-					const siginfo_t *info) {
+static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code,
+							uint64_t fault_addr, const siginfo_t *info, uint64_t restore_mask, bool *invoked) {
+	if (invoked)
+		*invoked = false;
 	c64_process *p = t->process;
 	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
 	uint64_t bit = UINT64_C(1) << index;
@@ -255,7 +257,7 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 	} else
 		memcpy(frame, info, sizeof(*info));
 	memcpy(frame + uc + 16, t->altstack, 24);
-	c64_store_le64(frame + mask_at, mask);
+	c64_store_le64(frame + mask_at, restore_mask);
 	memcpy(frame + regs_at, ctx->x, sizeof(ctx->x));
 	c64_store_le64(frame + machine + 256, ctx->sp);
 	c64_store_le64(frame + machine + 264, ctx->pc.value);
@@ -277,7 +279,15 @@ static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handl
 	ctx->x[30] = (flags & 0x04000000) ? c64_load_le64(action + 16) : p->sigreturn_pc;
 	c64_clear_monitor(t->engine);
 	set_mask(t, mask | c64_load_le64(action + 24) | ((flags & SA_NODEFER) ? 0 : bit));
+	if (invoked)
+		*invoked = true;
 	return true;
+}
+
+static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code, uint64_t fault_addr,
+					const siginfo_t *info) {
+	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
+	return deliver_signal(t, index, sync, require_handler, si_code, fault_addr, info, mask, nullptr);
 }
 
 void c64_desktop_deliver(c64_thread *t) {
@@ -406,7 +416,19 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 		__atomic_store_n(&t->sigmask, mask, __ATOMIC_RELEASE);
 		t->wait_mask = unblocked;
 		siginfo_t info = {0};
-		unsigned sig = dequeue(t, unblocked, &info);
+		unsigned sig = 0;
+		uint64_t hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & unblocked;
+		if (hp) {
+			unsigned cand = (unsigned)__builtin_ctzll(hp) + 1;
+			uint64_t bit = UINT64_C(1) << (cand - 1);
+			if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
+				sig = cand;
+				info.si_signo = (int)sig;
+				info.si_code = SI_USER;
+			}
+		}
+		if (!sig)
+			sig = dequeue(t, unblocked, &info);
 		pthread_mutex_unlock(&p->thread_lock);
 		if (!sig) {
 			uint64_t host_mask = unblocked | wake;
@@ -414,21 +436,39 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			if (rc > 0 && rc != SIGURG)
 				sig = (unsigned)rc;
 			else {
-				pthread_mutex_lock(&p->thread_lock);
-				sig = dequeue(t, unblocked, &info);
-				pthread_mutex_unlock(&p->thread_lock);
+				hp = __atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE) & unblocked;
+				if (hp) {
+					unsigned cand = (unsigned)__builtin_ctzll(hp) + 1;
+					uint64_t bit = UINT64_C(1) << (cand - 1);
+					if (__atomic_fetch_and(&t->host_pending, ~bit, __ATOMIC_ACQ_REL) & bit) {
+						sig = cand;
+						info.si_signo = (int)sig;
+						info.si_code = SI_USER;
+					}
+				}
+				if (!sig) {
+					pthread_mutex_lock(&p->thread_lock);
+					sig = dequeue(t, unblocked, &info);
+					pthread_mutex_unlock(&p->thread_lock);
+				}
 			}
 		}
 		pthread_mutex_lock(&p->thread_lock);
 		t->wait_mask = 0;
-		if (sig)
-			(void)enqueue(t, sig, &info);
-		__atomic_store_n(&t->sigmask, saved, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&p->thread_lock);
 		(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old_host, nullptr, sizeof(old_host));
 		t->host_sigmask_valid = false;
-		if (sig)
-			c64_desktop_deliver(t);
+		/* Deliver while t->sigmask is still the temporary sigsuspend mask, saving
+			the caller's original mask in uc_sigmask (restored on rt_sigreturn) and
+			recording -EINTR as the saved syscall return value in the frame. */
+		if (sig) {
+			bool invoked = false;
+			t->engine->context.x[0] = (uint64_t)(int64_t)-EINTR;
+			(void)deliver_signal(t, sig - 1, false, false, 0, 0, &info, saved, &invoked);
+			if (invoked)
+				return (int64_t)t->engine->context.x[0];
+		}
+		set_mask(t, saved);
 		return -EINTR;
 	}
 	if (nr == 136 && c64_current_thread) { /* rt_sigpending */

@@ -49,7 +49,7 @@ typedef struct {
 	uint64_t incoming_epoch;
 	uint8_t guard_fails;
 	int8_t page2_delta;
-	bool negative, helper, kills_flags, unguarded, published;
+	bool negative, helper, kills_flags, unguarded, published, shared;
 } c64_jit_block;
 typedef struct c64_bound_link {
 	uint64_t count;
@@ -76,6 +76,7 @@ typedef struct {
 } c64_host_bucket;
 typedef struct c64_rx_slab c64_rx_slab;
 typedef struct c64_rx_arena c64_rx_arena;
+typedef struct c64_shared_rx c64_shared_rx;
 typedef struct c64_jit {
 	c64_bound_link **pic_log;
 	uint64_t pic_log_len;
@@ -123,6 +124,10 @@ typedef struct c64_jit {
 	uint8_t *set_ref;
 	uint64_t *set_tags;
 	c64_jit_block *blocks;
+	c64_shared_rx *shared;
+	uint64_t shared_icache_epoch;
+	uint64_t shared_inval_epoch;
+	c64_jit_block shared_scratch;
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, pic_log_len) == offsetof(c64_jit_hot, pic_log_len) &&

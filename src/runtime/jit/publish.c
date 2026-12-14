@@ -365,9 +365,13 @@ c64_status c64_publish_links(const c64_artifact *a, c64_jit *j, bool locally_com
 			size_t tidx = rv_chain_slot(cell->pc);
 			size_t tpg = (tidx * sizeof(c64_chain_entry)) >> 12;
 			if (j->table_pages[tpg >> 6] & (UINT64_C(1) << (tpg & 63u))) {
-				const c64_chain_entry *target = &j->table[tidx];
-				if (target->pc == cell->pc)
-					bind_jump(s, cell, target->entry);
+				for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
+					const c64_chain_entry *target = &j->table[tidx + w];
+					if (target->entry && target->pc == cell->pc) {
+						bind_jump(s, cell, target->entry);
+						break;
+					}
+				}
 			}
 		}
 	}

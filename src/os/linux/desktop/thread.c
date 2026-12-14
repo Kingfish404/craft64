@@ -733,7 +733,7 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		bool keep_parent_direct = direct && pipe2(sync_fd, O_CLOEXEC) == 0;
 		if (direct && !keep_parent_direct)
 			c64_direct_close(p->vm, true);
-		if (keep_parent_direct && cur->engine && cur->engine->jit)
+		if (cur->engine && cur->engine->jit)
 			c64_jit_prefork(cur->engine->jit);
 		c64_memo_prefork();
 		c64_jit_pool_prefork();
