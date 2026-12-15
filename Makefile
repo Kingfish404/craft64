@@ -3,12 +3,16 @@
 BUILD_ROOT ?= build
 BUILD_DIR ?= $(if $(PGO),$(BUILD_ROOT)/pgo/$(notdir $(firstword $(CC)))/$(PGO),$(BUILD_ROOT)/host)
 CROSS_COMPILE ?= riscv64-linux-gnu-
-c23_compiler = $(shell for tool in $(1); do \
-	if command -v $$tool >/dev/null && $$tool -std=c23 -E -x c /dev/null >/dev/null 2>&1; \
-	then echo $$tool; exit; fi; done; \
+c23_probe_source = static thread_local int c23_tls; struct c23_probe { alignas(16) int value; }; static_assert(alignof(struct c23_probe) == 16); [[nodiscard]] static bool c23_probe(void) { int one = 1; typeof(one) copy = one; void *pointer = nullptr; return pointer == nullptr && copy == 1 && c23_tls == 0; } int main(void) { return c23_probe() ? 0 : 1; }
+c23_probe = $(shell printf '%s\n' '$(c23_probe_source)' | $(1) $(2) -Wall -Wextra -Werror -Wpedantic -x c -c -o /dev/null - >/dev/null 2>&1 && echo yes)
+c23_compiler = $(shell for standard in c23 c2x; do \
 	for tool in $(1); do \
-	if command -v $$tool >/dev/null && $$tool -std=c2x -E -x c /dev/null >/dev/null 2>&1; \
-	then echo $$tool; exit; fi; done; echo $(firstword $(1)))
+		if command -v $$tool >/dev/null 2>&1 && \
+			printf '%s\n' '$(c23_probe_source)' | $$tool -std=$$standard -Wall -Wextra -Werror -Wpedantic -x c -c -o /dev/null - >/dev/null 2>&1; then \
+			echo $$tool; exit; \
+		fi; \
+	done; \
+	done; echo $(firstword $(1)))
 ifneq ($(filter default undefined,$(origin CC)),)
 CC := $(call c23_compiler,cc clang gcc gcc-16 gcc-15 gcc-14)
 # Exercise a second C23 frontend in the sanitizer gate when one is installed.
@@ -32,8 +36,13 @@ QEMU_VECTOR_CPU ?= $(QEMU_SCALAR_CPU),v=true,vext_spec=v1.0
 QEMU_LD_PREFIX ?= /usr/riscv64-linux-gnu
 RV64_RUN = $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) $(if $(QEMU_CPU),-cpu $(QEMU_CPU))
 
-C23_STD := $(shell if $(CC) -std=c23 -E -x c /dev/null >/dev/null 2>&1; then echo -std=c23; else echo -std=c2x; fi)
-cc_is_clang := $(findstring clang,$(shell $(CC) --version))
+C23_STD := $(if $(call c23_probe,$(CC),-std=c23),-std=c23,$(if $(call c23_probe,$(CC),-std=c2x),-std=c2x,))
+ifneq ($(strip $(if $(MAKECMDGOALS),$(filter-out help clean uninstall install-binfmt uninstall-binfmt,$(MAKECMDGOALS)),all)),)
+ifeq ($(strip $(C23_STD)),)
+$(error CC='$(CC)' cannot compile the C23 features required by CRaft64 with -std=c23 or -std=c2x)
+endif
+endif
+cc_is_clang := $(findstring clang,$(shell $(CC) --version 2>/dev/null))
 GCC_STRICT := $(if $(cc_is_clang),,-Wlogical-op -Wduplicated-cond -Wduplicated-branches)
 STRICT := $(C23_STD) -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
 	-Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations \

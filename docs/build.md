@@ -1,6 +1,6 @@
 # Build and distribution
 
-The core build uses GNU Make, a C23 compiler (falling back to `-std=c2x` on GCC 13), an archiver, libc, libm and POSIX threads. Runtime sources use `-std=c23` (or `-std=c2x`) with warnings treated as errors. Floating-point semantics are compiled with rounding-mode support and contraction disabled. Make probes candidate compiler drivers when `CC` is unset. A versioned GCC or Clang driver can be set explicitly.
+The core build uses GNU Make, a C23 compiler (falling back to `-std=c2x` on GCC 13), an archiver, libc, libm and POSIX threads. Runtime sources use `-std=c23` (or `-std=c2x`) with warnings treated as errors. Make compiles a small probe for the C23 features used by the project and stops with a clear diagnostic if the selected compiler cannot compile them. Floating-point semantics are compiled with rounding-mode support and contraction disabled. Make probes candidate compiler drivers when `CC` is unset. A versioned GCC or Clang driver can be set explicitly.
 
 ```sh
 make help
