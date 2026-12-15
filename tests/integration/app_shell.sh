@@ -31,6 +31,7 @@ export XDG_DATA_HOME="$WORK/xdg-data"
 export XDG_CACHE_HOME="$WORK/xdg-cache"
 export XDG_RUNTIME_DIR="$WORK/xdg-runtime"
 export XDG_CONFIG_HOME="$WORK/xdg-config"
+unset DBUS_SESSION_BUS_ADDRESS CRAFT64_CGROUP CRAFT64_RC_SYSTEM CRAFT64_RC_USER || true
 mkdir -p "$HOME/Applications" "$HOME/Desktop" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$WORK/bin"
 
 # Mock craft64 binary that executes the guest payload directly (after '--').
@@ -551,13 +552,15 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
 	zf.writestr("AndroidManifest.xml", b"stub")
 PY
 "$APP_TOOL" install "$WORK/demo.apk" --id demo-apk --json >/dev/null
-test -f "$HOME/Applications/demo-apk/app.apk"
-test -f "$HOME/Applications/demo-apk/icon.png"
+test -L "$HOME/Applications/demo-apk/current"
+test -f "$HOME/Applications/demo-apk/current/app.apk"
+test -f "$HOME/Applications/demo-apk/current/icon.png"
 test -f "$XDG_DATA_HOME/applications/craft64-apk-handler.desktop"
 python3 - "$HOME/Applications/demo-apk/app.json" <<'PY'
 import json, sys
 m = json.loads(open(sys.argv[1]).read())
 assert m["name"] != "app", f"APK fallback name must use original filename stem, got {m['name']!r}"
+assert m["apk"] == "current/app.apk"
 PY
 "$APP_TOOL" uninstall demo-apk --json >/dev/null
 test ! -d "$HOME/Applications/demo-apk"
@@ -701,5 +704,122 @@ printf '%s\n' "$comp_out" | grep -q 'COMPS:.*et'
 if command -v zsh >/dev/null 2>&1; then
 	zsh -n "$BASE/tools/completions/_craft64"
 fi
+
+# ============================================================================
+# 4. Stage 4 (V2): craft64rc, .AppImage + atomic slot upgrade, binfmt-profiles.ini, cgroup v2
+# ============================================================================
+
+# Re-register easyeda-pro (was unregistered in Stage 1B) for V2 checks.
+"$APP_TOOL" register "$HOME/Applications/easyeda-pro" --no-shortcut --json >/dev/null
+
+# --- 4.1 craft64rc (system + user override precedence) ---
+sys_rc="$WORK/sys-craft64rc"
+usr_rc="$XDG_CONFIG_HOME/craft64/craft64rc"
+mkdir -p "$(dirname "$usr_rc")"
+cat >"$sys_rc" <<'INI'
+[defaults]
+gpu = sw
+env.RC_LAYER = system-default
+env.RC_ONLY_SYS = yes
+args = --sys-flag
+
+[app:easyeda-pro]
+env.RC_LAYER = system-app
+INI
+cat >"$usr_rc" <<'INI'
+[defaults]
+env.RC_LAYER = user-default
+cgroup = off
+
+[app:easyeda-pro]
+env.RC_LAYER = user-app
+unset_env = RC_ONLY_SYS
+extra_args = --user-flag
+INI
+rc_dry="$(CRAFT64_RC_SYSTEM="$sys_rc" CRAFT64_RC_USER="$usr_rc" "$APP_TOOL" run easyeda-pro --dry-run --json)"
+python3 - "$rc_dry" "$sys_rc" "$usr_rc" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])["data"]
+assert d["gpu_mode"] == "sw", d
+assert d["env_set"]["RC_LAYER"] == "user-app", d["env_set"]
+assert "RC_ONLY_SYS" not in d["env_set"] and "RC_ONLY_SYS" in d["env_unset"]
+assert "--sys-flag" in d["argv"] and "--user-flag" in d["argv"]
+assert d["cgroup_mode"] == "off"
+assert d["config_files"] == [sys.argv[2], sys.argv[3]]
+PY
+rm -f "$sys_rc" "$usr_rc"
+
+# --- 4.2 Local .AppImage install (fallback --appimage-extract) + alternating-slot atomic upgrade ---
+cat >"$WORK/fake-app.AppImage" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--appimage-extract" ]; then
+	mkdir -p squashfs-root/usr/bin squashfs-root/usr/lib
+	printf '#!/bin/sh\necho appimage-v1\n' >squashfs-root/AppRun
+	chmod +x squashfs-root/AppRun
+	printf '[Desktop Entry]\nType=Application\nName=Fake AppImage\nExec=AppRun\nStartupWMClass=fake-ai\n' >squashfs-root/fake.desktop
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "$WORK/fake-app.AppImage"
+ai_inst="$("$APP_TOOL" install "$WORK/fake-app.AppImage" --id fake-ai --no-shortcut --json)"
+python3 - "$ai_inst" "$HOME/Applications/fake-ai" <<'PY'
+import json, os, sys
+from pathlib import Path
+r = json.loads(sys.argv[1])
+assert r["ok"] is True and r["data"]["format"] == "appimage" and r["data"]["slot"] == "slot-a"
+base = Path(sys.argv[2])
+assert os.readlink(base / "current") == "slot-a"
+m = json.loads((base / "app.json").read_text())
+assert m["exec"] == "current/AppRun" and m["wm_class"] == "fake-ai"
+PY
+
+# Atomic alternating-slot upgrade: slot-a -> slot-b, then slot-b -> slot-a, preserving user data.
+mkdir -p "$XDG_CONFIG_HOME/fake-ai"
+printf 'persist-across-upgrade\n' >"$XDG_CONFIG_HOME/fake-ai/state.txt"
+cat >"$WORK/fake-app-v2.AppImage" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--appimage-extract" ]; then
+	mkdir -p squashfs-root/usr/bin
+	printf '#!/bin/sh\necho appimage-v2\n' >squashfs-root/AppRun
+	chmod +x squashfs-root/AppRun
+	printf '[Desktop Entry]\nType=Application\nName=Fake AppImage V2\nExec=AppRun\nStartupWMClass=fake-ai\n' >squashfs-root/fake.desktop
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "$WORK/fake-app-v2.AppImage"
+ai_up="$("$APP_TOOL" upgrade fake-ai "$WORK/fake-app-v2.AppImage" --no-shortcut --json)"
+python3 - "$ai_up" "$HOME/Applications/fake-ai" <<'PY'
+import json, os, sys
+from pathlib import Path
+r = json.loads(sys.argv[1])
+assert r["ok"] is True and r["data"]["slot"] == "slot-b" and r["data"]["previous_slot"] == "slot-a"
+base = Path(sys.argv[2])
+assert os.readlink(base / "current") == "slot-b"
+assert not (base / "slot-a").exists()
+assert json.loads((base / "app.json").read_text())["name"] == "Fake AppImage V2"
+PY
+grep -q "persist-across-upgrade" "$XDG_CONFIG_HOME/fake-ai/state.txt"
+# Upgrading an external app must be rejected (exit 10).
+rc=0
+"$APP_TOOL" upgrade easyeda-pro "$WORK/fake-app-v2.AppImage" --json >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 10 ]
+"$APP_TOOL" uninstall fake-ai --json >/dev/null
+test ! -d "$HOME/Applications/fake-ai"
+grep -q "persist-across-upgrade" "$XDG_CONFIG_HOME/fake-ai/state.txt"
+
+# --- 4.3 binfmt-profiles.ini auto-generation ---
+"$APP_TOOL" reindex --json >/dev/null
+bf_ini="$XDG_CACHE_HOME/craft64/binfmt-profiles.ini"
+test -f "$bf_ini"
+grep -q "id=easyeda-pro" "$bf_ini"
+grep -q "arg=--no-sandbox" "$bf_ini"
+grep -q "env=ELECTRON_DISABLE_SANDBOX=1" "$bf_ini"
+
+# --- 4.4 cgroup v2 enforcement check (CRAFT64_CGROUP=on fails with 12 when systemd user bus unavailable) ---
+rc=0
+CRAFT64_CGROUP=on "$APP_TOOL" run easyeda-pro </dev/null >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 12 ]
 
 echo "app_shell integration checks passed"

@@ -1018,6 +1018,8 @@ static void fuzz_async_interrupt(unsigned tid, rng_t *r, c64_engine *ref, c64_en
 	/* Reference oracle runs uninterrupted to completion. */
 	c64_budget total_bud = {.present = true, .instructions = 4096u};
 	c64_report_view rr = c64_engine_run(ref, total_bud);
+	if (rr.kind == C64_EXIT_LIMIT)
+		return;
 
 	bool open_async = (rng_u32(r) & 1u) != 0;
 	bool prev_threaded = __atomic_load_n(&jit->vm->threaded, __ATOMIC_RELAXED);

@@ -11,6 +11,9 @@ typedef struct {
 	const c64_ir *unit;
 	uint32_t q_loaded, q_dirty;
 	unsigned q_size;
+	uint32_t vset_word, vset_pos;
+	uint8_t vxrm_mode;
+	bool vxsat_pending, loop_defers_vxsat;
 	uint32_t f_loaded, f_dirty, f_double;
 	uint8_t f_reg[32];
 	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
@@ -56,7 +59,7 @@ typedef struct {
 		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
 		uint64_t target;
 		uint32_t f_dirty, f_double;
-		bool defer_in_stub, fallback_nzcv, flush_fflags;
+		bool defer_in_stub, fallback_nzcv, flush_fflags, flush_vxsat;
 	} side[RV_SIDE_LIMIT];
 	uint32_t origin_pc[C64_BLOCK_INSNS];
 	uint32_t diamond_checked[C64_BLOCK_INSNS];
@@ -66,7 +69,7 @@ typedef struct {
 		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t hi_tlb_br, hi_tlb_resume;
 		uint32_t f_dirty, f_double;
-		bool sync_exit, flush_fflags, defer_flag;
+		bool sync_exit, flush_fflags, flush_vxsat, defer_flag;
 		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
 	} vec_cold[C64_BLOCK_INSNS];
 	uint32_t last[RV_VALUES], uses[RV_VALUES];
@@ -95,8 +98,9 @@ typedef struct {
 		uint32_t q_dirty, q_loaded;
 		uint32_t f_dirty, f_double;
 		unsigned count;
-		uint8_t q_size;
-		bool flush_fflags;
+		uint8_t q_size, vxrm_mode;
+		uint32_t vset_word;
+		bool flush_fflags, flush_vxsat;
 	} cold[C64_FAULTS];
 	c64_upper upper[RV_VALUES];
 	int locations[RV_VALUES];
@@ -124,11 +128,12 @@ void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
 void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t dbl_mask);
 void rv_vector_loop_sync(rv_emitter *e);
-void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);
+void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size, uint32_t vset_word,
+							uint8_t vxrm_mode, bool clear_vxsat);
 void rv_vector_cold_f_reload(rv_emitter *e);
 void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty);
 void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uint32_t f_double,
-							bool flush_fflags);
+							bool flush_fflags, bool flush_vxsat);
 void rv_vector_cold(rv_emitter *e);
 void rv_measure(rv_emitter *e);
 void rv_count(rv_emitter *e, int offset);
@@ -155,7 +160,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u);
 void rv_chain_return(rv_emitter *e);
 void rv_call_preserve(rv_emitter *e, bool restore);
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
-					uint32_t f_dirty, uint32_t f_double, bool flush_fflags);
+					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat);
 void rv_fault_defer_flags(rv_emitter *e, uint32_t fop);
 void rv_fault_zext(rv_emitter *e, uint32_t fop);
 void rv_fault_const_writes(rv_emitter *e, uint32_t fop);

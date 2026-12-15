@@ -260,7 +260,7 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
 			}
 			/* The cold path reconstructs the guest address from the live operands
 				of this element and classifies the first denied byte. */
-			regs[REG_PC] = p->slow_pc;
+			regs[REG_PC] = c64_fault_slow_pc(map, p);
 			return;
 		}
 	}

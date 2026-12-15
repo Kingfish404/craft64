@@ -425,6 +425,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				e->checked_gpr &= e->diamond_checked[i];
 				e->pred_flag_op = 0;
 				e->a0_val = 0;
+				e->vset_pos = 0;
+				e->vxrm_mode = 0;
 				for (uint32_t v = 0; v < u->values; ++v) {
 					if (!e->checked_val[v])
 						continue;
@@ -458,7 +460,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				if ((u->ops[op].tag == C64_IR_LOAD || u->ops[op].tag == C64_IR_STORE) &&
 					(!rv_has(e, C64_DIRECT_VA) ||
 					(!e->loop_q_pin && !e->loop_q_ro && !e->loop_f_pin && !e->loop_f_ro &&
-					i >= last_simd && (e->q_loaded || e->q_dirty || e->q_size)))) {
+					!e->loop_defers_fflags && !e->loop_defers_vxsat &&
+					i >= last_simd && (e->q_loaded || e->q_dirty || e->q_size || e->vxsat_pending)))) {
 					e->a0_val = 0;
 					rv_vector_flush(e);
 				}
@@ -487,7 +490,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					op > e->flag_op)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
 				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-									e->fflags_pending || e->loop_defers_fflags);
+									e->fflags_pending || e->loop_defers_fflags,
+									e->vxsat_pending || e->loop_defers_vxsat);
 				rv_capsule_transfer(e, false);
 				if (!skip_t3)
 					rv_addi(e, R_T3, R_T3, (int)(u->instructions - i - 1));
@@ -500,7 +504,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		}
 		if (u->vector_prefix) {
 			if (e->loop_q_pin || e->loop_q_ro || e->loop_f_pin || e->loop_f_ro ||
-				e->loop_defers_fflags)
+				e->loop_defers_fflags || e->loop_defers_vxsat)
 				rv_vector_loop_sync(e);
 			else
 				rv_vector_flush(e);
@@ -545,7 +549,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				if (e->defer_mutation)
 					rv_addi(e, R_T4, R_T4, 1);
 				rv_vector_cold_state(e, e->loop_q_pin, e->loop_f_pin, e->loop_f_double,
-									e->loop_defers_fflags);
+									e->loop_defers_fflags, e->loop_defers_vxsat);
 				rv_loop_flag_reconstruct(e, 0);
 				rv_fault_zext(e, 0);
 				rv_capsule_transfer(e, false);

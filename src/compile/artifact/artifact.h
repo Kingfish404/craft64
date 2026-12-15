@@ -19,16 +19,33 @@ typedef struct {
 	uint32_t reason, frontier, resume, slow;
 } c64_deopt;
 typedef struct {
-	uintptr_t host_pc, recovery_pc, slow_pc;
+	uint32_t host_off, recovery_off, slow_off;
+	uint32_t encoding;
 	c64_guest_pc guest_pc;
-	uint32_t instruction, element, encoding, access, size;
+	uint16_t instruction;
+	uint8_t element, access, size;
 } c64_fault_state;
+static_assert(sizeof(c64_fault_state) == 32);
 typedef struct {
-	uint32_t count;
+	uintptr_t base;
 	uint8_t host[32];
+	c64_fault_state points[];
+} c64_fault_table;
+typedef struct {
+	c64_fault_table *table;
+	uint32_t count;
 	bool shared;
-	c64_fault_state *points;
 } c64_fault_map;
+static_assert(sizeof(c64_fault_map) == 16 || sizeof(void *) != 8);
+static inline uintptr_t c64_fault_host_pc(const c64_fault_map *map, const c64_fault_state *s) {
+	return map->table->base + s->host_off;
+}
+static inline uintptr_t c64_fault_recovery_pc(const c64_fault_map *map, const c64_fault_state *s) {
+	return map->table->base + s->recovery_off;
+}
+static inline uintptr_t c64_fault_slow_pc(const c64_fault_map *map, const c64_fault_state *s) {
+	return map->table->base + s->slow_off;
+}
 
 typedef struct {
 	c64_guest_pc pc;
@@ -80,14 +97,14 @@ const c64_fault_state *c64_fault_lookup(uintptr_t pc);
 
 c64_status c64_publish(const c64_artifact *a, c64_executable *out);
 void c64_unpublish(c64_executable *rx);
-c64_fault_state *c64_slab_fault_states(struct c64_rx_slab *slab, unsigned count);
+c64_fault_table *c64_slab_fault_table(struct c64_rx_slab *slab, unsigned count);
 unsigned c64_artifact_fault_count(const c64_artifact *a);
 c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
-									uint32_t split_off, c64_fault_state *points, bool shared,
+									uint32_t split_off, c64_fault_table *table, bool shared,
 									c64_fault_map *out);
 c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
 									uint32_t split_off, const uint16_t *off_map,
-									c64_fault_state *points, bool shared, c64_fault_map *out);
+									c64_fault_table *table, bool shared, c64_fault_map *out);
 c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out);
 c64_status c64_block_fault_map_mapped(const c64_artifact *a, const c64_executable *rx,
 									const uint16_t *off_map, c64_fault_map *out);

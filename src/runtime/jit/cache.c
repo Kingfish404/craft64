@@ -1,4 +1,5 @@
 #include "core/host/linux/rx_mem.h"
+#include "runtime/jit/arena.h"
 #include "runtime/jit/hi_tlb.h"
 #include "runtime/jit/shared_rx.h"
 #include <stdlib.h>
@@ -12,7 +13,7 @@ void c64_jit_destroy(c64_jit *j) {
 		return;
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		for (size_t i = 0; i < j->buckets[bi].count; ++i) {
-			c64_jit_block *b = j->buckets[bi].blocks[i];
+			c64_jit_block *b = c64_jit_bucket_block(j, j->buckets[bi].block_slots[i]);
 			c64_fault_map_destroy(&b->faults);
 			c64_unpublish(&b->rx);
 		}
@@ -40,6 +41,7 @@ void c64_jit_destroy(c64_jit *j) {
 	free(j->set_ref);
 	free(j->set_tags);
 	free(j->incoming);
+	free(j->arena_slots);
 	free(j->pic_log);
 	free(j);
 }
@@ -60,7 +62,7 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 		slots or dirtying parent block/chain-table CoW pages. */
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		for (size_t i = 0; i < j->buckets[bi].count; ++i) {
-			c64_jit_block *b = j->buckets[bi].blocks[i];
+			c64_jit_block *b = c64_jit_bucket_block(j, j->buckets[bi].block_slots[i]);
 			c64_fault_map_destroy(&b->faults);
 			c64_unpublish(&b->rx);
 		}
@@ -835,21 +837,22 @@ static c64_status batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool see
 	return st == C64_OK ? root_status : st;
 }
 static void relink_incoming_block(c64_jit *j, c64_jit_block *b, unsigned new_sets,
-									c64_bound_link **new_incoming) {
-	if (b->incoming_epoch != j->incoming_epoch)
+									uint32_t *new_incoming) {
+	if (b->incoming_epoch != (uint32_t)j->incoming_epoch)
 		return;
 	for (unsigned k = 0; k < b->rx.link_count; ++k) {
 		c64_bound_link *l = &b->rx.links[k];
-		if (l->is_pic)
+		if ((l->meta & C64_LINK_IS_PIC) || l->arena_id == C64_LINK_NO_ARENA)
 			continue;
 		unsigned bi = (unsigned)((l->pc >> 2) ^ (l->pc >> 12) ^ (l->pc >> 22)) &
 						(new_sets * C64_INCOMING_SCALE - 1u);
-		c64_bound_link **head = &new_incoming[bi];
-		l->previous = head;
-		l->next = *head;
-		if (*head)
-			(*head)->previous = &l->next;
-		*head = l;
+		uint32_t ref = c64_jit_link_ref(j, l);
+		uint32_t old = new_incoming[bi];
+		l->prev_ref = C64_LINK_PREV_HEAD | bi;
+		l->next_ref = old;
+		if (old)
+			c64_jit_link_ptr(j, old)->prev_ref = ref;
+		new_incoming[bi] = ref;
 	}
 }
 
@@ -872,7 +875,7 @@ static void grow_cache(c64_jit *j) {
 	uint8_t *new_next = calloc(new_sets, sizeof(*new_next));
 	uint8_t *new_ref = calloc(new_sets, sizeof(*new_ref));
 	uint64_t *new_tags = calloc(new_total, sizeof(*new_tags));
-	c64_bound_link **new_incoming =
+	uint32_t *new_incoming =
 		calloc((size_t)new_sets * C64_INCOMING_SCALE, sizeof(*new_incoming));
 	if (!new_blocks || !new_next || !new_ref || !new_tags || !new_incoming) {
 		c64_jit_blocks_free(new_blocks, new_total);
@@ -885,7 +888,7 @@ static void grow_cache(c64_jit *j) {
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		c64_host_bucket *bk = &j->buckets[bi];
 		for (size_t i = 0; i < bk->count; ++i) {
-			c64_jit_block *old_b = bk->blocks[i];
+			c64_jit_block *old_b = c64_jit_bucket_block(j, bk->block_slots[i]);
 			if (old_b == &j->prefix) {
 				relink_incoming_block(j, old_b, new_sets, new_incoming);
 				continue;
@@ -907,7 +910,7 @@ static void grow_cache(c64_jit *j) {
 				*dst = *old_b;
 				new_tags[nidx * j->way_count + dst_way] =
 					dst->key.count ? (dst->key.pc.value | UINT64_C(1)) : 0;
-				bk->blocks[i] = dst;
+				bk->block_slots[i] = (uint32_t)(dst - new_blocks);
 				relink_incoming_block(j, dst, new_sets, new_incoming);
 			}
 		}
@@ -1116,7 +1119,7 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	++j->incoming_epoch;
 	if (j->incoming)
 		memset(j->incoming, 0, (size_t)j->set_count * C64_INCOMING_SCALE * sizeof(*j->incoming));
-	j->pic_head = nullptr;
+	j->pic_head = 0;
 	j->pic_log_len = 0;
 	if (j->table) {
 		c64_chain_table_reset(j->table);
@@ -1199,14 +1202,16 @@ size_t c64_jit_memory_bytes(const c64_jit *j) {
 		total += slots * sizeof(*j->set_tags);
 	if (j->incoming)
 		total += (size_t)j->set_count * C64_INCOMING_SCALE * sizeof(*j->incoming);
+	if (j->arena_slots)
+		total += (size_t)j->arena_slot_cap * sizeof(*j->arena_slots);
 	if (j->pic_log)
 		total += C64_PIC_LOG_CAP * sizeof(*j->pic_log);
 	if (j->table)
-		total += RV_CHAIN_SIZE * sizeof(*j->table);
+		total += RV_CHAIN_TOTAL_BYTES;
 	if (j->hi_tlb)
 		total += C64_HI_TLB_SIZE * sizeof(*j->hi_tlb);
 	for (size_t bi = 0; bi < j->bucket_count; ++bi)
-		total += j->buckets[bi].capacity * sizeof(*j->buckets[bi].blocks);
+		total += j->buckets[bi].capacity * sizeof(*j->buckets[bi].block_slots);
 	total += j->bucket_cap * sizeof(*j->buckets);
 	return total;
 }

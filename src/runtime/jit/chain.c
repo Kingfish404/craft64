@@ -1,3 +1,4 @@
+#include "runtime/jit/arena.h"
 #include "runtime/jit/jit.h"
 #include "runtime/jit/shared_rx.h"
 #include <string.h>
@@ -32,11 +33,11 @@ static size_t find_arena_bucket(const c64_jit *j, uintptr_t pc) {
 	return SIZE_MAX;
 }
 
-static size_t block_index(const c64_host_bucket *bk, uintptr_t base) {
+static size_t block_index(const c64_jit *j, const c64_host_bucket *bk, uintptr_t base) {
 	size_t lo = 0, hi = bk->count;
 	while (lo < hi) {
 		size_t mid = lo + (hi - lo) / 2;
-		if ((uintptr_t)bk->blocks[mid]->rx.base < base)
+		if ((uintptr_t)c64_jit_bucket_block(j, bk->block_slots[mid])->rx.base < base)
 			lo = mid + 1;
 		else
 			hi = mid;
@@ -44,11 +45,12 @@ static size_t block_index(const c64_host_bucket *bk, uintptr_t base) {
 	return lo;
 }
 
-static const c64_fault_map *lookup_fault_in_bucket(const c64_host_bucket *bk, uintptr_t pc) {
-	size_t i = block_index(bk, pc + 1);
+static const c64_fault_map *lookup_fault_in_bucket(const c64_jit *j, const c64_host_bucket *bk,
+													uintptr_t pc) {
+	size_t i = block_index(j, bk, pc + 1);
 	if (!i)
 		return nullptr;
-	const c64_jit_block *b = bk->blocks[i - 1];
+	const c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i - 1]);
 	return pc - (uintptr_t)b->rx.base < b->rx.size ? &b->faults : nullptr;
 }
 
@@ -57,12 +59,12 @@ const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc) {
 		return nullptr;
 	size_t bi = find_arena_bucket(j, pc);
 	if (bi != SIZE_MAX) {
-		const c64_fault_map *m = lookup_fault_in_bucket(&j->buckets[bi], pc);
+		const c64_fault_map *m = lookup_fault_in_bucket(j, &j->buckets[bi], pc);
 		if (m)
 			return m;
 	}
 	if (j->bucket_count && j->buckets[0].start == 0) {
-		const c64_fault_map *m = lookup_fault_in_bucket(&j->buckets[0], pc);
+		const c64_fault_map *m = lookup_fault_in_bucket(j, &j->buckets[0], pc);
 		if (m)
 			return m;
 	}
@@ -70,7 +72,7 @@ const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc) {
 }
 
 static void remove_bucket(c64_jit *j, size_t bi) {
-	free(j->buckets[bi].blocks);
+	free(j->buckets[bi].block_slots);
 	memmove(j->buckets + bi, j->buckets + bi + 1,
 			(j->bucket_count - bi - 1) * sizeof(*j->buckets));
 	--j->bucket_count;
@@ -142,42 +144,44 @@ static c64_host_bucket *ensure_bucket(c64_jit *j, uintptr_t start, uintptr_t lim
 	return &j->buckets[bi];
 }
 
-static bool bucket_insert(c64_host_bucket *bk, c64_jit_block *b) {
+static bool bucket_insert(const c64_jit *j, c64_host_bucket *bk, c64_jit_block *b) {
 	uintptr_t base = (uintptr_t)b->rx.base;
 	uint64_t pg = b->key.pc.value / C64_PAGE_SIZE;
+	uint32_t bslot = c64_jit_block_slot(j, b);
 	if (bk->count) {
-		c64_jit_block *last = bk->blocks[bk->count - 1];
+		c64_jit_block *last = c64_jit_bucket_block(j, bk->block_slots[bk->count - 1]);
 		if (last == b)
 			return false;
 		if ((uintptr_t)last->rx.base < base) {
 			if (bk->count == bk->capacity) {
 				size_t next = bk->capacity ? bk->capacity * 2 : 64;
-				c64_jit_block **grown = realloc(bk->blocks, next * sizeof(*grown));
+				uint32_t *grown = realloc(bk->block_slots, next * sizeof(*grown));
 				if (!grown)
 					return false;
-				bk->blocks = grown;
+				bk->block_slots = grown;
 				bk->capacity = next;
 			}
-			bk->blocks[bk->count++] = b;
+			bk->block_slots[bk->count++] = bslot;
 			bucket_track_page(bk, pg);
 			if (b->page2_delta)
 				bucket_track_page(bk, (uint64_t)((int64_t)pg + b->page2_delta));
 			return true;
 		}
 	}
-	size_t i = block_index(bk, base);
-	if (i < bk->count && bk->blocks[i] == b)
+	size_t i = block_index(j, bk, base);
+	if (i < bk->count && bk->block_slots[i] == bslot)
 		return false;
 	if (bk->count == bk->capacity) {
 		size_t next = bk->capacity ? bk->capacity * 2 : 64;
-		c64_jit_block **grown = realloc(bk->blocks, next * sizeof(*grown));
+		uint32_t *grown = realloc(bk->block_slots, next * sizeof(*grown));
 		if (!grown)
 			return false;
-		bk->blocks = grown;
+		bk->block_slots = grown;
 		bk->capacity = next;
 	}
-	memmove(bk->blocks + i + 1, bk->blocks + i, (bk->count - i) * sizeof(*bk->blocks));
-	bk->blocks[i] = b;
+	memmove(bk->block_slots + i + 1, bk->block_slots + i,
+			(bk->count - i) * sizeof(*bk->block_slots));
+	bk->block_slots[i] = bslot;
 	++bk->count;
 	bucket_track_page(bk, pg);
 	if (b->page2_delta)
@@ -189,13 +193,13 @@ void c64_chain_destroy(c64_jit *j) {
 	if (!j)
 		return;
 	for (size_t bi = 0; bi < j->bucket_count; ++bi)
-		free(j->buckets[bi].blocks);
+		free(j->buckets[bi].block_slots);
 	free(j->buckets);
 	j->buckets = nullptr;
 	j->bucket_count = 0;
 	j->bucket_cap = 0;
 	j->host_count = 0;
-	j->pic_head = nullptr;
+	j->pic_head = 0;
 	j->pic_log_len = 0;
 }
 
@@ -210,7 +214,9 @@ static void clear_pics(c64_jit *j) {
 			j->pic_log[i]->miss = (void *)(uintptr_t)1;
 		}
 	} else {
-		for (c64_bound_link *l = j->pic_head; l; l = l->next) {
+		for (uint32_t ref = j->pic_head; ref;) {
+			c64_bound_link *l = c64_jit_link_ptr(j, ref);
+			ref = l->next_ref;
 			l->count = 0;
 			l->pc = 1;
 			l->miss = (void *)(uintptr_t)1;
@@ -222,7 +228,7 @@ static size_t slot(uint64_t pc) {
 	return rv_chain_slot(pc);
 }
 
-static_assert((RV_CHAIN_SIZE * sizeof(c64_chain_entry)) == 512u * 4096u);
+static_assert(RV_CHAIN_TABLE_BYTES == (size_t)RV_CHAIN_PAGE_WORDS * 64u * 4096u);
 static inline bool table_page_live(const c64_jit *j, size_t idx) {
 	size_t pg = (idx * sizeof(c64_chain_entry)) >> 12;
 	return (j->table_pages[pg >> 6] & (UINT64_C(1) << (pg & 63u))) != 0;
@@ -231,37 +237,49 @@ static inline void table_page_mark(c64_jit *j, size_t idx) {
 	size_t pg = (idx * sizeof(c64_chain_entry)) >> 12;
 	j->table_pages[pg >> 6] |= UINT64_C(1) << (pg & 63u);
 }
-static inline const c64_chain_entry *table_find(const c64_jit *j, uint64_t pc) {
+static inline size_t table_find_index(const c64_jit *j, uint64_t pc) {
 	size_t idx = slot(pc);
 	if (!table_page_live(j, idx))
-		return nullptr;
+		return SIZE_MAX;
 	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
 		const c64_chain_entry *ce = &j->table[idx + w];
 		if (ce->entry && ce->pc == pc)
-			return ce;
+			return idx + w;
 	}
-	return nullptr;
+	return SIZE_MAX;
 }
-static inline void table_insert(c64_jit *j, uint64_t pc, c64_chain_entry ce) {
+static inline void table_insert(c64_jit *j, uint64_t pc, void *entry, uint8_t count,
+								bool kills_flags) {
 	size_t idx = slot(pc);
 	table_page_mark(j, idx);
 	c64_chain_entry *set = &j->table[idx];
-	if (set[0].pc == pc || !set[0].entry) {
-		set[0] = ce;
-	} else if (set[1].pc == pc || !set[1].entry) {
-		set[1] = ce;
-	} else {
-		set[1] = set[0];
-		set[0] = ce;
+	c64_chain_meta *meta = rv_chain_meta(j->table) + idx;
+	c64_chain_entry ce = {.pc = pc, .entry = entry};
+	c64_chain_meta cm = {.count = count, .kills_flags = kills_flags ? 1u : 0u};
+	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
+		if (set[w].pc == pc || !set[w].entry) {
+			set[w] = ce;
+			meta[w] = cm;
+			return;
+		}
 	}
+	for (unsigned w = RV_CHAIN_WAYS - 1u; w > 0; --w) {
+		set[w] = set[w - 1u];
+		meta[w] = meta[w - 1u];
+	}
+	set[0] = ce;
+	meta[0] = cm;
 }
 static inline void table_clear_entry(c64_jit *j, uint64_t pc, const void *base) {
 	size_t idx = slot(pc);
 	if (!table_page_live(j, idx))
 		return;
+	c64_chain_meta *meta = rv_chain_meta(j->table) + idx;
 	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w)
-		if (j->table[idx + w].entry == base)
+		if (j->table[idx + w].entry == base) {
 			j->table[idx + w] = (c64_chain_entry){0};
+			meta[w] = (c64_chain_meta){0};
+		}
 }
 
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
@@ -269,16 +287,59 @@ static unsigned bucket(const c64_jit *j, uint64_t pc) {
 			(j->set_count * C64_INCOMING_SCALE - 1u);
 }
 
+static void link_insert_bucket(c64_jit *j, unsigned bi, c64_bound_link *l) {
+	if (l->arena_id == C64_LINK_NO_ARENA)
+		return;
+	uint32_t ref = c64_jit_link_ref(j, l);
+	uint32_t old = j->incoming[bi];
+	l->prev_ref = C64_LINK_PREV_HEAD | bi;
+	l->next_ref = old;
+	if (old)
+		c64_jit_link_ptr(j, old)->prev_ref = ref;
+	j->incoming[bi] = ref;
+}
+
+static void link_insert_pic(c64_jit *j, c64_bound_link *l) {
+	if (l->arena_id == C64_LINK_NO_ARENA)
+		return;
+	uint32_t ref = c64_jit_link_ref(j, l);
+	uint32_t old = j->pic_head;
+	l->prev_ref = C64_LINK_PREV_PIC;
+	l->next_ref = old;
+	if (old)
+		c64_jit_link_ptr(j, old)->prev_ref = ref;
+	j->pic_head = ref;
+}
+
+static void link_unlink(c64_jit *j, c64_bound_link *l) {
+	if (!l->prev_ref)
+		return;
+	if (l->prev_ref == C64_LINK_PREV_PIC)
+		j->pic_head = l->next_ref;
+	else if (l->prev_ref & C64_LINK_PREV_HEAD)
+		j->incoming[l->prev_ref & ~C64_LINK_PREV_HEAD] = l->next_ref;
+	else
+		c64_jit_link_ptr(j, l->prev_ref)->next_ref = l->next_ref;
+	if (l->next_ref)
+		c64_jit_link_ptr(j, l->next_ref)->prev_ref = l->prev_ref;
+	l->prev_ref = 0;
+	l->next_ref = 0;
+}
+
 static void refresh(c64_jit *j, uint64_t pc, const c64_jit_block *b) {
-	for (c64_bound_link *l = j->incoming[bucket(j, pc)]; l; l = l->next) {
+	for (uint32_t ref = j->incoming[bucket(j, pc)]; ref;) {
+		c64_bound_link *l = c64_jit_link_ptr(j, ref);
+		ref = l->next_ref;
 		if (l->pc != pc)
 			continue;
 		bool valid = b && (!l->fixed_entry || l->fixed_entry == b->rx.base);
 		l->count = valid ? b->key.count : UINT64_MAX;
 		l->entry = valid ? b->rx.base : l->miss;
-		if (l->rw_jump)
+		if (l->meta & C64_LINK_HAS_RW)
 			c64_link_patch(j, l,
-							(valid && (!l->needs_flags_kill || b->kills_flags)) ? b->rx.base : nullptr);
+							(valid && (!(l->meta & C64_LINK_NEEDS_FLAGS) || b->kills_flags))
+								? b->rx.base
+								: nullptr);
 	}
 }
 
@@ -286,16 +347,9 @@ static void unlink_block(c64_jit *j, const c64_jit_block *b) {
 	bool active = b->key.mapping_epoch >= j->rebind_epoch;
 	if (b != &j->prefix && active)
 		refresh(j, b->key.pc.value, nullptr);
-	if (b->incoming_epoch == j->incoming_epoch) {
-		for (unsigned k = 0; k < b->rx.link_count; ++k) {
-			c64_bound_link *l = &b->rx.links[k];
-			if (l->previous) {
-				*l->previous = l->next;
-				if (l->next)
-					l->next->previous = l->previous;
-				l->previous = nullptr;
-			}
-		}
+	if (b->incoming_epoch == (uint32_t)j->incoming_epoch) {
+		for (unsigned k = 0; k < b->rx.link_count; ++k)
+			link_unlink(j, &b->rx.links[k]);
 	}
 	if (active)
 		table_clear_entry(j, b->key.pc.value, b->rx.base);
@@ -329,18 +383,21 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 	}
 	c64_host_bucket *bk = &j->buckets[bi];
 	c64_rx_slab *slab = b->rx.slab;
-	size_t first = block_index(bk, slab ? c64_slab_base(slab) : (uintptr_t)b->rx.base);
+	size_t first = block_index(j, bk, slab ? c64_slab_base(slab) : (uintptr_t)b->rx.base);
 	size_t end = first;
-	while (end < bk->count && (slab ? bk->blocks[end]->rx.slab == slab : bk->blocks[end] == b))
+	while (end < bk->count &&
+			(slab ? c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab
+				: c64_jit_bucket_block(j, bk->block_slots[end]) == b))
 		++end;
 	for (size_t i = first; i < end; ++i) {
-		c64_jit_block *member = bk->blocks[i];
+		c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
 		unlink_block(j, member);
 		c64_fault_map_destroy(&member->faults);
 		c64_unpublish(&member->rx);
 		c64_jit_clear_slot(j, member);
 	}
-	memmove(bk->blocks + first, bk->blocks + end, (bk->count - end) * sizeof(*bk->blocks));
+	memmove(bk->block_slots + first, bk->block_slots + end,
+			(bk->count - end) * sizeof(*bk->block_slots));
 	bk->count -= end - first;
 	j->host_count -= end - first;
 	if (!bk->count) {
@@ -365,7 +422,7 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 		}
 		if (bk->limit && bk->start >= start && bk->limit <= limit) {
 			for (size_t i = 0; i < bk->count; ++i) {
-				c64_jit_block *member = bk->blocks[i];
+				c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
 				unlink_block(j, member);
 				c64_fault_map_destroy(&member->faults);
 				c64_unpublish(&member->rx);
@@ -375,19 +432,21 @@ void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 			remove_bucket(j, bi);
 			continue;
 		}
-		size_t first = block_index(bk, start);
+		size_t first = block_index(j, bk, start);
 		size_t end = first;
-		while (end < bk->count && (uintptr_t)bk->blocks[end]->rx.base < limit)
+		while (end < bk->count &&
+				(uintptr_t)c64_jit_bucket_block(j, bk->block_slots[end])->rx.base < limit)
 			++end;
 		if (first < end) {
 			for (size_t i = first; i < end; ++i) {
-				c64_jit_block *member = bk->blocks[i];
+				c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
 				unlink_block(j, member);
 				c64_fault_map_destroy(&member->faults);
 				c64_unpublish(&member->rx);
 				c64_jit_clear_slot(j, member);
 			}
-			memmove(bk->blocks + first, bk->blocks + end, (bk->count - end) * sizeof(*bk->blocks));
+			memmove(bk->block_slots + first, bk->block_slots + end,
+					(bk->count - end) * sizeof(*bk->block_slots));
 			bk->count -= end - first;
 			j->host_count -= end - first;
 			if (!bk->count) {
@@ -415,7 +474,7 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 		if (bk->limit && bk->limit <= start)
 			continue;
 		for (size_t i = 0; i < bk->count; ++i) {
-			c64_jit_block *b = bk->blocks[i];
+			c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 			if (b == &j->prefix || b->key.mapping_epoch < j->rebind_epoch)
 				continue;
 			uintptr_t addr = (uintptr_t)b->rx.base;
@@ -437,14 +496,14 @@ void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 	if (bk->start != start || bk->limit != limit)
 		return;
 	for (size_t i = 0; i < bk->count; ++i) {
-		c64_executable *rx = &bk->blocks[i]->rx;
+		c64_executable *rx = &c64_jit_bucket_block(j, bk->block_slots[i])->rx;
 		for (unsigned k = 0; k < rx->link_count; ++k) {
 			c64_bound_link *l = &rx->links[k];
-			if (!l->rw_jump)
+			if (!(l->meta & C64_LINK_HAS_RW))
 				continue;
-			if (l->patched)
+			if (l->meta & C64_LINK_PATCHED)
 				c64_link_patch(j, l, nullptr);
-			l->rw_jump = nullptr;
+			l->meta &= ~C64_LINK_HAS_RW;
 		}
 	}
 }
@@ -456,24 +515,20 @@ static void publish_target(c64_jit *j, c64_jit_block *b, c64_page *page) {
 	uint64_t pc = b->key.pc.value;
 	refresh(j, pc, b);
 	b->published = true;
-	table_insert(j, pc,
-				(c64_chain_entry){.pc = pc, .count = b->key.count, .entry = b->rx.base,
-								.kills_flags = b->kills_flags});
+	table_insert(j, pc, b->rx.base, (uint8_t)b->key.count, b->kills_flags);
 }
 void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 	if (!b->rx.base)
 		return;
 	c64_jit *j = e->jit;
 	uint64_t pc = b->key.pc.value;
-	const c64_chain_entry *existing = table_find(j, pc);
-	if (existing && existing->entry == b->rx.base)
+	size_t existing = table_find_index(j, pc);
+	if (existing != SIZE_MAX && j->table[existing].entry == b->rx.base)
 		return;
 	if (b->published && b != &j->prefix) {
 		if (!b->shared)
 			c64_slab_touch(j, b->rx.slab);
-		table_insert(j, pc,
-					(c64_chain_entry){.pc = pc, .count = b->key.count, .entry = b->rx.base,
-									.kills_flags = b->kills_flags});
+		table_insert(j, pc, b->rx.base, (uint8_t)b->key.count, b->kills_flags);
 		return;
 	}
 	if (b->shared) {
@@ -487,32 +542,28 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 		limit = 0;
 	}
 	c64_host_bucket *bk = ensure_bucket(j, start, limit);
-	if (bk && bucket_insert(bk, b)) {
+	if (bk && bucket_insert(j, bk, b)) {
 		++j->host_count;
-		b->incoming_epoch = j->incoming_epoch;
+		b->incoming_epoch = (uint32_t)j->incoming_epoch;
 		for (unsigned k = 0; k < b->rx.link_count; ++k) {
 			c64_bound_link *l = &b->rx.links[k];
-			if (l->is_pic) {
+			if (l->meta & C64_LINK_IS_PIC) {
 				l->pc = 1;
-				l->previous = &j->pic_head;
-				l->next = j->pic_head;
-				if (j->pic_head)
-					j->pic_head->previous = &l->next;
-				j->pic_head = l;
+				link_insert_pic(j, l);
 				continue;
 			}
-			c64_bound_link **head = &j->incoming[bucket(j, l->pc)];
-			l->previous = head;
-			l->next = *head;
-			if (*head)
-				(*head)->previous = &l->next;
-			*head = l;
-			const c64_chain_entry *target = table_find(j, l->pc);
-			if (target && (!l->fixed_entry || l->fixed_entry == target->entry)) {
-				l->count = target->count;
-				l->entry = target->entry;
-				if (l->rw_jump && (!l->needs_flags_kill || target->kills_flags))
-					c64_link_patch(j, l, target->entry);
+			link_insert_bucket(j, bucket(j, l->pc), l);
+			size_t tidx = table_find_index(j, l->pc);
+			if (tidx != SIZE_MAX) {
+				const c64_chain_entry *target = &j->table[tidx];
+				const c64_chain_meta *tmeta = &rv_chain_meta_const(j->table)[tidx];
+				if (!l->fixed_entry || l->fixed_entry == target->entry) {
+					l->count = tmeta->count;
+					l->entry = target->entry;
+					if ((l->meta & C64_LINK_HAS_RW) &&
+						(!(l->meta & C64_LINK_NEEDS_FLAGS) || tmeta->kills_flags))
+						c64_link_patch(j, l, target->entry);
+				}
 			}
 		}
 	}
@@ -606,7 +657,7 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 		size_t before = j->bucket_count;
 		if (r < count) {
 			for (size_t i = 0; i < bk->count;) {
-				c64_jit_block *b = bk->blocks[i];
+				c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
 				bool hit = page_in_ranges(ranges, count, bpg, sorted) ||
 							(b->page2_delta &&
@@ -674,15 +725,19 @@ void c64_chain_sync(c64_engine *e) {
 		O(L) and reset the chain table in one pass before renewing valid blocks. */
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		c64_host_bucket *bk = &j->buckets[bi];
-		for (size_t i = 0; i < bk->count; ++i)
-			if (bk->blocks[i]->key.mapping_epoch >= j->rebind_epoch)
-				bk->blocks[i]->published = false;
+		for (size_t i = 0; i < bk->count; ++i) {
+			c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
+			if (b->key.mapping_epoch >= j->rebind_epoch)
+				b->published = false;
+		}
 	}
 	for (unsigned s = 0; s < j->set_count * C64_INCOMING_SCALE; ++s) {
-		for (c64_bound_link *l = j->incoming[s]; l; l = l->next) {
+		for (uint32_t ref = j->incoming[s]; ref;) {
+			c64_bound_link *l = c64_jit_link_ptr(j, ref);
+			ref = l->next_ref;
 			l->count = UINT64_MAX;
 			l->entry = l->miss;
-			if (l->rw_jump)
+			if (l->meta & C64_LINK_HAS_RW)
 				c64_link_patch(j, l, nullptr);
 		}
 	}
@@ -712,7 +767,7 @@ void c64_chain_sync(c64_engine *e) {
 		bool removed = false;
 		for (size_t i = 0; i < j->buckets[bi].count;) {
 			c64_host_bucket *bk = &j->buckets[bi];
-			c64_jit_block *b = bk->blocks[i];
+			c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 			unsigned mask =
 				b->unguarded ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
 							: C64_MODE_MASK;
@@ -724,11 +779,12 @@ void c64_chain_sync(c64_engine *e) {
 			if (b->key.mapping_epoch == 0) {
 				c64_rx_slab *slab = b->rx.slab;
 				size_t end = i + 1;
-				while (slab && end < bk->count && bk->blocks[end]->rx.slab == slab)
+				while (slab && end < bk->count &&
+						c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab)
 					++end;
 				bool all_mapped = true, mismatch = false;
 				for (size_t m = i; m < end; ++m) {
-					c64_jit_block *mb = bk->blocks[m];
+					c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[m]);
 					c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
 					if (!mp || !(mp->permissions & C64_PERM_EXEC)) {
 						all_mapped = false;
@@ -763,7 +819,7 @@ void c64_chain_sync(c64_engine *e) {
 				}
 				if (all_mapped) {
 					for (size_t m = i; m < end; ++m) {
-						c64_jit_block *mb = bk->blocks[m];
+						c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[m]);
 						c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
 						mb->key.generation = mp->generation;
 						mb->key.mapping_epoch = j->mapping_epoch;
@@ -819,30 +875,23 @@ static c64_reactivate_status reactivate_verify_block(c64_engine *e, c64_jit *j,
 static void reactivate_wire_links(c64_jit *j, c64_jit_block *mb) {
 	for (unsigned k = 0; k < mb->rx.link_count; ++k) {
 		c64_bound_link *l = &mb->rx.links[k];
-		if (l->is_pic) {
+		if (l->meta & C64_LINK_IS_PIC) {
 			l->count = 0;
 			l->pc = 1;
 			l->miss = (void *)(uintptr_t)1;
-			l->previous = &j->pic_head;
-			l->next = j->pic_head;
-			if (j->pic_head)
-				j->pic_head->previous = &l->next;
-			j->pic_head = l;
+			link_insert_pic(j, l);
 			continue;
 		}
-		c64_bound_link **head = &j->incoming[bucket(j, l->pc)];
-		l->previous = head;
-		l->next = *head;
-		if (*head)
-			(*head)->previous = &l->next;
-		*head = l;
-		const c64_chain_entry *target = table_find(j, l->pc);
+		link_insert_bucket(j, bucket(j, l->pc), l);
+		size_t tidx = table_find_index(j, l->pc);
+		const c64_chain_entry *target = tidx != SIZE_MAX ? &j->table[tidx] : nullptr;
+		const c64_chain_meta *tmeta = tidx != SIZE_MAX ? &rv_chain_meta_const(j->table)[tidx] : nullptr;
 		bool valid = target && (!l->fixed_entry || l->fixed_entry == target->entry);
-		l->count = valid ? target->count : UINT64_MAX;
+		l->count = valid ? tmeta->count : UINT64_MAX;
 		l->entry = valid ? target->entry : l->miss;
-		if (l->rw_jump)
+		if (l->meta & C64_LINK_HAS_RW)
 			c64_link_patch(j, l,
-							(valid && (!l->needs_flags_kill || target->kills_flags))
+							(valid && (!(l->meta & C64_LINK_NEEDS_FLAGS) || tmeta->kills_flags))
 								? target->entry
 								: nullptr);
 	}
@@ -864,7 +913,7 @@ c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 		c64_page *mp = c64_translate_page(e->vm, b->key.pc.value / C64_PAGE_SIZE);
 		b->key.generation = mp->generation;
 		b->key.mapping_epoch = j->mapping_epoch;
-		b->incoming_epoch = j->incoming_epoch;
+		b->incoming_epoch = (uint32_t)j->incoming_epoch;
 		b->published = false;
 		publish_target(j, b, mp);
 		reactivate_wire_links(j, b);
@@ -881,15 +930,18 @@ c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 		return C64_REACT_EPOCH;
 	c64_host_bucket *bk = &j->buckets[bi];
 	c64_rx_slab *slab = b->rx.slab;
-	size_t first = block_index(bk, slab ? c64_slab_base(slab) : (uintptr_t)b->rx.base);
+	size_t first = block_index(j, bk, slab ? c64_slab_base(slab) : (uintptr_t)b->rx.base);
 	size_t end = first;
-	while (end < bk->count && (slab ? bk->blocks[end]->rx.slab == slab : bk->blocks[end] == b))
+	while (end < bk->count &&
+			(slab ? c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab
+				: c64_jit_bucket_block(j, bk->block_slots[end]) == b))
 		++end;
 	if (first >= end)
 		return C64_REACT_EPOCH;
 	bool all_mapped = true;
 	for (size_t m = first; m < end; ++m) {
-		c64_reactivate_status st = reactivate_verify_block(e, j, bk->blocks[m], &all_mapped);
+		c64_reactivate_status st =
+			reactivate_verify_block(e, j, c64_jit_bucket_block(j, bk->block_slots[m]), &all_mapped);
 		if (st != C64_REACT_OK) {
 			c64_chain_discard_slab(j, b);
 			return st;
@@ -898,16 +950,16 @@ c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 	if (!all_mapped)
 		return C64_REACT_EPOCH;
 	for (size_t m = first; m < end; ++m) {
-		c64_jit_block *mb = bk->blocks[m];
+		c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[m]);
 		c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
 		mb->key.generation = mp->generation;
 		mb->key.mapping_epoch = j->mapping_epoch;
-		mb->incoming_epoch = j->incoming_epoch;
+		mb->incoming_epoch = (uint32_t)j->incoming_epoch;
 		mb->published = false;
 		publish_target(j, mb, mp);
 	}
 	for (size_t m = first; m < end; ++m)
-		reactivate_wire_links(j, bk->blocks[m]);
+		reactivate_wire_links(j, c64_jit_bucket_block(j, bk->block_slots[m]));
 	j->reactivated_blocks += (uint64_t)(end - first);
 	return C64_REACT_OK;
 }

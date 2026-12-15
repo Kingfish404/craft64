@@ -59,7 +59,7 @@ _craft64_app_instances() {
 _craft64_complete_app() {
 	local cur="$1" prev="$2" offset="$3"
 	local action="${COMP_WORDS[offset]:-}"
-	local app_actions="validate register unregister install uninstall list info run status quit restart kill-active reindex"
+	local app_actions="validate register unregister install upgrade uninstall list info run status quit restart kill-active reindex"
 
 	if [ "$COMP_CWORD" -eq "$offset" ]; then
 		COMPREPLY=($(compgen -W "$app_actions" -- "$cur"))
@@ -132,9 +132,18 @@ _craft64_complete_app() {
 			;;
 		install)
 			if [ "$COMP_CWORD" -eq $((offset + 1)) ]; then
-				COMPREPLY=($(compgen -f -X '!*.@(deb|apk)' -- "$cur") $(compgen -d -- "$cur"))
+				COMPREPLY=($(compgen -f -X '!*.@(deb|apk|AppImage|appimage)' -- "$cur") $(compgen -d -- "$cur"))
 			else
 				COMPREPLY=($(compgen -W "--id --name --accept-risk --no-shortcut --json" -- "$cur"))
+			fi
+			;;
+		upgrade)
+			if [ "$COMP_CWORD" -eq $((offset + 1)) ]; then
+				COMPREPLY=($(compgen -W "$(_craft64_app_ids)" -- "$cur"))
+			elif [ "$COMP_CWORD" -eq $((offset + 2)) ]; then
+				COMPREPLY=($(compgen -f -X '!*.@(deb|apk|AppImage|appimage)' -- "$cur") $(compgen -d -- "$cur"))
+			else
+				COMPREPLY=($(compgen -W "--name --accept-risk --no-shortcut --json" -- "$cur"))
 			fi
 			;;
 		list)

@@ -1394,6 +1394,90 @@ static void opt15_fp_and_licm(void) {
 	}
 }
 
+static void rvv_vset_vxsat_and_checked_gpr(void) {
+	c64_test_begin("RVV narrow pairs, deferred vxsat/vxrm, and vector checked_gpr reuse");
+	if (!c64_native_available() || !c64_host_capabilities().vlenb)
+		return;
+	/* 1. Straight-line xtn/xtn2, sqxtn/sqxtn2, sqxtun/sqxtun2 with and without saturation. */
+	const uint32_t narrow_prog[] = {
+		0x0e212802u, /* xtn v2.8b, v0.8h */
+		0x4e212822u, /* xtn2 v2.16b, v1.8h */
+		0x0e214803u, /* sqxtn v3.8b, v0.8h */
+		0x4e214823u, /* sqxtn2 v3.16b, v1.8h */
+		0x2e212804u, /* sqxtun v4.8b, v0.8h */
+		0x6e212824u, /* sqxtun2 v4.16b, v1.8h */
+		0xd4000001u, /* svc #0 */
+	};
+	for (unsigned mode = 0; mode < 3; ++mode) {
+		c64_engine *ref = c64_test_chain_program(0x40000, narrow_prog, C64_COUNT(narrow_prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		if (mode == 0) {
+			/* No saturation: values in [0, 127]. */
+			ref->context.v[0] = (c64_vector128){UINT64_C(0x0010002000300040), UINT64_C(0x000100020003007f)};
+			ref->context.v[1] = (c64_vector128){UINT64_C(0x0005000600070008), UINT64_C(0x005000600070007e)};
+		} else if (mode == 1) {
+			/* Signed overflow in sqxtn (> 127) sets FPSR.QC. */
+			ref->context.v[0] = (c64_vector128){UINT64_C(0x0010009000300040), UINT64_C(0x0001000200030004)};
+			ref->context.v[1] = (c64_vector128){UINT64_C(0x0005000600070008), UINT64_C(0x0009000a000b000c)};
+		} else {
+			/* Negative lane (-5) in sqxtun2 triggers extra!=0 vxsat path without signed overflow. */
+			ref->context.v[0] = (c64_vector128){UINT64_C(0x0001000200030004), UINT64_C(0x0005000600070008)};
+			ref->context.v[1] = (c64_vector128){UINT64_C(0xfffb000600070008), UINT64_C(0x0009000a000b000c)};
+		}
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 32});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 32});
+		C64_CHECK(r0.kind == j0.kind && ref->context.fpsr == jit->context.fpsr);
+		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* 2. Self-loop with loop_defers_vxsat + consecutive 128b [x0, #0/#16] checked_gpr reuse. */
+	const uint32_t loop_prog[] = {
+		0x3dc00000u, /* ldr q0, [x0, #0] */
+		0x3dc00401u, /* ldr q1, [x0, #16] */
+		0x6e200ca5u, /* uqadd v5.16b, v5.16b, v0.16b */
+		0x0e214826u, /* sqxtn v6.8b, v1.8h */
+		0x4e214826u, /* sqxtn2 v6.16b, v1.8h */
+		0xf1000442u, /* subs x2, x2, #1 */
+		0x54ffff41u, /* b.ne -24 */
+		0xd4000001u, /* svc #0 */
+	};
+	for (unsigned sat = 0; sat < 2; ++sat) {
+		c64_engine *ref = c64_test_chain_program(0x40000, loop_prog, C64_COUNT(loop_prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {C64_PAGE_SIZE}}, 3) == C64_OK);
+		uint8_t buf[32] = {0};
+		for (unsigned k = 0; k < 16; ++k)
+			buf[k] = sat ? 0x60u : 0x05u;
+		for (unsigned k = 0; k < 8; ++k) {
+			buf[16 + 2 * k] = sat ? 0x90u : 0x20u;
+			buf[16 + 2 * k + 1] = 0x00u;
+		}
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, buf, sizeof(buf), nullptr) == C64_OK);
+		ref->context.x[0] = 0x50000;
+		ref->context.x[2] = 6;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
+		C64_CHECK(r0.kind == j0.kind && ref->context.fpsr == jit->context.fpsr);
+		C64_CHECK(((jit->context.fpsr >> 27) & 1u) == sat);
+		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -1412,4 +1496,5 @@ void c64_test_rv64(void) {
 	vector_across_portable_slow_and_ivau();
 	rvv_to_scalar_fp_fflags_drain();
 	edge_flags_dead_select_preserves_operands();
+	rvv_vset_vxsat_and_checked_gpr();
 }

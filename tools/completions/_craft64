@@ -59,7 +59,8 @@ _craft64_app_cmd() {
 		'validate:Validate an app.json manifest'
 		'register:Register an application directory'
 		'unregister:Unregister an application (keeps files)'
-		'install:Install a local .deb or .apk package'
+		'install:Install a local .deb, .apk or .AppImage package'
+		'upgrade:Atomically upgrade a managed application from a local package'
 		'uninstall:Remove a managed application (preserves user data)'
 		'list:List registered applications'
 		'info:Show registration and manifest info'
@@ -119,7 +120,16 @@ _craft64_app_cmd() {
 			(( CURRENT == 3 )) && _files -/ || _arguments '--accept-risk' '--no-shortcut' '--json'
 			;;
 		install)
-			(( CURRENT == 3 )) && _files -g '*.(deb|apk)' || _arguments '--id:id:' '--name:name:' '--accept-risk' '--no-shortcut' '--json'
+			(( CURRENT == 3 )) && _files -g '*.(deb|apk|AppImage|appimage)' || _arguments '--id:id:' '--name:name:' '--accept-risk' '--no-shortcut' '--json'
+			;;
+		upgrade)
+			if (( CURRENT == 3 )); then
+				_craft64_ids
+			elif (( CURRENT == 4 )); then
+				_files -g '*.(deb|apk|AppImage|appimage)'
+			else
+				_arguments '--name:name:' '--accept-risk' '--no-shortcut' '--json'
+			fi
 			;;
 		list)
 			_arguments '--domain[Filter by domain]:domain:(linux android android-apk darwin)' '--json'

@@ -4,6 +4,7 @@
 
 #if C64_NATIVE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/cachectl.h>
 #include <sys/mman.h>
@@ -19,8 +20,12 @@
 #ifndef PR_RISCV_SCOPE_PER_PROCESS
 #define PR_RISCV_SCOPE_PER_PROCESS 0
 #endif
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
 
 static _Atomic bool icache_syscall_blocked;
+static _Atomic bool huge_collapse_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
 
@@ -84,6 +89,7 @@ bool c64_icache_fast(void) {
 
 bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
 						uint8_t **out_rx, uint8_t **out_rw) {
+	constexpr size_t huge_align = 2u << 20;
 	size_t total_bytes = link_bytes + code_bytes;
 	int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
 	if (fd < 0)
@@ -92,11 +98,30 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 		close(fd);
 		return false;
 	}
-	uint8_t *base = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
-						MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-	if (base == MAP_FAILED) {
-		close(fd);
-		return false;
+	uint8_t *base = nullptr;
+	if (code_bytes >= huge_align && c64_icache_fast()) {
+		size_t alloc_bytes = total_bytes + huge_align;
+		uint8_t *raw = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
+							MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (raw != MAP_FAILED) {
+			uintptr_t rx_addr =
+				((uintptr_t)(raw + link_bytes) + huge_align - 1u) & ~(huge_align - 1u);
+			base = (uint8_t *)(rx_addr - link_bytes);
+			size_t head = (size_t)(base - raw);
+			size_t tail = (size_t)((raw + alloc_bytes) - (base + total_bytes));
+			if (head)
+				munmap(raw, head);
+			if (tail)
+				munmap(base + total_bytes, tail);
+		}
+	}
+	if (!base) {
+		base = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (base == MAP_FAILED) {
+			close(fd);
+			return false;
+		}
 	}
 	if (mmap(base + link_bytes, code_bytes, PROT_READ | PROT_EXEC,
 			MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
@@ -111,13 +136,50 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 		return false;
 	}
 #ifdef MADV_HUGEPAGE
-	if (code_bytes >= (2u << 20))
+	if (code_bytes >= huge_align)
 		(void)madvise(base + link_bytes, code_bytes, MADV_HUGEPAGE);
 #endif
 	*out_base = base;
 	*out_rx = base + link_bytes;
 	*out_rw = rw;
 	return true;
+}
+
+static bool rx_mem_available_for_huge(void) {
+	int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return true;
+	char buf[1024];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+	close(fd);
+	if (n <= 0)
+		return true;
+	buf[n] = '\0';
+	const char *p = strstr(buf, "MemAvailable:");
+	if (!p)
+		return true;
+	p += 13;
+	while (*p == ' ' || *p == '\t')
+		++p;
+	uint64_t avail_kb = 0;
+	while (*p >= '0' && *p <= '9')
+		avail_kb = avail_kb * 10u + (uint64_t)(*p++ - '0');
+	return avail_kb >= (UINT64_C(1024) << 10);
+}
+
+bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes) {
+	constexpr size_t huge_align = 2u << 20;
+	if (!rx || code_bytes < huge_align || ((uintptr_t)rx & (huge_align - 1u)) != 0 ||
+		!c64_icache_fast() ||
+		__atomic_load_n(&huge_collapse_blocked, __ATOMIC_RELAXED) ||
+		c64_icache_syscall_blocked() || !rx_mem_available_for_huge())
+		return false;
+	size_t len = code_bytes & ~(huge_align - 1u);
+	if (madvise(rx, len, MADV_COLLAPSE) == 0)
+		return true;
+	if (errno == EINVAL || errno == ENOSYS || errno == EPERM)
+		__atomic_store_n(&huge_collapse_blocked, true, __ATOMIC_RELAXED);
+	return false;
 }
 
 void *c64_rx_mem_map_rw(size_t bytes, bool noreserve) {
@@ -165,6 +227,12 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 	(void)out_base;
 	(void)out_rx;
 	(void)out_rw;
+	return false;
+}
+
+bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes) {
+	(void)rx;
+	(void)code_bytes;
 	return false;
 }
 

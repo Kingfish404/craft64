@@ -12,12 +12,14 @@ static void reject(rv_emitter *e, misses *m, unsigned f, unsigned a, unsigned b)
 static void bind_misses(rv_emitter *e, const misses *m) {
 	if (m->has_way1) {
 		rv_bind(e, m->way1_br, rv_offset(e));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1,
-						(int)(sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
-		uint32_t w1_miss = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
-		rv_addi(e, R_T1, R_T1, (int)sizeof(c64_chain_entry));
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), m->way1_hit);
-		rv_bind(e, w1_miss, rv_offset(e));
+		for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1,
+							(int)(w * sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
+			uint32_t w_miss = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
+			rv_addi(e, R_T1, R_T1, (int)(w * sizeof(c64_chain_entry)));
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), m->way1_hit);
+			rv_bind(e, w_miss, rv_offset(e));
+		}
 	}
 	for (unsigned i = 0; i < m->count; ++i)
 		rv_bind(e, m->edge[i], rv_offset(e));
@@ -53,7 +55,7 @@ static c64_direct_link *lookup(rv_emitter *e, misses *m, bool known, uint64_t pc
 	rv_alu(e, R_T2, 4, R_T2, R_A1, 0);
 	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
 	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
-	rv_shift_i(e, R_T2, R_T2, 6, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_T2, RV_CHAIN_SET_SHIFT, C64_SHIFT_LSL);
 	rv_alu(e, R_T1, 0, R_T1, R_T2, 0);
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, pc)));
 	m->has_way1 = true;
@@ -64,7 +66,13 @@ static c64_direct_link *lookup(rv_emitter *e, misses *m, bool known, uint64_t pc
 	if (rv_has(e, C64_ASYNC_IRQ)) {
 		reject(e, m, 0, R_T3, 0);
 	} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, count)));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, table)));
+		rv_alu(e, R_T1, 0, R_T1, R_T0, 32);
+		rv_shift_i(e, R_T1, R_T1, 3, C64_SHIFT_LSR);
+		rv_alu(e, R_T0, 0, R_T0, R_T1, 0);
+		rv_li(e, R_T1, RV_CHAIN_TABLE_BYTES);
+		rv_alu(e, R_T0, 0, R_T0, R_T1, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, offsetof(c64_chain_meta, count)));
 		reject(e, m, 6, R_T3, R_T0);
 	}
 	/* The owner validated each populated cell's source page in this mapping
@@ -440,7 +448,17 @@ static unsigned compare_input(rv_emitter *e, c64_value v, unsigned scratch, bool
 	int loc = e->locations[v - 1];
 	if (loc > 0)
 		return (unsigned)loc;
-	return !loc && !e->unit->ops[e->unit->definitions[v - 1]].imm ? 0 : scratch;
+	if (loc < 0)
+		return scratch;
+	uint64_t val = e->unit->ops[e->unit->definitions[v - 1]].imm;
+	if (!val)
+		return R_ZERO;
+	if (e->loop_const_live) {
+		for (unsigned k = 0; k < e->loop_const_count; ++k)
+			if (e->loop_const[k].val == val)
+				return e->loop_const[k].reg;
+	}
+	return scratch;
 }
 
 unsigned rv_tail_compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition cond, bool load,
@@ -600,7 +618,9 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 															.f_double = e->f_double,
 															.fallback_nzcv = true,
 															.flush_fflags = e->fflags_pending ||
-																			e->loop_defers_fflags};
+																			e->loop_defers_fflags,
+															.flush_vxsat = e->vxsat_pending ||
+																		e->loop_defers_vxsat};
 			e->side[e->side_count++] = (struct rv_side_exit){.op = op,
 															.origin = p->origin,
 															.branch = branch,
@@ -611,7 +631,9 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 															.f_double = e->f_double,
 															.defer_in_stub = true,
 															.flush_fflags = e->fflags_pending ||
-																			e->loop_defers_fflags};
+																			e->loop_defers_fflags,
+															.flush_vxsat = e->vxsat_pending ||
+																		e->loop_defers_vxsat};
 		} else {
 			uint32_t fb_path = rv_edge(e, rv_b(f1 ^ 1u, v1, r1, 0));
 			f = rv_tail_compare_branch(e, flag_op, p->condition, true, &value, &right);
@@ -638,7 +660,9 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 															.f_double = e->f_double,
 															.defer_in_stub = true,
 															.flush_fflags = e->fflags_pending ||
-																			e->loop_defers_fflags};
+																			e->loop_defers_fflags,
+															.flush_vxsat = e->vxsat_pending ||
+																		e->loop_defers_vxsat};
 		}
 		return;
 	} else if (e->side_flag[op] > 0) {
@@ -696,6 +720,8 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 													.f_double = e->f_double,
 													.defer_in_stub = defer_in_stub,
 													.flush_fflags = e->fflags_pending ||
-																	e->loop_defers_fflags};
+																	e->loop_defers_fflags,
+													.flush_vxsat = e->vxsat_pending ||
+																	e->loop_defers_vxsat};
 }
 

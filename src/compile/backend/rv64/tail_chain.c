@@ -109,7 +109,8 @@ void rv_side_stubs(rv_emitter *e) {
 		rv_bind(e, se->branch, rv_offset(e));
 		if (e->defer_mutation && (is_self || side_has_store(u, se)))
 			rv_addi(e, R_T4, R_T4, 1);
-		rv_vector_cold_state(e, se->q_dirty, se->f_dirty, se->f_double, se->flush_fflags);
+		rv_vector_cold_state(e, se->q_dirty, se->f_dirty, se->f_double, se->flush_fflags,
+							se->flush_vxsat);
 		unsigned index = e->art->link_count;
 		uint32_t zext = side_zext_mask(e, se);
 		bool defer_edge = side_can_defer_flags(e, se, zext, my_ext, is_external);
@@ -273,9 +274,10 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				}
 				if (defer_after_loop)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
-				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
 					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-										e->fflags_pending || e->loop_defers_fflags);
+										e->fflags_pending || e->loop_defers_fflags,
+										e->vxsat_pending || e->loop_defers_vxsat);
 				rv_tail_edge(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value, false);
 				rv_bind(e, normal_exit, rv_offset(e));
 				rv_bind(e, exit_br, rv_offset(e));
@@ -285,9 +287,10 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 			rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 			if (e->defer_mutation)
 				rv_addi(e, R_T4, R_T4, 1);
-			if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+			if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
 				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-									e->fflags_pending || e->loop_defers_fflags);
+									e->fflags_pending || e->loop_defers_fflags,
+									e->vxsat_pending || e->loop_defers_vxsat);
 			uint32_t zext = e->deferred_zext;
 			while (zext) {
 				unsigned g = (unsigned)__builtin_ctz(zext);
@@ -312,9 +315,10 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 				if (e->defer_mutation)
 					rv_addi(e, R_T4, R_T4, 1);
-				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
 					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-										e->fflags_pending || e->loop_defers_fflags);
+										e->fflags_pending || e->loop_defers_fflags,
+										e->vxsat_pending || e->loop_defers_vxsat);
 				uint32_t zext = e->deferred_zext;
 				while (zext) {
 					unsigned g = (unsigned)__builtin_ctz(zext);
@@ -533,11 +537,11 @@ void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
 }
 
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
-					uint32_t f_dirty, uint32_t f_double, bool flush_fflags) {
+					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat) {
 	if (!rv_no_budget_count(e))
 		rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin));
-	if (q_dirty || f_dirty || flush_fflags)
-		rv_vector_cold_state(e, q_dirty, f_dirty, f_double, flush_fflags);
+	if (q_dirty || f_dirty || flush_fflags || flush_vxsat)
+		rv_vector_cold_state(e, q_dirty, f_dirty, f_double, flush_fflags, flush_vxsat);
 	if (e->defer_mutation)
 		rv_addi(e, R_T4, R_T4, 1);
 	uint32_t fop = (uint32_t)(p - e->unit->ops);

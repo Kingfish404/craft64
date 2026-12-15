@@ -39,7 +39,7 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_alu(&e, R_T2, 4, R_T2, R_A1, 0);
 	rv_shift_i(&e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
 	rv_shift_i(&e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
-	rv_shift_i(&e, R_T2, R_T2, 6, C64_SHIFT_LSL);
+	rv_shift_i(&e, R_T2, R_T2, RV_CHAIN_SET_SHIFT, C64_SHIFT_LSL);
 	rv_alu(&e, R_T1, 0, R_T1, R_T2, 0);
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, pc)));
 	uint32_t try_w1 = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
@@ -48,7 +48,13 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	uint32_t m1 = rv_edge(&e, rv_b(0, R_T2, 0, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
 	uint32_t open_fast = rv_edge(&e, rv_b(0, R_T0, 0, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, count)));
+	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, table)));
+	rv_alu(&e, R_T1, 0, R_T1, R_T0, 32);
+	rv_shift_i(&e, R_T1, R_T1, 3, C64_SHIFT_LSR);
+	rv_alu(&e, R_T0, 0, R_T0, R_T1, 0);
+	rv_li(&e, R_T1, RV_CHAIN_TABLE_BYTES);
+	rv_alu(&e, R_T0, 0, R_T0, R_T1, 0);
+	rv_put(&e, rv_i(RV_LOAD, R_T0, 4, R_T0, offsetof(c64_chain_meta, count)));
 	uint32_t m2 = rv_edge(&e, rv_b(6, R_T3, R_T0, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
 	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_T0, 1));
@@ -59,13 +65,20 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_bind(&e, open_fast, rv_offset(&e));
 	rv_bind(&e, prod, rv_offset(&e));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-	/* Out-of-line way-1 check (same 64-byte cache line): zero hot-path overhead on way-0 hit. */
+	/* Out-of-line way-1..N check (same 64-byte cache line): zero hot-path overhead on way-0 hit. */
 	rv_bind(&e, try_w1, rv_offset(&e));
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1,
-					(int)(sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
-	uint32_t m0 = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
-	rv_addi(&e, R_T1, R_T1, (int)sizeof(c64_chain_entry));
-	rv_bind(&e, rv_edge(&e, rv_j(0, 0)), w_hit);
+	uint32_t m0 = UINT32_MAX;
+	for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
+		rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1,
+						(int)(w * sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
+		uint32_t w_miss = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
+		rv_addi(&e, R_T1, R_T1, (int)(w * sizeof(c64_chain_entry)));
+		rv_bind(&e, rv_edge(&e, rv_j(0, 0)), w_hit);
+		if (w + 1u == RV_CHAIN_WAYS)
+			m0 = w_miss;
+		else
+			rv_bind(&e, w_miss, rv_offset(&e));
+	}
 	/* Cold RAS/chain-table miss: in open-budget or async-IRQ non-exact mode RET
 		omits a0/a2 on the hot path, so synthesize a valid C64_EXIT_BRANCH token. */
 	uint32_t ras_miss = rv_offset(&e);

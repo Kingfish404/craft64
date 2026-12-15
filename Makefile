@@ -99,10 +99,10 @@ UNIT := $(filter-out $(UNIT_EXCLUDE),$(shell find tests/unit -type f -name '*.c'
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
 LIBOBJ := $(call objects,$(LIBSRC))
 CLIOBJ := $(call objects,$(CLI_OPTIONS) src/cli/main.c)
-CLI_SUBCMD_OBJ := $(call objects,src/cli/subcmd.c)
-CLI_STATIC_SUBCMD_OBJ := $(call objects,src/cli/subcmd_static.c)
+CLI_SUBCMD_OBJ := $(call objects,src/cli/subcmd.c src/cli/profile_ini.c)
+CLI_STATIC_SUBCMD_OBJ := $(call objects,src/cli/subcmd_static.c src/cli/profile_ini_static.c)
 WORKEROBJ := $(call objects,$(WORKER_SRC))
-TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS) src/cli/subcmd.c)
+TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS) src/cli/subcmd.c src/cli/profile_ini.c)
 LIB := $(BUILD_DIR)/libcraft64.a
 CLI := $(BUILD_DIR)/craft64
 TEST := $(BUILD_DIR)/unit-tests
@@ -248,6 +248,7 @@ install-files: all
 	@install -m644 "$(LIB)" "$(DESTDIR)$(LIBDIR)/"
 	@install -m644 include/craft64/*.h "$(DESTDIR)$(INCLUDEDIR)/craft64/"
 	@install -m644 app/schema.json "$(DESTDIR)$(DATADIR)/app-schema.json"
+	@install -m644 tools/app/craft64_app_pkg.py "$(DESTDIR)$(DATADIR)/craft64_app_pkg.py"
 	@install -m644 tools/completions/craft64.bash "$(DESTDIR)$(BASHCOMPDIR)/craft64"
 	@install -m644 tools/completions/_craft64 "$(DESTDIR)$(ZSHCOMPDIR)/_craft64"
 	@install -m644 tools/completions/craft64.fish "$(DESTDIR)$(FISHCOMPDIR)/craft64.fish"
@@ -265,7 +266,7 @@ uninstall: ## Remove installed binaries, headers, pkg-config and binfmt.d
 		"$(DESTDIR)$(BINDIR)/craft64-compiler-worker" "$(DESTDIR)$(BINDIR)/craft64-binfmt" \
 		"$(DESTDIR)$(BINDIR)/craft64-app" "$(DESTDIR)$(BINDIR)/craft64-shell" \
 		"$(DESTDIR)$(BINDIR)/craft64-desktop-register" "$(DESTDIR)$(BINDIR)/craft64-appctl" \
-		"$(DESTDIR)$(DATADIR)/app-schema.json" \
+		"$(DESTDIR)$(DATADIR)/app-schema.json" "$(DESTDIR)$(DATADIR)/craft64_app_pkg.py" \
 		"$(DESTDIR)$(BASHCOMPDIR)/craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64" \
 		"$(DESTDIR)$(FISHCOMPDIR)/craft64.fish" \
 		"$(DESTDIR)$(LIBDIR)/libcraft64.a" "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc" \

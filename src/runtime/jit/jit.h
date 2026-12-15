@@ -46,32 +46,70 @@ typedef struct {
 	c64_block_meta key;
 	c64_executable rx;
 	c64_fault_map faults;
-	uint64_t incoming_epoch;
+	uint32_t incoming_epoch;
 	uint8_t guard_fails;
 	int8_t page2_delta;
-	bool negative, helper, kills_flags, unguarded, published, shared;
+	bool negative : 1;
+	bool helper : 1;
+	bool kills_flags : 1;
+	bool unguarded : 1;
+	bool published : 1;
+	bool shared : 1;
 } c64_jit_block;
+static_assert(sizeof(c64_jit_block) == 112 || sizeof(void *) != 8);
+#define C64_LINK_NEEDS_FLAGS (UINT32_C(1) << 18)
+#define C64_LINK_PATCHED (UINT32_C(1) << 19)
+#define C64_LINK_IS_PIC (UINT32_C(1) << 20)
+#define C64_LINK_HAS_RW (UINT32_C(1) << 21)
+#define C64_LINK_MODE_MASK ((UINT32_C(1) << 18) - UINT32_C(1))
+#define C64_LINK_PREV_HEAD (UINT32_C(1) << 31)
+#define C64_LINK_PREV_PIC UINT32_MAX
+#define C64_LINK_NO_ARENA UINT16_MAX
+static_assert(C64_ARENA_LIMIT + 16u <= 2047u);
+static inline uint32_t c64_link_pack_mode(unsigned m) {
+	return (m & 0x1ffu) | ((m >> 2) & 0x3e00u) | ((m >> 14) & 0x3c000u);
+}
+static inline unsigned c64_link_unpack_mode(uint32_t p) {
+	return (p & 0x1ffu) | ((p & 0x3e00u) << 2) | ((p & 0x3c000u) << 14);
+}
+static_assert((((C64_MODE_MASK & 0x1ffu) | ((C64_MODE_MASK >> 2) & 0x3e00u) |
+				((C64_MODE_MASK >> 14) & 0x3c000u)) <= C64_LINK_MODE_MASK) &&
+				(((C64_MODE_MASK & 0x1ffu) | (((C64_MODE_MASK >> 2) & 0x3e00u) << 2) |
+				(((C64_MODE_MASK >> 14) & 0x3c000u) << 14)) == C64_MODE_MASK));
+static inline uint32_t c64_link_make_ref(uint16_t arena_id, uint32_t cell_idx) {
+	return ((uint32_t)(arena_id + 1u) << 20) | (cell_idx & 0xfffffu);
+}
+static inline uint16_t c64_link_ref_arena(uint32_t ref) {
+	return (uint16_t)((ref >> 20) - 1u);
+}
+static inline uint32_t c64_link_ref_cell(uint32_t ref) {
+	return ref & 0xfffffu;
+}
 typedef struct c64_bound_link {
-	uint64_t count;
+	alignas(64) uint64_t count;
 	void *entry;
 	uint64_t pc;
 	void *fixed_entry, *miss;
-	bool needs_flags_kill, patched, is_pic;
-	int16_t admit_delta;
+	uint32_t jump_off;
 	uint32_t orig_word;
-	uint32_t *jump, *rw_jump;
-	struct c64_bound_link *next, **previous;
+	uint32_t next_ref;
+	uint32_t prev_ref;
+	uint16_t arena_id;
+	int16_t admit_delta;
+	uint32_t meta;
 } c64_bound_link;
 static_assert(offsetof(c64_bound_link, count) == 0 && offsetof(c64_bound_link, entry) == 8 &&
 				offsetof(c64_bound_link, pc) == 16 &&
 				offsetof(c64_bound_link, fixed_entry) == 24 &&
 				offsetof(c64_bound_link, miss) == 32);
+static_assert(sizeof(c64_bound_link) == 64 || sizeof(void *) != 8);
+#define C64_BLOCK_SLOT_PREFIX UINT32_MAX
 typedef struct {
 	uintptr_t start, limit;
 	uint64_t low_min_page, low_max_page;
 	uint64_t hi_min_page, hi_max_page;
 	uint64_t page_bloom[16];
-	c64_jit_block **blocks;
+	uint32_t *block_slots;
 	size_t count, capacity;
 } c64_host_bucket;
 typedef struct c64_rx_slab c64_rx_slab;
@@ -96,14 +134,16 @@ typedef struct c64_jit {
 	c64_executable trampoline;
 	size_t exit_offset, ras_offset, slow_offset;
 	c64_chain_entry *table;
-	uint64_t table_pages[8];
+	uint64_t table_pages[RV_CHAIN_PAGE_WORDS];
 	c64_jit_block prefix;
 	unsigned set_count, max_sets, way_count;
 	c64_host_bucket *buckets;
 	size_t bucket_count, bucket_cap;
 	size_t host_count;
-	c64_bound_link **incoming;
-	c64_bound_link *pic_head;
+	uint32_t *incoming;
+	uint32_t pic_head;
+	c64_rx_arena **arena_slots;
+	unsigned arena_slot_cap, arena_slot_hint;
 	c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
 	unsigned arena_count, arena_limit, rw_arena_count;
 	uint32_t gc_epoch;
@@ -148,6 +188,14 @@ static inline void c64_jit_clear_slot(c64_jit *j, c64_jit_block *b) {
 	if (j->set_tags && b >= j->blocks &&
 		b < j->blocks + (size_t)j->set_count * j->way_count)
 		j->set_tags[(size_t)(b - j->blocks)] = 0;
+}
+
+static inline c64_jit_block *c64_jit_bucket_block(const c64_jit *j, uint32_t slot) {
+	return slot == C64_BLOCK_SLOT_PREFIX ? (c64_jit_block *)&j->prefix : &j->blocks[slot];
+}
+
+static inline uint32_t c64_jit_block_slot(const c64_jit *j, const c64_jit_block *b) {
+	return b == &j->prefix ? C64_BLOCK_SLOT_PREFIX : (uint32_t)(b - j->blocks);
 }
 
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);

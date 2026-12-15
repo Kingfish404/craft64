@@ -9,10 +9,8 @@ void rv_v_reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t 
 		return;
 	}
 	unsigned tmp = rv_v_scratch(e, &reserved);
-	if (h->length == 8 && h->id != C64_H_ADDP_SCALAR) {
-		rv_put(e, rv_v_half_config(size));
-		e->q_size = 0;
-	}
+	if (h->length == 8 && h->id != C64_H_ADDP_SCALAR)
+		rv_v_set_word(e, rv_v_half_config(size), 0);
 	rv_v_op(e, 23, VI, tmp, 0, h->id == C64_H_UMINV ? 31u : 0u);
 	unsigned fn = h->id == C64_H_UMINV ? 4 : h->id == C64_H_UMAXV ? 6 : 0;
 	rv_v_op(e, fn, MVV, tmp, h->rn, tmp);
@@ -66,9 +64,8 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	bool upper = h->length == 16;
 	unsigned dst = upper ? rv_v_scratch(e, &reserved) : d;
 	if (h->id == C64_H_XTN) {
-		rv_put(e, rv_v_half_config(size));
+		rv_v_set_word(e, rv_v_half_config(size), 0);
 		rv_v_op(e, 44, VI, dst, n, 0); /* vnsrl.wi */
-		e->q_size = 0;
 	} else if (h->id == C64_H_SHRN) {
 		unsigned src = n;
 		unsigned sh = h->shift;
@@ -76,7 +73,7 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			/* RSHRN/RSHRN2: exact rounding shift right at 2*size, then truncate. */
 			src = rv_v_scratch(e, &reserved);
 			rv_v_config(e, 2u * size);
-			rv_put(e, rv_csr(0, 5, 0, 0x00a)); /* vxrm = rnu */
+			rv_v_set_vxrm(e, 0); /* vxrm = rnu */
 			if (sh >= 32u) {
 				rv_li(e, R_A0, sh);
 				rv_v_op(e, 42, VX, src, n, R_A0); /* vssrl.vx */
@@ -85,14 +82,13 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			}
 			sh = 0;
 		}
-		rv_put(e, rv_v_half_config(size));
+		rv_v_set_word(e, rv_v_half_config(size), 0);
 		if (sh >= 32u) {
 			rv_li(e, R_A0, sh);
 			rv_v_op(e, 44, VX, dst, src, R_A0);
 		} else {
 			rv_v_op(e, 44, VI, dst, src, sh);
 		}
-		e->q_size = 0;
 	} else if (h->id == C64_H_ADDHN) {
 		unsigned t = rv_v_scratch(e, &reserved);
 		rv_v_config(e, 2u * size);
@@ -101,14 +97,13 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rv_li(e, R_A0, UINT64_C(1) << (bits - 1u));
 			rv_v_op(e, 0, VX, t, t, R_A0); /* vadd.vx + half */
 		}
-		rv_put(e, rv_v_half_config(size));
+		rv_v_set_word(e, rv_v_half_config(size), 0);
 		if (bits >= 32u) {
 			rv_li(e, R_A0, bits);
 			rv_v_op(e, 44, VX, dst, t, R_A0);
 		} else {
 			rv_v_op(e, 44, VI, dst, t, bits);
 		}
-		e->q_size = 0;
 	} else if (h->id == C64_H_QXTN) {
 		bool unsign = (h->word & rv_v_bit(29)) != 0;
 		bool sqxtun = ((h->word >> 13) & 3u) == 1u;
@@ -118,18 +113,16 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rv_v_op(e, 27, VX, mask, n, 0); /* vmslt.vx mask, n, 0 */
 			rv_v_op(e, 16, MVV, R_A1, mask, 16); /* vcpop.m a1, mask */
 			rv_v_op(e, 7, VX, tmp, n, 0); /* vmax.vx tmp, n, 0 */
-			rv_put(e, rv_csr(0, 5, 2, 0x00a)); /* vxrm = rdn */
-			rv_put(e, rv_csr(0, 5, 0, 0x009)); /* vxsat = 0 */
-			rv_put(e, rv_v_half_config(size));
+			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
+			rv_v_prep_vxsat(e);
+			rv_v_set_word(e, rv_v_half_config(size), 0);
 			rv_v_op(e, 46, VI, dst, tmp, 0); /* vnclipu.wi */
-			e->q_size = 0;
 			rv_v_flush_vxsat_or(e, R_A1);
 		} else {
-			rv_put(e, rv_csr(0, 5, 2, 0x00a)); /* vxrm = rdn */
-			rv_put(e, rv_csr(0, 5, 0, 0x009)); /* vxsat = 0 */
-			rv_put(e, rv_v_half_config(size));
+			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
+			rv_v_prep_vxsat(e);
+			rv_v_set_word(e, rv_v_half_config(size), 0);
 			rv_v_op(e, unsign ? 46u : 47u, VI, dst, n, 0); /* vnclipu.wi / vnclip.wi */
-			e->q_size = 0;
 			rv_v_flush_vxsat_or(e, 0);
 		}
 	} else { /* C64_H_QSHRN */
@@ -141,7 +134,7 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			unsigned tmp = rv_v_scratch(e, &reserved), mask = rv_v_scratch(e, &reserved);
 			rv_v_config(e, 2u * size);
 			if (round)
-				rv_put(e, rv_csr(0, 5, 0, 0x00a)); /* vxrm = rnu */
+				rv_v_set_vxrm(e, 0); /* vxrm = rnu */
 			unsigned sfn = round ? 43u : 41u; /* vssra / vsra */
 			if (sh >= 32u) {
 				rv_li(e, R_A0, sh);
@@ -152,16 +145,15 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rv_v_op(e, 27, VX, mask, tmp, 0); /* vmslt.vx mask, tmp, 0 */
 			rv_v_op(e, 16, MVV, R_A1, mask, 16);
 			rv_v_op(e, 7, VX, tmp, tmp, 0); /* vmax.vx tmp, tmp, 0 */
-			rv_put(e, rv_csr(0, 5, 2, 0x00a)); /* vxrm = rdn */
-			rv_put(e, rv_csr(0, 5, 0, 0x009)); /* vxsat = 0 */
-			rv_put(e, rv_v_half_config(size));
+			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
+			rv_v_prep_vxsat(e);
+			rv_v_set_word(e, rv_v_half_config(size), 0);
 			rv_v_op(e, 46, VI, dst, tmp, 0); /* vnclipu.wi */
-			e->q_size = 0;
 			rv_v_flush_vxsat_or(e, R_A1);
 		} else {
-			rv_put(e, rv_csr(0, 5, round ? 0u : 2u, 0x00a));
-			rv_put(e, rv_csr(0, 5, 0, 0x009));
-			rv_put(e, rv_v_half_config(size));
+			rv_v_set_vxrm(e, round ? 0u : 2u);
+			rv_v_prep_vxsat(e);
+			rv_v_set_word(e, rv_v_half_config(size), 0);
 			unsigned fn = src_unsign ? 46u : 47u; /* vnclipu / vnclip */
 			if (sh >= 32u) {
 				rv_li(e, R_A0, sh);
@@ -169,7 +161,6 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			} else {
 				rv_v_op(e, fn, VI, dst, n, sh);
 			}
-			e->q_size = 0;
 			rv_v_flush_vxsat_or(e, 0);
 		}
 	}
@@ -185,15 +176,14 @@ void rv_v_widen_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	bool unsign = (h->word & rv_v_bit(29)) != 0;
 	if (h->id == C64_H_UADDW) {
 		if (skip || m == d) {
+			rv_v_config(e, h->size);
 			m = rv_v_scratch(e, &reserved);
 			rv_v_op(e, 15, VI, m, h->rm, skip);
 		}
-		rv_put(e, rv_v_half_config(h->size));
+		rv_v_set_word(e, rv_v_half_config(h->size), 0);
 		bool sub = (h->word & rv_v_bit(13)) != 0;
 		unsigned fn = sub ? (unsign ? 54u : 55u) : (unsign ? 52u : 53u); /* vwsubu/vwsub/vwaddu/vwadd .wv */
 		rv_v_op(e, fn, MVV, d, n, m);
-		e->q_size = 0;
-		rv_v_config(e, 2u * h->size);
 		return;
 	}
 	if (h->id == C64_H_UABDL || h->id == C64_H_ABAL) {
@@ -205,35 +195,36 @@ void rv_v_widen_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rv_v_op(e, 15, VI, lo, lo, skip);
 		}
 		unsigned dst = h->id == C64_H_ABAL ? rv_v_scratch(e, &reserved) : d;
-		rv_put(e, rv_v_half_config(h->size));
+		rv_v_set_word(e, rv_v_half_config(h->size), 0);
 		rv_v_op(e, unsign ? 50u : 51u, MVV, dst, hi, lo); /* vwsubu.vv / vwsub.vv */
-		e->q_size = 0;
-		rv_v_config(e, 2u * h->size);
-		if (h->id == C64_H_ABAL)
+		if (h->id == C64_H_ABAL) {
+			rv_v_config(e, 2u * h->size);
 			rv_v_op(e, 0, VV, d, d, dst);
+		}
 		return;
 	}
 	if (skip || n == d) {
+		rv_v_config(e, h->size);
 		n = rv_v_scratch(e, &reserved);
 		rv_v_op(e, 15, VI, n, h->rn, skip);
 	}
 	if (m == h->rn)
 		m = n;
 	else if (skip || m == d) {
+		rv_v_config(e, h->size);
 		m = rv_v_scratch(e, &reserved);
 		rv_v_op(e, 15, VI, m, h->rm, skip);
 	}
 	if (h->id == C64_H_UMLAL && (h->word & rv_v_bit(13))) {
 		/* UMLSL / SMLSL: multiply long into scratch then subtract from d. */
 		unsigned p = rv_v_scratch(e, &reserved);
-		rv_put(e, rv_v_half_config(h->size));
+		rv_v_set_word(e, rv_v_half_config(h->size), 0);
 		rv_v_op(e, unsign ? 56u : 59u, MVV, p, n, m);
-		e->q_size = 0;
 		rv_v_config(e, 2u * h->size);
 		rv_v_op(e, 2, VV, d, d, p);
 		return;
 	}
-	rv_put(e, rv_v_half_config(h->size));
+	rv_v_set_word(e, rv_v_half_config(h->size), 0);
 	unsigned fn;
 	switch (h->id) {
 	case C64_H_UMLAL: fn = unsign ? 60u : 61u; break; /* vwmaccu.vv / vwmacc.vv */
@@ -243,8 +234,6 @@ void rv_v_widen_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	default: fn = unsign ? 50u : 51u; break;          /* C64_H_SSUBL: vwsubu.vv / vwsub.vv */
 	}
 	rv_v_op(e, fn, MVV, d, n, m);
-	e->q_size = 0;
-	rv_v_config(e, 2u * h->size);
 }
 
 void rv_v_elem_int_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
@@ -257,12 +246,10 @@ void rv_v_elem_int_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rhs = rv_v_scratch(e, &reserved);
 			rv_v_op(e, 12, VI, rhs, m, h->lane_index); /* vrgather.vi */
 		}
-		rv_put(e, rv_csr(0, 5, round ? 0u : 2u, 0x00a)); /* vxrm = rnu / rdn */
-		rv_put(e, rv_csr(0, 5, 0, 0x009));               /* vxsat = 0 */
-		if (h->length == 8) {
-			rv_put(e, rv_v_m1_half_config(h->size));
-			e->q_size = 0;
-		}
+		rv_v_set_vxrm(e, round ? 0u : 2u); /* vxrm = rnu / rdn */
+		rv_v_prep_vxsat(e);
+		if (h->length == 8)
+			rv_v_set_word(e, rv_v_m1_half_config(h->size), 0);
 		rv_v_op(e, 39, VV, d, n, rhs); /* vsmul.vv */
 		rv_v_flush_vxsat_or(e, 0);
 		return;
@@ -279,18 +266,15 @@ void rv_v_elem_int_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 		}
 		if (h->id == C64_H_MLA_ELEM && (h->word & rv_v_bit(14))) {
 			unsigned p = rv_v_scratch(e, &reserved);
-			rv_put(e, rv_v_half_config(h->size));
+			rv_v_set_word(e, rv_v_half_config(h->size), 0);
 			rv_v_op(e, unsign ? 56u : 59u, MVV, p, n, rhs);
-			e->q_size = 0;
 			rv_v_config(e, 2u * h->size);
 			rv_v_op(e, 2, VV, d, d, p);
 		} else {
-			rv_put(e, rv_v_half_config(h->size));
+			rv_v_set_word(e, rv_v_half_config(h->size), 0);
 			unsigned fn = h->id == C64_H_VMUL_ELEM ? (unsign ? 56u : 59u)
 													: (unsign ? 60u : 61u);
 			rv_v_op(e, fn, MVV, d, n, rhs);
-			e->q_size = 0;
-			rv_v_config(e, 2u * h->size);
 		}
 		return;
 	}
@@ -453,7 +437,7 @@ void rv_v_shift_var_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) 
 			rv_v_op(e, 41, VV, right, n_src, r); /* vsra.vv */
 		}
 	} else {
-		rv_put(e, rv_csr(0, 5, 0, 0x00a)); /* vxrm = rnu */
+		rv_v_set_vxrm(e, 0); /* vxrm = rnu */
 		rv_v_op(e, unsign ? 42u : 43u, VV, right, n_src, r); /* vssrl.vv / vssra.vv */
 		rv_v_op(e, 26, VX, 0, r, R_A0);                      /* vmsltu.vx v0, r, bits */
 		rv_put(e, rv_vop(23, VV, right, zero, right) & ~rv_v_bit(25));

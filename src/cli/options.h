@@ -27,6 +27,8 @@ typedef struct {
 	bool binfmt_active;
 	char **guest_argv;
 	char **guest_environment;
+	char **profile_owned;
+	size_t profile_owned_count;
 	char default_cache[4096], default_worker[4096], default_rootfs[4096];
 } c64_cli_options;
 

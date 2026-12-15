@@ -18,6 +18,7 @@ int c64_icache_flush_thread(void);
 
 bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
 						uint8_t **out_rx, uint8_t **out_rw);
+bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes);
 void *c64_rx_mem_map_rw(size_t bytes, bool noreserve);
 void c64_rx_mem_unmap(void *p, size_t bytes);
 bool c64_rx_mem_protect_rx(void *p, size_t bytes);

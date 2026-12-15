@@ -11,7 +11,7 @@
 
 c64_chain_entry *c64_chain_table_create(void) {
 #if C64_NATIVE
-	void *p = mmap(nullptr, RV_CHAIN_SIZE * sizeof(c64_chain_entry), PROT_READ | PROT_WRITE,
+	void *p = mmap(nullptr, RV_CHAIN_TOTAL_BYTES, PROT_READ | PROT_WRITE,
 					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	return p == MAP_FAILED ? nullptr : p;
 #else
@@ -22,16 +22,16 @@ void c64_chain_table_reset(c64_chain_entry *table) {
 	if (!table)
 		return;
 #if C64_NATIVE
-	if (madvise(table, RV_CHAIN_SIZE * sizeof(*table), MADV_DONTNEED) != 0)
-		memset(table, 0, RV_CHAIN_SIZE * sizeof(*table));
+	if (madvise(table, RV_CHAIN_TOTAL_BYTES, MADV_DONTNEED) != 0)
+		memset(table, 0, RV_CHAIN_TOTAL_BYTES);
 #else
-	memset(table, 0, RV_CHAIN_SIZE * sizeof(*table));
+	memset(table, 0, RV_CHAIN_TOTAL_BYTES);
 #endif
 }
 void c64_chain_table_destroy(c64_chain_entry *table) {
 #if C64_NATIVE
 	if (table)
-		munmap(table, RV_CHAIN_SIZE * sizeof(*table));
+		munmap(table, RV_CHAIN_TOTAL_BYTES);
 #else
 	(void)table;
 #endif
@@ -113,6 +113,7 @@ static bool arena_pool_push(c64_rx_arena *a) {
 	a->references = 0;
 	a->last_seen_epoch = 0;
 	a->state = C64_ARENA_ACTIVE;
+	a->huge_tried = false;
 #ifdef MADV_REMOVE
 	/* Drop physical shmem pages from idle pooled arenas in place while keeping
 		the dual VA mapping intact to preserve stale-TLB immunity without holding
@@ -160,6 +161,12 @@ static void release_arena(c64_rx_arena *a) {
 		return;
 	c64_jit *j = a->owner;
 	if (j) {
+		if (a->id != C64_LINK_NO_ARENA && a->id < j->arena_slot_cap &&
+			j->arena_slots && j->arena_slots[a->id] == a) {
+			j->arena_slots[a->id] = nullptr;
+			j->arena_slot_hint = a->id;
+		}
+		a->id = C64_LINK_NO_ARENA;
 		if (j->gc_hand == a)
 			j->gc_hand = a->next;
 		if (a->prev)
@@ -330,8 +337,26 @@ static void evict_arenas(c64_jit *j) {
 	}
 }
 
+static uint16_t alloc_arena_slot(c64_jit *j, c64_rx_arena *a) {
+	if (!j || !j->arena_slots || !j->arena_slot_cap)
+		return C64_LINK_NO_ARENA;
+	unsigned cap = j->arena_slot_cap;
+	unsigned start = j->arena_slot_hint < cap ? j->arena_slot_hint : 0;
+	for (unsigned k = 0; k < cap; ++k) {
+		unsigned idx = (start + k) % cap;
+		if (!j->arena_slots[idx]) {
+			j->arena_slots[idx] = a;
+			j->arena_slot_hint = (idx + 1u) % cap;
+			return (uint16_t)idx;
+		}
+	}
+	return C64_LINK_NO_ARENA;
+}
+
 static c64_rx_arena *new_arena(c64_jit *j) {
 	evict_arenas(j);
+	if (j && j->arena_slots && j->arena_count >= j->arena_slot_cap)
+		return nullptr;
 	bool is_worker = j && j->is_worker;
 	bool large_worker = is_worker && j->arena_count >= 2u;
 	size_t link_bytes = is_worker ? (large_worker ? C64_THREAD_ARENA_LARGE_LINK_BYTES : C64_THREAD_ARENA_LINK_BYTES)
@@ -356,13 +381,24 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 		a->link_bytes = link_bytes;
 		a->code_bytes = code_bytes;
 		if (code_bytes > (1024u << 10)) {
-			a->hot_off = 768u << 10;
+			static _Atomic unsigned color_seq;
+			unsigned color = __atomic_fetch_add(&color_seq, 1u, __ATOMIC_RELAXED) & 7u;
+			a->hot_off = (768u << 10) + ((size_t)color << 12);
 			a->hot_limit = 1536u << 10;
 		} else {
 			a->hot_off = 0;
 			a->hot_limit = 0;
 		}
 		a->max_cells = (unsigned)(link_bytes / sizeof(c64_bound_link));
+	}
+	a->id = C64_LINK_NO_ARENA;
+	if (j) {
+		a->id = alloc_arena_slot(j, a);
+		if (a->id == C64_LINK_NO_ARENA) {
+			if (!arena_pool_push(a))
+				arena_free_unmap(a);
+			return nullptr;
+		}
 	}
 	a->owner = j;
 	a->prev = a->next = nullptr;
@@ -397,6 +433,10 @@ c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_link
 		if (!a)
 			return nullptr;
 		j->arena = a;
+	} else if (!a->huge_tried && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
+		a->huge_tried = true;
+		if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes))
+			j->icache_dirty = true;
 	}
 	c64_rx_slab *s = calloc(1, sizeof(*s));
 	if (!s)
@@ -455,14 +495,19 @@ void c64_slab_release(c64_rx_slab *s) {
 
 #endif
 
-c64_fault_state *c64_slab_fault_states(c64_rx_slab *slab, unsigned count) {
+c64_fault_table *c64_slab_fault_table(c64_rx_slab *slab, unsigned count) {
 #if C64_NATIVE
-	if (!count || count > C64_FAULTS)
+	if (!slab || count > C64_FAULTS)
 		return nullptr;
+	size_t need = sizeof(c64_fault_table) + (size_t)count * sizeof(c64_fault_state);
 	c64_fault_chunk *chunk = slab->faults;
-	if (!chunk || chunk->capacity - chunk->used < count) {
-		unsigned cap = slab->batched && count < C64_FAULT_BATCH_MIN ? C64_FAULT_BATCH_MIN : count;
-		chunk = malloc(sizeof(*chunk) + (size_t)cap * sizeof(chunk->points[0]));
+	if (!chunk || chunk->capacity - chunk->used < need) {
+		size_t min_cap = slab->batched
+							? (sizeof(c64_fault_table) +
+								(size_t)C64_FAULT_BATCH_MIN * sizeof(c64_fault_state))
+							: need;
+		size_t cap = need > min_cap ? need : min_cap;
+		chunk = malloc(sizeof(*chunk) + cap);
 		if (!chunk)
 			return nullptr;
 		chunk->used = 0;
@@ -470,9 +515,9 @@ c64_fault_state *c64_slab_fault_states(c64_rx_slab *slab, unsigned count) {
 		chunk->next = slab->faults;
 		slab->faults = chunk;
 	}
-	c64_fault_state *points = chunk->points + chunk->used;
-	chunk->used += count;
-	return points;
+	c64_fault_table *table = (c64_fault_table *)(void *)(chunk->data + chunk->used);
+	chunk->used += need;
+	return table;
 #else
 	(void)slab;
 	(void)count;
@@ -634,14 +679,14 @@ void c64_jit_arena_prefork(c64_jit *j) {
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		c64_host_bucket *bk = &j->buckets[bi];
 		for (size_t i = 0; i < bk->count; ++i) {
-			c64_executable *rx = &bk->blocks[i]->rx;
+			c64_executable *rx = &c64_jit_bucket_block(j, bk->block_slots[i])->rx;
 			for (unsigned k = 0; k < rx->link_count; ++k) {
 				c64_bound_link *l = &rx->links[k];
-				if (!l->rw_jump)
+				if (!(l->meta & C64_LINK_HAS_RW))
 					continue;
-				if (l->patched)
+				if (l->meta & C64_LINK_PATCHED)
 					c64_link_patch(j, l, nullptr);
-				l->rw_jump = nullptr;
+				l->meta &= ~C64_LINK_HAS_RW;
 			}
 		}
 	}

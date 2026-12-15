@@ -47,6 +47,7 @@ build_deb() {
 	install -m755 tools/desktop/craft64-desktop-register "$root/usr/bin/craft64-desktop-register"
 	install -m755 tools/desktop/craft64-appctl "$root/usr/bin/craft64-appctl"
 	install -m644 app/schema.json "$root/usr/share/craft64/app-schema.json"
+	install -m644 tools/app/craft64_app_pkg.py "$root/usr/share/craft64/craft64_app_pkg.py"
 	install -m644 tools/completions/craft64.bash "$root/usr/share/bash-completion/completions/craft64"
 	install -m644 tools/completions/_craft64 "$root/usr/share/zsh/site-functions/_craft64"
 	install -m644 tools/completions/craft64.fish "$root/usr/share/fish/completions/craft64.fish"

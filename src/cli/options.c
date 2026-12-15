@@ -237,6 +237,11 @@ static bool set_guest_argv0(c64_cli_options *out, char *const argv[], int start,
 
 void c64_cli_options_destroy(c64_cli_options *options) {
 	if (options == nullptr) return;
+	for (size_t i = 0; i < options->profile_owned_count; ++i)
+		free(options->profile_owned[i]);
+	free(options->profile_owned);
+	options->profile_owned = nullptr;
+	options->profile_owned_count = 0;
 	free(options->guest_argv);
 	options->guest_argv = nullptr;
 	free(options->guest_environment);

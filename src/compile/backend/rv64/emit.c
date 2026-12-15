@@ -36,10 +36,16 @@ void rv_bind(rv_emitter *e, uint32_t edge, uint32_t offset) {
 				break;
 			}
 	}
-	if (edge < e->art->reloc_count)
+	if (edge < e->art->reloc_count) {
 		e->art->relocs[edge].target = offset;
+		if (offset == rv_offset(e))
+			e->vset_pos = 0;
+	}
 }
 void rv_split_cold(rv_emitter *e) {
+	e->vset_word = 0;
+	e->vset_pos = 0;
+	e->vxrm_mode = 0;
 	c64_artifact *a = e->art;
 	if (!e->chain || a->key.exact)
 		return;

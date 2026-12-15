@@ -313,6 +313,9 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		if (pass) {
 			e->pass1_guards = count;
 			e->loop = rv_offset(e);
+			e->q_size = 0;
+			e->vset_word = 0;
+			e->vset_pos = 0;
 		}
 		uint32_t check = !self ? pointers
 								: (pointers & (pass ? (written & ~loop_proven)
@@ -348,6 +351,9 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	if (!self) {
 		e->pass1_guards = count;
 		e->loop = rv_offset(e);
+		e->q_size = 0;
+		e->vset_word = 0;
+		e->vset_pos = 0;
 	}
 	e->checked_gpr |= pointers & ~written & ~vec_writes;
 	return count;
@@ -572,7 +578,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO) ||
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
-	bool reads_fpsr = false;
+	bool reads_fpsr = false, has_vxsat = false;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0;
 	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_f32 = 0, sfp_f64 = 0,
 			sfp_bad = 0, sfp_no_pin = 0;
@@ -601,6 +607,9 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if ((h.effects.read_state & C64_H_FPSR) && h.id != C64_H_SCVTF && h.id != C64_H_UCVTF &&
 			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF)
 			reads_fpsr = true;
+		if (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
+			h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM)
+			has_vxsat = true;
 		bool is_128 = native_crypto || (h.count && h.size == 16) ||
 						(!h.count && h.length == 16 && rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
 		if (is_128) {
@@ -677,6 +686,11 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		}
 	}
 	e->loop_defers_fflags = !reads_fpsr;
+	if (has_vxsat && !reads_fpsr) {
+		e->loop_defers_vxsat = true;
+		rv_put(e, rv_csr(0, 5, 0, 0x009)); /* clear vxsat once before loop entry */
+		e->vxsat_pending = true;
+	}
 	uint32_t pin = vec_written & ~scalar_touched;
 	uint32_t ro_pin = vec_read & ~vec_written & ~scalar_touched;
 	unsigned pinned = 0;
@@ -1142,8 +1156,8 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 		}
 	if (best < (is_self_loop ? 1u : 3u))
 		return;
-	bool clobbers_a2 = false;
-	for (uint32_t i = 0; i < u->count; ++i) {
+	bool clobbers_a2 = is_self_loop && u->term.tag == C64_CONDITIONAL && !e->fused;
+	for (uint32_t i = 0; !clobbers_a2 && i < u->count; ++i) {
 		const c64_ir_op *p = &u->ops[i];
 		if ((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])
 			continue;
@@ -1233,7 +1247,8 @@ void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 	}
 	if (!nvals)
 		return;
-	bool clobbers_a2 = u->vector_prefix || !rv_has(e, C64_DIRECT_VA);
+	bool clobbers_a2 = u->vector_prefix || !rv_has(e, C64_DIRECT_VA) ||
+						(is_self_loop && u->term.tag == C64_CONDITIONAL && !e->fused);
 	for (uint32_t i = 0; !clobbers_a2 && i < u->count; ++i) {
 		const c64_ir_op *p = &u->ops[i];
 		if ((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])

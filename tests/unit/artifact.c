@@ -149,11 +149,11 @@ static void codec(void) {
 		const c64_fault_state *s = c64_fault_lookup(0x40000 + a.deopts[i + 1].offset);
 		C64_REQUIRE(s && s->guest_pc.value == 0x1004 && s->encoding == request.key.source[1]);
 		C64_CHECK(s->element == i && s->instruction == 1 &&
-					s->recovery_pc == 0x40000 + a.deopts[i + 1].recovery);
-		C64_CHECK(!c64_fault_lookup(s->host_pc + 1));
+					c64_fault_recovery_pc(&map, s) == 0x40000 + a.deopts[i + 1].recovery);
+		C64_CHECK(!c64_fault_lookup(c64_fault_host_pc(&map, s) + 1));
 	}
 	c64_fault_register(nullptr);
-	C64_CHECK(!c64_fault_lookup(map.points[0].host_pc));
+	C64_CHECK(!c64_fault_lookup(c64_fault_host_pc(&map, &map.table->points[0])));
 	c64_fault_map_destroy(&map);
 	if (!c64_native_available()) {
 		c64_test_begin("portable publisher returns a typed unavailable result");

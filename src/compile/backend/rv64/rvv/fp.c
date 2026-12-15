@@ -22,10 +22,8 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 		rv_v_flush_fflags_nx(e);
 	unsigned tmp = rv_v_scratch(e, &reserved), mask = rv_v_scratch(e, &reserved);
 	unsigned lanes = h->length / size;
-	if (h->length == 8) {
-		rv_put(e, rv_v_two_s_config());
-		e->q_size = 0;
-	}
+	if (h->length == 8)
+		rv_v_set_word(e, rv_v_two_s_config(), 0);
 	/* Guard: all lanes must be finite with |x| < 2^frac (integer conversion never overflows). */
 	uint64_t abs_mask = size == 8 ? (UINT64_C(1) << 63) - 1u : (UINT64_C(1) << 31) - 1u;
 	uint64_t limit = size == 8 ? UINT64_C(0x4330000000000000) : UINT64_C(0x4b000000);
@@ -142,6 +140,7 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 									.f_dirty = e->fp_batch_f_dirty,
 									.f_double = e->fp_batch_f_double,
 									.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+									.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat,
 									.defer_flag = e->fp_batch_defer_flag};
 	} else {
 		vc = rv_v_alloc_vec_cold(e, i);
@@ -161,10 +160,8 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		uint32_t tmp_res = reserved | mul_dsts | rv_v_bit(result) | rv_v_bit(mask);
 		tmp = rv_v_scratch(e, &tmp_res);
 	}
-	if (h->length == 8) {
-		rv_put(e, rv_v_two_s_config());
-		e->q_size = 0;
-	}
+	if (h->length == 8)
+		rv_v_set_word(e, rv_v_two_s_config(), 0);
 	if (elem)
 		rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index); /* vrgather.vi rhs, m, lane */
 	if (is_acc)
@@ -876,6 +873,7 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 									.f_dirty = e->sfp_batch_f_dirty,
 									.f_double = e->sfp_batch_f_double,
 									.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+									.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat,
 									.defer_flag = e->sfp_batch_defer_flag};
 		e->sfp_batch_active = false;
 	} else {

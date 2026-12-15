@@ -76,7 +76,7 @@ if [[ $RV64_CROSS == 1 ]] && command -v "$RV64_CROSS_CC" >/dev/null; then
 		"$out/craft64" "$out/craft64-compiler-worker"
 		"tools/app/craft64-app" "tools/shell/craft64-shell" "tools/binfmt/craft64-binfmt"
 		"tools/desktop/craft64-desktop-register" "tools/desktop/craft64-appctl"
-		"app/schema.json"
+		"app/schema.json" "tools/app/craft64_app_pkg.py"
 		"tools/completions/craft64.bash" "tools/completions/_craft64" "tools/completions/craft64.fish"
 	)
 	if [[ $RV64_STATIC == 1 ]]; then bins+=("$out/craft64-static"); fi
@@ -116,6 +116,8 @@ if [[ \$RV64_STATIC == 1 ]]; then
 	mv -f "\$prefix/bin/craft64-static.new" "\$prefix/bin/craft64-static"
 fi
 install -m 644 "$remote_tmp/schema.json" "\$prefix/share/craft64/app-schema.json"
+install -m 644 "$remote_tmp/craft64_app_pkg.py" "\$prefix/share/craft64/craft64_app_pkg.py.new"
+mv -f "\$prefix/share/craft64/craft64_app_pkg.py.new" "\$prefix/share/craft64/craft64_app_pkg.py"
 install -m 644 "$remote_tmp/craft64.bash" "\$prefix/share/bash-completion/completions/craft64"
 install -m 644 "$remote_tmp/_craft64" "\$prefix/share/zsh/site-functions/_craft64"
 install -m 644 "$remote_tmp/craft64.fish" "\$prefix/share/fish/completions/craft64.fish"

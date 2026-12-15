@@ -35,7 +35,10 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 								.f_dirty = e->f_dirty,
 								.f_double = e->f_double,
 								.q_size = (uint8_t)e->q_size,
-								.flush_fflags = e->fflags_pending || e->loop_defers_fflags};
+								.vxrm_mode = e->vxrm_mode,
+								.vset_word = e->vset_word,
+								.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+								.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat};
 	c->point = art->deopt_count++;
 	c->fault = e->faults++;
 	bool store = p->tag == C64_IR_STORE;
@@ -327,7 +330,7 @@ void rv_memory_cold(rv_emitter *e) {
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		point->recovery = rv_offset(e);
 		rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p->origin << 8 | (uint64_t)c->fault << 16);
-		rv_chain_fault(e, p, 0, c->f_dirty, c->f_double, c->flush_fflags);
+		rv_chain_fault(e, p, 0, c->f_dirty, c->f_double, c->flush_fflags, c->flush_vxsat);
 		rv_bind(e, ok, rv_offset(e));
 		if (c->commit) {
 			/* Complete the remaining element (for paired stores) and straight-line
@@ -345,7 +348,7 @@ void rv_memory_cold(rv_emitter *e) {
 				if (save_a4)
 					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 				rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p2->origin << 8 | (uint64_t)c2->fault << 16);
-				rv_chain_fault(e, p2, 0, c2->f_dirty, c2->f_double, c2->flush_fflags);
+				rv_chain_fault(e, p2, 0, c2->f_dirty, c2->f_double, c2->flush_fflags, c2->flush_vxsat);
 				rv_bind(e, ok2, rv_offset(e));
 				if (save_a4)
 					load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
@@ -359,7 +362,7 @@ void rv_memory_cold(rv_emitter *e) {
 			rv_fault_zext(e, next_op);
 			rv_fault_defer_flags(e, c->op);
 			rv_fault_const_writes(e, next_op);
-			rv_vector_cold_state(e, 0, c->f_dirty, c->f_double, c->flush_fflags);
+			rv_vector_cold_state(e, 0, c->f_dirty, c->f_double, c->flush_fflags, c->flush_vxsat);
 			rv_capsule_transfer(e, false);
 			if (!rv_no_budget_count(e))
 				rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin - 1));
@@ -369,10 +372,7 @@ void rv_memory_cold(rv_emitter *e) {
 			rv_chain_return(e);
 			rv_bind(e, clean, rv_offset(e));
 		}
-		if (c->q_loaded)
-			rv_vector_cold_reload(e, c->q_loaded, c->q_size);
-		else if (c->q_size)
-			rv_put(e, rv_vset(c->q_size));
+		rv_vector_cold_reload(e, c->q_loaded, c->q_size, c->vset_word, c->vxrm_mode, false);
 		if (save_a4)
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		if (!store) {
@@ -386,12 +386,14 @@ void rv_memory_cold(rv_emitter *e) {
 		if (out_of_aperture != UINT32_MAX) {
 			rv_bind(e, out_of_aperture, rv_offset(e));
 			rv_li(e, R_A0, C64_GUARD_EXIT);
-			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags);
+			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags,
+							c->flush_vxsat);
 		}
 		if (c->bail != UINT32_MAX) {
 			rv_bind(e, c->bail, rv_offset(e));
 			rv_li(e, R_A0, C64_GUARD_EXIT);
-			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags);
+			rv_chain_fault(e, p, c->q_dirty, c->f_dirty, c->f_double, c->flush_fflags,
+							c->flush_vxsat);
 		}
 	}
 }
@@ -481,7 +483,8 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 		rv_bind(e, slow[i], rv_offset(e));
 	point->slow = rv_offset(e);
 	bool flush_fflags = e->fflags_pending || e->loop_defers_fflags;
-	rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double, flush_fflags);
+	bool flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat;
+	rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double, flush_fflags, flush_vxsat);
 	rv_call_preserve(e, false);
 	rv_move(e, R_A0, R_FRAME);
 	rv_li(e, R_A3, (uint64_t)p->size | (uint64_t)p->alignment << 8 | (uint64_t)store << 16);
@@ -493,14 +496,12 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 	point->recovery = rv_offset(e);
 	rv_li(e, R_A0, C64_EXIT_FAULT | (uint64_t)p->origin << 8 | (uint64_t)fault << 16);
 	if (e->chain)
-		rv_chain_fault(e, p, 0, 0, 0, false);
+		rv_chain_fault(e, p, 0, 0, 0, false, false);
 	else
 		rv_leave(e);
 	rv_bind(e, ok, rv_offset(e));
-	if (e->q_loaded)
-		rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
-	else if (e->q_size)
-		rv_put(e, rv_vset(e->q_size));
+	rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size, e->vset_word, e->vxrm_mode,
+							flush_vxsat);
 	rv_vector_cold_f_reload(e);
 	if (sign)
 		rv_extend(e, output, R_A0, 8u * p->size, true);

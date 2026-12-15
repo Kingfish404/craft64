@@ -274,7 +274,7 @@ static void test_shm_cache(const c64_frozen *base_r, const c64_artifact *base_a)
 	C64_CHECK(!memcmp(loaded.host, compiled.host, sizeof(loaded.host)));
 	c64_fault_map map;
 	C64_REQUIRE(c64_fault_map_build(&loaded, 0x80000, &map) == C64_OK && map.count == 1);
-	C64_CHECK(!memcmp(map.host, compiled.host, sizeof(map.host)));
+	C64_CHECK(map.table && !memcmp(map.table->host, compiled.host, sizeof(map.table->host)));
 	c64_fault_map_destroy(&map);
 
 	c64_frozen r1 = *base_r;

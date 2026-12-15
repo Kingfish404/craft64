@@ -61,6 +61,10 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_ANDROID_ROOTFS` | Optional Android Bionic rootfs override probed automatically when an ELF requests `linker64`. |
 | `CRAFT64_ATL_ROOTFS` | Optional Alpine musl / ATL rootfs override probed automatically when an ELF requests `ld-musl-aarch64.so.1`. |
 | `CRAFT64_NO_SUBCMD` | Set to `1` to bypass top-level subcommand forwarding (`app`, `shell`, `binfmt`) and always parse `argv[1]` as a guest program. |
+| `CRAFT64_PROFILE_APPLIED` | Set automatically by the dynamic launcher after applying a matched `${XDG_CACHE_HOME:-$HOME/.cache}/craft64/binfmt-profiles.ini` entry so child `execve` calls do not double-inject arguments or environment overrides. |
+| `CRAFT64_BINFMT_PROFILE` | Set to `1` to opt into lazy `binfmt-profiles.ini` lookup outside kernel `binfmt_misc` (dynamic `craft64` only; ignored by `craft64-static`). |
+| `CRAFT64_BINFMT_PROFILES` | Optional path override for the generated `binfmt-profiles.ini` lookup table. |
+| `CRAFT64_CGROUP` | Controls `systemd-run --user --scope` cgroup v2 process-tree isolation in `craft64-app` (`auto`, `on`, or `off`; can also be set in `craft64rc`). |
 | `CRAFT64_ENGINE` | Default execution engine (`auto`, `interp` or `jit`). Overridden by `--engine`. |
 | `CRAFT64_JIT_PRETRANSLATE` | Default pretranslation mode (`off`, `entry` or `aot`). Overridden by `--jit-pretranslate`. |
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |

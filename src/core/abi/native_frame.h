@@ -10,8 +10,14 @@ enum {
 	C64_GUARD_EXIT = 128,
 	RV_CHAIN_BITS = 16,
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
-	RV_CHAIN_WAYS = 2,
-	RV_CHAIN_SET_BITS = RV_CHAIN_BITS - 1,
+	RV_CHAIN_WAY_SHIFT = 1,
+	RV_CHAIN_WAYS = 1u << RV_CHAIN_WAY_SHIFT,
+	RV_CHAIN_SET_BITS = RV_CHAIN_BITS - RV_CHAIN_WAY_SHIFT,
+	RV_CHAIN_SET_SHIFT = 4 + RV_CHAIN_WAY_SHIFT,
+	RV_CHAIN_TABLE_BYTES = RV_CHAIN_SIZE * 16u,
+	RV_CHAIN_META_BYTES = RV_CHAIN_SIZE * 2u,
+	RV_CHAIN_TOTAL_BYTES = RV_CHAIN_TABLE_BYTES + RV_CHAIN_META_BYTES,
+	RV_CHAIN_PAGE_WORDS = (RV_CHAIN_TABLE_BYTES / 4096u) / 64u,
 	RV_SHADOW_DEPTH = 128,
 	C64_HI_TLB_BITS = 12,
 	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
@@ -22,7 +28,7 @@ enum {
 
 static inline size_t rv_chain_slot(uint64_t pc) {
 	return (size_t)((((pc >> 2) ^ (pc >> (2 + RV_CHAIN_BITS))) &
-					((RV_CHAIN_SIZE / RV_CHAIN_WAYS) - 1u)) << 1);
+					((RV_CHAIN_SIZE / RV_CHAIN_WAYS) - 1u)) << RV_CHAIN_WAY_SHIFT);
 }
 
 typedef struct {
@@ -32,12 +38,23 @@ typedef struct {
 static_assert(sizeof(c64_hi_tlb_entry) == 16 || sizeof(void *) != 8);
 
 typedef struct {
-	alignas(32) uint64_t pc;
-	uint64_t count;
+	alignas(16) uint64_t pc;
 	void *entry;
-	uint64_t kills_flags;
 } c64_chain_entry;
-static_assert(sizeof(c64_chain_entry) == 32 || sizeof(void *) != 8);
+static_assert(sizeof(c64_chain_entry) == 16 || sizeof(void *) != 8);
+
+typedef struct {
+	uint8_t count;
+	uint8_t kills_flags;
+} c64_chain_meta;
+static_assert(sizeof(c64_chain_meta) == 2);
+
+static inline c64_chain_meta *rv_chain_meta(c64_chain_entry *table) {
+	return (c64_chain_meta *)(void *)(table + RV_CHAIN_SIZE);
+}
+static inline const c64_chain_meta *rv_chain_meta_const(const c64_chain_entry *table) {
+	return (const c64_chain_meta *)(const void *)(table + RV_CHAIN_SIZE);
+}
 
 static inline const c64_chain_entry *rv_chain_find(const c64_chain_entry *table, uint64_t pc) {
 	size_t idx = rv_chain_slot(pc);

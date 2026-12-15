@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """CRaft64 unified application validator, registry, launcher and lifecycle manager."""
-import argparse, hashlib, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, zipfile
+import argparse, hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
+
+_SELF_DIR = Path(__file__).resolve().parent
+for _mod_dir in (_SELF_DIR, _SELF_DIR.parent / "share/craft64"):
+	if (_mod_dir / "craft64_app_pkg.py").is_file() and str(_mod_dir) not in sys.path:
+		sys.path.insert(0, str(_mod_dir))
+import craft64_app_pkg as pkg_v2
 
 EXIT_OK, EXIT_USAGE = 0, 2
 EXIT_VALIDATION, EXIT_NOT_FOUND, EXIT_ENV_MISSING, EXIT_RISK_REQUIRED, EXIT_RUNTIME = 10, 11, 12, 13, 14
@@ -9,7 +15,7 @@ EXIT_VALIDATION, EXIT_NOT_FOUND, EXIT_ENV_MISSING, EXIT_RISK_REQUIRED, EXIT_RUNT
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 RESERVED_IDS = frozenset({
-	"all", "help", "validate", "register", "unregister", "install", "uninstall",
+	"all", "help", "validate", "register", "unregister", "install", "upgrade", "uninstall",
 	"list", "info", "run", "status", "quit", "restart", "kill-active", "reindex",
 })
 ALLOWED_DOMAINS = frozenset({"linux", "android", "android-apk", "darwin"})
@@ -327,6 +333,10 @@ def rebuild_apps_tsv():
 	tmp = tsv.parent / f".apps.tsv.tmp.{os.getpid()}"
 	tmp.write_text(("\n".join(rows) + "\n") if rows else "", encoding="utf-8")
 	os.replace(tmp, tsv)
+	try:
+		pkg_v2.rebuild_binfmt_profiles(xdg_cache_home(), load_registry_all(), load_manifest_safe, resolve_launch_plan)
+	except Exception as exc:
+		warnings.append(f"binfmt-profiles.ini refresh failed: {exc}")
 	return len(rows), warnings
 
 def read_proc_stat(pid):
@@ -422,6 +432,17 @@ def collect_instance_pids(rec, procs, env_cache):
 	main_alive = isinstance(main_pid, int) and main_pid in procs and procs[main_pid]["start_time"] == main_start
 	matched, warnings = ({main_pid} if main_alive else set()), []
 
+	cg_unit = rec.get("cgroup_unit")
+	cg_pids = pkg_v2.read_cgroup_scope_pids(cg_unit, main_pid=main_pid if main_alive else None) if cg_unit else None
+	if cg_pids is not None:
+		for pid in cg_pids:
+			if pid not in procs:
+				continue
+			proc_iid = env_cache.setdefault(pid, read_proc_environ(pid)).get("CRAFT64_APP_INSTANCE")
+			if proc_iid and proc_iid != iid:
+				continue
+			matched.add(pid)
+
 	for pid, st in procs.items():
 		proc_iid = env_cache.setdefault(pid, read_proc_environ(pid)).get("CRAFT64_APP_INSTANCE")
 		if proc_iid and proc_iid != iid:
@@ -429,7 +450,7 @@ def collect_instance_pids(rec, procs, env_cache):
 		if proc_iid == iid or (main_alive and own_pgid and isinstance(rec_pgid, int) and st["pgid"] == rec_pgid):
 			matched.add(pid)
 
-	if not main_alive and own_pgid and isinstance(rec_pgid, int):
+	if cg_pids is None and not main_alive and own_pgid and isinstance(rec_pgid, int):
 		ambiguous = [
 			pid for pid, st in procs.items()
 			if st["pgid"] == rec_pgid and pid not in matched
@@ -452,7 +473,7 @@ def collect_app_pids(app_id, manifest, app_dir, procs, env_cache, instance_id=No
 		warnings.extend(w)
 		if pids:
 			all_pids.update(pids)
-			live_instances.append({"instance_id": instance_id, "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids})
+			live_instances.append({"instance_id": instance_id, "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids, "cgroup_unit": rec.get("cgroup_unit")})
 		elif prune_dead:
 			Path(rec["_file"]).unlink(missing_ok=True)
 		return sorted(all_pids), live_instances, warnings, True
@@ -462,7 +483,7 @@ def collect_app_pids(app_id, manifest, app_dir, procs, env_cache, instance_id=No
 		warnings.extend(w)
 		if pids:
 			all_pids.update(pids)
-			live_instances.append({"instance_id": rec["instance_id"], "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids})
+			live_instances.append({"instance_id": rec["instance_id"], "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids, "cgroup_unit": rec.get("cgroup_unit")})
 		elif prune_dead:
 			Path(rec["_file"]).unlink(missing_ok=True)
 
@@ -499,11 +520,11 @@ def collect_app_pids(app_id, manifest, app_dir, procs, env_cache, instance_id=No
 				all_pids.add(pid)
 	return sorted(all_pids), live_instances, warnings, True
 
-def select_gpu_mode(manifest):
+def select_gpu_mode(manifest, rc_gpu=None):
 	explicit = os.environ.get("CRAFT64_GPU_MODE", "").strip()
 	if explicit:
 		return explicit if explicit in ALLOWED_GPUS else "sw"
-	prefs = manifest.get("gpu")
+	prefs = rc_gpu if rc_gpu is not None else manifest.get("gpu")
 	if not prefs:
 		return None
 	virgl_sock = os.environ.get("CRAFT64_VIRGL_SOCKET") or "/tmp/.virgl_test"
@@ -569,12 +590,15 @@ def detect_xauthority(disp):
 	home_auth = Path.home() / ".Xauthority"
 	return str(home_auth) if home_auth.is_file() else None
 
-def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
+def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None, probe_cgroup=True):
 	user_args = list(user_args or [])
 	app_dir = Path(reg["app_dir"]).resolve()
 	domain, ui = manifest["domain"], manifest.get("ui", "gui")
 	craft64_bin = resolve_craft64_bin()
-	warnings, env_set, env_unset = [], {}, []
+	rc_cfg = pkg_v2.load_craft64rc(app_id)
+	warnings, env_set, env_unset = list(rc_cfg["warnings"]), {}, []
+	cg_mode = pkg_v2.cgroup_mode(rc_cfg)
+	cg_bin = pkg_v2.detect_systemd_user_scope() if (probe_cgroup and ui == "gui" and cg_mode != "off") else None
 
 	if not craft64_bin or not (Path(craft64_bin).is_file() and os.access(craft64_bin, os.X_OK)):
 		warnings.append("craft64 binary not found in PATH or CRAFT64_BIN")
@@ -589,11 +613,11 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 		if xauth:
 			env_set["XAUTHORITY"] = xauth
 		if not os.environ.get("GSETTINGS_SCHEMA_DIR"):
-			rf_cand = Path(manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS") or (Path.home() / "Applications/desktop-rootfs")).expanduser()
+			rf_cand = Path(os.environ.get("CRAFT64_ROOTFS") or rc_cfg["rootfs"] or manifest.get("rootfs") or (Path.home() / "Applications/desktop-rootfs")).expanduser()
 			if (rf_cand / "usr/share/glib-2.0/schemas").is_dir():
 				env_set["GSETTINGS_SCHEMA_DIR"] = str(rf_cand / "usr/share/glib-2.0/schemas")
 
-	gpu_mode = select_gpu_mode(manifest)
+	gpu_mode = select_gpu_mode(manifest, rc_gpu=rc_cfg["gpu"])
 	if gpu_mode is not None:
 		g_set, g_unset = gpu_env_for_mode(gpu_mode)
 		env_set.update(g_set)
@@ -614,6 +638,14 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 		env_set.pop(u, None)
 		if u not in env_unset:
 			env_unset.append(u)
+	for k, v in rc_cfg["env"].items():
+		env_set[k] = v
+		if k in env_unset:
+			env_unset.remove(k)
+	for u in rc_cfg["unset_env"]:
+		env_set.pop(u, None)
+		if u not in env_unset:
+			env_unset.append(u)
 
 	cwd = str((app_dir / manifest["cwd"]).resolve()) if manifest.get("cwd") else str(app_dir)
 	hooks = {hk: str((app_dir / hrel).resolve()) for hk, hrel in (manifest.get("hooks") or {}).items()}
@@ -626,9 +658,14 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 		"accepted": (not digest) or (reg.get("risk_accepted_sha256") == digest),
 		"digest": digest,
 	}
+	v2_meta = {
+		"config_files": rc_cfg["files"],
+		"cgroup_mode": cg_mode if ui == "gui" else "off",
+		"cgroup_available": bool(cg_bin),
+	}
 
 	if "launcher" in manifest:
-		rootfs = manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS") or "auto"
+		rootfs = os.environ.get("CRAFT64_ROOTFS") or rc_cfg["rootfs"] or manifest.get("rootfs") or "auto"
 		if gpu_mode is not None:
 			env_set["CRAFT64_GPU_MODE"] = gpu_mode
 		if rootfs != "auto":
@@ -637,16 +674,16 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 			"id": app_id, "domain": domain, "ui": ui, "mode": "custom_launcher",
 			"launcher": str((app_dir / manifest["launcher"]).resolve()), "craft64_bin": craft64_bin,
 			"rootfs": rootfs, "gpu_mode": gpu_mode, "cwd": cwd, "argv": None, "static_argv": None,
-			"user_args": user_args, "env_set": env_set, "env_unset": env_unset, "hooks": hooks,
+			"user_args": [*rc_cfg["args"], *user_args], "env_set": env_set, "env_unset": env_unset, "hooks": hooks,
 			"risk": risk_info, "note": "custom launcher determines final craft64 argv dynamically",
-			"warnings": warnings,
+			"warnings": warnings, **v2_meta,
 		}
 
 	if domain == "android-apk":
-		atl_root = Path(manifest.get("rootfs") or os.environ.get("CRAFT64_ATL_ROOTFS") or (Path.home() / "Applications/atl-rootfs")).expanduser().resolve()
+		atl_root = Path(os.environ.get("CRAFT64_ATL_ROOTFS") or rc_cfg["rootfs"] or manifest.get("rootfs") or (Path.home() / "Applications/atl-rootfs")).expanduser().resolve()
 		apk_path = str((app_dir / manifest["apk"]).resolve())
-		user_env = manifest.get("env") or {}
-		user_unset = manifest.get("unset_env") or []
+		user_env = {**(manifest.get("env") or {}), **rc_cfg["env"]}
+		user_unset = [*(manifest.get("unset_env") or []), *rc_cfg["unset_env"]]
 		for u in ("WAYLAND_DISPLAY", "GDK_GL"):
 			if u not in env_unset and u not in user_env:
 				env_unset.append(u)
@@ -664,7 +701,7 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 		xauth = detect_xauthority(disp)
 		if xauth and "XAUTHORITY" not in user_env:
 			env_set.setdefault("XAUTHORITY", xauth)
-		runtime_args = list(manifest.get("runtime_args") or [])
+		runtime_args = [*(manifest.get("runtime_args") or []), *rc_cfg["runtime_args"]]
 		if "--desktop" not in runtime_args and "--sandbox" not in runtime_args:
 			runtime_args = ["--desktop", *runtime_args]
 		if "--rootfs" not in runtime_args:
@@ -672,13 +709,13 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 		argv = [
 			craft64_bin or "craft64", *runtime_args, "--",
 			str(atl_root / "lib/ld-musl-aarch64.so.1"), "/usr/bin/android-translation-layer",
-			"-X", "-Xnoimage-dex2oat", *(manifest.get("args") or []), *user_args, apk_path,
+			"-X", "-Xnoimage-dex2oat", *(manifest.get("args") or []), *rc_cfg["args"], *user_args, apk_path,
 		]
 		return {
 			"id": app_id, "domain": domain, "ui": ui, "mode": "android-apk",
 			"craft64_bin": craft64_bin, "rootfs": str(atl_root), "gpu_mode": gpu_mode, "cwd": cwd,
 			"argv": argv, "env_set": env_set, "env_unset": env_unset, "hooks": hooks,
-			"risk": risk_info, "warnings": warnings,
+			"risk": risk_info, "warnings": warnings, **v2_meta,
 		}
 
 	selected_comp, comp_args = None, []
@@ -698,10 +735,10 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 	else:
 		target_exec = str((app_dir / manifest["exec"]).resolve())
 
-	runtime_args = list(manifest.get("runtime_args") or [])
+	runtime_args = [*(manifest.get("runtime_args") or []), *rc_cfg["runtime_args"]]
 	if domain in ("linux", "android") and "--desktop" not in runtime_args and "--sandbox" not in runtime_args:
 		runtime_args = ["--desktop", *runtime_args]
-	explicit_rootfs = manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS")
+	explicit_rootfs = os.environ.get("CRAFT64_ROOTFS") or rc_cfg["rootfs"] or manifest.get("rootfs")
 	if explicit_rootfs:
 		rootfs_report = str(Path(explicit_rootfs).expanduser())
 		if "--rootfs" not in runtime_args:
@@ -715,11 +752,12 @@ def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
 	if gpu_mode and manifest.get("gpu_args") and gpu_mode in manifest["gpu_args"]:
 		app_args.extend(manifest["gpu_args"][gpu_mode])
 	app_args.extend(comp_args)
+	app_args.extend(rc_cfg["args"])
 	return {
 		"id": app_id, "domain": domain, "ui": ui, "mode": "direct", "component": selected_comp,
 		"craft64_bin": craft64_bin, "rootfs": rootfs_report, "gpu_mode": gpu_mode, "cwd": cwd,
 		"argv": [craft64_bin or "craft64", *runtime_args, "--", target_exec, *app_args, *user_args],
-		"env_set": env_set, "env_unset": env_unset, "hooks": hooks, "risk": risk_info, "warnings": warnings,
+		"env_set": env_set, "env_unset": env_unset, "hooks": hooks, "risk": risk_info, "warnings": warnings, **v2_meta,
 	}
 
 def ensure_risk_accepted(app_id, manifest, reg, accept_risk_flag, allow_gui_prompt=False):
@@ -913,117 +951,30 @@ def slugify_id(raw):
 	s = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:64].strip("-")
 	return f"app-{s or 'pkg'}"[:64].strip("-") if (not s or not s[0].isalnum() or s in RESERVED_IDS) else s
 
-def extract_apk_metadata(apk_path, dest_dir, override_name=None, fallback_name=None):
-	name, wm_class, icon_rel, icon_zip_path = override_name or fallback_name or apk_path.stem, None, None, None
-	aapt = shutil.which("aapt2") or shutil.which("aapt")
-	if aapt:
-		res = subprocess.run([aapt, "dump", "badging", str(apk_path)], capture_output=True, text=True, check=False)
-		if res.returncode == 0:
-			m_pkg = re.search(r"package:\s+name='([^']+)'", res.stdout)
-			if m_pkg:
-				wm_class = m_pkg.group(1)
-			if not override_name:
-				m_lbl = re.search(r"application-label:'([^']+)'", res.stdout)
-				if m_lbl:
-					name = m_lbl.group(1)
-			icons = re.findall(r"application-icon-\d+:'([^']+\.png)'", res.stdout)
-			if icons:
-				icon_zip_path = icons[-1]
-	try:
-		with zipfile.ZipFile(apk_path, "r") as zf:
-			chosen = icon_zip_path if (icon_zip_path and icon_zip_path in zf.namelist()) else None
-			if not chosen:
-				cands = [i for i in zf.infolist() if i.filename.endswith(".png") and ("ic_launcher" in i.filename or "mipmap" in i.filename)]
-				if cands:
-					cands.sort(key=lambda i: ("xxxhdpi" in i.filename, "xxhdpi" in i.filename, "ic_launcher" in i.filename, i.file_size))
-					chosen = cands[-1].filename
-			if chosen:
-				(dest_dir / "icon.png").write_bytes(zf.read(chosen))
-				icon_rel = "icon.png"
-	except zipfile.BadZipFile:
-		pass
-	return name, wm_class, icon_rel
-
-def parse_simple_desktop(path):
-	out, in_main = {}, False
-	try:
-		lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-	except OSError:
-		return out
-	for line in lines:
-		s = line.strip()
-		if not s or s.startswith("#"):
-			continue
-		if s.startswith("["):
-			in_main = (s == "[Desktop Entry]")
-		elif in_main and "=" in s:
-			k, v = s.split("=", 1)
-			out.setdefault(k.strip(), v.strip())
-	return out
-
-def extract_desktop_exec_token(exec_line):
-	try:
-		tokens = shlex.split(exec_line)
-	except ValueError:
-		return ""
-	i = 0
-	if i < len(tokens) and os.path.basename(tokens[i]) == "env":
-		i += 1
-		while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]):
-			i += 1
-	while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("/"):
-		i += 1
-	return tokens[i] if i < len(tokens) else ""
+def _infer_pkg_id(pkg, fmt, explicit_id):
+	if explicit_id:
+		return explicit_id
+	raw = pkg.stem
+	if fmt == "deb":
+		raw = pkg.stem.split("_")[0]
+		dpkg_deb = shutil.which("dpkg-deb")
+		if dpkg_deb:
+			res = subprocess.run([dpkg_deb, "-f", str(pkg), "Package"], capture_output=True, text=True, check=False)
+			if res.returncode == 0 and res.stdout.strip():
+				raw = res.stdout.strip()
+	return slugify_id(raw)
 
 def cmd_install(args):
 	pkg = Path(args.package).expanduser().resolve()
 	if not pkg.is_file():
 		return respond(args.json, "install", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"package not found: {pkg}"])
-	suffix = pkg.suffix.lower()
-	if suffix not in (".deb", ".apk"):
-		return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"unsupported format '{suffix}' (supported: .deb, .apk)"])
+	fmt = pkg_v2.detect_package_format(pkg)
+	if fmt is None:
+		return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"unsupported package format '{pkg.suffix}' (supported: .deb, .apk, .AppImage)"])
 
 	apps_base = Path(os.environ.get("CRAFT64_APPS_DIR") or (Path.home() / "Applications")).expanduser().resolve()
 	apps_base.mkdir(parents=True, exist_ok=True)
-
-	if suffix == ".apk":
-		app_id = args.id or slugify_id(pkg.stem)
-		if not ID_RE.match(app_id) or app_id in RESERVED_IDS:
-			return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"invalid or reserved app id '{app_id}'"])
-		dest = apps_base / app_id
-		if load_registry(app_id) is not None or dest.exists():
-			return respond(args.json, "install", EXIT_VALIDATION, "CONFLICT", errors=[f"target id or directory already exists: {dest}"])
-		stage = Path(tempfile.mkdtemp(prefix=f".install-{app_id}-", dir=apps_base))
-		try:
-			shutil.copy2(pkg, stage / "app.apk")
-			name, wm_class, icon_rel = extract_apk_metadata(stage / "app.apk", stage, override_name=args.name, fallback_name=pkg.stem)
-			manifest = {"schema": 1, "id": app_id, "name": name, "domain": "android-apk", "apk": "app.apk"}
-			if icon_rel:
-				manifest["icon"] = icon_rel
-			if wm_class:
-				manifest["wm_class"] = wm_class
-			(stage / "app.json").write_text(json.dumps(manifest, indent="\t") + "\n", encoding="utf-8")
-			os.replace(stage, dest)
-		except Exception as exc:
-			shutil.rmtree(stage, ignore_errors=True)
-			return respond(args.json, "install", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
-
-		rc, code, data, w, e = register_app_dir(dest, "managed", args.accept_risk, args.no_shortcut)
-		if rc == EXIT_OK and resolve_desktop_register_bin():
-			subprocess.run(
-				[resolve_desktop_register_bin(), "--register-apk-mime", "--app-bin", str(Path(__file__).resolve())],
-				stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-			)
-		return respond(args.json, "install", rc, code, data, w, e, f"installed: {app_id} -> {dest}")
-
-	dpkg_deb = shutil.which("dpkg-deb")
-	if not dpkg_deb:
-		return respond(args.json, "install", EXIT_ENV_MISSING, "ENV_MISSING", errors=["dpkg-deb is required to unpack .deb packages"])
-	pkg_name = pkg.stem.split("_")[0]
-	f_res = subprocess.run([dpkg_deb, "-f", str(pkg), "Package"], capture_output=True, text=True, check=False)
-	if f_res.returncode == 0 and f_res.stdout.strip():
-		pkg_name = f_res.stdout.strip()
-	app_id = args.id or slugify_id(pkg_name)
+	app_id = _infer_pkg_id(pkg, fmt, args.id)
 	if not ID_RE.match(app_id) or app_id in RESERVED_IDS:
 		return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"invalid or reserved app id '{app_id}'"])
 	dest = apps_base / app_id
@@ -1032,60 +983,97 @@ def cmd_install(args):
 
 	stage = Path(tempfile.mkdtemp(prefix=f".install-{app_id}-", dir=apps_base))
 	try:
-		x_res = subprocess.run([dpkg_deb, "-x", str(pkg), str(stage)], capture_output=True, text=True, check=False)
-		if x_res.returncode != 0:
-			raise RuntimeError(f"dpkg-deb -x failed: {x_res.stderr.strip()}")
-		desktop_files = sorted(stage.glob("usr/share/applications/*.desktop"))
-		desk = parse_simple_desktop(desktop_files[0]) if desktop_files else {}
-		name = args.name or desk.get("Name") or pkg_name
-		exec_rel = None
-		if desk.get("Exec"):
-			raw_cmd = extract_desktop_exec_token(desk["Exec"])
-			if raw_cmd:
-				cand = stage / raw_cmd.lstrip("/")
-				if cand.is_file() and os.access(cand, os.X_OK):
-					exec_rel = str(cand.relative_to(stage))
-		if exec_rel is None:
-			for search in ("opt", "usr/bin", "usr/local/bin"):
-				sdir = stage / search
-				if sdir.is_dir():
-					for f in sorted(sdir.rglob("*")):
-						if f.is_file() and not f.is_symlink() and os.access(f, os.X_OK):
-							try:
-								if f.read_bytes()[:4] == b"\x7fELF":
-									exec_rel = str(f.relative_to(stage))
-									break
-							except OSError:
-								pass
-				if exec_rel:
-					break
-		if exec_rel is None:
-			raise RuntimeError("could not detect an executable ELF inside .deb (extract manually and write app.json)")
-
-		icon_rel = None
-		for ext in ("*.png", "*.svg"):
-			icons = sorted(stage.glob(f"usr/share/icons/**/{ext}")) + sorted(stage.glob(f"usr/share/pixmaps/{ext}"))
-			if icons:
-				icons.sort(key=lambda p: ("256" in str(p), "512" in str(p), "128" in str(p), p.stat().st_size))
-				icon_rel = str(icons[-1].relative_to(stage))
-				break
-		manifest = {"schema": 1, "id": app_id, "name": name, "domain": "linux", "exec": exec_rel}
-		if icon_rel:
-			manifest["icon"] = icon_rel
-		if desk.get("StartupWMClass"):
-			manifest["wm_class"] = desk["StartupWMClass"]
-		if desk.get("MimeType"):
-			mimes = [m for m in desk["MimeType"].split(";") if m]
-			if mimes:
-				manifest["mime_types"] = mimes
+		slot_dir = stage / "slot-a"
+		manifest = pkg_v2.extract_package_into_slot(
+			pkg, fmt, slot_dir, app_id, override_name=args.name, craft64_bin=resolve_craft64_bin(), rel_prefix="current",
+		)
+		os.symlink("slot-a", stage / "current")
 		(stage / "app.json").write_text(json.dumps(manifest, indent="\t") + "\n", encoding="utf-8")
 		os.replace(stage, dest)
+	except FileNotFoundError as exc:
+		shutil.rmtree(stage, ignore_errors=True)
+		return respond(args.json, "install", EXIT_ENV_MISSING, "ENV_MISSING", errors=[str(exc)])
 	except Exception as exc:
 		shutil.rmtree(stage, ignore_errors=True)
 		return respond(args.json, "install", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
 
 	rc, code, data, w, e = register_app_dir(dest, "managed", args.accept_risk, args.no_shortcut)
-	return respond(args.json, "install", rc, code, data, w, e, f"installed: {app_id} -> {dest}")
+	if rc == EXIT_OK and fmt == "apk" and resolve_desktop_register_bin():
+		subprocess.run(
+			[resolve_desktop_register_bin(), "--register-apk-mime", "--app-bin", str(Path(__file__).resolve())],
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+		)
+	if rc == EXIT_OK:
+		data["format"] = fmt
+		data["slot"] = "slot-a"
+	return respond(args.json, "install", rc, code, data, w, e, f"installed: {app_id} ({fmt}) -> {dest}")
+
+def cmd_upgrade(args):
+	app_id = args.id
+	reg = load_registry(app_id)
+	if reg is None:
+		return respond(args.json, "upgrade", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"app '{app_id}' is not registered"])
+	if reg.get("ownership") != "managed":
+		return respond(args.json, "upgrade", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[
+			f"app '{app_id}' has ownership '{reg.get('ownership')}' (only managed apps support atomic slot upgrade)"
+		])
+	pkg = Path(args.package).expanduser().resolve()
+	if not pkg.is_file():
+		return respond(args.json, "upgrade", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"package not found: {pkg}"])
+	fmt = pkg_v2.detect_package_format(pkg)
+	if fmt is None:
+		return respond(args.json, "upgrade", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"unsupported package format '{pkg.suffix}' (supported: .deb, .apk, .AppImage)"])
+
+	app_dir = Path(reg["app_dir"]).resolve()
+	old_manifest = load_manifest_safe(app_dir)
+	live_pids, _, live_w, _ = collect_app_pids(app_id, old_manifest, app_dir, scan_all_procs(), {}, prune_dead=True)
+	if live_pids:
+		return respond(args.json, "upgrade", EXIT_RUNTIME, "RUNTIME_ERROR", data={"id": app_id, "live_pids": live_pids}, warnings=live_w, errors=[
+			f"app '{app_id}' still has running processes ({live_pids}); run 'craft64 app quit {app_id}' first"
+		])
+
+	target_slot, prev_slot = pkg_v2.next_slot_name(app_dir)
+	slot_dir = app_dir / target_slot
+	shutil.rmtree(slot_dir, ignore_errors=True)
+	try:
+		candidate_check = pkg_v2.extract_package_into_slot(
+			pkg, fmt, slot_dir, app_id, override_name=args.name, craft64_bin=resolve_craft64_bin(), rel_prefix=target_slot,
+		)
+		if isinstance(old_manifest, dict) and old_manifest.get("risk") and "risk" not in candidate_check:
+			candidate_check["risk"] = old_manifest["risk"]
+		v_errs, v_warns = validate_manifest_dict(candidate_check, app_dir=app_dir, check_files=True)
+		if v_errs:
+			shutil.rmtree(slot_dir, ignore_errors=True)
+			return respond(args.json, "upgrade", EXIT_VALIDATION, "VALIDATION_ERROR", warnings=v_warns, errors=v_errs)
+		# Build final manifest pointing through atomic `current` symlink.
+		final_manifest = {}
+		for k, v in candidate_check.items():
+			if k in ("exec", "apk", "icon") and isinstance(v, str) and v.startswith(f"{target_slot}/"):
+				final_manifest[k] = "current/" + v[len(target_slot) + 1:]
+			elif k == "ld_library_path" and isinstance(v, list):
+				final_manifest[k] = [("current/" + x[len(target_slot) + 1:]) if x.startswith(f"{target_slot}/") else x for x in v]
+			else:
+				final_manifest[k] = v
+		confirmed, _ = ensure_risk_accepted(app_id, final_manifest, reg, args.accept_risk, allow_gui_prompt=False)
+		if not confirmed:
+			shutil.rmtree(slot_dir, ignore_errors=True)
+			return respond(args.json, "upgrade", EXIT_RISK_REQUIRED, "RISK_CONFIRMATION_REQUIRED", data={"id": app_id, "risk": final_manifest.get("risk")}, errors=[
+				f"high-risk app '{app_id}' requires confirmation (--accept-risk)"
+			])
+		pkg_v2.commit_slot_swap(app_dir, target_slot, final_manifest, prev_slot=prev_slot)
+	except FileNotFoundError as exc:
+		shutil.rmtree(slot_dir, ignore_errors=True)
+		return respond(args.json, "upgrade", EXIT_ENV_MISSING, "ENV_MISSING", errors=[str(exc)])
+	except Exception as exc:
+		shutil.rmtree(slot_dir, ignore_errors=True)
+		return respond(args.json, "upgrade", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
+
+	rc, code, data, w, e = register_app_dir(app_dir, "managed", args.accept_risk, args.no_shortcut)
+	if rc == EXIT_OK:
+		data["format"] = fmt
+		data["slot"] = target_slot
+		data["previous_slot"] = prev_slot
+	return respond(args.json, "upgrade", rc, code, data, w, e, f"upgraded: {app_id} ({fmt}, slot={target_slot}) -> {app_dir}")
 
 def cmd_list(args):
 	procs, env_cache, items, warnings = scan_all_procs(), {}, [], []
@@ -1253,17 +1241,27 @@ def execute_launch_plan(plan, reg, manifest, detach=False):
 
 	cmd = [plan["launcher"], *plan["user_args"]] if plan["mode"] == "custom_launcher" else plan["argv"]
 	own_session = (plan["ui"] == "gui") or detach
+	cg_mode, cgroup_unit = plan.get("cgroup_mode", "off"), None
+	if plan["ui"] == "gui" and cg_mode in ("auto", "on") and "DBUS_SESSION_BUS_ADDRESS" not in plan["env_unset"]:
+		srun = pkg_v2.detect_systemd_user_scope()
+		if srun:
+			cmd, cgroup_unit = pkg_v2.wrap_with_systemd_scope(cmd, app_id, manifest.get("name", app_id), iid, srun)
+		elif cg_mode == "on":
+			return EXIT_ENV_MISSING, "systemd-run --user --scope (cgroup v2) requested but unavailable"
 	popen_kwargs = {"cwd": plan["cwd"], "env": env, "start_new_session": own_session}
 	if detach:
 		popen_kwargs.update({"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})
 
 	proc = subprocess.Popen(cmd, **popen_kwargs)
 	st = read_proc_stat(proc.pid)
-	save_instance(app_id, {
+	rec_inst = {
 		"id": app_id, "instance_id": iid, "pid": proc.pid,
 		"pgid": st["pgid"] if st else (proc.pid if own_session else os.getpgrp()),
 		"own_pgid": bool(own_session), "start_time_ticks": st["start_time"] if st else 0, "started_at": int(time.time()),
-	})
+	}
+	if cgroup_unit:
+		rec_inst["cgroup_unit"] = cgroup_unit
+	save_instance(app_id, rec_inst)
 	if detach:
 		return EXIT_OK, ""
 
@@ -1434,7 +1432,11 @@ def cmd_reindex(args):
 						warnings.append(f"{app_id}: desktop refresh returned invalid JSON")
 	count, idx_w = rebuild_apps_tsv()
 	warnings.extend(idx_w)
-	data = {"indexed": count, "cache": str(cache_tsv_path()), "refreshed_desktop": refreshed}
+	data = {
+		"indexed": count, "cache": str(cache_tsv_path()),
+		"binfmt_profiles": str(pkg_v2.binfmt_profiles_path(xdg_cache_home())),
+		"refreshed_desktop": refreshed,
+	}
 	return respond(args.json, "reindex", EXIT_OK, "OK", data, warnings, ok_msg=f"reindexed {count} app(s) -> {cache_tsv_path()}")
 
 def build_parser():
@@ -1447,8 +1449,12 @@ def build_parser():
 			("--no-shortcut", {"action": "store_true"}), ("--json", {"action": "store_true"}),
 		]),
 		("unregister", "Unregister an application (keeps app directory)", cmd_unregister, [("id", {}), ("--json", {"action": "store_true"})]),
-		("install", "Install a local .deb or .apk package into a new directory", cmd_install, [
+		("install", "Install a local .deb, .apk or .AppImage package into a new directory", cmd_install, [
 			("package", {}), ("--id", {}), ("--name", {}), ("--accept-risk", {"action": "store_true"}),
+			("--no-shortcut", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+		]),
+		("upgrade", "Atomically upgrade a managed app from a local .deb, .apk or .AppImage", cmd_upgrade, [
+			("id", {}), ("package", {}), ("--name", {}), ("--accept-risk", {"action": "store_true"}),
 			("--no-shortcut", {"action": "store_true"}), ("--json", {"action": "store_true"}),
 		]),
 		("uninstall", "Remove a managed application (preserves user data)", cmd_uninstall, [("id", {}), ("--json", {"action": "store_true"})]),

@@ -2,6 +2,7 @@
 #include "test.h"
 #include "core/base/endian.h"
 #include "cli/options.h"
+#include "cli/profile_ini.h"
 #include "cli/subcmd.h"
 #include "craft64/loader.h"
 #include "os/linux/desktop/internal.h"
@@ -513,12 +514,96 @@ static void probe_and_android_symlink_rootfs(void) {
 	(void)rmdir(dir);
 }
 
+static void binfmt_profile_ini_unit(void) {
+	c64_test_begin("lazy binfmt-profiles.ini applies env/args once and skips when applied");
+	char dir[] = "/tmp/craft64-prof-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+	char bin_path[192], ini_path[192], rfs_path[192];
+	C64_REQUIRE(snprintf(bin_path, sizeof(bin_path), "%s/demo-app", dir) > 0);
+	C64_REQUIRE(snprintf(ini_path, sizeof(ini_path), "%s/binfmt-profiles.ini", dir) > 0);
+	C64_REQUIRE(snprintf(rfs_path, sizeof(rfs_path), "%s/rfs", dir) > 0);
+	C64_REQUIRE(mkdir(rfs_path, 0700) == 0);
+	write_fake_elf(bin_path, ELFCLASS64, EM_AARCH64);
+
+	char real_bin[PATH_MAX];
+	C64_REQUIRE(realpath(bin_path, real_bin) != nullptr);
+	FILE *fp = fopen(ini_path, "w");
+	C64_REQUIRE(fp != nullptr);
+	fprintf(fp, "# generated\n[%s]\nid=demo-app\ndesktop=1\nrootfs=%s\nunset=C64_PROF_DROP\n"
+				"env=C64_PROF_SET=hello\narg=--no-sandbox\narg=--gtk-version=3\n",
+			real_bin, rfs_path);
+	fclose(fp);
+
+	const char *old_prof = getenv("CRAFT64_BINFMT_PROFILES");
+	char *saved_prof = old_prof ? strdup(old_prof) : nullptr;
+	C64_REQUIRE(setenv("CRAFT64_BINFMT_PROFILES", ini_path, 1) == 0);
+	C64_REQUIRE(setenv("C64_PROF_DROP", "gone", 1) == 0);
+	(void)unsetenv("CRAFT64_PROFILE_APPLIED");
+	(void)unsetenv("CRAFT64_APP");
+	(void)unsetenv("CRAFT64_BINFMT_PROFILE");
+	(void)unsetenv("C64_PROF_SET");
+
+	/* Non-binfmt launch must skip profile loading unless CRAFT64_BINFMT_PROFILE=1. */
+	char *normal_argv[] = {"craft64", bin_path, "user-arg"};
+	char *empty_env[] = {nullptr};
+	c64_cli_options opts;
+	C64_REQUIRE(c64_cli_parse(3, normal_argv, empty_env, 2, &opts) == 0);
+	C64_CHECK(!c64_cli_apply_binfmt_profile(&opts));
+	C64_CHECK(getenv("C64_PROF_SET") == nullptr);
+	C64_REQUIRE(setenv("CRAFT64_BINFMT_PROFILE", "1", 1) == 0);
+	C64_CHECK(c64_cli_apply_binfmt_profile(&opts));
+	C64_CHECK(getenv("C64_PROF_SET") && strcmp(getenv("C64_PROF_SET"), "hello") == 0);
+	C64_CHECK(getenv("CRAFT64_PROFILE_APPLIED") && strcmp(getenv("CRAFT64_PROFILE_APPLIED"), "demo-app") == 0);
+	c64_cli_options_destroy(&opts);
+	(void)unsetenv("CRAFT64_BINFMT_PROFILE");
+	(void)unsetenv("CRAFT64_PROFILE_APPLIED");
+	(void)unsetenv("CRAFT64_APP");
+	(void)unsetenv("C64_PROF_SET");
+	C64_REQUIRE(setenv("C64_PROF_DROP", "gone", 1) == 0);
+
+	/* Binfmt launch matches [real_bin], injects args before user-arg, sets env & guard. */
+	c64_binfmt_context bf = {.preserve_argv0 = true};
+	char *bf_argv[] = {"craft64", bin_path, "demo-app", "user-arg"};
+	C64_REQUIRE(c64_cli_parse_binfmt(4, bf_argv, empty_env, 2, &bf, &opts) == 0);
+	C64_CHECK(c64_cli_apply_binfmt_profile(&opts));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs_path) == 0);
+	C64_CHECK(opts.image.argc == 4);
+	C64_CHECK(strcmp(opts.image.argv[0], "demo-app") == 0);
+	C64_CHECK(strcmp(opts.image.argv[1], "--no-sandbox") == 0);
+	C64_CHECK(strcmp(opts.image.argv[2], "--gtk-version=3") == 0);
+	C64_CHECK(strcmp(opts.image.argv[3], "user-arg") == 0);
+	C64_CHECK(getenv("C64_PROF_DROP") == nullptr);
+	C64_CHECK(getenv("C64_PROF_SET") && strcmp(getenv("C64_PROF_SET"), "hello") == 0);
+	C64_CHECK(getenv("CRAFT64_PROFILE_APPLIED") && strcmp(getenv("CRAFT64_PROFILE_APPLIED"), "demo-app") == 0);
+	C64_CHECK(getenv("CRAFT64_APP") && strcmp(getenv("CRAFT64_APP"), "demo-app") == 0);
+	/* Second call in same tree must NOT double-inject. */
+	C64_CHECK(!c64_cli_apply_binfmt_profile(&opts));
+	C64_CHECK(opts.image.argc == 4);
+	c64_cli_options_destroy(&opts);
+
+	(void)unsetenv("CRAFT64_PROFILE_APPLIED");
+	(void)unsetenv("CRAFT64_APP");
+	(void)unsetenv("C64_PROF_SET");
+	(void)unsetenv("C64_PROF_DROP");
+	if (saved_prof) {
+		(void)setenv("CRAFT64_BINFMT_PROFILES", saved_prof, 1);
+		free(saved_prof);
+	} else {
+		(void)unsetenv("CRAFT64_BINFMT_PROFILES");
+	}
+	(void)unlink(ini_path);
+	(void)unlink(bin_path);
+	(void)rmdir(rfs_path);
+	(void)rmdir(dir);
+}
+
 void c64_test_binfmt(void) {
 	binfmt_cli_modes();
 	binfmt_program_fd_exec();
 	rootfs_user_discovery();
 	subcmd_dispatch_unit();
 	probe_and_android_symlink_rootfs();
+	binfmt_profile_ini_unit();
 #ifdef __linux__
 	x86_runner_dispatch_unit();
 #endif

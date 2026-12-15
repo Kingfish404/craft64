@@ -1,6 +1,7 @@
 #include "test.h"
 #include "compile/cache/storage.h"
 #include "runtime/jit/jit.h"
+#include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
 #include "bridge/thunk/host_thunk.h"
 #include "core/base/endian.h"
@@ -679,8 +680,145 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 	c64_arena_pool_stats(&pool_count, &pool_bytes);
 	C64_CHECK(pool_count == 0 && pool_bytes == 0);
 }
+
+static void shared_rx_direct_jal_patching(void) {
+	c64_test_begin("shared_rx direct JAL link patching, invalidation unpatch, and prefork safety");
+	const uint32_t entry_prog[] = {
+		0xd2800000u, /* mov x0, #0 */
+		0x94000010u, /* bl +0x40 (0x40044) */
+		0x14000016u, /* b +0x58 (0x40060) */
+	};
+	const uint32_t callee_v1[] = {
+		0x91002c00u, /* add x0, x0, #11 */
+		0xd65f03c0u, /* ret */
+	};
+	const uint32_t callee_v2[] = {
+		0x9100dc00u, /* add x0, x0, #55 */
+		0xd65f03c0u, /* ret */
+	};
+	const uint32_t tail_prog[] = {
+		0xf1000400u, /* subs x0, x0, #1 */
+		0x54000060u, /* b.eq +12 (0x40070) */
+		0x91000c00u, /* add x0, x0, #3 */
+		0xd4000001u, /* svc #0 */
+		0xd2801400u, /* mov x0, #160 */
+		0xd4000001u, /* svc #0 */
+	};
+	c64_engine *e = c64_test_chain_program(0x40000, entry_prog, C64_COUNT(entry_prog));
+	C64_REQUIRE(e);
+	C64_REQUIRE(c64_vm_write(e->vm, 0x40044, callee_v1, sizeof(callee_v1), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(e->vm, 0x40060, tail_prog, sizeof(tail_prog), nullptr) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+	__atomic_store_n(&e->vm->threaded, true, __ATOMIC_RELEASE);
+
+	/* 1. Initial run populates shared_rx; global flush patches BL/B edges to direct JAL. */
+	c64_report_view r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 13);
+	c64_shared_rx_flush_global(e->jit->shared);
+
+	/* 2. Re-run executes through patched direct JAL links. */
+	e->context.pc.value = 0x40000;
+	r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 13);
+
+	/* 3. Overwrite callee page; sync must unpatch stale JAL and execute callee_v2. */
+	C64_REQUIRE(c64_vm_write(e->vm, 0x40044, callee_v2, sizeof(callee_v2), nullptr) == C64_OK);
+	e->context.pc.value = 0x40000;
+	r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 57);
+	c64_shared_rx_flush_global(e->jit->shared);
+
+	/* 4. Re-run after re-patching to callee_v2, then verify prefork unpatches cleanly. */
+	e->context.pc.value = 0x40000;
+	r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 57);
+	c64_shared_rx_prefork(e->jit->shared);
+	e->context.pc.value = 0x40000;
+	r = c64_engine_run(e, (c64_budget){0});
+	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.x[0] == 57);
+	c64_engine_destroy(e);
+}
+
+static void loop_const_deferred_compare_branch(void) {
+	c64_test_begin("hoisted loop constant works with deferred compare side exits");
+	/* Self-loop compares x0 against hoisted 32-bit constant 0x12345678 twice
+		(B.eq + B.hi exercises prev_same / need_load=false in compare_input). */
+	static const uint32_t prog[] = {
+		0xd28acf02u, /* 0x40000: movz x2, #0x5678 */
+		0xf2a24682u, /* 0x40004: movk x2, #0x1234, lsl #16 (0x12345678) */
+		0xeb02001fu, /* 0x40008: cmp  x0, x2 */
+		0x54000100u, /* 0x4000c: b.eq +0x20 -> 0x4002c */
+		0x54000128u, /* 0x40010: b.hi +0x24 -> 0x40034 */
+		0x91000400u, /* 0x40014: add  x0, x0, #1 */
+		0xf1000421u, /* 0x40018: subs x1, x1, #1 */
+		0x54ffff41u, /* 0x4001c: b.ne 0x40000 */
+		0xd2800023u, /* 0x40020: movz x3, #1 (loop done) */
+		0xd4000001u, /* 0x40024: svc  #0 */
+		0xd503201fu, /* 0x40028: nop */
+		0xd2800043u, /* 0x4002c: movz x3, #2 (hit eq) */
+		0xd4000001u, /* 0x40030: svc  #0 */
+		0xd2800063u, /* 0x40034: movz x3, #3 (hit hi) */
+		0xd4000001u, /* 0x40038: svc  #0 */
+	};
+	const uint64_t starts[3] = {0x12345675u, 0x12345670u, 0x12345690u};
+	for (unsigned k = 0; k < 3; ++k) {
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->context.x[0] = starts[k];
+		ref->context.x[1] = 4;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){0});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){0});
+		C64_CHECK(r0.kind == C64_EXIT_SYSCALL && j0.kind == C64_EXIT_SYSCALL);
+		C64_CHECK(ref->context.x[0] == jit->context.x[0]);
+		C64_CHECK(ref->context.x[1] == jit->context.x[1]);
+		C64_CHECK(ref->context.x[3] == jit->context.x[3]);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
+static void compact_jit_metadata_and_chain_meta(void) {
+	c64_test_begin("compact JIT metadata layouts, mode packing, and 32-bit link refs");
+	C64_CHECK(sizeof(c64_chain_entry) == 16);
+	C64_CHECK(sizeof(c64_chain_meta) == 2);
+	C64_CHECK(sizeof(c64_bound_link) == 64);
+	C64_CHECK(sizeof(c64_jit_block) == 112);
+	C64_CHECK(sizeof(c64_fault_map) == 16);
+	C64_CHECK(sizeof(c64_fault_state) == 32);
+	C64_CHECK(RV_CHAIN_TABLE_BYTES == (1u << 20));
+	for (unsigned b = 0; b < 32; ++b) {
+		unsigned bit = 1u << b;
+		if (!(C64_MODE_MASK & bit))
+			continue;
+		uint32_t packed = c64_link_pack_mode(bit);
+		C64_CHECK(packed != 0 && packed <= C64_LINK_MODE_MASK);
+		C64_CHECK(c64_link_unpack_mode(packed) == bit);
+	}
+	uint32_t full = c64_link_pack_mode(C64_MODE_MASK);
+	C64_CHECK(full <= C64_LINK_MODE_MASK && c64_link_unpack_mode(full) == C64_MODE_MASK);
+	const uint16_t arenas[] = {0, 1, 31, 511, 1039};
+	const uint32_t cells[] = {0, 1, 4095, 8191, 0xfffffu};
+	for (size_t i = 0; i < C64_COUNT(arenas); ++i) {
+		for (size_t k = 0; k < C64_COUNT(cells); ++k) {
+			uint32_t ref = c64_link_make_ref(arenas[i], cells[k]);
+			C64_CHECK(ref != 0 && !(ref & C64_LINK_PREV_HEAD));
+			C64_CHECK(c64_link_ref_arena(ref) == arenas[i]);
+			C64_CHECK(c64_link_ref_cell(ref) == cells[k]);
+		}
+	}
+}
+
 void c64_test_chain(void) {
 	layout();
+	compact_jit_metadata_and_chain_meta();
 	if (!c64_native_available())
 		return;
 	crypto_calls();
@@ -698,4 +836,6 @@ void c64_test_chain(void) {
 	exclusive_mixed_paths();
 	thunk_and_callback_paths();
 	rebind_exec_attribution_and_memory_stats();
+	shared_rx_direct_jal_patching();
+	loop_const_deferred_compare_branch();
 }

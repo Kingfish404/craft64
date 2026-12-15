@@ -127,6 +127,12 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	j->is_worker = false;
 	j->exact = run->jit_stats;
 	j->arena_limit = C64_ARENA_LIMIT;
+	j->arena_slot_cap = j->arena_limit + 16u;
+	j->arena_slots = calloc(j->arena_slot_cap, sizeof(*j->arena_slots));
+	if (!j->arena_slots) {
+		c64_jit_destroy(j);
+		return C64_ERR_NOMEM;
+	}
 	j->region_diagnostics = run->region_diagnostics;
 	j->mesh_diagnostics = run->hot_mesh_diagnostics;
 	j->perf_map = run->perf_map;
@@ -236,6 +242,12 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	j->is_worker = true;
 	j->exact = parent->exact;
 	j->arena_limit = arena_limit;
+	j->arena_slot_cap = j->arena_limit + 16u;
+	j->arena_slots = calloc(j->arena_slot_cap, sizeof(*j->arena_slots));
+	if (!j->arena_slots) {
+		c64_jit_destroy(j);
+		return C64_ERR_NOMEM;
+	}
 	j->region_diagnostics = parent->region_diagnostics;
 	j->mesh_diagnostics = parent->mesh_diagnostics;
 	j->perf_map = parent->perf_map;
@@ -419,7 +431,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
 			uint64_t pc = e->context.pc.value;
 			const c64_chain_entry *ce = rv_chain_find(j->table, pc);
-			if (ce && admitted >= ce->count) {
+			if (ce && (admitted >= C64_BLOCK_INSNS ||
+						admitted >= rv_chain_meta_const(j->table)[ce - j->table].count)) {
 				entry = ce->entry;
 				if (c64_shared_rx_has_pending(j->shared))
 					c64_shared_rx_flush_pending(j->shared);

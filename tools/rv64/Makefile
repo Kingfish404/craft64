@@ -31,6 +31,7 @@ install:
 	@install -m644 "$(PACKAGE_ROOT)/lib/libcraft64.a" "$(DESTDIR)$(LIBDIR)/"
 	@install -m644 "$(PACKAGE_ROOT)"/include/craft64/*.h "$(DESTDIR)$(INCLUDEDIR)/craft64/"
 	@install -m644 "$(PACKAGE_ROOT)/share/craft64/app-schema.json" "$(DESTDIR)$(DATADIR)/app-schema.json"
+	@install -m644 "$(PACKAGE_ROOT)/share/craft64/craft64_app_pkg.py" "$(DESTDIR)$(DATADIR)/craft64_app_pkg.py"
 	@install -m644 "$(PACKAGE_ROOT)/share/bash-completion/completions/craft64" "$(DESTDIR)$(BASHCOMPDIR)/craft64"
 	@install -m644 "$(PACKAGE_ROOT)/share/zsh/site-functions/_craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64"
 	@install -m644 "$(PACKAGE_ROOT)/share/fish/completions/craft64.fish" "$(DESTDIR)$(FISHCOMPDIR)/craft64.fish"
@@ -43,7 +44,7 @@ uninstall:
 		"$(DESTDIR)$(BINDIR)/craft64-compiler-worker" "$(DESTDIR)$(BINDIR)/craft64-binfmt" \
 		"$(DESTDIR)$(BINDIR)/craft64-app" "$(DESTDIR)$(BINDIR)/craft64-shell" \
 		"$(DESTDIR)$(BINDIR)/craft64-desktop-register" "$(DESTDIR)$(BINDIR)/craft64-appctl" \
-		"$(DESTDIR)$(DATADIR)/app-schema.json" \
+		"$(DESTDIR)$(DATADIR)/app-schema.json" "$(DESTDIR)$(DATADIR)/craft64_app_pkg.py" \
 		"$(DESTDIR)$(BASHCOMPDIR)/craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64" \
 		"$(DESTDIR)$(FISHCOMPDIR)/craft64.fish" \
 		"$(DESTDIR)$(LIBDIR)/libcraft64.a" "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"

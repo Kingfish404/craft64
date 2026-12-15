@@ -5,14 +5,14 @@ c64_status c64_block_fault_map_mapped(const c64_artifact *a, const c64_executabl
 									const uint16_t *off_map, c64_fault_map *out) {
 	uint32_t split_off = rx->cold_base && rx->cold_size ? rx->size : 0;
 	unsigned n = c64_artifact_fault_count(a);
-	c64_fault_state *points = nullptr;
-	if (n && rx->slab) {
-		points = c64_slab_fault_states(rx->slab, n);
-		if (!points)
+	c64_fault_table *table = nullptr;
+	if ((n || a->key.exact) && rx->slab) {
+		table = c64_slab_fault_table(rx->slab, n);
+		if (!table)
 			return C64_ERR_NOMEM;
 	}
 	return c64_fault_map_build_mapped(a, (uintptr_t)rx->base, (uintptr_t)rx->cold_base, split_off,
-									off_map, points, rx->slab != nullptr, out);
+									off_map, table, rx->slab != nullptr, out);
 }
 
 c64_status c64_block_fault_map(const c64_artifact *a, const c64_executable *rx, c64_fault_map *out) {

@@ -23,6 +23,7 @@ install -m644 include/craft64/*.h "$common/include/craft64/"
 install -m644 packaging/binfmt/craft64-aarch64.conf "$common/share/binfmt.d/"
 install -m644 packaging/binfmt/craft64-aarch64.binfmt "$common/share/binfmts/craft64-aarch64"
 install -m644 app/schema.json "$common/share/craft64/app-schema.json"
+install -m644 tools/app/craft64_app_pkg.py "$common/share/craft64/craft64_app_pkg.py"
 install -m644 tools/completions/craft64.bash "$common/share/bash-completion/completions/craft64"
 install -m644 tools/completions/_craft64 "$common/share/zsh/site-functions/_craft64"
 install -m644 tools/completions/craft64.fish "$common/share/fish/completions/craft64.fish"
@@ -155,7 +156,7 @@ for tier in rv64gc rva22 rva23; do
 	install "$obj"/{craft64,craft64-static,craft64-compiler-worker} "$pkg/bin/"
 	install -m755 tools/app/craft64-app tools/shell/craft64-shell tools/binfmt/craft64-binfmt \
 		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl "$pkg/bin/"
-	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd}.o "$pkg/lib/"
+	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd,profile_ini}.o "$pkg/lib/"
 	{
 		printf 'version=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
 		if [[ $kind == devkit ]]; then

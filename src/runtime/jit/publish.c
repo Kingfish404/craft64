@@ -45,10 +45,11 @@ static c64_status seal(c64_rx_slab *s) {
 static void bind_jump(const c64_rx_slab *s, c64_bound_link *l, void *entry) {
 	if (!entry)
 		return;
-	intptr_t delta = (intptr_t)((uintptr_t)entry - (uintptr_t)l->jump);
+	uint32_t *jump_rx = c64_slab_link_rx(s, l);
+	intptr_t delta = (intptr_t)((uintptr_t)entry - (uintptr_t)jump_rx);
 	if (delta < -1048576 || delta > 1048574)
 		return;
-	uint32_t *w = c64_slab_rw_word(s, l->jump);
+	uint32_t *w = c64_slab_rw_word(s, jump_rx);
 	unsigned op = *w & 127u;
 	unsigned rd = (op == RV_JAL || op == RV_JALR) ? ((*w >> 7) & 31u) : 0u;
 	*w = rv_j(rd, (int)delta);
@@ -61,17 +62,19 @@ static void bind_conditional(const c64_rx_slab *s, const c64_executable *rx) {
 	if (rx->link_count != 2)
 		return;
 	const c64_bound_link *first = &rx->links[0], *second = &rx->links[1];
-	if (first->is_pic || second->is_pic || !first->jump || !second->jump ||
-		first->admit_delta != 0 || second->admit_delta != 0 ||
-		!second->fixed_entry || (void *)first->jump == rx->base ||
-		(void *)first->jump == rx->cold_base)
+	if ((first->meta & C64_LINK_IS_PIC) || (second->meta & C64_LINK_IS_PIC) ||
+		first->admit_delta != 0 || second->admit_delta != 0 || !second->fixed_entry)
 		return;
-	uint32_t *site = first->jump - 1;
+	uint32_t *first_jump = c64_slab_link_rx(s, first);
+	uint32_t *second_jump = c64_slab_link_rx(s, second);
+	if ((void *)first_jump == rx->base || (void *)first_jump == rx->cold_base)
+		return;
+	uint32_t *site = first_jump - 1;
 	uint32_t *wsite = c64_slab_rw_word(s, site);
 	uint32_t word = *wsite;
 	if ((word & 127) != RV_BRANCH)
 		return;
-	intptr_t old = (intptr_t)((uintptr_t)second->jump - (uintptr_t)site);
+	intptr_t old = (intptr_t)((uintptr_t)second_jump - (uintptr_t)site);
 	intptr_t next = (intptr_t)((uintptr_t)second->fixed_entry - (uintptr_t)site);
 	if (old < -4096 || old > 4094 || next < -4096 || next > 4094)
 		return;
@@ -197,31 +200,31 @@ static inline uint8_t *split_ptr(uint8_t *hot, uint8_t *cold, size_t hot_n, uint
 
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 #if C64_NATIVE
-	if (!l || !l->rw_jump || c64_icache_syscall_blocked())
+	if (!l || !(l->meta & C64_LINK_HAS_RW) || !j || l->arena_id == C64_LINK_NO_ARENA ||
+		c64_icache_syscall_blocked())
 		return;
+	c64_rx_arena *ar = j->arena_slots[l->arena_id];
+	if (!ar || !ar->rw)
+		return;
+	uint32_t *jump_rx = (uint32_t *)(void *)(ar->rx + l->jump_off);
+	uint32_t *jump_rw = (uint32_t *)(void *)(ar->rw + l->jump_off);
 	if (target) {
-		intptr_t delta = (intptr_t)target - (intptr_t)l->jump;
+		intptr_t delta = (intptr_t)target - (intptr_t)jump_rx;
 		if (delta >= -1048576 && delta <= 1048574 && !(delta & 1)) {
 			unsigned rd = (l->orig_word >> 7) & 31u;
 			uint32_t w = rv_j(rd, (int)delta);
 			if (w) {
-				__atomic_store_n(l->rw_jump, w, __ATOMIC_RELEASE);
-				if (j)
-					j->icache_dirty = true;
-				else
-					(void)c64_icache_flush_global(l->jump, l->jump + 1);
-				l->patched = true;
+				__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
+				j->icache_dirty = true;
+				l->meta |= C64_LINK_PATCHED;
 				return;
 			}
 		}
 	}
-	if (l->patched) {
-		__atomic_store_n(l->rw_jump, l->orig_word, __ATOMIC_RELEASE);
-		if (j)
-			j->icache_dirty = true;
-		else
-			(void)c64_icache_flush_global(l->jump, l->jump + 1);
-		l->patched = false;
+	if (l->meta & C64_LINK_PATCHED) {
+		__atomic_store_n(jump_rw, l->orig_word, __ATOMIC_RELEASE);
+		j->icache_dirty = true;
+		l->meta &= ~C64_LINK_PATCHED;
 	}
 #else
 	(void)j;
@@ -244,19 +247,21 @@ c64_status c64_seal_batch(c64_jit *j, c64_jit_block *blocks, unsigned count) {
 			continue;
 		for (unsigned k = 0; k < rx->link_count; ++k) {
 			c64_bound_link *l = &rx->links[k];
-			if (l->is_pic || !l->jump)
+			if (l->meta & C64_LINK_IS_PIC)
 				continue;
+			uint32_t *jump_rx = c64_slab_link_rx(s, l);
 			for (unsigned t = 0; t < count; ++t)
 				if (blocks[t].rx.base && blocks[t].rx.slab == s &&
 					blocks[t].key.pc.value == l->pc) {
 					bool local = (l->pc >> 12) == (blocks[i].key.pc.value >> 12);
-					if ((local && (!l->needs_flags_kill || blocks[t].kills_flags)) || l->admit_delta != 0) {
+					if ((local && (!(l->meta & C64_LINK_NEEDS_FLAGS) || blocks[t].kills_flags)) ||
+						l->admit_delta != 0) {
 						bind_jump(s, l, blocks[t].rx.base);
 						if (l->fixed_entry)
-							l->rw_jump = nullptr;
+							l->meta &= ~C64_LINK_HAS_RW;
 					}
 					if (l->admit_delta != 0 && l->fixed_entry && local)
-						*c64_slab_rw_word(s, l->jump + l->admit_delta) =
+						*c64_slab_rw_word(s, jump_rx + l->admit_delta) =
 							rv_i(RV_IMM, R_T0, 0, R_T3, -(int)blocks[t].key.count);
 					break;
 				}
@@ -413,6 +418,8 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	}
 	c64_bound_link *links =
 		ar ? (c64_bound_link *)(void *)ar->base + ar->cells : s->links + s->cells;
+	uint8_t *code_origin = ar ? ar->rx : (uint8_t *)(void *)s + s->header;
+	uint16_t ar_id = ar ? ar->id : C64_LINK_NO_ARENA;
 	for (uint32_t i = 0; st == C64_OK && i < a->link_count; ++i) {
 		c64_direct_link l = a->links[i];
 		c64_bound_link *cell = &links[i];
@@ -420,7 +427,11 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
 		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
-			*cell = (c64_bound_link){.count = 0, .pc = 1, .miss = (void *)(uintptr_t)1, .is_pic = true};
+			*cell = (c64_bound_link){.count = 0,
+									.pc = 1,
+									.miss = (void *)(uintptr_t)1,
+									.arena_id = ar_id,
+									.meta = C64_LINK_IS_PIC};
 			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
 			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
@@ -433,15 +444,18 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		intptr_t delta_words = ((intptr_t)m_addr - (intptr_t)m_jump) / 4;
 		uint8_t *jump_rx = split_ptr(rx_base, cold_rx, hot_n, m_jump);
 		uint8_t *jump_rw = split_ptr(rw_base, cold_rw, hot_n, m_jump);
-		*cell = (c64_bound_link){.count = UINT64_MAX, .pc = l.target.value,
-								.admit_delta = (int16_t)delta_words,
-								.jump = (uint32_t *)(void *)jump_rx};
+		*cell = (c64_bound_link){.count = UINT64_MAX,
+								.pc = l.target.value,
+								.jump_off = (uint32_t)((uintptr_t)jump_rx - (uintptr_t)code_origin),
+								.arena_id = ar_id,
+								.admit_delta = (int16_t)delta_words};
 		bool compact = l.address == l.jump;
 		bool in_place = rv_link_inline(a, l);
 		if (compact) {
 			cell->miss = split_ptr(rx_base, cold_rx, hot_n, m_check) + (in_place ? 0 : 12);
 			cell->entry = cell->miss;
-			cell->needs_flags_kill = (a->deferred_edges & (1u << i)) != 0;
+			if (a->deferred_edges & (1u << i))
+				cell->meta |= C64_LINK_NEEDS_FLAGS;
 		}
 		uintptr_t field = compact ? (uintptr_t)&cell->entry : (uintptr_t)cell;
 		uint32_t anchor_off = in_place ? m_addr : m_check;
@@ -454,8 +468,8 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		c64_store_le32(anchor_rw + 4, compact ? rv_i(RV_LOAD, R_T2, 3, R_T1, low) :
 												rv_i(RV_IMM, R_T1, 0, R_T1, low));
 		bool is_call = compact && !in_place && (c64_load_le32(jump_rw) & 0xfffu) == 0x0efu;
-		if (compact && ar && (in_place || is_call || cell->needs_flags_kill)) {
-			cell->rw_jump = (uint32_t *)(void *)jump_rw;
+		if (compact && ar && (in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
+			cell->meta |= C64_LINK_HAS_RW;
 			cell->orig_word = c64_load_le32(jump_rw);
 		}
 		if (j && !compact) {

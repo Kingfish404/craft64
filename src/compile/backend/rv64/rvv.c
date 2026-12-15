@@ -1,10 +1,80 @@
 #include "compile/backend/rv64/rvv/internal.h"
 
-void rv_v_config(rv_emitter *e, unsigned size) {
-	if (e->q_size != size) {
-		rv_put(e, rv_vset(size));
-		e->q_size = size;
+void rv_v_reset_vtype(rv_emitter *e) {
+	e->q_size = 0;
+	e->vset_word = 0;
+	e->vset_pos = 0;
+	e->vxrm_mode = 0;
+}
+
+void rv_v_set_vxrm(rv_emitter *e, unsigned mode) {
+	uint8_t tag = (uint8_t)(mode + 1u);
+	if (e->vxrm_mode == tag)
+		return;
+	rv_put(e, rv_csr(0, 5, mode, 0x00a));
+	e->vxrm_mode = tag;
+}
+
+void rv_v_prep_vxsat(rv_emitter *e) {
+	if (e->vxsat_pending)
+		return;
+	rv_put(e, rv_csr(0, 5, 0, 0x009)); /* vxsat = 0 */
+	e->vxsat_pending = true;
+}
+
+static void emit_flush_vxsat(rv_emitter *e) {
+	rv_put(e, rv_csr(R_T0, 1, 0, 0x009)); /* csrrw t0, vxsat, x0 */
+	uint32_t ok = rv_edge(e, rv_b(0, R_T0, 0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpsr)));
+	rv_li(e, R_T1, 1u << 27);
+	rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
+	rv_bind(e, ok, rv_offset(e));
+}
+
+void rv_v_flush_vxsat(rv_emitter *e) {
+	if (!e->vxsat_pending)
+		return;
+	emit_flush_vxsat(e);
+	e->vxsat_pending = false;
+}
+
+void rv_v_set_word(rv_emitter *e, uint32_t w, unsigned full_size) {
+	if (e->vset_word == w) {
+		e->q_size = full_size;
+		return;
 	}
+	/* If the immediately preceding word is a dead vsetivli with no branch target
+		or deopt point pinned to it, overwrite it in place. */
+	if (!e->art->key.exact && e->vset_pos && e->vset_pos == e->art->word_count &&
+		e->status == C64_OK) {
+		uint32_t off = (e->vset_pos - 1u) * 4u;
+		bool pinned = false;
+		for (uint32_t r = 0; r < e->art->reloc_count; ++r) {
+			uint32_t t = e->art->relocs[r].target;
+			if (t == off || t == off + 4u) {
+				pinned = true;
+				break;
+			}
+		}
+		if (!pinned && e->art->deopt_count &&
+			e->art->deopts[e->art->deopt_count - 1u].offset >= off)
+			pinned = true;
+		if (!pinned) {
+			e->art->words[e->vset_pos - 1u] = w;
+			e->vset_word = w;
+			e->q_size = full_size;
+			return;
+		}
+	}
+	rv_put(e, w);
+	e->vset_word = w;
+	e->vset_pos = e->status == C64_OK ? e->art->word_count : 0;
+	e->q_size = full_size;
+}
+
+void rv_v_config(rv_emitter *e, unsigned size) {
+	rv_v_set_word(e, rv_vset(size), size);
 }
 void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, unsigned m) {
 	/* On X100 a scalar FP writer can mask flags raised by a following vector FP
@@ -55,7 +125,7 @@ void rv_v_flush_fflags_nx(rv_emitter *e) {
 	e->rvv_fp_pending = false;
 }
 void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uint32_t f_double,
-							bool flush_fflags) {
+							bool flush_fflags, bool flush_vxsat) {
 	if (q_dirty) {
 		rv_put(e, rv_vset(1));
 		for (unsigned q = 0; q < 32; ++q)
@@ -86,6 +156,8 @@ void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uin
 		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
 		rv_bind(e, exact, rv_offset(e));
 	}
+	if (flush_vxsat)
+		emit_flush_vxsat(e);
 }
 void rv_vector_cold_f_reload(rv_emitter *e) {
 	uint32_t m = e->f_loaded;
@@ -126,7 +198,7 @@ void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask) {
 	e->loop_q_ro = ro_mask;
 	e->q_loaded = all;
 	e->q_dirty = mask;
-	e->q_size = 0;
+	rv_v_reset_vtype(e);
 }
 void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t dbl_mask) {
 	uint32_t all = mask | ro_mask;
@@ -187,9 +259,11 @@ void rv_vector_loop_sync(rv_emitter *e) {
 		e->scalar_fp_pending = false;
 		e->rvv_fp_pending = false;
 	}
+	if (!e->loop_defers_vxsat)
+		rv_v_flush_vxsat(e);
 	e->q_loaded = all_pin;
 	e->q_dirty = e->loop_q_pin;
-	e->q_size = 0;
+	rv_v_reset_vtype(e);
 	e->f_loaded = all_f_pin;
 	e->f_dirty = e->loop_f_pin;
 	e->f_double = e->loop_f_double;
@@ -204,16 +278,28 @@ void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty) {
 			rv_put(e, rv_vmem(true, 1, q, R_T0));
 		}
 }
-void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size) {
-	if (!q_loaded)
-		return;
+void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size, uint32_t vset_word,
+							uint8_t vxrm_mode, bool clear_vxsat) {
 	unsigned sz = q_size ? q_size : 1u;
-	rv_put(e, rv_vset(sz));
-	for (unsigned q = 0; q < 32; ++q)
-		if (q_loaded & rv_v_bit(q)) {
-			rv_addi(e, R_T0, rv_ctx(e), rv_v_vec_offset(q));
-			rv_put(e, rv_vmem(false, sz, q, R_T0));
-		}
+	uint32_t load_vset = rv_vset(sz);
+	if (q_loaded) {
+		rv_put(e, load_vset);
+		for (unsigned q = 0; q < 32; ++q)
+			if (q_loaded & rv_v_bit(q)) {
+				rv_addi(e, R_T0, rv_ctx(e), rv_v_vec_offset(q));
+				rv_put(e, rv_vmem(false, sz, q, R_T0));
+			}
+		if (vset_word && vset_word != load_vset)
+			rv_put(e, vset_word);
+	} else if (vset_word) {
+		rv_put(e, vset_word);
+	} else if (q_size) {
+		rv_put(e, load_vset);
+	}
+	if (vxrm_mode)
+		rv_put(e, rv_csr(0, 5, (unsigned)(vxrm_mode - 1u), 0x00a));
+	if (clear_vxsat)
+		rv_put(e, rv_csr(0, 5, 0, 0x009));
 }
 void rv_vector_flush(rv_emitter *e) {
 	if (e->q_dirty) {
@@ -227,12 +313,15 @@ void rv_vector_flush(rv_emitter *e) {
 		rv_v_flush_scalar_one(e, q);
 	}
 	rv_v_flush_fflags_nx(e);
+	rv_v_flush_vxsat(e);
 	e->q_loaded = 0;
-	e->q_size = 0;
+	rv_v_reset_vtype(e);
 	e->f_loaded = 0;
 }
 void rv_v_load(rv_emitter *e, unsigned q) {
 	if (!(e->q_loaded & rv_v_bit(q))) {
+		if (!e->q_size)
+			rv_v_config(e, 1);
 		rv_v_context_mem(e, false, q);
 		e->q_loaded |= rv_v_bit(q);
 	}
@@ -244,8 +333,11 @@ unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved) {
 	unsigned q = clean  ? (unsigned)__builtin_ctz(clean)
 				: nonpin ? (unsigned)__builtin_ctz(nonpin)
 						: (unsigned)__builtin_ctz(~*reserved);
-	if (e->q_dirty & rv_v_bit(q))
+	if (e->q_dirty & rv_v_bit(q)) {
+		if (!e->q_size)
+			rv_v_config(e, 1);
 		rv_v_context_mem(e, true, q);
+	}
 	e->q_loaded &= ~rv_v_bit(q);
 	e->q_dirty &= ~rv_v_bit(q);
 	*reserved |= rv_v_bit(q);
@@ -293,7 +385,8 @@ void rv_v_slow(rv_emitter *e, unsigned i) {
 		rv_addi(e, R_T4, R_T4, 1);
 	rv_v_flush_deferred_zext(e, i, false);
 	rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-						e->fflags_pending || e->loop_defers_fflags);
+						e->fflags_pending || e->loop_defers_fflags,
+						e->vxsat_pending || e->loop_defers_vxsat);
 	rv_fault_defer_flags_origin(e, i);
 	rv_capsule_transfer(e, false);
 	if (!rv_no_budget_count(e))
@@ -425,7 +518,8 @@ static void checked_address(rv_emitter *e, const c64_helper *h, unsigned i) {
 	rv_call_preserve(e, true);
 	rv_put(e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
 	rv_addi(e, R_T4, R_T4, 1);
-	e->q_loaded = e->q_size = 0;
+	e->q_loaded = 0;
+	rv_v_reset_vtype(e);
 	uint32_t ok = rv_edge(e, rv_b(1, R_A0, 0, 0));
 	rv_v_slow(e, i);
 	rv_bind(e, ok, rv_offset(e));
@@ -488,7 +582,8 @@ void rv_vector_cold(rv_emitter *e) {
 		if (e->defer_mutation)
 			rv_addi(e, R_T4, R_T4, 1);
 		rv_v_flush_deferred_zext(e, vc->origin, false);
-		rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, vc->flush_fflags);
+		rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, vc->flush_fflags,
+							vc->flush_vxsat);
 		rv_fault_defer_flags_origin(e, vc->origin);
 		rv_capsule_transfer(e, false);
 		if (!rv_no_budget_count(e))
@@ -589,6 +684,7 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 									.f_dirty = e->f_dirty & ~pre_overwritten,
 									.f_double = e->f_double,
 									.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+									.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat,
 									.defer_flag = rv_v_needs_defer_flag(e, i)};
 		bool skip_gen = (rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
 		unsigned total = (unsigned)h->count * h->size;
@@ -602,18 +698,18 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 										(h->offset & ((uint64_t)total - 1)) == 0)));
 		bool direct_off = page_safe && !writeback(h) && !rv_has(e, C64_BIASED) &&
 							(h->load || skip_gen);
-		if (!gpr_checked && direct_off && simple_off && h->size < 16 && !is_ldst &&
-			!h->lane && h->id != C64_H_LD1R && h->count == 1) {
-			/* Check the base, so adjacent scalar accesses can share the
+		unsigned direct_base = 0;
+		if (!gpr_checked && direct_off && simple_off) {
+			/* Check the base, so adjacent vector/scalar accesses can share the
 				aperture proof until the next write to this GPR. */
-			unsigned base = rv_v_gpr(e, h->rn, R_A0, true);
-			rv_shift_i(e, R_T0, base, C64_APERTURE_BITS, C64_SHIFT_LSR);
+			direct_base = rv_v_gpr(e, h->rn, R_A0, true);
+			rv_shift_i(e, R_T0, direct_base, C64_APERTURE_BITS, C64_SHIFT_LSR);
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 			e->checked_gpr |= rv_v_bit(h->rn);
 			gpr_checked = true;
 		}
 		if (gpr_checked && direct_off) {
-			unsigned base = rv_v_gpr(e, h->rn, R_A0, true);
+			unsigned base = direct_base ? direct_base : rv_v_gpr(e, h->rn, R_A0, true);
 			if (h->size < 16 && !is_ldst && !h->lane && h->id != C64_H_LD1R && h->count <= 2 &&
 				h->offset + (uint64_t)total <= 2047) {
 				/* Direct-offset scalar/pair FP access off an already-guarded base. */
@@ -699,6 +795,8 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			if (!gpr_checked) {
 				rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
 				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+				if (simple_off && !writeback(h) && h->offset == 0)
+					e->checked_gpr |= rv_v_bit(h->rn);
 			}
 			if (!page_safe) {
 				rv_addi(e, R_T0, R_A1, (int)total - 1);
@@ -807,12 +905,10 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_v_load(e, q);
 			}
 		}
-		if (h->size == 8) {
-			rv_put(e, rv_v_m1_half_config(elem));
-			e->q_size = 0;
-		} else {
+		if (h->size == 8)
+			rv_v_set_word(e, rv_v_m1_half_config(elem), 0);
+		else
 			rv_v_config(e, elem);
-		}
 		vec_deopt(e, vc, h, i, 0);
 		rv_put(e, rv_vseg(!h->load, h->count, elem, h->rd, R_A0));
 		if (h->load) {
@@ -951,20 +1047,18 @@ struct rv_vec_cold *rv_v_alloc_vec_cold(rv_emitter *e, unsigned i) {
 								.f_dirty = e->f_dirty,
 								.f_double = e->f_double,
 								.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+								.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat,
 								.defer_flag = rv_v_needs_defer_flag(e, i)};
 	return vc;
 }
 
 void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra) {
-	rv_put(e, rv_csr(R_T0, 1, 0, 0x009)); /* csrrw t0, vxsat, x0 */
-	if (extra)
-		rv_alu(e, R_T0, 6, R_T0, extra, 0);
-	uint32_t ok = rv_edge(e, rv_b(0, R_T0, 0, 0));
-	rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpsr)));
-	rv_li(e, R_T1, 1u << 27);
-	rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
-	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
-	rv_bind(e, ok, rv_offset(e));
+	if (extra) {
+		uint32_t ok = rv_edge(e, rv_b(0, extra, 0, 0));
+		rv_put(e, rv_csr(0, 5, 1, 0x009)); /* csrwi vxsat, 1 */
+		rv_bind(e, ok, rv_offset(e));
+	}
+	e->vxsat_pending = true;
 }
 
 

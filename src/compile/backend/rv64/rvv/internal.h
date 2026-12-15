@@ -9,6 +9,11 @@ static inline int rv_v_vec_offset(unsigned q) {
 	return (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));
 }
 
+void rv_v_reset_vtype(rv_emitter *e);
+void rv_v_set_word(rv_emitter *e, uint32_t w, unsigned full_size);
+void rv_v_set_vxrm(rv_emitter *e, unsigned mode);
+void rv_v_prep_vxsat(rv_emitter *e);
+void rv_v_flush_vxsat(rv_emitter *e);
 void rv_v_config(rv_emitter *e, unsigned size);
 void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, unsigned m);
 void rv_v_context_mem(rv_emitter *e, bool store, unsigned q);

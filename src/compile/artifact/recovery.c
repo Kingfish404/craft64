@@ -216,7 +216,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 
 void c64_fault_map_destroy(c64_fault_map *map) {
 	if (!map->shared)
-		free(map->points);
+		free(map->table);
 	*map = (c64_fault_map){0};
 }
 static uintptr_t map_fault_pc(uintptr_t base, uintptr_t cold_base, uint32_t split_off,
@@ -235,22 +235,25 @@ unsigned c64_artifact_fault_count(const c64_artifact *a) {
 
 c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
 									uint32_t split_off, const uint16_t *off_map,
-									c64_fault_state *points, bool shared, c64_fault_map *out) {
+									c64_fault_table *table, bool shared, c64_fault_map *out) {
 	if (!out || !a)
 		return C64_ERR_ARGUMENT;
 	*out = (c64_fault_map){0};
-	memcpy(out->host, a->host, sizeof(out->host));
 	if (a->word_count > C64_CODE_WORDS || a->deopt_count > C64_DEOPTS ||
 		a->key.count > C64_BLOCK_INSNS || base > UINTPTR_MAX - 4 * a->word_count)
 		return C64_ERR_FORMAT;
 	unsigned n = c64_artifact_fault_count(a);
 	if (n > C64_FAULTS)
 		return C64_ERR_FORMAT;
-	if (n) {
-		out->shared = shared;
-		out->points = points ? points : malloc(n * sizeof(*out->points));
-		if (!out->points)
+	bool need_table = n > 0 || a->key.exact != 0;
+	uintptr_t origin = (cold_base && cold_base < base) ? cold_base : base;
+	if (need_table) {
+		out->shared = table ? shared : false;
+		out->table = table ? table : malloc(sizeof(*out->table) + (size_t)n * sizeof(c64_fault_state));
+		if (!out->table)
 			return C64_ERR_NOMEM;
+		out->table->base = origin;
+		memcpy(out->table->host, a->host, sizeof(out->table->host));
 	}
 	uint32_t pc_idx = 0;
 	c64_guest_pc cur_pc = a->key.pc;
@@ -260,7 +263,8 @@ c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uin
 		if (d.reason != C64_DEOPT_MEMORY)
 			continue;
 		if (out->count == C64_FAULTS || d.instruction >= a->key.count ||
-			d.offset >= 4 * a->word_count || d.recovery >= 4 * a->word_count) {
+			d.offset >= 4 * a->word_count || d.recovery >= 4 * a->word_count ||
+			d.element > UINT8_MAX || d.access > UINT8_MAX || d.size > UINT8_MAX) {
 			c64_fault_map_destroy(out);
 			return C64_ERR_FORMAT;
 		}
@@ -273,24 +277,32 @@ c64_status c64_fault_map_build_mapped(const c64_artifact *a, uintptr_t base, uin
 			cur_pc = c64_trace_step(cur_pc, a->key.source[pc_idx], &cur_lr);
 			++pc_idx;
 		}
-		out->points[out->count++] = (c64_fault_state){
-			map_fault_pc(base, cold_base, split_off, off_map, d.offset),
-			map_fault_pc(base, cold_base, split_off, off_map, d.recovery),
-			map_fault_pc(base, cold_base, split_off, off_map, d.slow),
-			cur_pc,
-			d.instruction,
-			d.element,
-			a->key.source[d.instruction],
-			d.access,
-			d.size};
+		uintptr_t hpc = map_fault_pc(base, cold_base, split_off, off_map, d.offset);
+		uintptr_t rpc = map_fault_pc(base, cold_base, split_off, off_map, d.recovery);
+		uintptr_t spc = map_fault_pc(base, cold_base, split_off, off_map, d.slow);
+		if (hpc < origin || rpc < origin || spc < origin ||
+			hpc - origin > UINT32_MAX || rpc - origin > UINT32_MAX || spc - origin > UINT32_MAX) {
+			c64_fault_map_destroy(out);
+			return C64_ERR_FORMAT;
+		}
+		out->table->points[out->count++] = (c64_fault_state){
+			.host_off = (uint32_t)(hpc - origin),
+			.recovery_off = (uint32_t)(rpc - origin),
+			.slow_off = (uint32_t)(spc - origin),
+			.encoding = a->key.source[d.instruction],
+			.guest_pc = cur_pc,
+			.instruction = (uint16_t)d.instruction,
+			.element = (uint8_t)d.element,
+			.access = (uint8_t)d.access,
+			.size = (uint8_t)d.size};
 	}
 	return C64_OK;
 }
 
 c64_status c64_fault_map_build_into(const c64_artifact *a, uintptr_t base, uintptr_t cold_base,
-									uint32_t split_off, c64_fault_state *points, bool shared,
+									uint32_t split_off, c64_fault_table *table, bool shared,
 									c64_fault_map *out) {
-	return c64_fault_map_build_mapped(a, base, cold_base, split_off, nullptr, points, shared, out);
+	return c64_fault_map_build_mapped(a, base, cold_base, split_off, nullptr, table, shared, out);
 }
 
 c64_status c64_fault_map_build(const c64_artifact *a, uintptr_t base, c64_fault_map *out) {
@@ -298,13 +310,20 @@ c64_status c64_fault_map_build(const c64_artifact *a, uintptr_t base, c64_fault_
 }
 
 const c64_fault_state *c64_fault_find(const c64_fault_map *map, uintptr_t pc) {
-	uint32_t lo = 0, hi = map ? map->count : 0;
+	if (!map || !map->count || !map->table || pc < map->table->base)
+		return nullptr;
+	uintptr_t diff = pc - map->table->base;
+	if (diff > UINT32_MAX)
+		return nullptr;
+	uint32_t off = (uint32_t)diff;
+	const c64_fault_state *pts = map->table->points;
+	uint32_t lo = 0, hi = map->count;
 	while (lo < hi) {
 		uint32_t mid = lo + (hi - lo) / 2;
-		if (map->points[mid].host_pc < pc)
+		if (pts[mid].host_off < off)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	return map && lo < map->count && map->points[lo].host_pc == pc ? &map->points[lo] : nullptr;
+	return lo < map->count && pts[lo].host_off == off ? &pts[lo] : nullptr;
 }

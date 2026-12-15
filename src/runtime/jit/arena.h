@@ -23,8 +23,8 @@ enum {
 
 typedef struct c64_fault_chunk {
 	struct c64_fault_chunk *next;
-	unsigned used, capacity;
-	c64_fault_state points[];
+	size_t used, capacity;
+	alignas(uintptr_t) uint8_t data[];
 } c64_fault_chunk;
 
 struct c64_rx_arena {
@@ -38,8 +38,10 @@ struct c64_rx_arena {
 	unsigned cells, max_cells, references;
 	uint32_t last_seen_epoch;
 	uint64_t fork_generation;
+	uint16_t id;
 	uint8_t state;
 	bool recycled;
+	bool huge_tried;
 };
 
 struct c64_rx_slab {
@@ -51,7 +53,7 @@ struct c64_rx_slab {
 	unsigned references, cells, max_cells;
 	bool profiled, batched;
 	struct c64_rx_slab *profile_next;
-	alignas(16) c64_bound_link links[];
+	c64_bound_link links[];
 };
 
 static inline size_t c64_arena_hot_avail(const c64_rx_arena *a) {
@@ -80,6 +82,22 @@ static inline uint32_t *c64_slab_rw_word(const c64_rx_slab *s, uint32_t *rx_p) {
 	return (uint32_t *)(void *)(s->arena->rw + ((uintptr_t)rx_p - (uintptr_t)s->arena->rx));
 }
 
+static inline uint32_t *c64_slab_link_rx(const c64_rx_slab *s, const c64_bound_link *l) {
+	uint8_t *base = s->arena ? s->arena->rx : (uint8_t *)(void *)s + s->header;
+	return (uint32_t *)(void *)(base + l->jump_off);
+}
+
+static inline c64_bound_link *c64_jit_link_ptr(const c64_jit *j, uint32_t ref) {
+	c64_rx_arena *a = j->arena_slots[c64_link_ref_arena(ref)];
+	return (c64_bound_link *)(void *)a->base + c64_link_ref_cell(ref);
+}
+
+static inline uint32_t c64_jit_link_ref(const c64_jit *j, const c64_bound_link *l) {
+	const c64_rx_arena *a = j->arena_slots[l->arena_id];
+	uint32_t idx = (uint32_t)(l - (const c64_bound_link *)(const void *)a->base);
+	return c64_link_make_ref(l->arena_id, idx);
+}
+
 /* Pre-fault RX PTEs for newly written dual-mapped JIT code so instruction fetch
 	never takes a minor page fault mid-block across a 4 KiB page boundary. */
 static inline void c64_rx_prefault_range(const uint8_t *rx, size_t len) {
@@ -105,6 +123,17 @@ c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes)
 void c64_slab_release(c64_rx_slab *s);
 uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 							uint16_t *comp_out, uint16_t *off_map);
+#else
+static inline c64_bound_link *c64_jit_link_ptr(const c64_jit *j, uint32_t ref) {
+	(void)j;
+	(void)ref;
+	return nullptr;
+}
+static inline uint32_t c64_jit_link_ref(const c64_jit *j, const c64_bound_link *l) {
+	(void)j;
+	(void)l;
+	return 0;
+}
 #endif
 
 #endif

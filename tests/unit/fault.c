@@ -433,9 +433,10 @@ static void aperture(c64_va_mode mode, bool map_low) {
 	c64_jit_block *target;
 	C64_REQUIRE(c64_jit_lookup(jit, (c64_guest_pc){0x41000}, false, &target) == C64_OK);
 	unsigned residents = 0, borrowed = 0;
+	C64_REQUIRE(target->faults.table != nullptr);
 	for (unsigned g = 0; g < 32; ++g) {
-		residents += target->faults.host[g] != 0;
-		borrowed += rv_core[g] != 0 && !target->faults.host[g];
+		residents += target->faults.table->host[g] != 0;
+		borrowed += rv_core[g] != 0 && !target->faults.table->host[g];
 	}
 	C64_CHECK(residents == 15 && borrowed > 0);
 	c64_report_view a = c64_engine_run(ref, (c64_budget){true, 32});
@@ -492,7 +493,8 @@ static void signed_pair(void) {
 		C64_REQUIRE(c64_jit_lookup(e, (c64_guest_pc){0x40000}, false, &b) == C64_OK &&
 					b->faults.count == 2);
 		for (unsigned g = 0; g < 2; ++g) {
-			const uint8_t *pc = (const uint8_t *)b->faults.points[g].host_pc;
+			const uint8_t *pc =
+				(const uint8_t *)c64_fault_host_pc(&b->faults, &b->faults.table->points[g]);
 			uint16_t h0 = (uint16_t)((uint16_t)pc[0] | ((uint16_t)pc[1] << 8));
 			uint32_t insn = 0;
 			bool ok = (h0 & 3u) == 3u ? (insn = c64_load_le32(pc), true) : rv_expand_compressed(h0, &insn);

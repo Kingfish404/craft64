@@ -49,17 +49,17 @@ complete -c craft64 -n "__fish_use_subcommand" -l help -d "Show usage"
 complete -c craft64 -n "__fish_use_subcommand" -l version -d "Show version"
 
 # craft64 app / craft64-app
-set -l app_actions validate register unregister install uninstall list info run status quit restart kill-active reindex
+set -l app_actions validate register unregister install upgrade uninstall list info run status quit restart kill-active reindex
 complete -c craft64 -n "__fish_seen_subcommand_from app; and not __fish_seen_subcommand_from $app_actions" -a "$app_actions"
-complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run info status quit restart unregister uninstall validate" -a "(__craft64_app_ids)"
+complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run info status quit restart upgrade unregister uninstall validate" -a "(__craft64_app_ids)"
 complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from quit" -a "all" -d "Stop all registered apps"
 complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run" -l component -xa "(__craft64_app_components)" -d "Component to launch"
 complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run" -l dry-run -d "Show resolved launch plan without executing"
-complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run register install restart" -l accept-risk -d "Acknowledge high-risk warning"
+complete -c craft64 -n "__fish_seen_subcommand_from app; and __fish_seen_subcommand_from run register install upgrade restart" -l accept-risk -d "Acknowledge high-risk warning"
 complete -c craft64 -n "__fish_seen_subcommand_from app" -l json -d "Machine-readable JSON output"
 
 complete -c craft64-app -n "__fish_use_subcommand" -a "$app_actions"
-complete -c craft64-app -n "__fish_seen_subcommand_from run info status quit restart unregister uninstall validate" -a "(__craft64_app_ids)"
+complete -c craft64-app -n "__fish_seen_subcommand_from run info status quit restart upgrade unregister uninstall validate" -a "(__craft64_app_ids)"
 complete -c craft64-app -n "__fish_seen_subcommand_from run" -l component -xa "(__craft64_app_components)"
 
 # craft64 shell / craft64-shell

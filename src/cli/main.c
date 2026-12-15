@@ -2,6 +2,7 @@
 #include "runtime/executor/executor.h"
 #include "core/base/monotonic.h"
 #include "cli/options.h"
+#include "cli/profile_ini.h"
 #include "cli/subcmd.h"
 #include "core/base/format.h"
 #include "craft64/darwin.h"
@@ -256,6 +257,7 @@ int main(int argc, char **argv) {
 	}
 	if (options.image_fd >= 0)
 		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
+	(void)c64_cli_apply_binfmt_profile(&options);
 	c64_guest_probe probe = c64_cli_probe_binary(&options.image);
 	if (!options.image.rootfs && !options.rootfs_disabled)
 		(void)c64_cli_default_rootfs_for(&options, argv[0], &probe);
