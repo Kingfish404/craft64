@@ -103,12 +103,57 @@ static void checked_address(rv_emitter *e, const c64_helper *h, unsigned i) {
 	rv_vector_flush(e);
 	address(e, h);
 	uint32_t hi_done = UINT32_MAX;
+	uint32_t lo_done = UINT32_MAX;
 	if (!e->art->key.exact) {
+		unsigned total = (unsigned)h->size * h->count;
+		bool skip_gen = rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES);
+		if (rv_has(e, C64_DIRECT_VA) && (h->load || skip_gen)) {
+			/* Keep in-aperture accesses fast in mixed low/high-VA unguarded blocks:
+				hi_tlb only caches high-VA pages, so probe direct.permissions first. */
+			uint32_t lo_miss[7];
+			unsigned nlo = 0;
+			rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+			lo_miss[nlo++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
+			if (total > 1) {
+				rv_addi(e, R_T0, R_A1, (int)total - 1);
+				rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+				lo_miss[nlo++] = rv_edge(e, rv_b(1, R_T0, R_A3, 0));
+			}
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, vm)));
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, offsetof(c64_vm_hot, direct.permissions)));
+			lo_miss[nlo++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+			rv_alu(e, R_T0, 0, R_T0, R_A3, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));
+			if (!h->load)
+				lo_miss[nlo++] = rv_edge(e, rv_b(0, R_T4, 0, 0));
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0,
+							h->load ? C64_PERM_READ : C64_PERM_WRITE | C64_PERM_EXEC));
+			rv_li(e, R_T1, h->load ? C64_PERM_READ : C64_PERM_WRITE);
+			lo_miss[nlo++] = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+			if (!h->load) {
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, reservation)));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 6, R_T2, offsetof(c64_reservation, size)));
+				lo_miss[nlo++] = rv_edge(e, rv_b(1, R_T2, 0, 0));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, rv_ctx(e),
+								offsetof(c64_guest_context, exclusive_address)));
+				lo_miss[nlo++] = rv_edge(e, rv_b(1, R_T2, 0, 0));
+				if (!e->defer_mutation)
+					rv_addi(e, R_T4, R_T4, 1);
+			}
+			if (rv_has(e, C64_BIASED)) {
+				rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+				rv_alu(e, R_A0, 0, R_A1, R_A0, 0);
+			} else
+				rv_move(e, R_A0, R_A1);
+			lo_done = rv_edge(e, rv_j(0, 0));
+			for (unsigned k = 0; k < nlo; ++k)
+				rv_bind(e, lo_miss[k], rv_offset(e));
+		}
 		/* Inline hi_tlb fast path avoids saving 20 registers and calling C on
 			high-VA SIMD traffic (e.g. FEX x28 XMM state and V8 high-VA buffers). */
 		uint32_t miss[6];
 		unsigned nm = 0;
-		unsigned total = (unsigned)h->size * h->count;
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, hi_tlb)));
 		miss[nm++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
 		rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
@@ -157,6 +202,8 @@ static void checked_address(rv_emitter *e, const c64_helper *h, unsigned i) {
 	uint32_t ok = rv_edge(e, rv_b(1, R_A0, 0, 0));
 	rv_v_slow(e, i);
 	rv_bind(e, ok, rv_offset(e));
+	if (lo_done != UINT32_MAX)
+		rv_bind(e, lo_done, rv_offset(e));
 	if (hi_done != UINT32_MAX)
 		rv_bind(e, hi_done, rv_offset(e));
 }
@@ -270,7 +317,8 @@ void rv_vector_cold(rv_emitter *e) {
 }
 
 void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
-	bool direct = rv_has(e, C64_DIRECT_VA);
+	bool direct = rv_has(e, C64_DIRECT_VA) &&
+				(rv_has(e, C64_GUARD) || e->art->key.exact || !rv_has(e, C64_HI_VA));
 	bool fast_guard = direct && rv_has(e, C64_GUARD);
 	bool is_ldst = h->id == C64_H_LDST2 || h->id == C64_H_LDST3 || h->id == C64_H_LDST4;
 	unsigned load_tmp = 32, q_addr = R_A0;

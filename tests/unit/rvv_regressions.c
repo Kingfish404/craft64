@@ -1,4 +1,5 @@
 #include "test.h"
+#include "../oracle/oracle.h"
 #include "compile/backend/rv64/rv64.h"
 #include "runtime/jit/jit.h"
 #include <string.h>
@@ -124,6 +125,73 @@ static void indexed_bounds(void) {
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
 	}
+}
+
+static void high_va_vector_memory(bool open_budget) {
+	c64_test_begin(open_budget ? "open-budget high VA SIMD memory matches the interpreter"
+		: "bounded high VA SIMD memory matches the interpreter");
+	const uint64_t high = C64_APERTURE + 0x40000;
+	const uint64_t low = 0x52000;
+	const uint32_t words[] = {
+		0x3cc10541u, /* ldr q1, [x10], #16 (high VA) */
+		0x3ceb6920u, /* ldr q0, [x9, x11] (high VA) */
+		0xad3f8180u, /* stp q0, q1, [x12, #-16]! (high VA) */
+		0xfc403040u, /* ldur d0, [x2, #3] (low VA mixed in same block) */
+		0xd4000001u,
+	};
+	c64_engine *reference = c64_test_chain_program(0x40000, words, C64_COUNT(words));
+	c64_engine *native = nullptr;
+	C64_REQUIRE(reference);
+	reference->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(reference->vm, (c64_guest_range){{high}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_map(reference->vm, (c64_guest_range){{low}, {4096}}, 3) == C64_OK);
+	uint8_t data[1024];
+	for (unsigned index = 0; index < sizeof(data); ++index)
+		data[index] = (uint8_t)index;
+	C64_REQUIRE(c64_vm_write(reference->vm, high, data, sizeof(data), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(reference->vm, low, data, sizeof(data), nullptr) == C64_OK);
+	reference->context.x[10] = high + 0x80;
+	reference->context.x[9] = high + 0x100;
+	reference->context.x[11] = 16;
+	reference->context.x[12] = high + 0x180;
+	reference->context.x[2] = low + 0x200;
+	C64_REQUIRE(c64_engine_clone(reference, &native) == C64_OK);
+	c64_run_config config = c64_run_config_default();
+	config.engine = C64_ENGINE_JIT;
+	config.va_mode = C64_VA_NO_GUARD;
+	config.pretranslate = C64_PRETRANSLATE_OFF;
+	config.cache_mode = C64_CACHE_OFF;
+	C64_REQUIRE(c64_engine_configure(native, &config) == C64_OK);
+	for (unsigned iteration = 0; iteration < 3; ++iteration) {
+		reference->context.pc.value = native->context.pc.value = 0x40000;
+		c64_budget budget = {!open_budget, C64_COUNT(words)};
+		c64_report_view expected = c64_engine_run(reference, budget);
+		c64_report_view actual = c64_engine_run(native, budget);
+		if (open_budget) {
+			uint8_t expected_context[C64_CONTEXT_WIRE_SIZE], actual_context[C64_CONTEXT_WIRE_SIZE];
+			C64_REQUIRE(c64_context_encode(&reference->context, expected_context,
+				sizeof(expected_context)) == C64_OK);
+			C64_REQUIRE(c64_context_encode(&native->context, actual_context,
+				sizeof(actual_context)) == C64_OK);
+			C64_CHECK(!memcmp(expected_context, actual_context, sizeof(expected_context)));
+			C64_CHECK(expected.kind == actual.kind && expected.pc.value == actual.pc.value &&
+				expected.instructions == actual.instructions);
+		} else
+			C64_CHECK(oracle_same_boundary(reference, native, expected, actual));
+		uint8_t expected_bytes[32], actual_bytes[32];
+		C64_REQUIRE(c64_vm_read(reference->vm, high + 0x170, expected_bytes,
+			sizeof(expected_bytes), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_read(native->vm, high + 0x170, actual_bytes,
+			sizeof(actual_bytes), nullptr) == C64_OK);
+		C64_CHECK(!memcmp(expected_bytes, actual_bytes, sizeof(expected_bytes)));
+	}
+	if (c64_native_available()) {
+		c64_jit_block *block = c64_jit_find(native, (c64_guest_pc){0x40000}, nullptr);
+		c64_jit_stats stats = c64_engine_jit_stats(native);
+		C64_CHECK(block && block->rx.base && stats.fallbacks == 0);
+	}
+	c64_engine_destroy(reference);
+	c64_engine_destroy(native);
 }
 
 void c64_test_rvv_regressions(void) {
@@ -481,6 +549,8 @@ void c64_test_rvv_regressions(void) {
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
 	}
+	high_va_vector_memory(false);
+	high_va_vector_memory(true);
 	/* 12. Diamond branch must not skip an SSA import consumed by a fused CMP+B.cond at join. */
 	{
 		const uint32_t prog[] = {
