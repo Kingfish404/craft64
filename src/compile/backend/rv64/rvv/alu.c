@@ -11,8 +11,28 @@ static void read_low64(rv_emitter *e, unsigned q, unsigned dst) {
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, dst, e->f_reg[q], 0));
 		if (!dbl)
 			rv_extend(e, dst, dst, 32, false);
+	} else if (e->q_loaded & rv_v_bit(q)) {
+		rv_v_config(e, 8);
+		rv_v_op(e, 16, MVV, dst, q, 0); /* vmv.x.s */
 	} else {
 		rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), rv_v_vec_offset(q)));
+	}
+}
+
+static void write_low64(rv_emitter *e, unsigned d, unsigned src) {
+	unsigned fd = e->f_reg[d];
+	e->q_loaded &= ~rv_v_bit(d);
+	e->q_dirty &= ~rv_v_bit(d);
+	if (fd) {
+		rv_put(e, rv_float(RV_FMOVE_FROM_INT, 1, 0, fd, src, 0));
+		e->f_loaded |= rv_v_bit(d);
+		e->f_dirty |= rv_v_bit(d);
+		e->f_double |= rv_v_bit(d);
+		rv_f_mark_used(e, fd);
+	} else {
+		int off = rv_v_vec_offset(d);
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), src, off));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
 	}
 }
 
@@ -442,63 +462,17 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 	case C64_H_VFCMEQ:
 	case C64_H_VFCMEQ_ZERO:
 	case C64_H_VFCMP_REG:
-	case C64_H_VFCMP_ZERO: {
-		if (e->q_dirty & 1u)
-			rv_v_context_mem(e, true, 0);
-		e->q_loaded &= ~1u;
-		e->q_dirty &= ~1u;
-		reserved |= 1u;
-		unsigned z = rv_v_scratch(e, &reserved);
-		unsigned out = d == 0 ? rv_v_scratch(e, &reserved) : d;
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
-		if (!vc)
-			return 2;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_A0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		if (h->length == 8)
-			rv_v_set_word(e, rv_v_two_s_config(), 0);
-		rv_v_op(e, 23, VI, z, 0, 0);
-		if (h->id == C64_H_VFCMEQ)
-			rv_v_op(e, 24, FVV, 0, n, m);
-		else if (h->id == C64_H_VFCMEQ_ZERO)
-			rv_v_op(e, (h->word & rv_v_bit(29)) ? 25u : 24u, FVV, 0, n, z);
-		else if (h->id == C64_H_VFCMP_REG)
-			rv_v_op(e, (h->word & rv_v_bit(23)) ? 27u : 25u, FVV, 0, m, n);
-		else {
-			bool less = (h->word & rv_v_bit(13)) != 0;
-			bool eq = (h->word & rv_v_bit(29)) != 0;
-			if (less)
-				rv_v_op(e, 27, FVV, 0, n, z);
-			else
-				rv_v_op(e, eq ? 25u : 27u, FVV, 0, z, n);
-		}
-		rv_put(e, rv_csr(R_A0, 2, 0, 1));
-		e->scalar_fp_pending = false;
-		e->rvv_fp_pending = false;
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-		rv_put(e, rv_vop(23, VI, out, z, 31) & ~rv_v_bit(25)); /* vmerge.vim out, z, -1, v0 */
-		if (d == 0)
-			rv_v_op(e, 23, VV, 0, 0, out);
+	case C64_H_VFCMP_ZERO:
+		rv_v_fp_cmp_emit(e, h, i, reserved);
 		break;
-	}
 	case C64_H_VSCVTF:
 	case C64_H_VUCVTF:
 		if (h->id == C64_H_VUCVTF && (h->word & rv_v_bit(23))) {
 			rv_v_floating(e, h, i, reserved);
 			break;
 		}
-		if (!e->fpcr_checked) {
-			struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
-			if (!vc)
-				return 2;
-			rv_put(e, rv_i(RV_LOAD, R_A0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
-			e->fpcr_checked = true;
-		}
+		if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+			return 2;
 		if (h->length == 8)
 			rv_v_set_word(e, rv_v_two_s_config(), 0);
 		rv_v_op(e, 18, FVV, d, n, h->id == C64_H_VSCVTF ? 3u : 2u);
@@ -514,14 +488,9 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 		unsigned vs1 = mode == 3u ? (uns ? 6u : 7u) : (uns ? 0u : 1u);
 		bool direct_dst = !(e->q_dirty & rv_v_bit(d)) && d != n;
 		unsigned result = direct_dst ? d : rv_v_scratch(e, &reserved);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
 		if (!vc)
 			return 2;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_A0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
-			e->fpcr_checked = true;
-		}
 		if (h->length == 8)
 			rv_v_set_word(e, rv_v_two_s_config(), 0);
 		unsigned frm = mode == 1u ? 3u : mode == 2u ? 2u : mode == 4u ? 4u : 0u;
@@ -530,11 +499,7 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 		rv_v_op(e, 18, FVV, result, n, vs1);
 		if (frm)
 			rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
-		rv_put(e, rv_csr(R_A0, 2, 0, 1));
-		e->scalar_fp_pending = false;
-		e->rvv_fp_pending = false;
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		rv_v_guard_fflags(e, vc);
 		e->fflags_pending = true;
 		if (!direct_dst)
 			rv_v_op(e, 23, VV, d, 0, result);
@@ -710,6 +675,15 @@ static int rv_v_alu_emit_basic(rv_emitter *e, const c64_helper *h, unsigned i,
 
 void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	unsigned d = h->rd, n = h->rn, m = h->rm;
+	if (h->id == C64_H_USHR_D) {
+		/* A shift by the full width produces zero. SRLI only encodes 0..63. */
+		if (h->shift < 64) {
+			read_low64(e, n, R_A0);
+			rv_shift_i(e, R_A0, R_A0, h->shift, C64_SHIFT_LSR);
+		}
+		write_low64(e, d, h->shift < 64 ? R_A0 : 0);
+		return;
+	}
 	if (h->length == 8 &&
 		(h->id == C64_H_VAND || h->id == C64_H_VBIC || h->id == C64_H_VORR ||
 		h->id == C64_H_VEOR || h->id == C64_H_VNOT) &&
@@ -732,22 +706,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			break;
 		default: break;
 		}
-		unsigned fd = e->f_reg[d];
-		if (fd) {
-			rv_put(e, rv_float(RV_FMOVE_FROM_INT, 1, 0, fd, R_A0, 0));
-			e->q_loaded &= ~rv_v_bit(d);
-			e->q_dirty &= ~rv_v_bit(d);
-			e->f_loaded |= rv_v_bit(d);
-			e->f_dirty |= rv_v_bit(d);
-			e->f_double |= rv_v_bit(d);
-			rv_f_mark_used(e, fd);
-		} else {
-			int off = rv_v_vec_offset(d);
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_A0, off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
-			e->q_loaded &= ~rv_v_bit(d);
-			e->q_dirty &= ~rv_v_bit(d);
-		}
+		write_low64(e, d, R_A0);
 		return;
 	}
 	unsigned size = h->size;
@@ -755,7 +714,8 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		size = 4;
 	if (h->id == C64_H_MOVI_H)
 		size = 2;
-	if (h->id == C64_H_ADDP_SCALAR || h->id == C64_H_MOVI_D || h->id == C64_H_VFIMM_D)
+	if (h->id == C64_H_ADDP_SCALAR || h->id == C64_H_MOVI_D || h->id == C64_H_VFIMM_D ||
+		h->id == C64_H_VFP_PRECISION)
 		size = 8;
 	if (h->id == C64_H_CNT || h->id == C64_H_VRBIT || h->id == C64_H_EXT ||
 		h->id == C64_H_TBL || h->id == C64_H_TBX)
@@ -791,13 +751,14 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		return;
 	if (!r)
 		rv_v_floating(e, h, i, reserved);
-	bool widens_128 = h->id == C64_H_UMLAL || h->id == C64_H_UMULL || h->id == C64_H_SMULL ||
+	bool full_result = h->id == C64_H_VFP_PRECISION ||
+						h->id == C64_H_UMLAL || h->id == C64_H_UMULL || h->id == C64_H_SMULL ||
 						h->id == C64_H_USHLL || h->id == C64_H_SSHLL || h->id == C64_H_SHLL ||
 						h->id == C64_H_UADDW || h->id == C64_H_UADDL || h->id == C64_H_SSUBL ||
 						h->id == C64_H_UABDL || h->id == C64_H_ABAL ||
 						((h->id == C64_H_VMUL_ELEM || h->id == C64_H_MLA_ELEM) && (h->word & rv_v_bit(13)));
 	bool skip_zero_hi = false;
-	if (h->length == 8 && !widens_128 && !e->art->key.exact &&
+	if (h->length == 8 && !full_result && !e->art->key.exact &&
 		i + 1u < e->unit->instructions && !e->diamond_join[i + 1u] &&
 		e->unit->origins[i + 1u].opcode == C64_OP_SIMD) {
 		c64_helper next_h;
@@ -808,7 +769,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			next_h.rn != d && (next_h.id != C64_H_ADDHN || next_h.rm != d))
 			skip_zero_hi = true;
 	}
-	if (h->length == 8 && !widens_128 && !skip_zero_hi &&
+	if (h->length == 8 && !full_result && !skip_zero_hi &&
 		h->id != C64_H_DUP_SCALAR && h->id != C64_H_UADDLV) {
 		rv_v_config(e, 8);
 		rv_v_op(e, 16, MVV, R_A0, d, 0);

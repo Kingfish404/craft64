@@ -242,6 +242,16 @@ static void materialization(void) {
 	}
 }
 
+static bool clone_jit(const c64_engine *ref, c64_engine **jit, c64_va_mode mode,
+						c64_pretranslate_mode pretranslate, bool stats) {
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = mode;
+	cfg.pretranslate = pretranslate;
+	cfg.jit_stats = stats;
+	return c64_engine_clone(ref, jit) == C64_OK && c64_engine_configure(*jit, &cfg) == C64_OK;
+}
+
 static void scalar_case(c64_engine *e, uint32_t word, bool tags[28], bool terms[7]) {
 	c64_guest_pc pc = {0x1000};
 	c64_decoded d;
@@ -277,7 +287,7 @@ static void scalar_case(c64_engine *e, uint32_t word, bool tags[28], bool terms[
 	(void)c64_translate_page(copy->vm, 2); /* Exercise the generated in-page memory path. */
 	c64_engine *native = nullptr;
 	if (c64_native_available())
-		C64_REQUIRE(c64_engine_clone(e, &native) == C64_OK);
+		C64_REQUIRE(clone_jit(e, &native, C64_VA_AUTO, C64_PRETRANSLATE_OFF, true));
 	c64_report_view ref = c64_engine_step(e);
 	uint64_t result = 0;
 	bool ok = model_run(copy, &a, 1, &result);
@@ -294,11 +304,6 @@ static void scalar_case(c64_engine *e, uint32_t word, bool tags[28], bool terms[
 		terms[ir.term.tag] = true;
 	}
 	if (native) {
-		c64_run_config config = c64_run_config_default();
-		config.engine = C64_ENGINE_JIT;
-		config.jit_stats = true;
-		config.pretranslate = C64_PRETRANSLATE_OFF;
-		C64_REQUIRE(c64_engine_configure(native, &config) == C64_OK);
 		c64_report_view v = c64_engine_step(native);
 		C64_CHECK(v.kind == ref.kind && v.instructions == ref.instructions && v.encoding == word);
 		C64_CHECK(!memcmp(&native->context, &e->context, sizeof(e->context)));
@@ -439,6 +444,104 @@ static void spill_across_call(void) {
 	C64_CHECK(!memcmp(&ref->context, &copy->context, sizeof(ref->context)));
 	c64_engine_destroy(ref);
 	c64_engine_destroy(copy);
+}
+
+static c64_exit_kind compare_runs(c64_engine *ref, c64_engine *jit, uint64_t limit) {
+	c64_budget budget = {true, limit};
+	c64_report_view rr = c64_engine_run(ref, budget);
+	c64_report_view jr = c64_engine_run(jit, budget);
+	C64_CHECK(rr.kind == jr.kind && rr.pc.value == jr.pc.value);
+	return rr.kind;
+}
+
+/* Three rounds of eight products, with both halves live during reduction.
+	The loop uses x0..x19, two repeated masks and two isolated ADCs. */
+static unsigned ntt_trace(uint32_t *w) {
+	unsigned n = 0;
+	for (unsigned round = 0; round < 3; ++round) {
+		for (unsigned i = 0; i < 8; ++i)
+			w[n++] = 0x9b087c00u + i * 0x10021u; /* mul xi, xi, x(8+i) */
+		for (unsigned i = 0; i < 8; ++i)
+			w[n++] = 0x8b100108u + i * 33u; /* add x(8+i), x(8+i), x16 */
+		for (unsigned i = 0; i < (round == 2 ? 8u : 7u); ++i) {
+			w[n++] = 0xd35efc11u + i * 32u; /* lsr x17, xi, #30 */
+			w[n++] = 0x8b110108u + i * 33u; /* add x(8+i), x(8+i), x17 */
+		}
+		for (unsigned i = 0; i < (round == 2 ? 7u : 6u); ++i)
+			w[n++] = (round == 1 ? 0x92407400u : 0x9240f400u) + i * 33u; /* and, 30 or 62 bits */
+		for (unsigned i = 0; i < 4; ++i) {
+			if (i < 3 || round < 2)
+				w[n++] = 0xab080000u + i * 0x10021u; /* adds xi, xi, x(8+i) */
+			if (i < 3) {
+				w[n++] = 0x9a9f37f2u; /* cset x18, cs */
+				w[n++] = 0x8b120084u + i * 33u; /* add x(4+i), x(4+i), x18 */
+			} else if (round < 2)
+				w[n++] = 0x9a0f00e7u; /* adc x7, x7, x15 */
+			w[n++] = 0xcb040108u + i * 0x10021u; /* sub x(8+i), x(8+i), x(4+i) */
+		}
+	}
+	w[n++] = 0xd1000673u; /* sub x19, x19, #1 */
+	w[n] = 0xb5000013u | (((0u - n) & 0x7ffffu) << 5); /* cbnz x19, loop */
+	return n + 1;
+}
+
+static void integer_pressure(void) {
+	c64_test_begin("high-pressure integer loop reuses pinned GPRs without losing flags or fault state");
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.abi = C64_NATIVE_ABI, .pc = {0x40000}, .mapping_epoch = 1, .generation = 1,
+							.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_FAST_STORES | C64_DIRECT_VA |
+									C64_GUARD | C64_SCALAR_ISA}};
+	uint32_t *w = r.key.source;
+	r.key.count = ntt_trace(w);
+	C64_REQUIRE(r.key.count == 156);
+	c64_artifact a;
+	c64_guest_pc next[2];
+	unsigned count;
+	C64_REQUIRE(c64_jit_compile(&r, &a, next, &count) == C64_OK && c64_artifact_validate(&a) == C64_OK);
+	unsigned reloads = 0, spills = 0;
+	for (uint32_t i = 0; i < a.word_count; ++i) {
+		uint32_t op = a.words[i] & 0xfff0707fu;
+		reloads += op == 0xe2000053u; /* fmv.x.d */
+		spills += op == 0xf2000053u; /* fmv.d.x */
+	}
+	/* Formerly 188 reloads and 90 spills in 794 words. */
+	C64_CHECK(reloads <= 40 && spills <= 20 && a.word_count <= 600);
+	if (!c64_native_available())
+		return;
+	w[r.key.count] = 0xd4000001u; /* svc #0 */
+	for (unsigned pass = 0; pass < 7; ++pass) {
+		/* Replace the second round's first CSET immediately after ADDS. */
+		bool fault = pass == 4 || pass == 5, exact = pass == 1 || pass == 5;
+		if (pass == 6) {
+			w[88] = 0xf8008759u; /* str x25, [x26], #8 */
+			w[151] = 0x8b1a0000u; /* add x0, x0, x26 keeps writeback live */
+		} else if (fault)
+			w[88] = 0xf9400292u; /* ldr x18, [x20] */
+		else if (pass >= 2)
+			w[88] = 0xb5000014u | ((r.key.count - 88) << 5); /* cbnz x20, svc */
+		c64_engine *ref = c64_test_chain_program(0x40000, w, r.key.count + 1), *jit;
+		C64_REQUIRE(ref);
+		for (unsigned i = 0; i < 19; ++i)
+			ref->context.x[i] = UINT64_C(0x9e3779b97f4a7c15) * (i + 1 + pass);
+		ref->context.x[19] = 3;
+		ref->context.x[20] = pass == 2 ? 0 : 0x50000;
+		ref->context.x[25] = 0xd4000001u; /* Replace the next instruction with SVC. */
+		ref->context.x[26] = 0x40000 + 89 * 4;
+		c64_va_mode mode = exact ? C64_VA_PORTABLE : C64_VA_AUTO;
+		C64_REQUIRE(clone_jit(ref, &jit, mode, C64_PRETRANSLATE_OFF, exact));
+		c64_report_view rr = c64_engine_run(ref, (c64_budget){true, 1024});
+		c64_report_view jr = c64_engine_run(jit, (c64_budget){exact, 1024});
+		C64_CHECK(rr.kind == (fault ? C64_EXIT_FAULT : C64_EXIT_SYSCALL) && jr.kind == rr.kind);
+		C64_CHECK(rr.origin_pc.value == jr.origin_pc.value && rr.encoding == jr.encoding);
+		C64_CHECK(!memcmp(&ref->context, &jit->context, sizeof(ref->context)));
+		if (fault)
+			C64_CHECK(jr.fault.address.value == 0x50000 && jr.fault.access == C64_ACCESS_READ);
+		if (exact)
+			C64_CHECK(rr.instructions == jr.instructions && jit->jit->stats.native_instructions ==
+						rr.instructions && !jit->jit->stats.fallbacks);
+		c64_engine_destroy(jit);
+		c64_engine_destroy(ref);
+	}
 }
 
 static void scalar_extensions(void) {
@@ -649,16 +752,9 @@ static void helper_flag_before_edge_flags(void) {
 		ref->context.x[22] = 2;
 		ref->context.v[0].lo = UINT64_C(0x3ff0000000000000);
 		ref->context.v[1].lo = UINT64_C(0x4000000000000000);
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_BIASED;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_BIASED, C64_PRETRANSLATE_OFF, false));
 		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(compare_runs(ref, jit, 256) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(ref->context.nzcv == 0x60000000u && jit->context.nzcv == ref->context.nzcv);
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
@@ -679,16 +775,9 @@ static void helper_flag_before_edge_flags(void) {
 		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
 		ref->context.x[1] = 0xe0000000u;
 		ref->context.x[3] = 1;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_AUTO;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
 		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(compare_runs(ref, jit, 256) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(ref->context.nzcv == 0xe0000000u && jit->context.nzcv == 0xe0000000u);
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
@@ -728,12 +817,7 @@ static void helper_flag_before_edge_flags(void) {
 		ref->context.x[1] = UINT64_C(0xba6c4dbc99f10e7a);
 		ref->context.x[4] = UINT64_C(0x0000000000050e00);
 		ref->context.nzcv = 0;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_BIASED;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_BIASED, C64_PRETRANSLATE_OFF, false));
 		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
 		jit->jit->keep_async_irq = true;
 		jit->jit->async_irq = true;
@@ -761,16 +845,9 @@ static void helper_flag_before_edge_flags(void) {
 			ref->context.x[4] = UINT64_C(0x76053f621a051463);
 			ref->context.x[1] = 0;
 			ref->context.x[19] = UINT64_C(0xd8edf18d8ad977e3);
-			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-			c64_run_config cfg = c64_run_config_default();
-			cfg.pretranslate = C64_PRETRANSLATE_OFF;
-			cfg.va_mode = modes[m];
-			cfg.engine = C64_ENGINE_JIT;
-			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			C64_REQUIRE(clone_jit(ref, &jit, modes[m], C64_PRETRANSLATE_OFF, false));
 			__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
-			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-			C64_CHECK(r0.kind == C64_EXIT_FAULT && j0.kind == C64_EXIT_FAULT);
+			C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_FAULT);
 			C64_CHECK(jit->context.x[19] == UINT64_C(0xd8edf18d8ad977e3));
 			c64_engine_destroy(ref);
 			c64_engine_destroy(jit);
@@ -797,15 +874,8 @@ static void helper_flag_before_edge_flags(void) {
 			ref->context.x[2] = UINT64_C(0x00000000f6253fb6);
 			ref->context.x[19] = 0;
 			ref->context.x[29] = UINT64_C(0xffffffffffffffff);
-			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-			c64_run_config cfg = c64_run_config_default();
-			cfg.pretranslate = C64_PRETRANSLATE_OFF;
-			cfg.va_mode = C64_VA_PORTABLE;
-			cfg.engine = C64_ENGINE_JIT;
-			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-			C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+			C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
+			C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
 			C64_CHECK(ref->context.x[29] == UINT64_C(0x00000000f6253fb6));
 			C64_CHECK(jit->context.x[29] == ref->context.x[29]);
 			c64_engine_destroy(ref);
@@ -830,16 +900,9 @@ static void helper_flag_before_edge_flags(void) {
 		ref->context.x[3] = UINT64_C(0x80000000);
 		ref->context.x[10] = UINT64_C(0xc0dcf21b);
 		ref->context.x[23] = UINT64_C(0x1eeb14091535ed16);
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_PORTABLE;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
 		__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(jit->context.x[23] == ref->context.x[23]);
 		C64_CHECK(jit->context.nzcv == ref->context.nzcv);
 		c64_engine_destroy(ref);
@@ -869,15 +932,8 @@ static void vector_across_portable_slow_and_ivau(void) {
 		ref->context.x[0] = page + C64_PAGE_SIZE - 4;
 		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000200000001), UINT64_C(0x0000000400000003)};
 		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000001000000010), UINT64_C(0x0000001000000010)};
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_PORTABLE;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
+		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(jit->context.x[2] == ref->context.x[2]);
 		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
 		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
@@ -900,15 +956,8 @@ static void vector_across_portable_slow_and_ivau(void) {
 		ref->context.x[0] = page;
 		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000500000006), UINT64_C(0x0000000700000008)};
 		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000002000000020), UINT64_C(0x0000002000000020)};
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_BIASED;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_BIASED, C64_PRETRANSLATE_OFF, false));
+		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
 		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
 		c64_engine_destroy(ref);
@@ -954,15 +1003,8 @@ static void rvv_to_scalar_fp_fflags_drain(void) {
 		ref->context.v[4] = (c64_vector128){UINT64_C(0x6b3849e375495b30), 0};
 		ref->context.v[6] = (c64_vector128){0, 0};
 		c64_engine *jit = nullptr;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_PORTABLE;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
+		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
 		C64_CHECK(ref->context.fpsr == 0x10u && jit->context.fpsr == 0x10u);
 		C64_CHECK(jit->context.x[29] == ref->context.x[29]);
 		c64_engine_destroy(jit);
@@ -1020,12 +1062,7 @@ static void edge_flags_dead_select_preserves_operands(void) {
 	free(art);
 	if (c64_native_available()) {
 		c64_engine *jit = nullptr;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		cfg.va_mode = C64_VA_PORTABLE;
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
 		for (unsigned pass = 0; pass < 4u; ++pass) {
 			bool threaded = pass >= 2u;
 			__atomic_store_n(&ref->vm->threaded, threaded, __ATOMIC_RELEASE);
@@ -1040,9 +1077,7 @@ static void edge_flags_dead_select_preserves_operands(void) {
 				rc->x[6] = UINT64_C(0x7f6e97c4d191fb42);
 				rc->x[29] = UINT64_C(0x00000000ffffffff);
 				*c64_engine_context(jit) = *rc;
-				c64_report_view rr = c64_engine_run(ref, (c64_budget){true, 32});
-				c64_report_view jr = c64_engine_run(jit, (c64_budget){true, 32});
-				C64_CHECK(rr.kind == C64_EXIT_BREAKPOINT && jr.kind == C64_EXIT_BREAKPOINT);
+				C64_CHECK(compare_runs(ref, jit, 32) == C64_EXIT_BREAKPOINT);
 				C64_CHECK(jit->context.x[7] == ref->context.x[7]);
 				C64_CHECK(jit->context.nzcv == ref->context.nzcv);
 			}
@@ -1171,13 +1206,8 @@ static void opt11a_inline_helpers(void) {
 		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
 		ref->context.v[0] = (c64_vector128){UINT64_C(0x00017f80fffe0080), UINT64_C(0x800000007fffffff)};
 		ref->context.v[1] = (c64_vector128){UINT64_C(0xdeadbeefdeadbeef), UINT64_C(0x1122334455667788)};
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 32});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 32});
-		C64_CHECK(r0.kind == j0.kind && r0.pc.value == j0.pc.value);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
+		compare_runs(ref, jit, 32);
 		for (unsigned v = 0; v <= 6; ++v)
 			C64_CHECK(ref->context.v[v].lo == jit->context.v[v].lo &&
 						ref->context.v[v].hi == jit->context.v[v].hi);
@@ -1207,18 +1237,14 @@ static void opt11a_inline_helpers(void) {
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
 		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
 		for (size_t k = 0; k < C64_COUNT(vals); ++k) {
 			c64_guest_context st = {.pc = {0x40000}};
 			st.x[0] = UINT64_C(0xdeadbeef12345678);
 			st.v[0].lo = vals[k];
 			ref->context = jit->context = st;
-			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 8});
-			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 8});
-			C64_CHECK(r0.kind == j0.kind && ref->context.x[0] == jit->context.x[0]);
+			compare_runs(ref, jit, 8);
+			C64_CHECK(ref->context.x[0] == jit->context.x[0]);
 			C64_CHECK(ref->context.nzcv == jit->context.nzcv &&
 						ref->context.fpsr == jit->context.fpsr);
 		}
@@ -1241,13 +1267,8 @@ static void opt11a_inline_helpers(void) {
 		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
 		ref->context.v[0] = (c64_vector128){UINT64_C(0xffffffffffffffff), UINT64_C(0xffffffffffffffff)};
 		ref->context.v[1] = (c64_vector128){UINT64_C(0xffffffffffffffff), UINT64_C(0xffffffffffffffff)};
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 16});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 16});
-		C64_CHECK(r0.kind == j0.kind);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
+		compare_runs(ref, jit, 16);
 		for (unsigned v = 0; v < 3; ++v)
 			C64_CHECK(ref->context.v[v].lo == jit->context.v[v].lo &&
 						ref->context.v[v].hi == jit->context.v[v].hi);
@@ -1275,10 +1296,7 @@ static void opt11a_inline_helpers(void) {
 			c64_engine *ref = c64_test_chain_program(0x40000, prog, 2), *jit;
 			C64_REQUIRE(ref && c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {4096}}, 3) == C64_OK);
 			ref->profile.features |= C64_FEATURE_BASE;
-			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-			c64_run_config cfg = c64_run_config_default();
-			cfg.engine = C64_ENGINE_JIT;
-			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
 			unsigned step = oi < 6 ? 1u : 2u;
 			for (unsigned off = 0; off < 4; off += step) {
 				for (unsigned trial = 0; trial < 2; ++trial) {
@@ -1291,12 +1309,11 @@ static void opt11a_inline_helpers(void) {
 										: UINT64_C(0x12340003);
 					st.x[0] = UINT64_C(0xdeadbeef000037c5);
 					ref->context = jit->context = st;
-					c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 8});
-					c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 8});
+					compare_runs(ref, jit, 8);
 					uint8_t rmem[4] = {0}, jmem[4] = {0};
 					C64_REQUIRE(c64_vm_read(ref->vm, 0x50000, rmem, 4, nullptr) == C64_OK);
 					C64_REQUIRE(c64_vm_read(jit->vm, 0x50000, jmem, 4, nullptr) == C64_OK);
-					C64_CHECK(r0.kind == j0.kind && ref->context.x[0] == jit->context.x[0] &&
+					C64_CHECK(ref->context.x[0] == jit->context.x[0] &&
 								ref->context.x[2] == jit->context.x[2] && !memcmp(rmem, jmem, 4));
 				}
 			}
@@ -1330,10 +1347,7 @@ static void opt15_fp_and_licm(void) {
 		double b[8] = {2.0, 4.0, -1.5, 8.0, 0.25, 3.5, -2.0, 1.25};
 		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, a, sizeof(a), nullptr) == C64_OK);
 		C64_REQUIRE(c64_vm_write(ref->vm, 0x50080, b, sizeof(b), nullptr) == C64_OK);
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
 		/* Case A: zero upper 64 bits (fast pinned loop). */
 		for (unsigned tc = 0; tc < 2; ++tc) {
 			c64_guest_context st = {.pc = {0x40000}};
@@ -1350,9 +1364,7 @@ static void opt15_fp_and_licm(void) {
 				st.v[8].hi = UINT64_C(0x1122334455667788);
 			}
 			ref->context = jit->context = st;
-			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
-			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
-			C64_CHECK(r0.kind == j0.kind && r0.pc.value == j0.pc.value);
+			compare_runs(ref, jit, 256);
 			for (unsigned v = 8; v <= 18; ++v)
 				C64_CHECK(ref->context.v[v].lo == jit->context.v[v].lo &&
 							ref->context.v[v].hi == jit->context.v[v].hi);
@@ -1375,18 +1387,14 @@ static void opt15_fp_and_licm(void) {
 		};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
 		c64_guest_context st = {.pc = {0x40000}};
 		st.x[0] = UINT64_C(0x0123456789abcdef);
 		st.x[1] = UINT64_C(0x13579bdf2468ace0);
 		st.x[2] = 64u;
 		ref->context = jit->context = st;
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 1024});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 1024});
-		C64_CHECK(r0.kind == j0.kind && ref->context.x[0] == jit->context.x[0] &&
+		compare_runs(ref, jit, 1024);
+		C64_CHECK(ref->context.x[0] == jit->context.x[0] &&
 					ref->context.x[4] == jit->context.x[4] &&
 					ref->context.x[2] == jit->context.x[2]);
 		c64_engine_destroy(ref);
@@ -1425,14 +1433,9 @@ static void rvv_vset_vxsat_and_checked_gpr(void) {
 			ref->context.v[0] = (c64_vector128){UINT64_C(0x0001000200030004), UINT64_C(0x0005000600070008)};
 			ref->context.v[1] = (c64_vector128){UINT64_C(0xfffb000600070008), UINT64_C(0x0009000a000b000c)};
 		}
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 32});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 32});
-		C64_CHECK(r0.kind == j0.kind && ref->context.fpsr == jit->context.fpsr);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
+		compare_runs(ref, jit, 32);
+		C64_CHECK(ref->context.fpsr == jit->context.fpsr);
 		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
@@ -1463,14 +1466,9 @@ static void rvv_vset_vxsat_and_checked_gpr(void) {
 		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, buf, sizeof(buf), nullptr) == C64_OK);
 		ref->context.x[0] = 0x50000;
 		ref->context.x[2] = 6;
-		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
-		c64_run_config cfg = c64_run_config_default();
-		cfg.engine = C64_ENGINE_JIT;
-		cfg.pretranslate = C64_PRETRANSLATE_OFF;
-		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
-		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
-		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
-		C64_CHECK(r0.kind == j0.kind && ref->context.fpsr == jit->context.fpsr);
+		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
+		compare_runs(ref, jit, 256);
+		C64_CHECK(ref->context.fpsr == jit->context.fpsr);
 		C64_CHECK(((jit->context.fpsr >> 27) & 1u) == sat);
 		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
 		c64_engine_destroy(ref);
@@ -1491,6 +1489,7 @@ void c64_test_rv64(void) {
 	predicates();
 	flag_edges();
 	spill_across_call();
+	integer_pressure();
 	inventory();
 	helper_flag_before_edge_flags();
 	vector_across_portable_slow_and_ivau();

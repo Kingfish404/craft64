@@ -255,7 +255,6 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	j->perf_fd = -1;
 	j->va_mode = parent->va_mode;
 	j->desktop = parent->desktop;
-	j->no_guard = parent->no_guard;
 	j->use_memo = parent->use_memo;
 	j->use_shm = parent->use_shm;
 	j->isa = parent->isa;
@@ -525,6 +524,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		} else {
 			f.exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
 			f.status = C64_OK;
+			f.replay_exit = 0;
 			f.stop = 0;
 			f.flag_kind = 0;
 			if (!f.libc_thunk) {
@@ -556,6 +556,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		}
 		uint64_t result = c64_native_call(&j->trampoline, &f, admitted);
 		c64_signal_frame(nullptr);
+		result = c64_native_result(&f, result);
 		if (j->flags & C64_DIRECT_VA) {
 			if (!threaded && e->vm->mutation != f.mutation)
 				c64_native_commit_stores(&f);
@@ -564,12 +565,13 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		}
 		if ((int64_t)f.flag_kind != RV_FLAGS_PACKED)
 			c64_native_resolve_flags(&f);
+		bool replay = result == C64_GUARD_EXIT || result == C64_REPLAY_EXIT;
 		uint64_t retired = 0;
 		if (!open_budget || exact) {
 			if (f.remaining > admitted)
 				return jit_internal_exit(e, total_retired, "remaining", f.remaining, admitted, result);
 			retired = admitted - f.remaining;
-		} else if (result != C64_GUARD_EXIT) {
+		} else if (!replay) {
 			retired = (result >> 8) & 255;
 		}
 		total_retired += retired;
@@ -594,8 +596,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			stats->ras_overflows += f.ras_overflows;
 			stats->ras_underflows += f.ras_underflows;
 		}
-		if (result == C64_GUARD_EXIT) {
-			if (!exact)
+		if (replay) {
+			if (!exact && result == C64_GUARD_EXIT)
 				c64_jit_unguard(e, f.source_pc);
 			c64_report_view v = fallback(j, c64_interp_step(e), false);
 			total_retired += v.instructions;

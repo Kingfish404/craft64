@@ -53,6 +53,8 @@ enum {
 	R_T6 = 31
 };
 enum { VV = 0, FVV = 1, MVV = 2, VI = 3, VX = 4, MVX = 6 };
+/* Unary vs1 selectors for OPFVV funct6 = 010010. */
+enum { RV_VFWCVT_F_F = 12, RV_VFNCVT_F_F = 20 };
 
 uint32_t rv_r(unsigned opcode, unsigned rd, unsigned f3, unsigned rs1, unsigned rs2, unsigned f7);
 uint32_t rv_i(unsigned opcode, unsigned rd, unsigned f3, unsigned rs1, int imm);

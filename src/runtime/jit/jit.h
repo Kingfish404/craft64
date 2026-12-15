@@ -12,6 +12,8 @@ enum {
 	C64_CACHE_INIT_SETS = 512,
 	C64_CACHE_SETS = 16384,
 	C64_CACHE_WAYS = 8,
+	C64_UNGUARD_SET_BITS = 6,
+	C64_UNGUARD_WAYS = 8,
 	C64_THREAD_CACHE_SETS = 1024,
 	C64_THREAD_CACHE_WAYS = 8,
 	C64_INCOMING_SCALE = 4,
@@ -149,9 +151,9 @@ typedef struct c64_jit {
 	uint32_t gc_epoch;
 	c64_rx_slab *building;
 	struct c64_backend *backend;
-	bool batching, open_budget, async_irq, keep_async_irq, desktop, no_guard, icache_dirty,
+	bool batching, open_budget, async_irq, keep_async_irq, desktop, icache_dirty,
 		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed, is_worker;
-	unsigned batch_cap, unguards, negative_count;
+	unsigned batch_cap, negative_count;
 	uint32_t neg_slots[64];
 	bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
 	int perf_fd;
@@ -168,6 +170,8 @@ typedef struct c64_jit {
 	uint64_t shared_icache_epoch;
 	uint64_t shared_inval_epoch;
 	c64_jit_block shared_scratch;
+	uint64_t unguard_mapping_epoch, unguard_code_epoch;
+	uint64_t unguarded_pcs[1u << C64_UNGUARD_SET_BITS][C64_UNGUARD_WAYS];
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, pic_log_len) == offsetof(c64_jit_hot, pic_log_len) &&
@@ -176,6 +180,10 @@ static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, ic_ivau) == offsetof(c64_jit_hot, ic_ivau) &&
 				offsetof(c64_jit, cntvct) == offsetof(c64_jit_hot, cntvct) &&
 				offsetof(c64_jit, crypto) == offsetof(c64_jit_hot, crypto));
+
+static inline size_t c64_jit_cache_index(const c64_jit *j, uint64_t pc) {
+	return ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (j->set_count - 1u);
+}
 
 static inline void c64_jit_set_tag(c64_jit *j, const c64_jit_block *b) {
 	if (j->set_tags && b >= j->blocks &&
@@ -266,7 +274,14 @@ c64_status c64_install_result(c64_engine *e, const c64_frozen *r, const c64_arti
 								c64_jit_block *block, bool local);
 c64_status c64_jit_compile_local(c64_engine *e, const c64_frozen *request, c64_artifact *a,
 								c64_jit_block *block);
+typedef enum { C64_MISS_COLD, C64_MISS_SOURCE, C64_MISS_EPOCH } c64_miss_reason;
+c64_jit_block *c64_jit_find(c64_engine *e, c64_guest_pc pc, c64_miss_reason *reason);
+c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh);
+c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool seed,
+									c64_miss_reason root_reason, c64_jit_block **out);
 c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_block **out);
+unsigned c64_jit_pc_flags(const c64_engine *e, uint64_t pc);
+void c64_jit_remember_unguarded(c64_engine *e, uint64_t pc);
 void c64_jit_unguard(c64_engine *e, uint64_t pc);
 c64_status c64_jit_seed(c64_engine *e);
 c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget);

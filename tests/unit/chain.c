@@ -5,6 +5,7 @@
 #include "compile/backend/rv64/rv64.h"
 #include "bridge/thunk/host_thunk.h"
 #include "core/base/endian.h"
+#include "core/host/linux/host.h"
 #include "../oracle/oracle.h"
 #include <math.h>
 #include <string.h>
@@ -449,6 +450,91 @@ static void flag_fusion_and_unguard(void) {
 	c64_engine_destroy(jit);
 	c64_engine_destroy(ref);
 }
+static void guard_training(bool fp) {
+	c64_test_begin(fp ? "repeated scalar and NEON FP replays leave all memory guards intact"
+						: "two Direct-VA misses demote only the 40 failing PCs");
+	enum { count = 40, guards = C64_GUARD | C64_INDEX_GUARD };
+	const uint64_t base = 0x40000, high = C64_APERTURE + 0x10000;
+	uint32_t words[3 * (count + 1)];
+	for (unsigned i = 0; i <= count; ++i) {
+		words[3 * i] = 0xf9400022; /* ldr x2, [x1] */
+		words[3 * i + 1] = fp && i < count
+			? (i & 1u ? 0x1e222820u : 0x4e22d420u) /* fadd s0,s1,s2 or v0.4s,v1.4s,v2.4s */
+			: 0x91000442u; /* add x2, x2, #1 */
+		words[3 * i + 2] = 0xd4000001; /* svc #0 */
+	}
+	c64_engine *e = c64_test_chain_program(base, words, C64_COUNT(words));
+	C64_REQUIRE(e);
+	e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_guest_range page = {{high}, {C64_PAGE_SIZE}};
+	C64_REQUIRE(c64_vm_map(e->vm, page, 3) == C64_OK && native(e, false, C64_VA_BIASED));
+	c64_jit *j = e->jit;
+	unsigned enabled = j->flags & guards;
+	C64_REQUIRE(enabled & C64_GUARD);
+	e->context.x[1] = fp ? base : high;
+	e->context.fpcr = 1u << 25; /* DN forces the FPCR cold path. */
+	e->context.v[1].lo = e->context.v[2].lo = 0x3f800000; /* 1.0f */
+	c64_jit_block *b;
+	for (unsigned i = 0; i < count; ++i) {
+		c64_guest_pc pc = {base + 12 * i};
+		C64_REQUIRE(c64_jit_lookup(e, pc, false, &b) == C64_OK && b->rx.base && b->key.count == 3);
+		C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
+		/* Observe the emitted token and suffix refund before exercising dispatch. */
+		c64_native_frame f = {.ctx = &e->context, .vm = e->vm, .jit = j, .entry = b->rx.base,
+							.bias = e->vm->direct.bias, .table = j->table, .exact = 2,
+							.exit = (uint8_t *)j->trampoline.base + j->exit_offset};
+		e->context.pc = pc;
+		uint64_t result = c64_native_result(&f, c64_native_call(&j->trampoline, &f, 3));
+		C64_CHECK(result == (fp ? C64_REPLAY_EXIT : C64_GUARD_EXIT));
+		C64_CHECK(f.source_pc == pc.value && f.remaining == (fp ? 2u : 3u) &&
+					e->context.pc.value == pc.value + (fp ? 4u : 0u));
+		for (unsigned pass = 0; pass < 2; ++pass) {
+			e->context.pc = pc;
+			e->context.v[0].lo = 0;
+			c64_report_view r = c64_engine_run(e, (c64_budget){true, 3});
+			C64_CHECK(r.kind == C64_EXIT_SYSCALL && r.instructions == 3);
+			C64_CHECK(fp ? e->context.v[0].lo == 0x40000000 : e->context.x[2] == 1);
+			b = c64_jit_find(e, pc, nullptr);
+			C64_REQUIRE(b && b->rx.base);
+			bool demoted = !fp && pass == 1;
+			C64_CHECK(b->unguarded == demoted && (b->key.flags & guards) == (demoted ? 0u : enabled));
+			C64_CHECK(b->guard_fails == (!fp && !pass ? 1u : 0u));
+		}
+	}
+	c64_guest_pc healthy = {base + 12 * count};
+	C64_REQUIRE(c64_jit_lookup(e, healthy, false, &b) == C64_OK && b->rx.base);
+	C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
+	if (fp) {
+		/* Exercise fflags with a signaling NaN in production open-budget mode. */
+		e->context.fpcr = 0;
+		e->context.v[1].lo = 0x7f800001;
+		for (unsigned pass = 0; pass < 2; ++pass) {
+			e->context.pc.value = base;
+			e->context.fpsr = 0;
+			c64_report_view r = c64_engine_run(e, (c64_budget){0});
+			C64_CHECK(r.kind == C64_EXIT_SYSCALL && (e->context.fpsr & 1u));
+			b = c64_jit_find(e, (c64_guest_pc){base}, nullptr);
+			C64_CHECK(b && b->rx.base && !b->guard_fails && !b->unguarded && (b->key.flags & C64_GUARD));
+		}
+	} else {
+		c64_test_begin("guard demotion survives eviction at one PC and expires on remap");
+		c64_guest_pc bad = {healthy.value - 12};
+		b = c64_jit_find(e, bad, nullptr);
+		C64_REQUIRE(b && b->unguarded);
+		c64_chain_discard_slab(j, b);
+		C64_REQUIRE(!c64_jit_find(e, bad, nullptr));
+		C64_REQUIRE(c64_jit_lookup(e, bad, false, &b) == C64_OK && b->rx.base);
+		C64_CHECK(b->unguarded && !(b->key.flags & guards));
+		c64_chain_discard_slab(j, b);
+		C64_REQUIRE(c64_jit_lookup(e, healthy, false, &b) == C64_OK && b->rx.base);
+		C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
+		C64_REQUIRE(c64_vm_unmap(e->vm, page) == C64_OK);
+		C64_REQUIRE(c64_jit_lookup(e, bad, false, &b) == C64_OK && b->rx.base);
+		C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
+	}
+	c64_engine_destroy(e);
+}
+
 static void exclusive_mixed_paths(void) {
 	c64_test_begin("single-threaded exclusive monitor survives mixed interpreter/JIT and store-commit boundaries");
 	/* Outline CAS loop: ldaxr w0,[x2]; cmp w0,w16; b.ne +12; stxr w17,w1,[x2]; cbnz w17,-16; svc */
@@ -833,6 +919,9 @@ void c64_test_chain(void) {
 	compare_edges();
 	indirect_collision();
 	flag_fusion_and_unguard();
+	if (c64_host_capabilities().vlenb)
+		guard_training(true);
+	guard_training(false);
 	exclusive_mixed_paths();
 	thunk_and_callback_paths();
 	rebind_exec_attribution_and_memory_stats();

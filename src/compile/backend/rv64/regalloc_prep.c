@@ -1,0 +1,520 @@
+#include "compile/backend/rv64/emitter.h"
+#include <string.h>
+
+/* Hoist joint address-range and natural-alignment checks for SP-based multi-store
+	blocks (e.g., prologues) and explicitly aligned loop stores without forcing
+	alignment faults on unaligned general-purpose pointers. */
+static void loop_alignment(rv_emitter *e, const c64_ir *u) {
+	if (!rv_has(e, C64_GUARD))
+		return;
+	bool skip_gen =
+		(rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
+	c64_guest_pc targets[2];
+	size_t n = c64_ir_successors(&u->term, targets);
+	bool self = false;
+	for (size_t i = 0; i < n; ++i)
+		self |= targets[i].value == u->entry.value;
+	if (skip_gen && !self)
+		return;
+	unsigned sp_stores = 0;
+	uint32_t vec_writes = 0;
+	if (u->vector_prefix) {
+		for (uint32_t i = 0; i < u->instructions; ++i) {
+			c64_helper h;
+			if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h))
+				vec_writes |= h.effects.write_gpr;
+		}
+	}
+	if (!skip_gen) {
+		for (uint32_t i = 0; i < u->count; ++i) {
+			const c64_ir_op *p = &u->ops[i];
+			c64_pointer_proof proof;
+			if (p->tag != C64_IR_STORE || p->size <= 1 || p->alignment > p->size ||
+				!c64_ir_pointer_proof(u, p, false, &proof) || proof.constant ||
+				(proof.offset & (p->size - 1)))
+				continue;
+			unsigned g = u->ops[u->definitions[proof.base - 1]].reg;
+			if (vec_writes & (UINT32_C(1) << g))
+				continue;
+			if (g == 31)
+				++sp_stores;
+		}
+	}
+	for (uint32_t i = 0; i < u->count; ++i) {
+		const c64_ir_op *p = &u->ops[i];
+		c64_pointer_proof proof;
+		if (p->tag != C64_IR_STORE || p->size <= 1 || p->alignment > p->size ||
+			!c64_ir_pointer_proof(u, p, false, &proof) || proof.constant ||
+			(proof.offset & (p->size - 1)))
+			continue;
+		unsigned g = u->ops[u->definitions[proof.base - 1]].reg;
+		if (vec_writes & (UINT32_C(1) << g))
+			continue;
+		/* In skip_gen mode scalar stores never need page-crossing checks, so only
+			hoist explicit alignment requirements (p->alignment > 1). */
+		bool hoist_sp = !skip_gen && g == 31 && (self || sp_stores >= 2);
+		bool hoist_aligned = self && p->alignment >= p->size;
+		if (!hoist_sp && !hoist_aligned)
+			continue;
+		e->aligned[i] = true;
+		e->aligned_bases |= UINT32_C(1) << g;
+		if (p->size > e->alignment)
+			e->alignment = p->size;
+	}
+	if (self && u->vector_prefix && !(vec_writes & (UINT32_C(1) << 31))) {
+		for (uint32_t i = 0; i < u->instructions; ++i) {
+			c64_helper h;
+			if (u->origins[i].opcode == C64_OP_SIMD &&
+				c64_helper_classify(u->origins[i].word, &h) && h.count > 1 && !h.load &&
+				h.rn == 31 && !h.register_post && h.address_mode != C64_ADDR_REGISTER) {
+				unsigned total = (unsigned)h.count * h.size;
+				if (total <= 16 && (h.offset & ((uint64_t)total - 1)) == 0) {
+					e->aligned_bases |= UINT32_C(1) << 31;
+					if (total > e->alignment)
+						e->alignment = total;
+				}
+			}
+		}
+	}
+}
+
+static bool cmn_const_signed(const c64_ir *u, const c64_ir_op *fp, c64_condition cond) {
+	if ((fp->tag != C64_IR_FLAGS && fp->tag != C64_IR_COND_FLAGS) || fp->mode || !fp->b)
+		return false;
+	if (cond < C64_GE || cond > C64_LE)
+		return false;
+	const c64_ir_op *rb = &u->ops[u->definitions[fp->b - 1]];
+	if (rb->tag != C64_IR_CONST)
+		return false;
+	uint64_t val = fp->type == C64_I32 ? (uint32_t)rb->imm : rb->imm;
+	uint64_t msb = fp->type == C64_I32 ? (UINT64_C(1) << 31) : (UINT64_C(1) << 63);
+	return val != msb;
+}
+
+static bool side_cond_fuses(const c64_ir *u, const c64_ir_op *fp, c64_condition cond) {
+	bool sign = cond == C64_MI || cond == C64_PL;
+	bool order = cond == C64_CS || cond == C64_CC || (cond >= C64_HI && cond <= C64_LE);
+	bool sub = (fp->tag == C64_IR_FLAGS || fp->tag == C64_IR_COND_FLAGS) && fp->mode;
+	return cond <= C64_NE || sign || (sub && order) || cmn_const_signed(u, fp, cond);
+}
+
+static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
+	c64_ir_last_uses(u, e->last);
+	rv_patterns(e, u);
+	if (e->chain)
+		c64_ir_dead_flags(u, e->dead_flags);
+	for (uint32_t i = 0; i < u->count; ++i) {
+		const c64_ir_op *p = &u->ops[i];
+		if ((p->tag != C64_IR_LOAD && p->tag != C64_IR_STORE) || !rv_has(e, C64_DIRECT_VA))
+			continue;
+		const c64_ir_op *addr = &u->ops[u->definitions[p->a - 1]];
+		uint64_t off = 0;
+		for (;;) {
+			if (addr->tag == C64_IR_OFFSET) {
+				off += addr->imm;
+				addr = &u->ops[u->definitions[addr->a - 1]];
+			} else if (addr->tag == C64_IR_ADDRESS) {
+				addr = &u->ops[u->definitions[addr->a - 1]];
+			} else if (addr->tag == C64_IR_ADD && addr->type == C64_I64 && addr->b &&
+						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
+				off += u->ops[u->definitions[addr->b - 1]].imm;
+				addr = &u->ops[u->definitions[addr->a - 1]];
+			} else if (addr->tag == C64_IR_SUB && addr->type == C64_I64 && addr->b &&
+						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
+				off -= u->ops[u->definitions[addr->b - 1]].imm;
+				addr = &u->ops[u->definitions[addr->a - 1]];
+			} else {
+				break;
+			}
+		}
+		if (off != c64_sign_extend(off, 12))
+			continue;
+		e->address_base[i] = addr->dst;
+		e->displacement[i] = (int16_t)(int64_t)off;
+		if (e->last[e->address_base[i] - 1] < i)
+			e->last[e->address_base[i] - 1] = i;
+	}
+}
+
+static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
+											uint8_t guest[32], unsigned pool[RV_LOCAL_REGS]) {
+	unsigned size = 0;
+	/* The capsule map is fixed throughout allocation. Invert it once for
+		both scratch availability and the lifetime checks on aliased imports. */
+	if (e->chain) {
+		memset(guest, 32, 32);
+		for (unsigned g = 0; g < 32; ++g)
+			guest[e->art->host[g]] = (uint8_t)g;
+		for (unsigned r = R_A5; r <= (rv_has(e, C64_ZBA) ? R_A7 : R_A6); ++r)
+			if (guest[r] == 32)
+				pool[size++] = r;
+		if (rv_skip_budget(e) && guest[R_T3] == 32)
+			pool[size++] = R_T3;
+		loop_alignment(e, u);
+		if (!u->vector_prefix && rv_has(e, C64_GUARD)) {
+			c64_guest_pc gt[2];
+			size_t gn = c64_ir_successors(&u->term, gt);
+			bool gself = false;
+			for (size_t s = 0; s < gn; ++s)
+				gself |= gt[s].value == u->entry.value;
+			bool defer_post_side = !gself && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) &&
+									!e->art->key.exact;
+			bool past_side = false;
+			uint32_t pre_side_ptrs = 0;
+			for (uint32_t i = 0; i < u->count; ++i) {
+				const c64_ir_op *p = &u->ops[i];
+				if (p->tag == C64_IR_SIDE_EXIT) {
+					bool is_int = false;
+					for (uint32_t o = 0; o < u->instructions; ++o)
+						if (u->origins[o].pc.value == p->imm) {
+							is_int = true;
+							break;
+						}
+					if (!is_int)
+						past_side = true;
+					continue;
+				}
+				c64_pointer_proof proof;
+				if ((p->tag != C64_IR_LOAD && p->tag != C64_IR_STORE) ||
+					!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), &proof))
+					continue;
+				if (defer_post_side && past_side && !proof.constant && !proof.indexed &&
+					p->origin > 0) {
+					unsigned bg = u->ops[u->definitions[proof.base - 1]].reg;
+					if (!(pre_side_ptrs & (UINT32_C(1) << bg)) &&
+						!(e->aligned_bases & (UINT32_C(1) << bg)) &&
+						(!pre_side_ptrs || !e->art->host[bg]))
+						continue;
+				}
+				e->guarded[i] = true;
+				if (!past_side) {
+					if (!proof.constant)
+						pre_side_ptrs |= UINT32_C(1) << u->ops[u->definitions[proof.base - 1]].reg;
+					if (proof.index)
+						pre_side_ptrs |= UINT32_C(1) << u->ops[u->definitions[proof.index - 1]].reg;
+				}
+			}
+		}
+		pool[size++] = R_T2;
+		pool[size++] = R_A2;
+		pool[size++] = R_A1;
+		pool[size++] = R_A4;
+		pool[size++] = R_A3;
+		/* A terminal recipe is live until each admitted edge has either
+			consumed it or established that its successor overwrites NZCV. */
+		uint32_t simd_scanned = u->instructions;
+		bool simd_barrier = false;
+		for (uint32_t i = u->count; i--;) {
+			const c64_ir_op *p = &u->ops[i];
+			if (u->vector_prefix) {
+				while (simd_scanned > p->origin + 1) {
+					--simd_scanned;
+					c64_helper h;
+					if (u->origins[simd_scanned].opcode == C64_OP_SIMD &&
+						(!c64_helper_classify(u->origins[simd_scanned].word, &h) ||
+						h.id == C64_H_ISB ||
+						rv_atomic_form(&h, e->art->key.flags) ||
+						(h.effects.read_state & C64_H_NZCV) ||
+						(h.effects.write_state & C64_H_NZCV) ||
+						(!rv_has(e, C64_DIRECT_VA) &&
+							((h.effects.read_state | h.effects.write_state) & C64_H_MEM))))
+						simd_barrier = true;
+				}
+				if (simd_barrier)
+					break;
+			}
+			if (p->tag == C64_IR_FLAGS || p->tag == C64_IR_LOGIC_FLAGS) {
+				bool direct = u->term.tag == C64_DIRECT || u->term.tag == C64_FALLTHROUGH ||
+								u->term.tag == C64_COMPARE_ZERO;
+				bool sign = u->term.condition == C64_MI || u->term.condition == C64_PL;
+				bool order = (u->term.condition == C64_CS || u->term.condition == C64_CC ||
+								(u->term.condition >= C64_HI && u->term.condition <= C64_LE));
+				bool compare =
+					u->term.tag == C64_CONDITIONAL &&
+					(u->term.condition <= C64_NE || sign ||
+					(p->tag == C64_IR_FLAGS && p->mode && order) ||
+					cmn_const_signed(u, p, u->term.condition));
+				if (direct || compare) {
+					e->fused = true;
+					e->flag_op = i;
+					bool candidate = rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) &&
+						!e->art->key.exact && !e->displaced &&
+						(rv_has(e, C64_ZBA) || e->word_mask) &&
+						(rv_has(e, C64_DEAD_TAKEN) || rv_has(e, C64_DEAD_NEXT)) &&
+						u->entry.value != u->term.target.value && u->entry.value != u->term.next.value &&
+						u->origins[u->instructions - 1].opcode != C64_OP_BL;
+					e->edge_flags = candidate;
+				}
+				break;
+			}
+			if ((!rv_has(e, C64_DIRECT_VA) && (p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE)) ||
+				p->tag == C64_IR_COND_FLAGS || p->tag == C64_IR_SELECT || p->tag == C64_IR_SIDE_EXIT)
+				break;
+		}
+		rv_dead_writes(e, u);
+		/* Producer-driven fusion: fuse CMP/TST into all B.cond side-exits,
+			CSEL/CINC/CSET (SELECT), and CCMP (COND_FLAGS) up to the next flag
+			kill. Every consumer of a deferred/elided producer must be fused so
+			packed ctx->nzcv is never read when a producer only wrote deferred
+			flags or elided them. */
+	} else {
+		for (unsigned r = 19; r < 19 + 8; ++r)
+			pool[size++] = r;
+	}
+	return size;
+}
+
+static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
+	if (!e->chain)
+		return;
+	bool has_ccmp = false;
+	for (uint32_t found = 0; found < u->count; ++found) {
+		const c64_ir_op *fp = &u->ops[found];
+		if (fp->tag == C64_IR_COND_FLAGS)
+			has_ccmp = true;
+		if ((fp->tag != C64_IR_FLAGS && fp->tag != C64_IR_LOGIC_FLAGS) ||
+			e->dead_flags[found] || (e->fused && found == e->flag_op))
+			continue;
+		uint32_t consumers[RV_VALUES];
+		uint32_t count = 0;
+		bool read = false, killed = false, saw_effect = false;
+		uint32_t scanned = fp->origin + 1;
+		for (uint32_t j = found + 1; j < u->count && !read && !killed; ++j) {
+			const c64_ir_op *q = &u->ops[j];
+			if (u->vector_prefix) {
+				while (scanned < q->origin) {
+					if (u->origins[scanned].opcode == C64_OP_SIMD) {
+						c64_helper h;
+						if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+							(h.effects.read_state & C64_H_NZCV)) {
+							read = true;
+							break;
+						}
+						if (h.count || h.id == C64_H_ISB ||
+							(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM))
+							saw_effect = true;
+						if (h.effects.write_state & C64_H_NZCV) {
+							killed = true;
+							break;
+						}
+					}
+					++scanned;
+				}
+				if (read || killed)
+					break;
+			}
+			if (q->tag == C64_IR_FLAGS || q->tag == C64_IR_LOGIC_FLAGS) {
+				killed = true;
+			} else if (q->tag == C64_IR_COND_FLAGS) {
+				has_ccmp = true;
+				if (side_cond_fuses(u, fp, q->condition)) {
+					consumers[count++] = j;
+					killed = true;
+				} else {
+					read = true;
+				}
+			} else if (q->tag == C64_IR_SELECT) {
+				if (side_cond_fuses(u, fp, q->condition))
+					consumers[count++] = j;
+				else
+					read = true;
+			} else if (q->tag == C64_IR_SIDE_EXIT) {
+				if (!q->mode) {
+					if (side_cond_fuses(u, fp, q->condition))
+						consumers[count++] = j;
+					else
+						read = true;
+				}
+			} else if (!rv_has(e, C64_DIRECT_VA) &&
+						(q->tag == C64_IR_LOAD || q->tag == C64_IR_STORE)) {
+				saw_effect = true;
+			}
+		}
+		if (u->vector_prefix) {
+			while (!read && !killed && scanned < u->instructions) {
+				if (u->origins[scanned].opcode == C64_OP_SIMD) {
+					c64_helper h;
+					if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+						(h.effects.read_state & C64_H_NZCV))
+						read = true;
+					else {
+						if (h.count || h.id == C64_H_ISB ||
+							(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM))
+							saw_effect = true;
+						if (h.effects.write_state & C64_H_NZCV)
+							killed = true;
+					}
+				}
+				++scanned;
+			}
+		}
+		if (!killed && u->term.tag == C64_CONDITIONAL)
+			read = true;
+		if (!read && count) {
+			for (uint32_t c = 0; c < count; ++c)
+				e->side_flag[consumers[c]] = (int32_t)(found + 1);
+			bool any_side_dead = false;
+			if (!killed && !saw_effect && !e->fused && rv_has(e, C64_DEAD_SIDE_MASK)) {
+				unsigned ext_idx = 0;
+				for (uint32_t j = 0; j < u->count; ++j) {
+					if (u->ops[j].tag != C64_IR_SIDE_EXIT)
+						continue;
+					bool is_ext = true;
+					for (uint32_t o = 0; o < u->instructions; ++o)
+						if (u->origins[o].pc.value == u->ops[j].imm) {
+							is_ext = false;
+							break;
+						}
+					unsigned my_ext = is_ext ? ext_idx++ : 16u;
+					bool is_consumer = false;
+					for (uint32_t c = 0; c < count; ++c)
+						if (consumers[c] == j) {
+							is_consumer = true;
+							break;
+						}
+					if (is_consumer &&
+						(is_ext ? (my_ext < 10 &&
+									(e->art->key.flags &
+									(UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + my_ext))) != 0)
+								: rv_has(e, C64_DEAD_INT_SIDES))) {
+						any_side_dead = true;
+						break;
+					}
+				}
+			}
+			if (killed && !saw_effect) {
+				e->flag_mode[found] = 2;
+				e->dead_flags[found] = true;
+			} else if (!killed && !saw_effect && !e->fused &&
+						rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) && !e->art->key.exact &&
+						!e->displaced && (rv_has(e, C64_ZBA) || e->word_mask) &&
+						(rv_has(e, C64_DEAD_TAKEN) || rv_has(e, C64_DEAD_NEXT) ||
+						any_side_dead) &&
+						(u->term.tag == C64_DIRECT || u->term.tag == C64_FALLTHROUGH ||
+						u->term.tag == C64_COMPARE_ZERO ||
+						(u->term.tag == C64_INDIRECT && any_side_dead)) &&
+						u->entry.value != u->term.target.value &&
+						u->entry.value != u->term.next.value &&
+						u->origins[u->instructions - 1].opcode != C64_OP_BL &&
+						u->origins[u->instructions - 1].opcode != C64_OP_BLR) {
+				e->fused = true;
+				e->flag_op = found;
+				e->edge_flags = true;
+			} else {
+				e->flag_mode[found] = 1;
+			}
+		}
+	}
+	/* Fuse CMP + CCMP + B.cond side-exit into 2 direct RV64 branches. */
+	if (has_ccmp) {
+		uint32_t side_total = 0;
+		for (uint32_t j = 0; j < u->count; ++j)
+			side_total += u->ops[j].tag == C64_IR_SIDE_EXIT;
+		for (uint32_t k = 0; k < u->count; ++k) {
+			const c64_ir_op *cc = &u->ops[k];
+			if (cc->tag != C64_IR_COND_FLAGS || e->side_flag[k] <= 0 || e->dead_flags[k])
+				continue;
+			uint32_t exit_op = UINT32_MAX;
+			bool read = false, killed = false, saw_effect = false;
+			uint32_t scanned = cc->origin + 1;
+			for (uint32_t j = k + 1; j < u->count && !read && !killed; ++j) {
+				const c64_ir_op *q = &u->ops[j];
+				if (u->vector_prefix) {
+					while (scanned < q->origin) {
+						if (u->origins[scanned].opcode == C64_OP_SIMD) {
+							c64_helper h;
+							if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+								(h.effects.read_state & C64_H_NZCV)) {
+								read = true;
+								break;
+							}
+							if (h.count || h.id == C64_H_ISB ||
+								(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+								(h.effects.write_state & C64_H_MEM))
+								saw_effect = true;
+							if (h.effects.write_state & C64_H_NZCV) {
+								killed = true;
+								break;
+							}
+						}
+						++scanned;
+					}
+					if (read || killed)
+						break;
+				}
+				if (q->tag == C64_IR_FLAGS || q->tag == C64_IR_LOGIC_FLAGS) {
+					killed = true;
+				} else if (q->tag == C64_IR_SIDE_EXIT && !q->mode && exit_op == UINT32_MAX &&
+							!saw_effect && side_cond_fuses(u, cc, q->condition)) {
+					exit_op = j;
+				} else if (q->tag == C64_IR_SELECT || q->tag == C64_IR_COND_FLAGS ||
+							(q->tag == C64_IR_SIDE_EXIT && !q->mode)) {
+					read = true;
+				} else if (q->tag == C64_IR_SIDE_EXIT || q->tag == C64_IR_LOAD ||
+							q->tag == C64_IR_STORE) {
+					saw_effect = true;
+				}
+			}
+			if (u->vector_prefix) {
+				while (!read && !killed && scanned < u->instructions) {
+					if (u->origins[scanned].opcode == C64_OP_SIMD) {
+						c64_helper h;
+						if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+							(h.effects.read_state & C64_H_NZCV))
+							read = true;
+						else {
+							if (h.count || h.id == C64_H_ISB ||
+								(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+								(h.effects.write_state & C64_H_MEM))
+								saw_effect = true;
+							if (h.effects.write_state & C64_H_NZCV)
+								killed = true;
+						}
+					}
+					++scanned;
+				}
+			}
+			if (!killed && u->term.tag == C64_CONDITIONAL) {
+				if (exit_op == UINT32_MAX && !read && !saw_effect && !e->fused &&
+					e->flag_mode[e->side_flag[k] - 1] == 2 &&
+					side_cond_fuses(u, cc, u->term.condition) &&
+					side_total + 3 <= C64_LINKS) {
+					bool self = (rv_has(e, C64_OPEN_BUDGET) || !e->art->key.exact) &&
+								(u->entry.value == u->term.target.value ||
+								u->entry.value == u->term.next.value);
+					bool fb_taken = c64_condition_holds(u->term.condition,
+														(uint32_t)cc->fallback << 28);
+					if (!self || (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !fb_taken)) {
+						e->fused = true;
+						e->flag_op = k;
+						e->term_ccmp = true;
+						continue;
+					}
+				}
+				read = true;
+			}
+			if (!read && exit_op != UINT32_MAX) {
+				bool fb_taken = c64_condition_holds(u->ops[exit_op].condition,
+													(uint32_t)cc->fallback << 28);
+				if (!fb_taken || side_total + 1 <= C64_LINKS - 2) {
+					if (fb_taken)
+						++side_total;
+					e->flag_mode[k] = (killed && !saw_effect) ? 2 : 1;
+					e->dead_flags[k] = true;
+					e->side_flag[exit_op] = (int32_t)(k + 1);
+					e->ccmp_flag[exit_op] = e->side_flag[k];
+				}
+			}
+		}
+	}
+}
+
+unsigned rv_regalloc_prepare(rv_emitter *e, const c64_ir *u, uint8_t guest[32],
+							unsigned pool[RV_LOCAL_REGS]) {
+	regalloc_fold_address_bases(e, u);
+	unsigned size = regalloc_setup_pool_and_guards(e, u, guest, pool);
+	regalloc_plan_deferred_flags(e, u);
+	return size;
+}

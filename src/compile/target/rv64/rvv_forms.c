@@ -12,7 +12,9 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_X_TO_D:
 	case C64_H_FADD:
 	case C64_H_FSUB:
+	case C64_H_FABD:
 	case C64_H_FMUL:
+	case C64_H_FNMUL:
 	case C64_H_FDIV:
 	case C64_H_FSQRT:
 	case C64_H_FRINTN:
@@ -60,6 +62,11 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_LANE_FCVTAS:
 	case C64_H_LANE_FCVTAU:
 		return h->size == 4 || h->size == 8;
+	case C64_H_VFCMEQ:
+	case C64_H_VFCMEQ_ZERO:
+	case C64_H_VFCMP_REG:
+	case C64_H_VFCMP_ZERO:
+		return h->length == h->size && (h->size == 4 || h->size == 8);
 	case C64_H_INS_ELEMENT:
 	case C64_H_INS_GPR:
 		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
@@ -126,6 +133,8 @@ bool rv_vector_form(const c64_helper *h) {
 		return false;
 	if (h->id == C64_H_VORR && (h->word & (1u << 22)))
 		return false;
+	if (h->id == C64_H_VFP_PRECISION)
+		return (h->word & rv_v_bit(22)) != 0; /* S <-> D only */
 	if ((h->id == C64_H_VFADD || h->id == C64_H_VFSUB ||
 		h->id == C64_H_VFP_MINMAX || h->id == C64_H_VFP_MINMAXNM) && (h->word & (1u << 29)))
 		return false;
@@ -141,6 +150,8 @@ bool rv_vector_form(const c64_helper *h) {
 		return true;
 	if (rv_v_scalar_fp_form(h))
 		return true;
+	if (h->id == C64_H_USHR_D)
+		return h->size == 8 && h->length == 8 && h->shift >= 1 && h->shift <= 64;
 	if (h->id == C64_H_UZP1 || h->id == C64_H_UZP2 ||
 		h->id == C64_H_ZIP1 || h->id == C64_H_ZIP2 ||
 		h->id == C64_H_TRN1 || h->id == C64_H_TRN2 ||
@@ -179,14 +190,11 @@ bool rv_vector_form(const c64_helper *h) {
 			return !(h->word & (1u << 23)) || (h->word & (1u << 13)) != 0;
 		if (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU || h->id == C64_H_VFCVTA)
 			return true;
-		if (h->id == C64_H_VFRINTM)
-			return !(h->word & (1u << 29)) || !(h->word & ((1u << 23) | (1u << 12)));
 		if ((h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS) ||
 			h->id == C64_H_VFMUL_ELEM || h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM ||
-			h->id == C64_H_VFP_MINMAX || h->id == C64_H_VFP_MINMAXNM ||
+			h->id == C64_H_VFP_MINMAX || h->id == C64_H_VFP_MINMAXNM || h->id == C64_H_VFRINTM ||
 			h->id == C64_H_VFCMEQ || h->id == C64_H_VFCMEQ_ZERO ||
-			h->id == C64_H_VFCMP_ZERO ||
-			(h->id == C64_H_VFCMP_REG && !(h->word & (1u << 11))))
+			h->id == C64_H_VFCMP_ZERO || h->id == C64_H_VFCMP_REG)
 			return true;
 	}
 	if (h->length != 16)
@@ -213,8 +221,13 @@ bool rv_vector_word(uint32_t w) {
 				w == rv_v_m1_half_config(1) || w == rv_v_m1_half_config(2) || w == rv_v_m1_half_config(4) ||
 				w == rv_v_one_config(1) || w == rv_v_one_config(2) || w == rv_v_one_config(4) ||
 				w == rv_v_one_config(8) || ((w >> 31) == 0 && ((w >> 20) & 0x7ffu) == 0xc2u);
-	if (!(w & rv_v_bit(25)))
+	if (!(w & rv_v_bit(25))) {
+		if (mode == FVV && fn == 18 && (w & (31u << 7))) {
+			unsigned vs1 = (w >> 15) & 31u;
+			return vs1 == 1 || vs1 == 3 || vs1 == 7; /* masked signed conversions for FRINT */
+		}
 		return (mode == VI || mode == VV) && fn == 23; /* vmerge.vim / vmerge.vvm */
+	}
 	switch (mode) {
 	case VV:
 		return fn == 0 || fn == 2 || (fn >= 4 && fn <= 7) || (fn >= 9 && fn <= 12) || fn == 14 ||
@@ -234,7 +247,13 @@ bool rv_vector_word(uint32_t w) {
 	case MVX:
 		return fn == 16;
 	case FVV:
-		return fn == 0 || fn == 2 || fn == 4 || fn == 6 || fn == 8 || fn == 18 || fn == 19 ||
+		if (fn == 18) {
+			unsigned vs1 = (w >> 15) & 31u;
+			if (vs1 == RV_VFWCVT_F_F || vs1 == RV_VFNCVT_F_F)
+				return ((w >> 7) & 31u) != ((w >> 20) & 31u); /* disjoint vd and vs2 */
+			return vs1 <= 3u || vs1 == 6u || vs1 == 7u; /* same-width integer conversions */
+		}
+		return fn == 0 || fn == 2 || fn == 4 || fn == 6 || fn == 8 || fn == 10 || fn == 19 ||
 				fn == 24 || fn == 25 || fn == 27 || fn == 28 || fn == 32 || fn == 36 || fn == 44 ||
 				fn == 47;
 	default:

@@ -321,21 +321,9 @@ c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, 
 }
 
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *r) {
-	bool unguarded = e->jit->no_guard;
-	unsigned flags = unguarded
-						? (e->jit->flags & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
-						: e->jit->flags;
-	c64_status st = freeze_impl(e, pc, flags, r, nullptr);
-	r->unguarded = unguarded;
-	return st;
+	return c64_jit_freeze_flags(e, pc, c64_jit_pc_flags(e, pc.value), r);
 }
 
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *r, c64_cfg_node *n) {
-	bool unguarded = e->jit->no_guard;
-	unsigned flags = unguarded
-						? (e->jit->flags & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
-						: e->jit->flags;
-	c64_status st = freeze_impl(e, pc, flags, r, n);
-	r->unguarded = unguarded;
-	return st;
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n);
 }

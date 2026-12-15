@@ -20,14 +20,13 @@ typedef struct {
 		defer_mutation, f_ever_used, fflags_pending, stride_proven, fp_batch_active, hoist_t3;
 	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
 	uint32_t fp_batch_f_dirty, fp_batch_f_double;
-	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
-		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp, sfp_batch_active, sfp_batch_defer_flag;
-	uint32_t sfp_batch_origin, loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
+	bool fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
+		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
+	uint32_t loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
 	uint32_t last_aes_origin, last_aes_word_off;
 	uint8_t last_aes_rd;
 	bool last_aes_valid, last_aes_dec;
-	uint32_t sfp_batch_f_dirty, sfp_batch_f_double, sfp_batch_written, sfp_batch_tiny,
-		sfp_batch_tiny_dbl;
+	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, fp_flags_stub;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
@@ -179,6 +178,8 @@ void rv_extend(rv_emitter *e, unsigned rd, unsigned src, unsigned bits, bool sig
 void rv_alu(rv_emitter *e, unsigned rd, unsigned f3, unsigned a, unsigned b, unsigned f7);
 void rv_addi(rv_emitter *e, unsigned rd, unsigned src, int imm);
 void rv_shift_i(rv_emitter *e, unsigned rd, unsigned src, unsigned n, unsigned mode);
+unsigned rv_regalloc_prepare(rv_emitter *e, const c64_ir *u, uint8_t guest[32],
+							unsigned pool[RV_LOCAL_REGS]);
 void rv_allocate(rv_emitter *e, const c64_ir *u);
 static inline bool rv_is_sign32(const rv_emitter *e, c64_value v) {
 	if (!v)
@@ -225,6 +226,11 @@ void rv_memory_cold(rv_emitter *e);
 void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b);
 unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 33]);
 void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u);
+static inline bool rv_sfp_batchable(c64_helper_id id) {
+	return id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FABD || id == C64_H_FMUL ||
+			id == C64_H_FNMUL || id == C64_H_FDIV || id == C64_H_FSQRT || id == C64_H_FMADD ||
+			id == C64_H_FMSUB || id == C64_H_FNMADD || id == C64_H_FNMSUB;
+}
 void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u);
 void rv_plan_diamonds(rv_emitter *e, const c64_ir *u);
 bool rv_try_branchless_diamond(rv_emitter *e, const c64_ir *u, uint32_t op, bool is_self_loop,

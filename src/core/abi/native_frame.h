@@ -7,7 +7,9 @@
 enum {
 	RV_FLAGS_PACKED = -1, RV_FLAGS_SUB_X = -2, RV_FLAGS_ADD_W = -3, RV_FLAGS_ADD_X = -4,
 	RV_FLAGS_LOGIC_W = -5, RV_FLAGS_LOGIC_X = -6,
+	/* Both retry the current instruction. Only a guard miss trains the memory tier. */
 	C64_GUARD_EXIT = 128,
+	C64_REPLAY_EXIT = 129,
 	RV_CHAIN_BITS = 16,
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
 	RV_CHAIN_WAY_SHIFT = 1,
@@ -88,6 +90,7 @@ struct c64_native_frame {
 	alignas(8) c64_memory_fn slow;
 	alignas(8) uint64_t hits, misses;
 	c64_status status;
+	uint32_t replay_exit;
 	c64_fault fault;
 	struct c64_jit *jit;
 	void *entry, *exit;
@@ -111,11 +114,18 @@ struct c64_native_frame {
 	void *ras_exit, *memory_slow;
 };
 static_assert(offsetof(c64_native_frame, memory_slow) < 2048);
+/* The common vector cold stub returns the guard token for both memory and
+	register-only operations. The latter supply their precise exit in the frame. */
+static inline uint64_t c64_native_result(const c64_native_frame *f, uint64_t token) {
+	return token == C64_GUARD_EXIT && f->replay_exit == C64_REPLAY_EXIT ? C64_REPLAY_EXIT : token;
+}
+
 /* LP64D block entry receives the call frame in a0 and budget in a1.
 	Guest memory and helper pointers are bound separately for every call. */
 static_assert(offsetof(c64_native_frame, ctx) == 0 && offsetof(c64_native_frame, vm) == 8 &&
 				offsetof(c64_native_frame, slow) == 16 && offsetof(c64_native_frame, hits) == 24 &&
-				offsetof(c64_native_frame, status) == 40 && sizeof(c64_status) == 4);
+				offsetof(c64_native_frame, status) == 40 && sizeof(c64_status) == 4 &&
+				offsetof(c64_native_frame, fault) == 48);
 typedef uint64_t (*c64_native_fn)(c64_native_frame *, uint64_t);
 
 enum { RV_FLOAT_CALLEE = 12, RV_FLOAT_SCRATCH = 21 };

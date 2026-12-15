@@ -689,7 +689,8 @@ bool c64_helper_classify(uint32_t w, c64_helper *out) {
 						.effects = {.read_state = f->reads, .write_state = f->writes}};
 		if (h.length == 16 && !(w & (1u << 28)) &&
 			(h.id == C64_H_XTN || h.id == C64_H_ADDHN || h.id == C64_H_SHRN ||
-			h.id == C64_H_QXTN || h.id == C64_H_QSHRN))
+			h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
+			(h.id == C64_H_VFP_PRECISION && !(w & (1u << 12)))))
 			h.effects.read_vec |= bit(h.rd);
 		if (h.id == C64_H_VFP_PRECISION || h.id == C64_H_VFIX_FCVT || h.id == C64_H_FADDP_SCALAR ||
 			h.id == C64_H_FCVTXN)
