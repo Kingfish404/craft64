@@ -3,10 +3,12 @@
 #include "bridge/thunk/thunk_cpu_internal.h"
 #include "core/base/endian.h"
 #include "runtime/state/session.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
 	HOST_SLOT_MAX = 4096,
@@ -113,6 +115,37 @@ void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool gr
 
 void c64_host_thunk_set_os_hooks(const c64_thunk_os_hooks *hooks) {
 	__atomic_store_n(&thunk_os_hooks, hooks, __ATOMIC_RELEASE);
+}
+
+int c64_thunk_dup_guest_fd(int guest_fd) {
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (os && os->dup_guest_fd)
+		return os->dup_guest_fd(guest_fd);
+	errno = EBADF;
+	return -1;
+}
+
+int c64_thunk_install_host_fd(int host_fd) {
+	if (host_fd < 0)
+		return -1;
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (os && os->install_host_fd)
+		return os->install_host_fd(host_fd);
+	close(host_fd);
+	errno = ENOSYS;
+	return -1;
+}
+
+int c64_thunk_close_guest_fd(int guest_fd) {
+	if (guest_fd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (os && os->close_guest_fd)
+		return os->close_guest_fd(guest_fd);
+	errno = ENOSYS;
+	return -1;
 }
 
 static bool host_thunks_enabled(const c64_vm *vm) {
@@ -860,12 +893,17 @@ static void *open_host_lib(const c64_host_lib_desc *desc) {
 	return h;
 }
 
-static const c64_host_lib_desc *match_lib_desc(const char *soname) {
+static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cpu_out) {
+	if (from_cpu_out)
+		*from_cpu_out = false;
 	size_t ccount = 0;
 	const c64_host_lib_desc *clibs = c64_cpu_lib_descs(&ccount);
 	for (size_t i = 0; i < ccount; ++i)
-		if (!strncmp(soname, clibs[i].soname_prefix, strlen(clibs[i].soname_prefix)))
+		if (!strncmp(soname, clibs[i].soname_prefix, strlen(clibs[i].soname_prefix))) {
+			if (from_cpu_out)
+				*from_cpu_out = true;
 			return &clibs[i];
+		}
 	unsigned n = __atomic_load_n(&extra_provider_count, __ATOMIC_ACQUIRE);
 	bool gfx_ok = graphics_thunks_enabled();
 	for (unsigned p = 0; p < n; ++p) {
@@ -874,14 +912,17 @@ static const c64_host_lib_desc *match_lib_desc(const char *soname) {
 		size_t pcount = 0;
 		const c64_host_lib_desc *plibs = extra_providers[p].fn(&pcount);
 		for (size_t i = 0; i < pcount; ++i)
-			if (!strncmp(soname, plibs[i].soname_prefix, strlen(plibs[i].soname_prefix)))
+			if (!strncmp(soname, plibs[i].soname_prefix, strlen(plibs[i].soname_prefix))) {
+				if (from_cpu_out)
+					*from_cpu_out = !extra_providers[p].graphics_gated;
 				return &plibs[i];
+			}
 	}
 	return nullptr;
 }
 
 bool c64_host_thunk_matches_soname(const char *soname) {
-	return soname && *soname && match_lib_desc(soname) != nullptr;
+	return soname && *soname && match_lib_desc(soname, nullptr) != nullptr;
 }
 
 static uint16_t rd16_ht(const uint8_t *p) {
@@ -917,9 +958,16 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 								uint64_t str_sz) {
 	if (!host_thunks_enabled(vm) || !soname || !*soname)
 		return false;
-	const c64_host_lib_desc *lib = match_lib_desc(soname);
+	bool from_cpu = false;
+	const c64_host_lib_desc *lib = match_lib_desc(soname, &from_cpu);
 	if (!lib)
 		return false;
+	bool gbm = !strcmp(lib->soname_prefix, "libgbm.so");
+	if (gbm) {
+		const char *enabled = getenv("CRAFT64_GBM_THUNKS");
+		if (!enabled || strcmp(enabled, "1") != 0)
+			return false;
+	}
 	/* Preserve bundled Chromium/Electron libANGLE (libEGL.so / libGLESv2.so) as
 		the guest EGL/GLES frontend so Chromium gets genuine ANGLE extensions
 		(ANGLEGetDisplayPlatform, GL_ANGLE_robust_client_memory, Passthrough
@@ -939,6 +987,22 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 	void *handle = open_host_lib(lib);
 	if (!handle)
 		return false;
+	if (gbm) {
+		for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
+			const uint8_t *sym = symbuf + off;
+			uint32_t name_off = rd32_ht(sym);
+			if (!rd16_ht(sym + 6) || name_off >= str_sz || (sym[4] & 15u) != 2u)
+				continue;
+			const char *name = strbuf + name_off;
+			if (strncmp(name, "gbm_", 4) != 0)
+				continue;
+			size_t index = 0;
+			while (index < lib->sym_count && strcmp(lib->syms[index].name, name) != 0)
+				++index;
+			if (index == lib->sym_count || !c64_dlsym(handle, name))
+				return false;
+		}
+	}
 	if (!ensure_thunk_regions(vm))
 		return false;
 	/* Guest ANGLE libEGL.so / libGLESv2.so export extension entry points
@@ -951,7 +1015,7 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		!strncmp(lib->soname_prefix, "libGLESv2.so", 12)) {
 		void *egl_h = !strncmp(lib->soname_prefix, "libEGL.so", 9) ? handle : nullptr;
 		if (!egl_h) {
-			const c64_host_lib_desc *egl_desc = match_lib_desc("libEGL.so");
+			const c64_host_lib_desc *egl_desc = match_lib_desc("libEGL.so", nullptr);
 			if (egl_desc)
 				egl_h = open_host_lib(egl_desc);
 		}
@@ -982,9 +1046,6 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 					hsym = egl_gpa(name);
 				if (!hsym)
 					break;
-				bool from_cpu = strncmp(lib->soname_prefix, "libEGL", 6) != 0 &&
-								strncmp(lib->soname_prefix, "libGLES", 7) != 0 &&
-								strncmp(lib->soname_prefix, "libvulkan", 9) != 0;
 				uint16_t id = alloc_host_slot(hsym, &lib->syms[i],
 											desc_is_leaf_host(&lib->syms[i], from_cpu));
 				if (id) {

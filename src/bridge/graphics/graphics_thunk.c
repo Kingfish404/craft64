@@ -308,23 +308,26 @@ int32_t c64_gfx_host_gl_get_int(uint32_t pname, int32_t fallback) {
 static const char *const libegl_names[] = {"libEGL.so.1", "libEGL_pvr.so.0", "libEGL.so", nullptr};
 static const char *const libgles2_names[] = {"libGLESv2.so.2", "libGLESv2.so", nullptr};
 static const char *const libvulkan_names[] = {"libvulkan.so.1", "libvulkan.so", nullptr};
+static const char *const libgbm_names[] = {"libgbm.so.1", "libgbm.so", nullptr};
 
 void *c64_gfx_gles_dlsym(const char *name) {
 	return c64_gfx_api.gles_handle ? c64_dlsym(c64_gfx_api.gles_handle, name) : nullptr;
 }
 
 static const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count) {
-	static c64_host_lib_desc graphics_libs[4];
+	static c64_host_lib_desc graphics_libs[5];
 	static bool initialized = false;
 	if (!initialized) {
-		size_t egl_n = 0, gl_n = 0, vk_n = 0;
+		size_t egl_n = 0, gl_n = 0, vk_n = 0, gbm_n = 0;
 		const c64_host_sym_desc *egl = c64_graphics_egl_syms(&egl_n);
 		const c64_host_sym_desc *gl = c64_graphics_gl_syms(&gl_n);
 		const c64_host_sym_desc *vk = c64_graphics_vk_syms(&vk_n);
+		const c64_host_sym_desc *gbm = c64_graphics_gbm_syms(&gbm_n);
 		graphics_libs[0] = (c64_host_lib_desc){"libEGL.so", libegl_names, egl, egl_n};
 		graphics_libs[1] = (c64_host_lib_desc){"libGLESv2.so", libgles2_names, gl, gl_n};
 		graphics_libs[2] = (c64_host_lib_desc){"libGLESv3.so", libgles2_names, gl, gl_n};
 		graphics_libs[3] = (c64_host_lib_desc){"libvulkan.so", libvulkan_names, vk, vk_n};
+		graphics_libs[4] = (c64_host_lib_desc){"libgbm.so", libgbm_names, gbm, gbm_n};
 		initialized = true;
 	}
 	if (count)

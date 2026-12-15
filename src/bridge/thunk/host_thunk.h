@@ -78,8 +78,14 @@ typedef struct c64_thunk_os_hooks {
 	void (*gate_upgrade_leave)(void);
 	c64_engine *(*current_engine)(void);
 	bool (*handle_syscall)(c64_engine *engine, uint16_t svc_immediate);
+	int (*dup_guest_fd)(int guest_fd);
+	int (*install_host_fd)(int host_fd);
+	int (*close_guest_fd)(int guest_fd);
 } c64_thunk_os_hooks;
 void c64_host_thunk_set_os_hooks(const c64_thunk_os_hooks *hooks);
+int c64_thunk_dup_guest_fd(int guest_fd);
+int c64_thunk_install_host_fd(int host_fd);
+int c64_thunk_close_guest_fd(int guest_fd);
 
 /* Host dynamic loader wrapper (dl.c for dynamic builds, dl_static.c for -static). */
 void *c64_dlopen(const char *path);

@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "bridge/graphics/internal.h"
+#include <limits.h>
 #include <stdio.h>
+#include <unistd.h>
 
 /* --- X11 Display Bridge & Auto-Surfaceless PowerVR Hardware EGL --- */
 
@@ -392,6 +394,8 @@ static uint64_t thunk_egl_initialize(c64_native_frame *f, void *host_sym) {
 	uint32_t (*fn)(void *, int32_t *, int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	uint32_t ok = fn(edpy, maj_g ? &maj : nullptr, min_g ? &min : nullptr);
+	if (c64_gfx_trace_enabled())
+		fprintf(stderr, "[c64-gfx] eglInitialize dpy=%p ok=%u\n", edpy, ok);
 	if (ok) {
 		if (maj_g)
 			(void)c64_vm_write(f->vm, maj_g, &maj, sizeof(maj), nullptr);
@@ -651,7 +655,8 @@ static uint64_t thunk_egl_create_context(c64_native_frame *f, void *host_sym) {
 	void *(*fn)(void *, void *, void *, const int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	void *ctx = fn(edpy, cfg, share, attribs);
-	if (!ctx && attribs) {
+	bool retried = !ctx && attribs;
+	if (retried) {
 		int32_t minimal[8];
 		size_t mout = 0;
 		for (size_t i = 0; i + 1 < 128 && attribs[i] != C64_EGL_NONE; i += 2) {
@@ -663,6 +668,9 @@ static uint64_t thunk_egl_create_context(c64_native_frame *f, void *host_sym) {
 		minimal[mout] = C64_EGL_NONE;
 		ctx = fn(edpy, cfg, share, minimal);
 	}
+	if (c64_gfx_trace_enabled())
+		fprintf(stderr, "[c64-gfx] eglCreateContext dpy=%p cfg=%p retried=%d ok=%d\n",
+				edpy, cfg, (int)retried, ctx != nullptr);
 	f->ctx->x[0] = (uint64_t)(uintptr_t)ctx;
 	return 1;
 }
@@ -680,18 +688,47 @@ static uint64_t thunk_egl_create_pbuffer_surface(c64_native_frame *f, void *host
 	return 1;
 }
 
+enum {
+	C64_EGL_SYNC_NATIVE_FENCE_ANDROID = 0x3144,
+	C64_EGL_SYNC_NATIVE_FENCE_FD_ANDROID = 0x3145,
+	C64_EGL_LINUX_DMA_BUF_EXT = 0x3270,
+	C64_EGL_IMAGE_ATTRIB_CAP = 128,
+};
+
+static bool dma_buf_fd_attrib(intptr_t key) {
+	return key == 0x3272 || key == 0x3275 || key == 0x3278 || key == 0x3440;
+}
+
+static void close_image_fds(const int *fds, size_t count) {
+	for (size_t index = 0; index < count; ++index)
+		if (fds[index] >= 0)
+			close(fds[index]);
+}
+
 static uint64_t thunk_egl_create_image(c64_native_frame *f, void *host_sym) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
 	void *ctx = (void *)(uintptr_t)f->ctx->x[1];
 	uint32_t target = (uint32_t)f->ctx->x[2];
 	void *buf = (void *)(uintptr_t)f->ctx->x[3];
-	intptr_t abuf[128];
+	intptr_t abuf[C64_EGL_IMAGE_ATTRIB_CAP];
 	const intptr_t *attribs = nullptr;
-	if (!c64_gfx_read_egl_ptr_attribs(f, f->ctx->x[4], abuf, 128, &attribs))
+	if (!c64_gfx_read_egl_ptr_attribs(f, f->ctx->x[4], abuf, C64_EGL_IMAGE_ATTRIB_CAP, &attribs))
 		return 0;
+	int fds[C64_EGL_IMAGE_ATTRIB_CAP / 2];
+	size_t count = 0;
+	if (target == C64_EGL_LINUX_DMA_BUF_EXT && attribs) {
+		for (size_t index = 0; index + 1 < C64_EGL_IMAGE_ATTRIB_CAP && abuf[index] != C64_EGL_NONE; index += 2) {
+			if (!dma_buf_fd_attrib(abuf[index]))
+				continue;
+			intptr_t fd = abuf[index + 1];
+			fds[count] = fd >= 0 && fd <= INT_MAX ? c64_thunk_dup_guest_fd((int)fd) : -1;
+			abuf[index + 1] = fds[count++];
+		}
+	}
 	void *(*fn)(void *, void *, uint32_t, void *, const intptr_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	f->ctx->x[0] = (uint64_t)(uintptr_t)fn(edpy, ctx, target, buf, attribs);
+	close_image_fds(fds, count);
 	return 1;
 }
 
@@ -700,39 +737,111 @@ static uint64_t thunk_egl_create_image_khr(c64_native_frame *f, void *host_sym) 
 	void *ctx = (void *)(uintptr_t)f->ctx->x[1];
 	uint32_t target = (uint32_t)f->ctx->x[2];
 	void *buf = (void *)(uintptr_t)f->ctx->x[3];
-	int32_t abuf[128];
+	int32_t abuf[C64_EGL_IMAGE_ATTRIB_CAP];
 	const int32_t *attribs = nullptr;
-	if (!c64_gfx_read_egl_int_attribs(f, f->ctx->x[4], abuf, 128, &attribs))
+	if (!c64_gfx_read_egl_int_attribs(f, f->ctx->x[4], abuf, C64_EGL_IMAGE_ATTRIB_CAP, &attribs))
 		return 0;
+	int fds[C64_EGL_IMAGE_ATTRIB_CAP / 2];
+	size_t count = 0;
+	if (target == C64_EGL_LINUX_DMA_BUF_EXT && attribs) {
+		for (size_t index = 0; index + 1 < C64_EGL_IMAGE_ATTRIB_CAP && abuf[index] != C64_EGL_NONE; index += 2) {
+			if (!dma_buf_fd_attrib(abuf[index]))
+				continue;
+			fds[count] = c64_thunk_dup_guest_fd(abuf[index + 1]);
+			abuf[index + 1] = fds[count++];
+		}
+	}
 	void *(*fn)(void *, void *, uint32_t, void *, const int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	f->ctx->x[0] = (uint64_t)(uintptr_t)fn(edpy, ctx, target, buf, attribs);
+	close_image_fds(fds, count);
 	return 1;
+}
+
+static void finish_native_fence_import(void *sync, int guest_fd, int host_fd) {
+	if (host_fd < 0)
+		return;
+	if (sync)
+		(void)c64_thunk_close_guest_fd(guest_fd);
+	else
+		close(host_fd);
 }
 
 static uint64_t thunk_egl_create_sync(c64_native_frame *f, void *host_sym) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
 	uint32_t type = (uint32_t)f->ctx->x[1];
-	intptr_t abuf[128];
+	intptr_t abuf[C64_EGL_IMAGE_ATTRIB_CAP];
 	const intptr_t *attribs = nullptr;
-	if (!c64_gfx_read_egl_ptr_attribs(f, f->ctx->x[2], abuf, 128, &attribs))
+	if (!c64_gfx_read_egl_ptr_attribs(f, f->ctx->x[2], abuf, C64_EGL_IMAGE_ATTRIB_CAP, &attribs))
 		return 0;
+	int guest_fd = -1, host_fd = -1;
+	if (type == C64_EGL_SYNC_NATIVE_FENCE_ANDROID && attribs) {
+		for (size_t i = 0; i + 1 < C64_EGL_IMAGE_ATTRIB_CAP && abuf[i] != C64_EGL_NONE; i += 2) {
+			if (abuf[i] != C64_EGL_SYNC_NATIVE_FENCE_FD_ANDROID)
+				continue;
+			intptr_t raw = abuf[i + 1];
+			if (raw == -1)
+				continue;
+			if (host_fd >= 0) {
+				close(host_fd);
+				host_fd = -1;
+				guest_fd = -1;
+			}
+			int duped = raw >= 0 && raw <= INT_MAX ? c64_thunk_dup_guest_fd((int)raw) : -1;
+			if (duped >= 0) {
+				guest_fd = (int)raw;
+				host_fd = duped;
+				abuf[i + 1] = host_fd;
+			} else {
+				/* Pass -2 rather than -1 (EGL_NO_NATIVE_FENCE_FD_ANDROID) so invalid
+					guest FDs fail instead of allocating a brand-new fence. */
+				abuf[i + 1] = -2;
+			}
+		}
+	}
 	void *(*fn)(void *, uint32_t, const intptr_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
-	f->ctx->x[0] = (uint64_t)(uintptr_t)fn(edpy, type, attribs);
+	void *sync = fn(edpy, type, attribs);
+	finish_native_fence_import(sync, guest_fd, host_fd);
+	f->ctx->x[0] = (uint64_t)(uintptr_t)sync;
 	return 1;
 }
 
 static uint64_t thunk_egl_create_sync_khr(c64_native_frame *f, void *host_sym) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
 	uint32_t type = (uint32_t)f->ctx->x[1];
-	int32_t abuf[128];
+	int32_t abuf[C64_EGL_IMAGE_ATTRIB_CAP];
 	const int32_t *attribs = nullptr;
-	if (!c64_gfx_read_egl_int_attribs(f, f->ctx->x[2], abuf, 128, &attribs))
+	if (!c64_gfx_read_egl_int_attribs(f, f->ctx->x[2], abuf, C64_EGL_IMAGE_ATTRIB_CAP, &attribs))
 		return 0;
+	int guest_fd = -1, host_fd = -1;
+	if (type == C64_EGL_SYNC_NATIVE_FENCE_ANDROID && attribs) {
+		for (size_t i = 0; i + 1 < C64_EGL_IMAGE_ATTRIB_CAP && abuf[i] != C64_EGL_NONE; i += 2) {
+			if (abuf[i] != C64_EGL_SYNC_NATIVE_FENCE_FD_ANDROID)
+				continue;
+			int32_t raw = abuf[i + 1];
+			if (raw == -1)
+				continue;
+			if (host_fd >= 0) {
+				close(host_fd);
+				host_fd = -1;
+				guest_fd = -1;
+			}
+			int duped = raw >= 0 ? c64_thunk_dup_guest_fd(raw) : -1;
+			if (duped >= 0) {
+				guest_fd = raw;
+				host_fd = duped;
+				abuf[i + 1] = host_fd;
+			} else {
+				abuf[i + 1] = -2;
+			}
+		}
+	}
 	void *(*fn)(void *, uint32_t, const int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
-	f->ctx->x[0] = (uint64_t)(uintptr_t)fn(edpy, type, attribs);
+	void *sync = fn(edpy, type, attribs);
+	finish_native_fence_import(sync, guest_fd, host_fd);
+	f->ctx->x[0] = (uint64_t)(uintptr_t)sync;
 	return 1;
 }
 
@@ -748,6 +857,17 @@ static uint64_t thunk_egl_get_sync_attrib(c64_native_frame *f, void *host_sym) {
 	if (ok && out_g)
 		(void)c64_vm_write(f->vm, out_g, &val, sizeof(val), nullptr);
 	f->ctx->x[0] = ok;
+	return 1;
+}
+
+static uint64_t thunk_egl_dup_native_fence_fd(c64_native_frame *f, void *host_sym) {
+	int (*dup_fence)(void *, void *);
+	memcpy(&dup_fence, &host_sym, sizeof(dup_fence));
+	int host_fd = dup_fence((void *)(uintptr_t)f->ctx->x[0], (void *)(uintptr_t)f->ctx->x[1]);
+	int guest_fd = c64_thunk_install_host_fd(host_fd);
+	if (c64_gfx_trace_enabled())
+		fprintf(stderr, "[c64-gfx] eglDupNativeFenceFDANDROID host=%d guest=%d\n", host_fd, guest_fd);
+	f->ctx->x[0] = (uint64_t)(int64_t)guest_fd;
 	return 1;
 }
 
@@ -946,7 +1066,7 @@ static const c64_host_sym_desc egl_syms[] = {
 	{"eglGetDisplayDriverConfig", "s:l", nullptr, false},
 	{"eglQueryDmaBufFormatsEXT", nullptr, thunk_egl_query_dmabuf_formats, false},
 	{"eglQueryDmaBufModifiersEXT", nullptr, thunk_egl_query_dmabuf_modifiers, false},
-	{"eglDupNativeFenceFDANDROID", "i:ll", nullptr, false},
+	{"eglDupNativeFenceFDANDROID", nullptr, thunk_egl_dup_native_fence_fd, false},
 	{"eglSignalSyncKHR", "u:llu", nullptr, false},
 	{"eglQueryDebugKHR", "u:iw", nullptr, false},
 	{"eglSetDamageRegionKHR", nullptr, c64_thunk_egl_set_damage_region, false},

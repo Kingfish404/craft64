@@ -174,11 +174,69 @@ static bool linux_thunk_handle_syscall(c64_engine *engine, uint16_t svc_immediat
 	return true;
 }
 
+static int linux_thunk_dup_guest_fd(int guest_fd) {
+	c64_thread *thread = c64_current_thread;
+	if (!thread || !thread->process || guest_fd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	c64_process *process = thread->process;
+	pthread_mutex_lock(&process->fd_lock);
+	c64_file *file = c64_fd_get(process, (unsigned)guest_fd);
+	int host_fd = -1;
+	if (file && file->host >= 0)
+		host_fd = fcntl(file->host, F_DUPFD_CLOEXEC, 0);
+	else
+		errno = EBADF;
+	pthread_mutex_unlock(&process->fd_lock);
+	return host_fd;
+}
+
+static int linux_thunk_install_host_fd(int host_fd) {
+	c64_thread *thread = c64_current_thread;
+	if (!thread || !thread->process || !thread->process->desktop) {
+		close(host_fd);
+		errno = EBADF;
+		return -1;
+	}
+	if (fcntl(host_fd, F_SETFD, FD_CLOEXEC) < 0) {
+		int error = errno;
+		close(host_fd);
+		errno = error;
+		return -1;
+	}
+	int guest_fd = c64_desktop_install(thread->process, host_fd, true, 0);
+	if (guest_fd >= 0)
+		return guest_fd;
+	errno = -guest_fd;
+	return -1;
+}
+
+static int linux_thunk_close_guest_fd(int guest_fd) {
+	c64_thread *thread = c64_current_thread;
+	if (!thread || !thread->process || guest_fd < 0) {
+		errno = EBADF;
+		return -1;
+	}
+	c64_process *process = thread->process;
+	pthread_mutex_lock(&process->fd_lock);
+	int64_t rc = c64_fd_close(process, (unsigned)guest_fd);
+	pthread_mutex_unlock(&process->fd_lock);
+	if (rc < 0) {
+		errno = (int)-rc;
+		return -1;
+	}
+	return 0;
+}
+
 static const c64_thunk_os_hooks linux_thunk_os_hooks = {
 	.gate_upgrade_enter = linux_thunk_gate_upgrade_enter,
 	.gate_upgrade_leave = linux_thunk_gate_upgrade_leave,
 	.current_engine = linux_thunk_current_engine,
 	.handle_syscall = linux_thunk_handle_syscall,
+	.dup_guest_fd = linux_thunk_dup_guest_fd,
+	.install_host_fd = linux_thunk_install_host_fd,
+	.close_guest_fd = linux_thunk_close_guest_fd,
 };
 
 void c64_linux_register_thunk_hooks(void) {

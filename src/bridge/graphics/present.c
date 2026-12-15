@@ -534,14 +534,14 @@ uint64_t c64_thunk_egl_make_current(c64_native_frame *f, void *host_sym) {
 	}
 	c64_gl_shadow_invalidate();
 	if (c64_gfx_trace_enabled()) {
-		static unsigned mc_cnt = 0;
-		if (!ok || (draw && mc_cnt < 16)) {
-			if (draw)
-				++mc_cnt;
-			int32_t err = (!ok && c64_gfx_api.egl_get_error) ? c64_gfx_api.egl_get_error() : 0x3000;
+		static thread_local unsigned bind_count[2];
+		unsigned *count = &bind_count[draw != nullptr];
+		if (!ok || (ctx && *count < 16)) {
+			if (ok)
+				++*count;
 			fprintf(stderr,
-					"[c64-gfx] eglMakeCurrent(dpy=%p, draw=%p->%p, ctx=%p) -> ok=%u err=0x%x\n",
-					edpy, draw, real_draw, ctx, ok, (unsigned)err);
+					"[c64-gfx] eglMakeCurrent(dpy=%p, draw=%p->%p, ctx=%p) -> ok=%u\n",
+					edpy, draw, real_draw, ctx, ok);
 		}
 	}
 	f->ctx->x[0] = ok;

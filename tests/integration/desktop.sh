@@ -6,6 +6,13 @@ base=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -static \
+	"$base/tests/integration/drm.c" -o drm
+if [ -n "${CRAFT64_TEST_DRM_DEVICE:-}" ]; then
+	timeout 30 "$@" "$cli" --desktop --artifact-cache off -- ./drm "$CRAFT64_TEST_DRM_DEVICE"
+else
+	timeout 30 "$@" "$cli" --desktop --artifact-cache off -- ./drm
+fi
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop.c" -o desktop
 mkdir -p root/usr/share/craft64-test root/lib
