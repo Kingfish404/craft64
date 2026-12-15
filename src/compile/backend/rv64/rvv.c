@@ -134,9 +134,12 @@ void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uin
 				rv_put(e, rv_vmem(true, 1, q, R_T0));
 			}
 	}
-	while (f_dirty) {
-		unsigned q = (unsigned)__builtin_ctz(f_dirty);
-		f_dirty &= f_dirty - 1u;
+	/* GCC 16.2.0 can lower a 32-bit bit clear to XLEN-wide bclr with Zbs,
+		leaving sign-extension bits set when bit 31 is cleared (GCC r16-9656). */
+	uint64_t dirty = f_dirty;
+	while (dirty) {
+		unsigned q = (unsigned)__builtin_ctzll(dirty);
+		dirty &= dirty - 1u;
 		if (!e->f_reg[q])
 			continue;
 		int off = rv_v_vec_offset(q);
@@ -160,9 +163,9 @@ void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uin
 		emit_flush_vxsat(e);
 }
 void rv_vector_cold_f_reload(rv_emitter *e) {
-	uint32_t m = e->f_loaded;
+	uint64_t m = e->f_loaded;
 	while (m) {
-		unsigned q = (unsigned)__builtin_ctz(m);
+		unsigned q = (unsigned)__builtin_ctzll(m);
 		m &= m - 1u;
 		if (!e->f_reg[q])
 			continue;
@@ -204,9 +207,9 @@ void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t db
 	uint32_t all = mask | ro_mask;
 	if (!all)
 		return;
-	uint32_t m = all;
+	uint64_t m = all;
 	while (m) {
-		unsigned q = (unsigned)__builtin_ctz(m);
+		unsigned q = (unsigned)__builtin_ctzll(m);
 		m &= m - 1u;
 		bool dbl = (dbl_mask & rv_v_bit(q)) != 0;
 		rv_put(e, rv_i(RV_FLOAD, e->f_reg[q], dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
@@ -222,9 +225,9 @@ void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t db
 void rv_vector_loop_sync(rv_emitter *e) {
 	/* Flush non-pinned scalar-FP dirty cache BEFORE reloading pinned RVV vectors so a
 		register written via f_reg[] is visible in ctx->v[] before reload_q. */
-	uint32_t flush_f = e->f_dirty & ~e->loop_f_pin;
+	uint64_t flush_f = e->f_dirty & ~e->loop_f_pin;
 	while (flush_f) {
-		unsigned q = (unsigned)__builtin_ctz(flush_f);
+		unsigned q = (unsigned)__builtin_ctzll(flush_f);
 		flush_f &= flush_f - 1u;
 		rv_v_flush_scalar_one(e, q);
 	}
@@ -242,9 +245,9 @@ void rv_vector_loop_sync(rv_emitter *e) {
 				rv_v_context_mem(e, false, q);
 	}
 	uint32_t all_f_pin = e->loop_f_pin | e->loop_f_ro;
-	uint32_t reload_f = all_f_pin & ~e->f_loaded;
+	uint64_t reload_f = all_f_pin & ~e->f_loaded;
 	while (reload_f) {
-		unsigned q = (unsigned)__builtin_ctz(reload_f);
+		unsigned q = (unsigned)__builtin_ctzll(reload_f);
 		reload_f &= reload_f - 1u;
 		bool dbl = (e->loop_f_double & rv_v_bit(q)) != 0;
 		rv_put(e, rv_i(RV_FLOAD, e->f_reg[q], dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
@@ -306,9 +309,9 @@ void rv_vector_flush(rv_emitter *e) {
 		snapshot(e);
 		e->q_dirty = 0;
 	}
-	uint32_t dirty = e->f_dirty;
+	uint64_t dirty = e->f_dirty;
 	while (dirty) {
-		unsigned q = (unsigned)__builtin_ctz(dirty);
+		unsigned q = (unsigned)__builtin_ctzll(dirty);
 		dirty &= dirty - 1u;
 		rv_v_flush_scalar_one(e, q);
 	}
@@ -362,7 +365,7 @@ bool rv_v_needs_defer_flag(const rv_emitter *e, unsigned i) {
 			i > e->unit->ops[e->flag_op].origin;
 }
 static void flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) {
-	uint32_t zext = e->deferred_zext;
+	uint64_t zext = e->deferred_zext;
 	uint32_t op_limit = 0;
 	while (op_limit < e->unit->count &&
 			(inclusive ? e->unit->ops[op_limit].origin <= origin
@@ -370,12 +373,12 @@ static void flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) 
 		++op_limit;
 	for (uint32_t w = 0; w < op_limit; ++w)
 		if (e->fault_zext_end[w] > op_limit)
-			zext |= UINT32_C(1) << e->unit->ops[w].reg;
+			zext |= UINT64_C(1) << e->unit->ops[w].reg;
 	while (zext) {
-		unsigned g = (unsigned)__builtin_ctz(zext);
+		unsigned g = (unsigned)__builtin_ctzll(zext);
 		unsigned r = e->art->host[g];
 		rv_extend(e, r, r, 32, false);
-		zext &= zext - 1;
+		zext &= zext - 1u;
 	}
 }
 void rv_v_flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) {

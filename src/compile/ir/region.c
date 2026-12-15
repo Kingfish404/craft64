@@ -15,12 +15,12 @@ void c64_region_forward(c64_ir *u) {
 			if (u->origins[scanned].opcode == C64_OP_SIMD) {
 				c64_helper h;
 				if (c64_helper_classify(u->origins[scanned].word, &h)) {
-					uint32_t writes = h.effects.write_gpr;
+					uint64_t writes = h.effects.write_gpr;
 					while (writes) {
-						unsigned g = (unsigned)__builtin_ctz(writes);
+						unsigned g = (unsigned)__builtin_ctzll(writes);
 						state[g] = 0;
 						full[g] = false;
-						writes &= writes - 1;
+						writes &= writes - 1u;
 					}
 				}
 			}

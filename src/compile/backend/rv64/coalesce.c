@@ -531,10 +531,10 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				if (u->origins[scanned].opcode != C64_OP_SIMD ||
 					!c64_helper_classify(u->origins[scanned].word, &h))
 					continue;
-				uint32_t w = h.effects.write_gpr;
+				uint64_t w = h.effects.write_gpr;
 				while (w) {
-					next[(unsigned)__builtin_ctz(w)] = i;
-					w &= w - 1;
+					next[(unsigned)__builtin_ctzll(w)] = i;
+					w &= w - 1u;
 				}
 			}
 		}

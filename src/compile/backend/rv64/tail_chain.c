@@ -128,11 +128,12 @@ void rv_side_stubs(rv_emitter *e) {
 			}
 		} else if (e->loop_flag_sreg && se->op < e->flag_op)
 			rv_loop_flag_reconstruct(e, se->op);
-		while (zext) {
-			unsigned g = (unsigned)__builtin_ctz(zext);
+		uint64_t zext_iter = zext;
+		while (zext_iter) {
+			unsigned g = (unsigned)__builtin_ctzll(zext_iter);
 			unsigned r = e->art->host[g];
 			rv_extend(e, r, r, 32, false);
-			zext &= zext - 1;
+			zext_iter &= zext_iter - 1u;
 		}
 		if (!rv_no_budget_count(e))
 			rv_addi(e, R_T3, R_T3, (int)(u->instructions - se->origin - 1));
@@ -265,12 +266,12 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 				if (e->defer_mutation)
 					rv_addi(e, R_T4, R_T4, 1);
-				uint32_t zext_low = e->deferred_zext;
+				uint64_t zext_low = e->deferred_zext;
 				while (zext_low) {
-					unsigned g = (unsigned)__builtin_ctz(zext_low);
+					unsigned g = (unsigned)__builtin_ctzll(zext_low);
 					unsigned r = e->art->host[g];
 					rv_extend(e, r, r, 32, false);
-					zext_low &= zext_low - 1;
+					zext_low &= zext_low - 1u;
 				}
 				if (defer_after_loop)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
@@ -291,12 +292,12 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 									e->fflags_pending || e->loop_defers_fflags,
 									e->vxsat_pending || e->loop_defers_vxsat);
-			uint32_t zext = e->deferred_zext;
+			uint64_t zext = e->deferred_zext;
 			while (zext) {
-				unsigned g = (unsigned)__builtin_ctz(zext);
+				unsigned g = (unsigned)__builtin_ctzll(zext);
 				unsigned r = e->art->host[g];
 				rv_extend(e, r, r, 32, false);
-				zext &= zext - 1;
+				zext &= zext - 1u;
 			}
 			if (defer_after_loop &&
 				(!rv_has(e, C64_OPEN_BUDGET) || !rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN)))
@@ -319,12 +320,12 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 										e->fflags_pending || e->loop_defers_fflags,
 										e->vxsat_pending || e->loop_defers_vxsat);
-				uint32_t zext = e->deferred_zext;
+				uint64_t zext = e->deferred_zext;
 				while (zext) {
-					unsigned g = (unsigned)__builtin_ctz(zext);
+					unsigned g = (unsigned)__builtin_ctzll(zext);
 					unsigned r = e->art->host[g];
 					rv_extend(e, r, r, 32, false);
-					zext &= zext - 1;
+					zext &= zext - 1u;
 				}
 			}
 			if (!rv_has(e, fb_taken ? C64_DEAD_TAKEN : C64_DEAD_NEXT)) {
@@ -467,13 +468,13 @@ void rv_fault_defer_flags(rv_emitter *e, uint32_t fop) {
 
 void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 	const c64_ir *u = e->unit;
-	uint32_t zext = e->deferred_zext & ~e->deferred_zext_iter1;
-	uint32_t zext_iter1 = 0;
-	uint32_t iter_mask = e->deferred_zext_iter1;
+	uint64_t zext = e->deferred_zext & ~e->deferred_zext_iter1;
+	uint64_t zext_iter1 = 0;
+	uint64_t iter_mask = e->deferred_zext_iter1;
 	bool has_iter0 = e->loop_flag_sreg && !e->loop_flag_save;
 	while (iter_mask) {
-		unsigned g = (unsigned)__builtin_ctz(iter_mask);
-		iter_mask &= iter_mask - 1;
+		unsigned g = (unsigned)__builtin_ctzll(iter_mask);
+		iter_mask &= iter_mask - 1u;
 		bool wrote = false;
 		for (uint32_t w = 0; w < fop; ++w)
 			if (u->ops[w].tag == C64_IR_WRITE && !e->dead_write[w] && u->ops[w].reg == g) {
@@ -481,18 +482,18 @@ void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 				break;
 			}
 		if (wrote || !has_iter0)
-			zext |= UINT32_C(1) << g;
+			zext |= UINT64_C(1) << g;
 		else
-			zext_iter1 |= UINT32_C(1) << g;
+			zext_iter1 |= UINT64_C(1) << g;
 	}
 	for (uint32_t w = 0; w < fop; ++w)
 		if (e->fault_zext_end[w] > fop)
-			zext |= UINT32_C(1) << u->ops[w].reg;
+			zext |= UINT64_C(1) << u->ops[w].reg;
 	while (zext) {
-		unsigned g = (unsigned)__builtin_ctz(zext);
+		unsigned g = (unsigned)__builtin_ctzll(zext);
 		unsigned r = e->art->host[g];
 		rv_extend(e, r, r, 32, false);
-		zext &= zext - 1;
+		zext &= zext - 1u;
 	}
 	if (zext_iter1) {
 		if (fop > e->loop_flag_write_op)
@@ -508,10 +509,10 @@ void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 		}
 		uint32_t skip = rv_edge(e, rv_b(0, R_T0, sreg, 0));
 		while (zext_iter1) {
-			unsigned g = (unsigned)__builtin_ctz(zext_iter1);
+			unsigned g = (unsigned)__builtin_ctzll(zext_iter1);
 			unsigned r = e->art->host[g];
 			rv_extend(e, r, r, 32, false);
-			zext_iter1 &= zext_iter1 - 1;
+			zext_iter1 &= zext_iter1 - 1u;
 		}
 		rv_bind(e, skip, rv_offset(e));
 	}

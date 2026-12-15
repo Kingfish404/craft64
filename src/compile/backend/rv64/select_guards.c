@@ -235,10 +235,10 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	e->aligned_bases &= ~vec_writes;
 	uint32_t loop_proven = 0;
 	if (rv_has(e, C64_GUARD) && !e->art->key.exact) {
-		uint32_t check_written = pointers & written & ~vec_writes & ~e->aligned_bases;
+		uint64_t check_written = pointers & written & ~vec_writes & ~e->aligned_bases;
 		while (check_written) {
-			unsigned g = (unsigned)__builtin_ctz(check_written);
-			check_written &= check_written - 1;
+			unsigned g = (unsigned)__builtin_ctzll(check_written);
+			check_written &= check_written - 1u;
 			uint32_t last_w = UINT32_MAX, w_cnt = 0;
 			for (uint32_t i = 0; i < u->count; ++i)
 				if (u->ops[i].tag == C64_IR_WRITE && !e->dead_write[i] && u->ops[i].reg == g) {
@@ -381,10 +381,10 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	}
 	for (unsigned pass = 0; pass < (self ? 2u : 1u); ++pass) {
 		if (!pass && self && e->loop_f_pin) {
-			uint32_t m = e->loop_f_pin;
+			uint64_t m = e->loop_f_pin;
 			bool any = false;
 			while (m) {
-				unsigned q = (unsigned)__builtin_ctz(m);
+				unsigned q = (unsigned)__builtin_ctzll(m);
 				m &= m - 1u;
 				int off = (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));
 				bool dbl = (e->loop_f_double & (UINT32_C(1) << q)) != 0;

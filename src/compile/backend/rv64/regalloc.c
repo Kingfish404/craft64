@@ -483,8 +483,8 @@ static void reuse_guest_registers(rv_emitter *e, const c64_ir *u, uint32_t *avai
 		if (p->tag < C64_IR_IMPORT || p->tag > C64_IR_ASR ||
 			(c64_opcode_metadata(u->origins[p->origin].opcode)->effects & C64_EFFECT_WRITE))
 			continue;
-		for (uint32_t m = pinned; m; m &= m - 1) {
-			unsigned r = (unsigned)__builtin_ctz(m);
+		for (uint64_t m = pinned; m; m &= m - 1u) {
+			unsigned r = (unsigned)__builtin_ctzll(m);
 			if (next[r] && next[r] >= e->last[p->dst - 1])
 				available[p->dst - 1] |= UINT32_C(1) << r;
 		}
@@ -500,8 +500,8 @@ static void reuse_guest_registers(rv_emitter *e, const c64_ir *u, uint32_t *avai
 			continue;
 		int loc = e->locations[v - 1];
 		if (loc < 0) {
-			for (uint32_t m = available[v - 1]; m; m &= m - 1) {
-				int r = __builtin_ctz(m);
+			for (uint64_t m = available[v - 1]; m; m &= m - 1u) {
+				int r = __builtin_ctzll(m);
 				if (live[r] <= i) {
 					loc = r;
 					e->locations[v - 1] = r;

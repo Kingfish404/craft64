@@ -25,15 +25,16 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 			continue;
 		if (first_simd_origin == u->instructions)
 			first_simd_origin = i;
-		uint32_t rw = h.effects.read_gpr | h.effects.write_gpr;
-		read_before_write |= rw; /* Conservative when SIMD/atomics are present. */
+		uint32_t rw_mask = h.effects.read_gpr | h.effects.write_gpr;
+		read_before_write |= rw_mask; /* Conservative when SIMD/atomics are present. */
 		writes |= h.effects.write_gpr;
+		uint64_t rw = rw_mask;
 		while (rw) {
-			unsigned g = (unsigned)__builtin_ctz(rw);
+			unsigned g = (unsigned)__builtin_ctzll(rw);
 			++score[g];
 			if (i < first_side_origin)
 				++pre_score[g];
-			rw &= rw - 1;
+			rw &= rw - 1u;
 		}
 	}
 	uint32_t seen_write = 0;
@@ -129,17 +130,17 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 
 void rv_capsule_exit(rv_emitter *e, uint32_t dirty_mask) {
 	const uint8_t *host = e->art->host;
-	uint32_t stores = e->dirty & dirty_mask;
-	uint32_t loads = e->displaced;
+	uint64_t stores = e->dirty & dirty_mask;
+	uint64_t loads = e->displaced;
 	while (stores) {
-		unsigned g = (unsigned)__builtin_ctz(stores);
+		unsigned g = (unsigned)__builtin_ctzll(stores);
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), host[g], (int)g * 8));
-		stores &= stores - 1;
+		stores &= stores - 1u;
 	}
 	while (loads) {
-		unsigned g = (unsigned)__builtin_ctz(loads);
+		unsigned g = (unsigned)__builtin_ctzll(loads);
 		rv_put(e, rv_i(RV_LOAD, rv_core[g], 3, rv_ctx(e), (int)g * 8));
-		loads &= loads - 1;
+		loads &= loads - 1u;
 	}
 	if (!rv_has(e, C64_ZBA) && !e->word_mask) {
 		rv_addi(e, R_A7, 0, -1);
@@ -153,16 +154,16 @@ void rv_capsule_transfer(rv_emitter *e, bool enter) {
 		return;
 	}
 	const uint8_t *host = e->art->host;
-	uint32_t stores = e->displaced;
-	uint32_t loads = e->local_load_mask;
+	uint64_t stores = e->displaced;
+	uint64_t loads = e->local_load_mask;
 	while (stores) {
-		unsigned g = (unsigned)__builtin_ctz(stores);
+		unsigned g = (unsigned)__builtin_ctzll(stores);
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), rv_core[g], (int)g * 8));
-		stores &= stores - 1;
+		stores &= stores - 1u;
 	}
 	while (loads) {
-		unsigned g = (unsigned)__builtin_ctz(loads);
+		unsigned g = (unsigned)__builtin_ctzll(loads);
 		rv_put(e, rv_i(RV_LOAD, host[g], 3, rv_ctx(e), (int)g * 8));
-		loads &= loads - 1;
+		loads &= loads - 1u;
 	}
 }

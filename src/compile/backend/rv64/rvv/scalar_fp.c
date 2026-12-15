@@ -32,9 +32,9 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 			if (h.length == 8 && (h.id == C64_H_VAND || h.id == C64_H_VORR ||
 								h.id == C64_H_VEOR || h.id == C64_H_VNOT ||
 								h.id == C64_H_VBIC || h.id == C64_H_USHR_D)) {
-				uint32_t m = h.effects.read_vec | h.effects.write_vec;
+				uint64_t m = h.effects.read_vec | h.effects.write_vec;
 				while (m) {
-					unsigned q = (unsigned)__builtin_ctz(m);
+					unsigned q = (unsigned)__builtin_ctzll(m);
 					m &= m - 1u;
 					if (score[q] < 60000u)
 						score[q] += 1u;
@@ -42,9 +42,9 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 			}
 			continue;
 		}
-		uint32_t m = h.effects.read_vec | h.effects.write_vec;
+		uint64_t m = h.effects.read_vec | h.effects.write_vec;
 		while (m) {
-			unsigned q = (unsigned)__builtin_ctz(m);
+			unsigned q = (unsigned)__builtin_ctzll(m);
 			m &= m - 1u;
 			if (score[q] < 60000u)
 				score[q] += 3u;
@@ -512,9 +512,9 @@ static unsigned scalar_batch_end(rv_emitter *e, const c64_helper *h, unsigned i)
 	/* Save each old accumulator once, including its zero upper lanes. The
 		cold record must never spill a speculative result over this copy. */
 	if (end > i + 1) {
-		uint32_t dirty = e->f_dirty & dsts;
+		uint64_t dirty = e->f_dirty & dsts;
 		while (dirty) {
-			rv_v_flush_scalar_one(e, (unsigned)__builtin_ctz(dirty));
+			rv_v_flush_scalar_one(e, (unsigned)__builtin_ctzll(dirty));
 			dirty &= dirty - 1u;
 		}
 	}

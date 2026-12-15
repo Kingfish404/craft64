@@ -2,6 +2,7 @@
 #include "../oracle/oracle.h"
 #include "runtime/jit/jit.h"
 #include "compile/backend/rv64/rv64.h"
+#include "compile/backend/rv64/emitter.h"
 #include "core/host/linux/host.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -745,7 +746,23 @@ static void scalar_advsimd_fcvt(void) {
 	}
 }
 
+static void scalar_fp_high_mask(void) {
+	c64_test_begin("scalar FP cold writeback handles bit 31 of the dirty mask");
+	c64_artifact artifact = {0};
+	rv_emitter emitter = {.art = &artifact, .f_reg = {[0] = 8, [31] = 9}};
+	const uint32_t mask = UINT32_C(0x80000001);
+	rv_vector_cold_state(&emitter, 0, mask, mask, false, false);
+	C64_REQUIRE(emitter.status == C64_OK && artifact.word_count == 4);
+	int base = (int)offsetof(c64_guest_context, v);
+	int last = base + 31 * (int)sizeof(c64_vector128);
+	C64_CHECK(artifact.words[0] == rv_s(RV_FSTORE, 3, R_CTX, 8, base));
+	C64_CHECK(artifact.words[1] == rv_s(RV_STORE, 3, R_CTX, 0, base + 8));
+	C64_CHECK(artifact.words[2] == rv_s(RV_FSTORE, 3, R_CTX, 9, last));
+	C64_CHECK(artifact.words[3] == rv_s(RV_STORE, 3, R_CTX, 0, last + 8));
+}
+
 void c64_test_rvv(void) {
+	scalar_fp_high_mask();
 	catalogue();
 	precision_encodings();
 	c64_test_rvv_fp_forms();

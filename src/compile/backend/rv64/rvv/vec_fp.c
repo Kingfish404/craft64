@@ -91,9 +91,10 @@ static void probe_result(rv_emitter *e, rv_fp_result r, unsigned q, unsigned cmp
 
 static void guard_tiny(rv_emitter *e, struct rv_vec_cold *vc, rv_fp_result r, uint32_t replay) {
 	min_normal(e, R_T1, r.size);
-	while (r.tiny_dsts) {
-		unsigned q = (unsigned)__builtin_ctz(r.tiny_dsts);
-		r.tiny_dsts &= r.tiny_dsts - 1u;
+	uint64_t tiny = r.tiny_dsts;
+	while (tiny) {
+		unsigned q = (unsigned)__builtin_ctzll(tiny);
+		tiny &= tiny - 1u;
 		probe_result(e, r, q, R_T1);
 		uint32_t branch = rv_edge(e, r.kind == RV_FP_SCALAR ? rv_b(0, R_T0, R_T1, 0)
 															: rv_b(1, R_T0, 0, 0));
@@ -114,9 +115,10 @@ void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub
 		rv_put(e, rv_i(RV_IMM, R_T2, 7, R_A0, 2));
 		uint32_t uf = rv_edge(e, rv_b(1, R_T2, 0, 0));
 		min_normal(e, R_T2, r.size);
-		while (r.tiny_dsts) {
-			unsigned q = (unsigned)__builtin_ctz(r.tiny_dsts);
-			r.tiny_dsts &= r.tiny_dsts - 1u;
+		uint64_t tiny = r.tiny_dsts;
+		while (tiny) {
+			unsigned q = (unsigned)__builtin_ctzll(tiny);
+			tiny &= tiny - 1u;
 			probe_result(e, r, q, R_T2);
 			if (r.kind == RV_FP_SCALAR) {
 				rv_alu(e, R_T0, 4, R_T0, R_T2, 0);
@@ -379,9 +381,9 @@ static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 		return;
 	/* Save old accumulators once. All speculative writes, including FMLA
 		and in-place conversions, can then use their guest Q registers. */
-	uint32_t dirty = batch.dsts & (e->q_dirty | e->f_dirty);
+	uint64_t dirty = batch.dsts & (e->q_dirty | e->f_dirty);
 	while (dirty) {
-		unsigned q = (unsigned)__builtin_ctz(dirty);
+		unsigned q = (unsigned)__builtin_ctzll(dirty);
 		dirty &= dirty - 1u;
 		rv_v_flush_scalar_one(e, q);
 		rv_v_flush_one(e, q);
