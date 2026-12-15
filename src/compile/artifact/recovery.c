@@ -114,7 +114,9 @@ bool c64_deopts_valid(const c64_artifact *a) {
 							d.frontier != C64_BEFORE_INSTRUCTION || d.instruction != i || d.element != 0 ||
 							d.size != d_size || d.access != acc || (d.slow & 3) || d.slow <= d.offset ||
 							d.recovery != d.slow || !rv_decode(a->words[d.offset / 4], &access) ||
-							access.opcode != expect_op || (1u << (access.f3 & 3)) != expect_size)
+							(access.opcode != expect_op &&
+							!(h.id == C64_H_VLDR_LITERAL && !vldr16 && access.opcode == RV_FLOAD)) ||
+							(1u << (access.f3 & 3)) != expect_size)
 							return false;
 					}
 				}

@@ -172,7 +172,19 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 							e->const_mem_disp = (int)lo;
 							e->const_mem_active = true;
 							const_mem = true;
-						} else if (lo != 0 && rv_has(e, C64_FAST_LUI_MEM)) {
+						} else if (e->loop_const_live) {
+							for (unsigned k = 0; k < e->loop_const_count; ++k) {
+								int64_t diff = (int64_t)(addr - e->loop_const[k].val);
+								if (diff >= -2048 && diff <= 2047) {
+									a = e->loop_const[k].reg;
+									e->const_mem_disp = (int)diff;
+									e->const_mem_active = true;
+									const_mem = true;
+									break;
+								}
+							}
+						}
+						if (!const_mem && lo != 0 && rv_has(e, C64_FAST_LUI_MEM)) {
 							rv_put(e, rv_u(RV_LUI, R_T0, (unsigned)(hi >> 12) & 0xfffffu));
 							a = R_T0;
 							e->const_mem_disp = (int)lo;
@@ -356,6 +368,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->hoist_t3 = rv_skip_budget(e);
 		rv_plan_loop_flag(e, u);
 		rv_plan_page_base(e, u, is_self_loop);
+		rv_plan_loop_consts(e, u, is_self_loop);
+		rv_plan_scalar_fp(e, u);
 		rv_plan_vector_loop(e, u);
 		rv_plan_diamonds(e, u);
 		unsigned guards = rv_entry_guards(e, u, exits);
@@ -443,8 +457,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				}
 				if ((u->ops[op].tag == C64_IR_LOAD || u->ops[op].tag == C64_IR_STORE) &&
 					(!rv_has(e, C64_DIRECT_VA) ||
-					(!e->loop_q_pin && !e->loop_q_ro && i >= last_simd &&
-					(e->q_loaded || e->q_dirty || e->q_size)))) {
+					(!e->loop_q_pin && !e->loop_q_ro && !e->loop_f_pin && !e->loop_f_ro &&
+					i >= last_simd && (e->q_loaded || e->q_dirty || e->q_size)))) {
 					e->a0_val = 0;
 					rv_vector_flush(e);
 				}
@@ -485,7 +499,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 		if (u->vector_prefix) {
-			if (e->loop_q_pin || e->loop_q_ro || e->loop_defers_fflags)
+			if (e->loop_q_pin || e->loop_q_ro || e->loop_f_pin || e->loop_f_ro ||
+				e->loop_defers_fflags)
 				rv_vector_loop_sync(e);
 			else
 				rv_vector_flush(e);
@@ -501,6 +516,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 									.resume = C64_RESUME_DISPATCH});
 		e->a0_val = 0;
 		e->page_base_live = false;
+		e->loop_const_live = false;
 		rv_chain_tail(e, u);
 		rv_bind_diamonds(e);
 		uint32_t guard_p1 = UINT32_MAX, guard_p2 = UINT32_MAX;
@@ -528,7 +544,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				rv_bind(e, guard_p2, rv_offset(e));
 				if (e->defer_mutation)
 					rv_addi(e, R_T4, R_T4, 1);
-				rv_vector_cold_state(e, e->loop_q_pin, 0, 0, e->loop_defers_fflags);
+				rv_vector_cold_state(e, e->loop_q_pin, e->loop_f_pin, e->loop_f_double,
+									e->loop_defers_fflags);
 				rv_loop_flag_reconstruct(e, 0);
 				rv_fault_zext(e, 0);
 				rv_capsule_transfer(e, false);

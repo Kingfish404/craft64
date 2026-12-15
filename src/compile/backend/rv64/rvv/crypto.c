@@ -24,7 +24,7 @@ bool rv_v_crypto_native(const c64_helper *h, unsigned flags) {
 static void crypto_load_reads(rv_emitter *e, uint32_t reads) {
 	while (reads) {
 		unsigned rq = (unsigned)__builtin_ctz(reads);
-		if (rq < 8 && (e->f_dirty & rv_v_bit(rq))) {
+		if (e->f_dirty & rv_v_bit(rq)) {
 			rv_v_flush_scalar_one(e, rq);
 			e->q_loaded &= ~rv_v_bit(rq);
 		}
@@ -36,10 +36,8 @@ static void crypto_load_reads(rv_emitter *e, uint32_t reads) {
 static void crypto_mark_written(rv_emitter *e, unsigned d) {
 	e->q_dirty |= rv_v_bit(d);
 	e->q_loaded |= rv_v_bit(d);
-	if (d < 8) {
-		e->f_loaded &= (uint8_t)~rv_v_bit(d);
-		e->f_dirty &= (uint8_t)~rv_v_bit(d);
-	}
+	e->f_loaded &= ~rv_v_bit(d);
+	e->f_dirty &= ~rv_v_bit(d);
 }
 
 static void crypto_vror32(rv_emitter *e, unsigned dst, unsigned src, unsigned rot, unsigned tmp) {

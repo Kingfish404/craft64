@@ -173,6 +173,9 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 static bool reg_live_at(const rv_emitter *e, uint32_t op_idx, unsigned reg) {
 	if (reg == e->generation_reg || reg == e->loop_flag_sreg || reg == e->page_base_reg)
 		return true;
+	for (unsigned k = 0; k < e->loop_const_count; ++k)
+		if (reg == e->loop_const[k].reg)
+			return true;
 	const c64_ir *u = e->unit;
 	for (uint32_t v = 0; v < u->values; ++v) {
 		if (e->locations[v] != (int)reg || e->omit[v])
@@ -498,12 +501,7 @@ void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 		rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
 	else if (e->q_size)
 		rv_put(e, rv_vset(e->q_size));
-	for (unsigned q = 0; q < 8; ++q)
-		if (e->f_loaded & (1u << q)) {
-			bool dbl = (e->f_double & (1u << q)) != 0;
-			rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
-						(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
-		}
+	rv_vector_cold_f_reload(e);
 	if (sign)
 		rv_extend(e, output, R_A0, 8u * p->size, true);
 	else if (!store)

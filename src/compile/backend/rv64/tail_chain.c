@@ -273,8 +273,8 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				}
 				if (defer_after_loop)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
-				if (e->loop_q_pin || e->loop_defers_fflags)
-					rv_vector_cold_state(e, e->q_dirty, 0, 0,
+				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 										e->fflags_pending || e->loop_defers_fflags);
 				rv_tail_edge(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value, false);
 				rv_bind(e, normal_exit, rv_offset(e));
@@ -285,8 +285,8 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 			rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 			if (e->defer_mutation)
 				rv_addi(e, R_T4, R_T4, 1);
-			if (e->loop_q_pin || e->loop_defers_fflags)
-				rv_vector_cold_state(e, e->q_dirty, 0, 0,
+			if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 									e->fflags_pending || e->loop_defers_fflags);
 			uint32_t zext = e->deferred_zext;
 			while (zext) {
@@ -312,8 +312,8 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 				if (e->defer_mutation)
 					rv_addi(e, R_T4, R_T4, 1);
-				if (e->loop_q_pin || e->loop_defers_fflags)
-					rv_vector_cold_state(e, e->q_dirty, 0, 0,
+				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags)
+					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 										e->fflags_pending || e->loop_defers_fflags);
 				uint32_t zext = e->deferred_zext;
 				while (zext) {
@@ -533,7 +533,7 @@ void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
 }
 
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
-					uint8_t f_dirty, uint8_t f_double, bool flush_fflags) {
+					uint32_t f_dirty, uint32_t f_double, bool flush_fflags) {
 	if (!rv_no_budget_count(e))
 		rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin));
 	if (q_dirty || f_dirty || flush_fflags)

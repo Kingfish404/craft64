@@ -269,6 +269,27 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 	}
 	for (unsigned pass = 0; pass < (self ? 2u : 1u); ++pass) {
+		if (!pass && self && e->loop_f_pin) {
+			uint32_t m = e->loop_f_pin;
+			bool any = false;
+			while (m) {
+				unsigned q = (unsigned)__builtin_ctz(m);
+				m &= m - 1u;
+				int off = (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));
+				bool dbl = (e->loop_f_double & (UINT32_C(1) << q)) != 0;
+				unsigned dst = any ? R_T1 : R_T0;
+				rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), off + 8));
+				if (any)
+					rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+				any = true;
+				if (!dbl) {
+					rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), off + 4));
+					rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+				}
+			}
+			if (any)
+				exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
 		if (!pass && self && u->vector_prefix && rv_has(e, C64_GUARD) && !e->art->key.exact) {
 			bool reads_fpcr = false, writes_fpcr = false;
 			for (uint32_t i = 0; i < u->instructions; ++i) {
@@ -539,6 +560,12 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 	}
 }
 
+static bool is_batchable_sfp_id(c64_helper_id id) {
+	return id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL || id == C64_H_FDIV ||
+			id == C64_H_FSQRT || id == C64_H_FMADD || id == C64_H_FMSUB || id == C64_H_FNMADD ||
+			id == C64_H_FNMSUB;
+}
+
 void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	if (!u->vector_prefix || !rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || e->art->key.exact ||
 		!rv_has(e, C64_DIRECT_VA) || !rv_has(e, C64_GUARD) || !rv_has(e, C64_RVV) ||
@@ -547,6 +574,8 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		return;
 	bool reads_fpsr = false;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0;
+	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_f32 = 0, sfp_f64 = 0,
+			sfp_bad = 0, sfp_no_pin = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
@@ -554,8 +583,19 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (!c64_helper_classify(u->origins[i].word, &h) || h.id == C64_H_ISB)
 			return;
 		bool native_crypto = rv_v_crypto_native(&h, e->art->key.flags);
-		if (rv_atomic_form(&h, e->art->key.flags) && !native_crypto)
+		if (rv_atomic_form(&h, e->art->key.flags) && !native_crypto) {
+			if (h.id == C64_H_VLDR_LITERAL && (h.size == 4 || h.size == 8)) {
+				uint32_t bit = UINT32_C(1) << h.rd;
+				scalar_touched |= bit;
+				sfp_written |= bit;
+				if (h.size == 8)
+					sfp_f64 |= bit;
+				else
+					sfp_f32 |= bit;
+				continue;
+			}
 			return;
+		}
 		/* Scalar integer conversions only accumulate sticky IXC. Keep NX
 			across the back edge until the loop exit or a cold recovery. */
 		if ((h.effects.read_state & C64_H_FPSR) && h.id != C64_H_SCVTF && h.id != C64_H_UCVTF &&
@@ -569,8 +609,72 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 				scalar_touched |= h.effects.write_vec;
 			else
 				vec_written |= h.effects.write_vec;
-		} else
-			scalar_touched |= h.effects.read_vec | h.effects.write_vec;
+			sfp_bad |= h.effects.read_vec | h.effects.write_vec;
+			continue;
+		}
+		scalar_touched |= h.effects.read_vec | h.effects.write_vec;
+		bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
+		if ((h.count == 1 || h.count == 2) && (h.size == 4 || h.size == 8) && !h.lane &&
+			!is_ldst && h.id != C64_H_LD1R) {
+			for (unsigned k = 0; k < h.count; ++k) {
+				unsigned q = c64_transfer_register(&h, k);
+				uint32_t bit = UINT32_C(1) << q;
+				if (h.load)
+					sfp_written |= bit;
+				else {
+					sfp_live_in |= bit & ~sfp_written;
+					sfp_read |= bit;
+				}
+				if (h.size == 8)
+					sfp_f64 |= bit;
+				else
+					sfp_f32 |= bit;
+			}
+		} else if (!h.count && rv_v_scalar_fp_form(&h) && h.id != C64_H_INS_GPR &&
+					h.id != C64_H_INS_ELEMENT && h.id != C64_H_FCSEL && h.id != C64_H_FCCMP) {
+			if (h.id == C64_H_FCVT_TO_S) {
+				uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
+				sfp_live_in |= rb & ~sfp_written;
+				sfp_read |= rb;
+				sfp_f64 |= rb;
+				sfp_written |= wb;
+				sfp_f32 |= wb;
+			} else if (h.id == C64_H_FCVT_TO_D) {
+				uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
+				sfp_live_in |= rb & ~sfp_written;
+				sfp_read |= rb;
+				sfp_f32 |= rb;
+				sfp_written |= wb;
+				sfp_f64 |= wb;
+			} else if (h.id == C64_H_LANE_SCVTF || h.id == C64_H_LANE_UCVTF) {
+				sfp_bad |= UINT32_C(1) << h.rn;
+				uint32_t db = UINT32_C(1) << h.rd;
+				sfp_written |= db;
+				if (h.size == 8)
+					sfp_f64 |= db;
+				else
+					sfp_f32 |= db;
+			} else {
+				uint32_t rv = h.effects.read_vec, wv = h.effects.write_vec;
+				sfp_live_in |= rv & ~sfp_written;
+				sfp_read |= rv;
+				sfp_written |= wv;
+				if (h.size == 8)
+					sfp_f64 |= rv | wv;
+				else
+					sfp_f32 |= rv | wv;
+				if (is_batchable_sfp_id(h.id) && i + 1 < u->instructions &&
+					u->origins[i + 1].opcode == C64_OP_SIMD) {
+					c64_helper nh = {0};
+					if (c64_helper_classify(u->origins[i + 1].word, &nh) &&
+						rv_v_scalar_fp_form(&nh) && is_batchable_sfp_id(nh.id) &&
+						nh.size == h.size)
+						sfp_no_pin |= wv;
+				}
+			}
+		} else {
+			sfp_bad |= h.effects.read_vec | h.effects.write_vec;
+		}
 	}
 	e->loop_defers_fflags = !reads_fpsr;
 	uint32_t pin = vec_written & ~scalar_touched;
@@ -589,6 +693,17 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		}
 	if (kept || kept_ro)
 		rv_vector_pin(e, kept, kept_ro);
+	sfp_bad |= (sfp_f32 & sfp_f64) | kept | kept_ro;
+	uint32_t mapped = 0;
+	for (unsigned q = 0; q < 32; ++q)
+		if (e->f_reg[q])
+			mapped |= UINT32_C(1) << q;
+	/* Pin only live-in accumulators (read before first write) so dead-on-entry
+		load temps never trip the Pass-1 upper-zero entry guard. */
+	uint32_t f_pin = sfp_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
+	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
+	if (f_pin || f_ro)
+		rv_vector_f_pin(e, f_pin, f_ro, sfp_f64 & (f_pin | f_ro));
 }
 
 static bool diamond_val_bad(const c64_ir *u, c64_value v, uint32_t op, uint32_t first_dst) {
@@ -1061,5 +1176,105 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 	e->page_base_reg = reg;
 	e->page_base_hi = best_hi;
 	e->page_base_live = true;
+}
+
+static unsigned rv_li_cost(const rv_emitter *e, uint64_t v) {
+	int low = (int)(v & 4095);
+	if (low >= 2048)
+		low -= 4096;
+	if (v == (uint64_t)(int64_t)low)
+		return 1u;
+	if (v == c64_sign_extend(v, 32))
+		return low ? 2u : 1u;
+	if (v <= UINT32_MAX && rv_has(e, C64_ZBA))
+		return low ? 3u : 2u;
+	return 4u;
+}
+
+void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
+	if (!is_self_loop || !e->chain || e->art->key.exact)
+		return;
+	uint64_t vals[12] = {0};
+	unsigned scores[12] = {0};
+	unsigned nvals = 0;
+	for (uint32_t i = 0; i < u->count; ++i) {
+		const c64_ir_op *p = &u->ops[i];
+		if (p->tag != C64_IR_CONST || !p->dst || e->omit[p->dst - 1])
+			continue;
+		uint64_t v = p->imm;
+		unsigned cost = rv_li_cost(e, v);
+		if (cost < 2u)
+			continue;
+		if (e->page_base_live && e->page_base_reg) {
+			int64_t diff = (int64_t)(v - e->page_base_hi);
+			if (diff >= -2048 && diff <= 2047)
+				continue;
+		}
+		unsigned uses = e->uses[p->dst - 1];
+		if (!uses)
+			continue;
+		unsigned gain = (cost - 1u) * uses;
+		if (e->locations[p->dst - 1] == 0)
+			gain += uses; /* rv_input() returns hoisted reg directly (0 insns in loop). */
+		unsigned slot = nvals;
+		for (unsigned k = 0; k < nvals; ++k)
+			if (vals[k] == v) {
+				slot = k;
+				break;
+			}
+		if (slot < 12u) {
+			if (slot == nvals) {
+				vals[nvals] = v;
+				scores[nvals] = 0;
+				++nvals;
+			}
+			scores[slot] += gain;
+		}
+	}
+	if (!nvals)
+		return;
+	bool clobbers_a2 = u->vector_prefix || !rv_has(e, C64_DIRECT_VA);
+	for (uint32_t i = 0; !clobbers_a2 && i < u->count; ++i) {
+		const c64_ir_op *p = &u->ops[i];
+		if ((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])
+			continue;
+		bool deferred = (e->fused && i == e->flag_op) || e->flag_mode[i] == 2;
+		if ((p->tag == C64_IR_SIDE_EXIT && !p->mode && !e->side_flag[i]) ||
+			(p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS && !deferred) ||
+			(p->tag == C64_IR_SELECT && e->side_flag[i] <= 0)) {
+			clobbers_a2 = true;
+			break;
+		}
+	}
+	const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2};
+	for (unsigned c = 0; c < 5u && e->loop_const_count < 4u; ++c) {
+		unsigned cand = cands[c];
+		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
+			(cand == R_A2 && clobbers_a2))
+			continue;
+		bool used = cand == e->generation_reg || cand == e->loop_flag_sreg ||
+					cand == e->page_base_reg;
+		for (unsigned g = 0; g < 32u && !used; ++g)
+			used |= e->art->host[g] == cand;
+		for (uint32_t v = 0; v < u->values && !used; ++v)
+			used |= e->locations[v] == (int)cand;
+		if (used)
+			continue;
+		unsigned best = 12u, best_sc = 0;
+		for (unsigned k = 0; k < nvals; ++k)
+			if (scores[k] > best_sc) {
+				best_sc = scores[k];
+				best = k;
+			}
+		if (best >= 12u || best_sc < 2u)
+			break;
+		uint64_t val = vals[best];
+		scores[best] = 0;
+		rv_li(e, cand, val);
+		e->loop_const[e->loop_const_count].val = val;
+		e->loop_const[e->loop_const_count].reg = (uint8_t)cand;
+		++e->loop_const_count;
+	}
+	e->loop_const_live = e->loop_const_count > 0;
 }
 

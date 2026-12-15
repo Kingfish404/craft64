@@ -1194,6 +1194,11 @@ unsigned rv_input(rv_emitter *e, c64_value v, unsigned temp) {
 		uint64_t value = e->unit->ops[e->unit->definitions[v - 1]].imm;
 		if (!value)
 			return R_ZERO;
+		if (e->loop_const_live) {
+			for (unsigned k = 0; k < e->loop_const_count; ++k)
+				if (e->loop_const[k].val == value)
+					return e->loop_const[k].reg;
+		}
 		rv_li(e, temp, value);
 		return temp;
 	}

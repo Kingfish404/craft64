@@ -217,40 +217,122 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 	if (!direct_dst)
 		rv_v_op(e, 23, VV, h->rd, 0, result);
 }
+void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
+	memset(e->f_reg, 0, sizeof(e->f_reg));
+	if (!u->vector_prefix)
+		return;
+	uint16_t score[32] = {0};
+	for (uint32_t i = 0; i < u->instructions; ++i) {
+		if (u->origins[i].opcode != C64_OP_SIMD)
+			continue;
+		c64_helper h;
+		if (!c64_helper_classify(u->origins[i].word, &h))
+			continue;
+		if (h.count) {
+			bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
+			if ((h.count == 1 || h.count == 2) && (h.size == 4 || h.size == 8) && !h.lane &&
+				!is_ldst && h.id != C64_H_LD1R) {
+				for (unsigned k = 0; k < h.count; ++k) {
+					unsigned q = c64_transfer_register(&h, k);
+					if (q < 32 && score[q] < 60000u)
+						score[q] += 2u;
+				}
+			}
+			continue;
+		}
+		if (h.id == C64_H_VLDR_LITERAL && (h.size == 4 || h.size == 8)) {
+			if (h.rd < 32 && score[h.rd] < 60000u)
+				score[h.rd] += 2u;
+			continue;
+		}
+		if (!rv_v_scalar_fp_form(&h)) {
+			if (h.length == 8 && (h.id == C64_H_VAND || h.id == C64_H_VORR ||
+								h.id == C64_H_VEOR || h.id == C64_H_VNOT ||
+								h.id == C64_H_VBIC)) {
+				uint32_t m = h.effects.read_vec | h.effects.write_vec;
+				while (m) {
+					unsigned q = (unsigned)__builtin_ctz(m);
+					m &= m - 1u;
+					if (score[q] < 60000u)
+						score[q] += 1u;
+				}
+			}
+			continue;
+		}
+		uint32_t m = h.effects.read_vec | h.effects.write_vec;
+		while (m) {
+			unsigned q = (unsigned)__builtin_ctz(m);
+			m &= m - 1u;
+			if (score[q] < 60000u)
+				score[q] += 3u;
+		}
+	}
+	uint8_t pool[20];
+	unsigned npool = 0;
+	/* Prioritize RVC-compressible f8..f15 (unused fs0..fs1 + fa0..fa5) for 16-bit
+		c.fld/c.fsd density, then fa6..fa7 and remaining callee-saved fs2..fs11. */
+	if (e->chain) {
+		for (unsigned s = e->spills; s < 2u; ++s)
+			pool[npool++] = (uint8_t)rv_float_scratch(s);
+	}
+	for (unsigned r = 10u; r < 18u; ++r)
+		pool[npool++] = (uint8_t)r;
+	if (e->chain) {
+		for (unsigned s = e->spills > 2u ? e->spills : 2u; s < RV_FLOAT_CALLEE; ++s)
+			pool[npool++] = (uint8_t)rv_float_scratch(s);
+	}
+	for (unsigned slot = 0; slot < npool; ++slot) {
+		unsigned best_q = 32u;
+		uint16_t best_sc = 0;
+		for (unsigned q = 0; q < 32u; ++q) {
+			if (score[q] > best_sc) {
+				best_sc = score[q];
+				best_q = q;
+			}
+		}
+		if (best_q >= 32u)
+			break;
+		e->f_reg[best_q] = pool[slot];
+		score[best_q] = 0;
+	}
+}
+
 static unsigned get_scalar_fp(rv_emitter *e, unsigned q, unsigned size, unsigned fallback) {
 	bool dbl = size == 8;
-	if (q < 8) {
+	unsigned fr = e->f_reg[q];
+	if (fr) {
 		if ((e->f_loaded & rv_v_bit(q)) && ((bool)(e->f_double & rv_v_bit(q)) == dbl))
-			return 10u + q;
+			return fr;
 		rv_v_flush_scalar_one(e, q);
 		rv_v_flush_one(e, q);
-		rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
-		e->f_loaded |= (uint8_t)rv_v_bit(q);
+		rv_put(e, rv_i(RV_FLOAD, fr, dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
+		e->f_loaded |= rv_v_bit(q);
 		if (dbl)
-			e->f_double |= (uint8_t)rv_v_bit(q);
+			e->f_double |= rv_v_bit(q);
 		else
-			e->f_double &= (uint8_t)~rv_v_bit(q);
-		e->f_ever_used = true;
-		return 10u + q;
+			e->f_double &= ~rv_v_bit(q);
+		rv_f_mark_used(e, fr);
+		return fr;
 	}
 	rv_v_flush_one(e, q);
 	rv_put(e, rv_i(RV_FLOAD, fallback, dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
 	return fallback;
 }
 static void store_scalar_fp(rv_emitter *e, unsigned q, unsigned size, unsigned freg) {
-	if (q < 8) {
+	unsigned fr = e->f_reg[q];
+	if (fr) {
 		bool dbl = size == 8;
-		if (freg != 10u + q)
-			rv_put(e, rv_float(RV_FSGNJ, dbl ? 1u : 0u, 0, 10u + q, freg, freg));
+		if (freg != fr)
+			rv_put(e, rv_float(RV_FSGNJ, dbl ? 1u : 0u, 0, fr, freg, freg));
 		e->q_loaded &= ~rv_v_bit(q);
 		e->q_dirty &= ~rv_v_bit(q);
-		e->f_loaded |= (uint8_t)rv_v_bit(q);
-		e->f_dirty |= (uint8_t)rv_v_bit(q);
+		e->f_loaded |= rv_v_bit(q);
+		e->f_dirty |= rv_v_bit(q);
 		if (dbl)
-			e->f_double |= (uint8_t)rv_v_bit(q);
+			e->f_double |= rv_v_bit(q);
 		else
-			e->f_double &= (uint8_t)~rv_v_bit(q);
-		e->f_ever_used = true;
+			e->f_double &= ~rv_v_bit(q);
+		rv_f_mark_used(e, fr);
 		return;
 	}
 	int off = rv_v_vec_offset(q);
@@ -268,20 +350,21 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 	case C64_H_FMOV:
 	case C64_H_FABS:
 	case C64_H_FNEG: {
-		if (h->rd < 8 && h->rn < 8 && (e->f_loaded & rv_v_bit(h->rn)) &&
+		unsigned fd = e->f_reg[h->rd], fn = e->f_reg[h->rn];
+		if (fd && fn && (e->f_loaded & rv_v_bit(h->rn)) &&
 			((bool)(e->f_double & rv_v_bit(h->rn)) == (h->size == 8))) {
 			unsigned fmt = h->size == 8 ? 1u : 0u;
 			unsigned f3 = h->id == C64_H_FMOV ? 0u : h->id == C64_H_FNEG ? 1u : 2u;
-			rv_put(e, rv_float(RV_FSGNJ, fmt, f3, 10u + h->rd, 10u + h->rn, 10u + h->rn));
+			rv_put(e, rv_float(RV_FSGNJ, fmt, f3, fd, fn, fn));
 			e->q_loaded &= ~rv_v_bit(h->rd);
 			e->q_dirty &= ~rv_v_bit(h->rd);
-			e->f_loaded |= (uint8_t)rv_v_bit(h->rd);
-			e->f_dirty |= (uint8_t)rv_v_bit(h->rd);
+			e->f_loaded |= rv_v_bit(h->rd);
+			e->f_dirty |= rv_v_bit(h->rd);
 			if (fmt)
-				e->f_double |= (uint8_t)rv_v_bit(h->rd);
+				e->f_double |= rv_v_bit(h->rd);
 			else
-				e->f_double &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_ever_used = true;
+				e->f_double &= ~rv_v_bit(h->rd);
+			rv_f_mark_used(e, fd);
 			return true;
 		}
 		rv_v_flush_scalar_one(e, h->rn);
@@ -308,10 +391,8 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
 		e->q_loaded &= ~rv_v_bit(h->rd);
 		e->q_dirty &= ~rv_v_bit(h->rd);
-		if (h->rd < 8) {
-			e->f_loaded &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_dirty &= (uint8_t)~rv_v_bit(h->rd);
-		}
+		e->f_loaded &= ~rv_v_bit(h->rd);
+		e->f_dirty &= ~rv_v_bit(h->rd);
 		return true;
 	}
 	case C64_H_FIMM: {
@@ -322,18 +403,19 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		uint64_t val = ((imm & 128u) ? sign : 0) | ((uint64_t)(exp + ((imm >> 4) & 3u)) << frac) |
 						((uint64_t)(imm & 15u) << (frac - 4u));
 		rv_li(e, R_A0, val);
-		if (h->rd < 8) {
+		unsigned fd = e->f_reg[h->rd];
+		if (fd) {
 			unsigned fmt = h->size == 8 ? 1u : 0u;
-			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, 10u + h->rd, R_A0, 0));
+			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, fd, R_A0, 0));
 			e->q_loaded &= ~rv_v_bit(h->rd);
 			e->q_dirty &= ~rv_v_bit(h->rd);
-			e->f_loaded |= (uint8_t)rv_v_bit(h->rd);
-			e->f_dirty |= (uint8_t)rv_v_bit(h->rd);
+			e->f_loaded |= rv_v_bit(h->rd);
+			e->f_dirty |= rv_v_bit(h->rd);
 			if (fmt)
-				e->f_double |= (uint8_t)rv_v_bit(h->rd);
+				e->f_double |= rv_v_bit(h->rd);
 			else
-				e->f_double &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_ever_used = true;
+				e->f_double &= ~rv_v_bit(h->rd);
+			rv_f_mark_used(e, fd);
 			return true;
 		}
 		int off = rv_v_vec_offset(h->rd);
@@ -346,10 +428,11 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 	case C64_H_S_TO_W:
 	case C64_H_D_TO_X: {
 		bool dbl = h->id == C64_H_D_TO_X;
-		if (h->rn < 8 && (e->f_loaded & rv_v_bit(h->rn)) &&
+		unsigned fn = e->f_reg[h->rn];
+		if (fn && (e->f_loaded & rv_v_bit(h->rn)) &&
 			(!dbl || (e->f_double & rv_v_bit(h->rn)))) {
 			unsigned fmt = (e->f_double & rv_v_bit(h->rn)) ? 1u : 0u;
-			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_A0, 10u + h->rn, 0));
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_A0, fn, 0));
 			if (!dbl)
 				rv_extend(e, R_A0, R_A0, 32, false);
 			if (h->rd < 31)
@@ -367,17 +450,18 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 	case C64_H_X_TO_D: {
 		bool dbl = h->id == C64_H_X_TO_D;
 		unsigned src = rv_v_gpr(e, h->rn, R_A0, false);
-		if (h->rd < 8) {
-			rv_put(e, rv_float(RV_FMOVE_FROM_INT, dbl ? 1u : 0u, 0, 10u + h->rd, src, 0));
+		unsigned fd = e->f_reg[h->rd];
+		if (fd) {
+			rv_put(e, rv_float(RV_FMOVE_FROM_INT, dbl ? 1u : 0u, 0, fd, src, 0));
 			e->q_loaded &= ~rv_v_bit(h->rd);
 			e->q_dirty &= ~rv_v_bit(h->rd);
-			e->f_loaded |= (uint8_t)rv_v_bit(h->rd);
-			e->f_dirty |= (uint8_t)rv_v_bit(h->rd);
+			e->f_loaded |= rv_v_bit(h->rd);
+			e->f_dirty |= rv_v_bit(h->rd);
 			if (dbl)
-				e->f_double |= (uint8_t)rv_v_bit(h->rd);
+				e->f_double |= rv_v_bit(h->rd);
 			else
-				e->f_double &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_ever_used = true;
+				e->f_double &= ~rv_v_bit(h->rd);
+			rv_f_mark_used(e, fd);
 			return true;
 		}
 		if (!dbl) {
@@ -399,10 +483,8 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		rv_put(e, rv_s(RV_STORE, w, rv_ctx(e), val, rv_v_vec_offset(h->rd) + (int)(h->lane_index * h->size)));
 		e->q_loaded &= ~rv_v_bit(h->rd);
 		e->q_dirty &= ~rv_v_bit(h->rd);
-		if (h->rd < 8) {
-			e->f_loaded &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_dirty &= (uint8_t)~rv_v_bit(h->rd);
-		}
+		e->f_loaded &= ~rv_v_bit(h->rd);
+		e->f_dirty &= ~rv_v_bit(h->rd);
 		return true;
 	}
 	case C64_H_INS_ELEMENT: {
@@ -415,10 +497,8 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		rv_put(e, rv_s(RV_STORE, w, rv_ctx(e), R_A0, rv_v_vec_offset(h->rd) + (int)(h->lane_index * h->size)));
 		e->q_loaded &= ~rv_v_bit(h->rd);
 		e->q_dirty &= ~rv_v_bit(h->rd);
-		if (h->rd < 8) {
-			e->f_loaded &= (uint8_t)~rv_v_bit(h->rd);
-			e->f_dirty &= (uint8_t)~rv_v_bit(h->rd);
-		}
+		e->f_loaded &= ~rv_v_bit(h->rd);
+		e->f_dirty &= ~rv_v_bit(h->rd);
 		return true;
 	}
 	case C64_H_FCSEL: {
@@ -429,7 +509,7 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		unsigned fmt = h->size == 8 ? 1u : 0u;
 		unsigned fn = get_scalar_fp(e, h->rn, h->size, FS0);
 		unsigned fm = get_scalar_fp(e, h->rm, h->size, FS1);
-		unsigned dst = h->rd < 8 ? 10u + h->rd : FS2;
+		unsigned dst = e->f_reg[h->rd] ? e->f_reg[h->rd] : FS2;
 		uint32_t take_m = rv_edge(e, rv_b(0, rv_bool(e), 0, 0));
 		if (dst != fn)
 			rv_put(e, rv_float(RV_FSGNJ, fmt, 0, dst, fn, fn));
@@ -569,7 +649,7 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
 			e->fpcr_checked = true;
 		}
-		unsigned dst = h->rd < 8 ? 10u + h->rd : F0;
+		unsigned dst = e->f_reg[h->rd] ? e->f_reg[h->rd] : F0;
 		rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, dst, src, kind));
 		/* Even exact W -> D conversions need a drain before RVV FP. The
 			normal block-exit NX check also covers chained successors. */
@@ -676,17 +756,18 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		}
 		e->fflags_pending = true;
 		if (vec_dst) {
-			if (h->rd < 8) {
-				rv_put(e, rv_float(RV_FMOVE_FROM_INT, is64 ? 1u : 0u, 0, 10u + h->rd, R_T2, 0));
+			unsigned fd = e->f_reg[h->rd];
+			if (fd) {
+				rv_put(e, rv_float(RV_FMOVE_FROM_INT, is64 ? 1u : 0u, 0, fd, R_T2, 0));
 				e->q_loaded &= ~rv_v_bit(h->rd);
 				e->q_dirty &= ~rv_v_bit(h->rd);
-				e->f_loaded |= (uint8_t)rv_v_bit(h->rd);
-				e->f_dirty |= (uint8_t)rv_v_bit(h->rd);
+				e->f_loaded |= rv_v_bit(h->rd);
+				e->f_dirty |= rv_v_bit(h->rd);
 				if (is64)
-					e->f_double |= (uint8_t)rv_v_bit(h->rd);
+					e->f_double |= rv_v_bit(h->rd);
 				else
-					e->f_double &= (uint8_t)~rv_v_bit(h->rd);
-				e->f_ever_used = true;
+					e->f_double &= ~rv_v_bit(h->rd);
+				rv_f_mark_used(e, fd);
 			} else {
 				if (!is64)
 					rv_extend(e, R_T2, R_T2, 32, false);
@@ -726,13 +807,13 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		next_is_sfp = true;
 	bool same_width_f =
 		out_size == 8 ? ((e->f_double & e->f_loaded) == e->f_loaded) : ((e->f_double & e->f_loaded) == 0);
-	uint8_t pre_dirty = e->sfp_batch_active ? e->sfp_batch_f_dirty : e->f_dirty;
-	uint8_t next_tiny = (e->sfp_batch_active ? e->sfp_batch_tiny : 0u) |
-						(needs_tiny && h->rd < 8 ? (uint8_t)rv_v_bit(h->rd) : 0u);
+	uint32_t pre_dirty = e->sfp_batch_active ? e->sfp_batch_f_dirty : e->f_dirty;
+	uint32_t next_tiny = (e->sfp_batch_active ? e->sfp_batch_tiny : 0u) |
+						(needs_tiny && e->f_reg[h->rd] ? rv_v_bit(h->rd) : 0u);
 	bool overwrites_tiny =
-		e->sfp_batch_active && h->rd < 8 && ((e->sfp_batch_tiny & rv_v_bit(h->rd)) != 0);
+		e->sfp_batch_active && e->f_reg[h->rd] && ((e->sfp_batch_tiny & rv_v_bit(h->rd)) != 0);
 	bool defer_check =
-		next_is_sfp && same_width_f && !e->q_dirty && h->rd < 8 &&
+		next_is_sfp && same_width_f && !e->q_dirty && e->f_reg[h->rd] &&
 		!(pre_dirty & rv_v_bit(h->rd)) && !overwrites_tiny &&
 		!(needs_tiny && nh.rd == h->rd) && __builtin_popcount(next_tiny) <= 4;
 	if (defer_check && !e->sfp_batch_active) {
@@ -772,13 +853,13 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		/* Signaling self-compare folds quiet NaNs into sticky NV. */
 		rv_put(e, rv_float(RV_FCOMPARE, out_fmt, 1, 0, F0, F0));
 		store_scalar_fp(e, h->rd, out_size, F0);
-		e->sfp_batch_written |= (uint8_t)rv_v_bit(h->rd);
+		e->sfp_batch_written |= rv_v_bit(h->rd);
 		if (needs_tiny) {
-			e->sfp_batch_tiny |= (uint8_t)rv_v_bit(h->rd);
+			e->sfp_batch_tiny |= rv_v_bit(h->rd);
 			if (out_fmt)
-				e->sfp_batch_tiny_dbl |= (uint8_t)rv_v_bit(h->rd);
+				e->sfp_batch_tiny_dbl |= rv_v_bit(h->rd);
 			else
-				e->sfp_batch_tiny_dbl &= (uint8_t)~rv_v_bit(h->rd);
+				e->sfp_batch_tiny_dbl &= ~rv_v_bit(h->rd);
 		}
 		return;
 	}
@@ -827,7 +908,7 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 	e->rvv_fp_pending = false;
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-	uint8_t batch_tiny = was_batch ? e->sfp_batch_tiny : 0u;
+	uint32_t batch_tiny = was_batch ? e->sfp_batch_tiny : 0u;
 	bool flush_nx_now = !e->loop_defers_fflags && i + 1 >= e->last_simd;
 	if (needs_tiny || batch_tiny || flush_nx_now) {
 		/* Guard against before-rounding tininess at the min-normal exponent (exp == 1),
@@ -835,21 +916,24 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 			into the same a0 == 0 fast path to avoid a second frflags at block exit. */
 		uint32_t exact = rv_edge(e, rv_b(0, R_A0, 0, 0));
 		if (needs_tiny) {
+			/* Only exp == 1 (|result| == min_normal) can differ between AArch64
+				before-rounding tininess and RV64 after-rounding UF (already caught
+				by a0 & 0x1e). Checking exp == 1 avoids false traps on 0.0. */
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, out_fmt, 0, R_T2, F0, 0));
 			rv_shift_i(e, R_T2, R_T2, out_fmt ? 52u : 23u, C64_SHIFT_LSR);
 			rv_put(e, rv_i(RV_IMM, R_T2, 7, R_T2, out_fmt ? 0x7ff : 0xff));
-			rv_put(e, rv_i(RV_IMM, R_T2, 3, R_T2, 2)); /* sltiu t2, exp, 2 */
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T2, 0, 0));
+			rv_addi(e, R_T2, R_T2, -1);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
 		}
 		while (batch_tiny) {
 			unsigned q = (unsigned)__builtin_ctz(batch_tiny);
-			batch_tiny &= (uint8_t)(batch_tiny - 1u);
+			batch_tiny &= batch_tiny - 1u;
 			unsigned qfmt = (e->sfp_batch_tiny_dbl & rv_v_bit(q)) ? 1u : 0u;
-			rv_put(e, rv_float(RV_FMOVE_TO_INT, qfmt, 0, R_T2, 10u + q, 0));
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, qfmt, 0, R_T2, e->f_reg[q], 0));
 			rv_shift_i(e, R_T2, R_T2, qfmt ? 52u : 23u, C64_SHIFT_LSR);
 			rv_put(e, rv_i(RV_IMM, R_T2, 7, R_T2, qfmt ? 0x7ff : 0xff));
-			rv_put(e, rv_i(RV_IMM, R_T2, 3, R_T2, 2)); /* sltiu t2, exp, 2 */
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T2, 0, 0));
+			rv_addi(e, R_T2, R_T2, -1);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
 		}
 		if (flush_nx_now) {
 			rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */

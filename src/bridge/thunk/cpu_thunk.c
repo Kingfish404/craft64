@@ -3,175 +3,7 @@
 #include "runtime/state/session.h"
 #include <string.h>
 
-/* --- Tier 3: Safe Stateless OpenSSL One-Shot Hash Wrapper --- */
-
-static uint64_t thunk_openssl_hash(c64_native_frame *f, void *host_sym) {
-	uint64_t data_g = f->ctx->x[0];
-	size_t len = (size_t)f->ctx->x[1];
-	uint64_t md_g = f->ctx->x[2];
-	/* Fall back to guest libcrypto when md == NULL (avoids exposing host static buffer). */
-	if (!md_g)
-		return 0;
-	const void *data = len ? c64_thunk_g2h(f, data_g, len, false) : nullptr;
-	if (len && !data)
-		return 0;
-	void *md = c64_thunk_g2h(f, md_g, 64, true);
-	if (!md)
-		return 0;
-	void *(*fn)(const void *, size_t, void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	void *ret = fn(data, len, md);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = ret ? md_g : 0;
-	return 1;
-}
-
-/* OpenSSL SHA_CTX (96B), SHA256_CTX (112B), SHA512_CTX (216B) are pure POD
-	integer structs with identical layout across AArch64 and RV64 LP64. */
-enum { C64_SHA1_CTX_BYTES = 96, C64_SHA256_CTX_BYTES = 112, C64_SHA512_CTX_BYTES = 216 };
-
-static uint64_t thunk_sha_init(c64_native_frame *f, void *host_sym, size_t ctx_bytes) {
-	void *ctx = c64_thunk_g2h(f, f->ctx->x[0], ctx_bytes, true);
-	if (!ctx)
-		return 0;
-	int (*fn)(void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	int rc = fn(ctx);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
-}
-
-static uint64_t thunk_sha_update(c64_native_frame *f, void *host_sym, size_t ctx_bytes) {
-	void *ctx = c64_thunk_g2h(f, f->ctx->x[0], ctx_bytes, true);
-	size_t len = (size_t)f->ctx->x[2];
-	const void *data = len ? c64_thunk_g2h(f, f->ctx->x[1], len, false) : nullptr;
-	if (!ctx || (len && !data))
-		return 0;
-	int (*fn)(void *, const void *, size_t);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	int rc = fn(ctx, data, len);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
-}
-
-static uint64_t thunk_sha_final(c64_native_frame *f, void *host_sym, size_t ctx_bytes,
-								size_t md_bytes) {
-	void *md = c64_thunk_g2h(f, f->ctx->x[0], md_bytes, true);
-	void *ctx = c64_thunk_g2h(f, f->ctx->x[1], ctx_bytes, true);
-	if (!md || !ctx)
-		return 0;
-	int (*fn)(unsigned char *, void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	int rc = fn((unsigned char *)md, ctx);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
-}
-
-static uint64_t thunk_sha1_init(c64_native_frame *f, void *s) {
-	return thunk_sha_init(f, s, C64_SHA1_CTX_BYTES);
-}
-static uint64_t thunk_sha1_update(c64_native_frame *f, void *s) {
-	return thunk_sha_update(f, s, C64_SHA1_CTX_BYTES);
-}
-static uint64_t thunk_sha1_final(c64_native_frame *f, void *s) {
-	return thunk_sha_final(f, s, C64_SHA1_CTX_BYTES, 20);
-}
-static uint64_t thunk_sha256_init(c64_native_frame *f, void *s) {
-	return thunk_sha_init(f, s, C64_SHA256_CTX_BYTES);
-}
-static uint64_t thunk_sha256_update(c64_native_frame *f, void *s) {
-	return thunk_sha_update(f, s, C64_SHA256_CTX_BYTES);
-}
-static uint64_t thunk_sha256_final(c64_native_frame *f, void *s) {
-	return thunk_sha_final(f, s, C64_SHA256_CTX_BYTES, 32);
-}
-static uint64_t thunk_sha512_init(c64_native_frame *f, void *s) {
-	return thunk_sha_init(f, s, C64_SHA512_CTX_BYTES);
-}
-static uint64_t thunk_sha512_update(c64_native_frame *f, void *s) {
-	return thunk_sha_update(f, s, C64_SHA512_CTX_BYTES);
-}
-static uint64_t thunk_sha512_final(c64_native_frame *f, void *s) {
-	return thunk_sha_final(f, s, C64_SHA512_CTX_BYTES, 64);
-}
-
-/* OpenSSL AES_KEY layout (unsigned int rd_key[60]; int rounds;) is identical
-	across AArch64 and RV64 LP64 (244 bytes). Both key schedule and cipher
-	functions resolve from the same host libcrypto DSO. */
-enum { C64_AES_KEY_BYTES = 244 };
-
-static uint64_t thunk_aes_set_key(c64_native_frame *f, void *host_sym) {
-	uint64_t user_key_g = f->ctx->x[0];
-	int bits = (int)f->ctx->x[1];
-	uint64_t key_g = f->ctx->x[2];
-	if (bits != 128 && bits != 192 && bits != 256)
-		return 0;
-	const void *user_key = c64_thunk_g2h(f, user_key_g, (size_t)(bits / 8), false);
-	void *key = c64_thunk_g2h(f, key_g, C64_AES_KEY_BYTES, true);
-	if (!user_key || !key)
-		return 0;
-	int (*fn)(const void *, int, void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	int rc = fn(user_key, bits, key);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
-}
-
-static uint64_t thunk_aes_block(c64_native_frame *f, void *host_sym) {
-	const void *in = c64_thunk_g2h(f, f->ctx->x[0], 16, false);
-	void *out = c64_thunk_g2h(f, f->ctx->x[1], 16, true);
-	const void *key = c64_thunk_g2h(f, f->ctx->x[2], C64_AES_KEY_BYTES, false);
-	if (!in || !out || !key)
-		return 0;
-	void (*fn)(const void *, void *, const void *);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(in, out, key);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	return 1;
-}
-
-static uint64_t thunk_aes_cbc(c64_native_frame *f, void *host_sym) {
-	size_t len = (size_t)f->ctx->x[2];
-	const void *in = len ? c64_thunk_g2h(f, f->ctx->x[0], len, false) : nullptr;
-	void *out = len ? c64_thunk_g2h(f, f->ctx->x[1], len, true) : nullptr;
-	const void *key = c64_thunk_g2h(f, f->ctx->x[3], C64_AES_KEY_BYTES, false);
-	void *ivec = c64_thunk_g2h(f, f->ctx->x[4], 16, true);
-	if ((len && (!in || !out)) || !key || !ivec)
-		return 0;
-	void (*fn)(const void *, void *, size_t, const void *, void *, int);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(in, out, len, key, ivec, (int)f->ctx->x[5]);
-	if (f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	return 1;
-}
-
-static uint64_t thunk_rand_bytes(c64_native_frame *f, void *host_sym) {
-	uint64_t buf_g = f->ctx->x[0];
-	int num = (int)f->ctx->x[1];
-	if (num < 0)
-		return 0;
-	void *buf = num ? c64_thunk_g2h(f, buf_g, (size_t)num, true) : nullptr;
-	if (num && !buf)
-		return 0;
-	int (*fn)(unsigned char *, int);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	int rc = fn((unsigned char *)buf, num);
-	if (num && f->reservation)
-		c64_reservation_clear((c64_reservation *)f->reservation);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
-}
+/* --- Tier 3: Stateless Compression, Image & Math Wrappers --- */
 
 static uint64_t thunk_lz4_4(c64_native_frame *f, void *host_sym) {
 	int src_sz = (int)f->ctx->x[2], dst_cap = (int)f->ctx->x[3];
@@ -304,6 +136,37 @@ static uint64_t thunk_lzma_easy_buf_enc(c64_native_frame *f, void *host_sym) {
 	memcpy(&fn, &host_sym, sizeof(fn));
 	int rc = fn((uint32_t)f->ctx->x[0], (int)f->ctx->x[1], nullptr, (const uint8_t *)in_buf, in_sz,
 				(uint8_t *)out_buf, &out_pos, out_sz);
+	memcpy(out_pos_p, &out_pos, sizeof(out_pos));
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t thunk_lzma_stream_buf_dec(c64_native_frame *f, void *host_sym) {
+	if (f->ctx->x[2]) /* custom allocator -> defer to guest */
+		return 0;
+	uint64_t *memlimit_p = c64_thunk_g2h(f, f->ctx->x[0], sizeof(uint64_t), true);
+	size_t *in_pos_p = c64_thunk_g2h(f, f->ctx->x[4], sizeof(size_t), true);
+	size_t in_sz = (size_t)f->ctx->x[5];
+	size_t *out_pos_p = c64_thunk_g2h(f, f->ctx->x[7], sizeof(size_t), true);
+	size_t out_sz = (size_t)c64_thunk_read_arg(f, 8);
+	const void *in_buf = in_sz ? c64_thunk_g2h(f, f->ctx->x[3], in_sz, false) : nullptr;
+	void *out_buf = out_sz ? c64_thunk_g2h(f, f->ctx->x[6], out_sz, true) : nullptr;
+	if (!memlimit_p || !in_pos_p || !out_pos_p || (in_sz && !in_buf) || (out_sz && !out_buf))
+		return 0;
+	uint64_t memlimit = 0;
+	size_t in_pos = 0, out_pos = 0;
+	memcpy(&memlimit, memlimit_p, sizeof(memlimit));
+	memcpy(&in_pos, in_pos_p, sizeof(in_pos));
+	memcpy(&out_pos, out_pos_p, sizeof(out_pos));
+	int (*fn)(uint64_t *, uint32_t, const void *, const uint8_t *, size_t *, size_t, uint8_t *,
+			size_t *, size_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int rc = fn(&memlimit, (uint32_t)f->ctx->x[1], nullptr, (const uint8_t *)in_buf, &in_pos,
+				in_sz, (uint8_t *)out_buf, &out_pos, out_sz);
+	memcpy(memlimit_p, &memlimit, sizeof(memlimit));
+	memcpy(in_pos_p, &in_pos, sizeof(in_pos));
 	memcpy(out_pos_p, &out_pos, sizeof(out_pos));
 	if (f->reservation)
 		c64_reservation_clear((c64_reservation *)f->reservation);
@@ -672,37 +535,71 @@ static const c64_host_sym_desc libzstd_syms[] = {
 static const char *const libcrypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
 											nullptr};
 static const c64_host_sym_desc libcrypto_syms[] = {
-	{"SHA1", nullptr, thunk_openssl_hash, false},
-	{"SHA1_Init", nullptr, thunk_sha1_init, false},
-	{"SHA1_Update", nullptr, thunk_sha1_update, false},
-	{"SHA1_Final", nullptr, thunk_sha1_final, false},
-	{"SHA224", nullptr, thunk_openssl_hash, false},
-	{"SHA256", nullptr, thunk_openssl_hash, false},
-	{"SHA256_Init", nullptr, thunk_sha256_init, false},
-	{"SHA256_Update", nullptr, thunk_sha256_update, false},
-	{"SHA256_Final", nullptr, thunk_sha256_final, false},
-	{"SHA384", nullptr, thunk_openssl_hash, false},
-	{"SHA512", nullptr, thunk_openssl_hash, false},
-	{"SHA512_Init", nullptr, thunk_sha512_init, false},
-	{"SHA512_Update", nullptr, thunk_sha512_update, false},
-	{"SHA512_Final", nullptr, thunk_sha512_final, false},
-	{"MD5", nullptr, thunk_openssl_hash, false},
+	{"MD5", nullptr, c64_thunk_openssl_hash, false},
+	{"MD5_Init", nullptr, c64_thunk_md5_init, false},
+	{"MD5_Update", nullptr, c64_thunk_md5_update, false},
+	{"MD5_Final", nullptr, c64_thunk_md5_final, false},
+	{"SHA1", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA1_Init", nullptr, c64_thunk_sha1_init, false},
+	{"SHA1_Update", nullptr, c64_thunk_sha1_update, false},
+	{"SHA1_Final", nullptr, c64_thunk_sha1_final, false},
+	{"SHA1_Transform", nullptr, c64_thunk_sha1_transform, false},
+	{"SHA224", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA224_Init", nullptr, c64_thunk_sha256_init, false},
+	{"SHA224_Update", nullptr, c64_thunk_sha256_update, false},
+	{"SHA224_Final", nullptr, c64_thunk_sha224_final, false},
+	{"SHA256", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA256_Init", nullptr, c64_thunk_sha256_init, false},
+	{"SHA256_Update", nullptr, c64_thunk_sha256_update, false},
+	{"SHA256_Final", nullptr, c64_thunk_sha256_final, false},
+	{"SHA256_Transform", nullptr, c64_thunk_sha256_transform, false},
+	{"SHA384", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA384_Init", nullptr, c64_thunk_sha512_init, false},
+	{"SHA384_Update", nullptr, c64_thunk_sha512_update, false},
+	{"SHA384_Final", nullptr, c64_thunk_sha384_final, false},
+	{"SHA512", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA512_Init", nullptr, c64_thunk_sha512_init, false},
+	{"SHA512_Update", nullptr, c64_thunk_sha512_update, false},
+	{"SHA512_Final", nullptr, c64_thunk_sha512_final, false},
+	{"SHA512_Transform", nullptr, c64_thunk_sha512_transform, false},
+	{"EVP_Q_digest", nullptr, c64_thunk_evp_q_digest, false},
+	{"PKCS5_PBKDF2_HMAC_SHA1", nullptr, c64_thunk_pbkdf2_hmac_sha1, false},
+	{"EVP_EncodeBlock", nullptr, c64_thunk_evp_encode_block, false},
+	{"EVP_DecodeBlock", nullptr, c64_thunk_evp_decode_block, false},
 	{"CRYPTO_memcmp", "i:ppl", nullptr, false},
-	{"RAND_bytes", nullptr, thunk_rand_bytes, false},
-	{"RAND_priv_bytes", nullptr, thunk_rand_bytes, false},
-	{"AES_set_encrypt_key", nullptr, thunk_aes_set_key, false},
-	{"AES_set_decrypt_key", nullptr, thunk_aes_set_key, false},
-	{"AES_encrypt", nullptr, thunk_aes_block, false},
-	{"AES_decrypt", nullptr, thunk_aes_block, false},
-	{"AES_cbc_encrypt", nullptr, thunk_aes_cbc, false},
+	{"RAND_bytes", nullptr, c64_thunk_rand_bytes, false},
+	{"RAND_priv_bytes", nullptr, c64_thunk_rand_bytes, false},
+	{"AES_set_encrypt_key", nullptr, c64_thunk_aes_set_key, false},
+	{"AES_set_decrypt_key", nullptr, c64_thunk_aes_set_key, false},
+	{"AES_encrypt", nullptr, c64_thunk_aes_block, false},
+	{"AES_decrypt", nullptr, c64_thunk_aes_block, false},
+	{"AES_ecb_encrypt", nullptr, c64_thunk_aes_ecb, false},
+	{"AES_cbc_encrypt", nullptr, c64_thunk_aes_cbc, false},
+	{"AES_cfb128_encrypt", nullptr, c64_thunk_aes_cfb128, false},
+	{"AES_ofb128_encrypt", nullptr, c64_thunk_aes_ofb128, false},
 };
 
 static const char *const libpixman_names[] = {"libpixman-1.so.0", "libpixman-1.so", nullptr};
 static const c64_host_sym_desc libpixman_syms[] = {
 	{"pixman_blt", nullptr, thunk_pixman_blt, false},
 	{"pixman_fill", nullptr, thunk_pixman_fill, false},
+	{"pixman_transform_init_identity", "v:w", nullptr, false},
+	{"pixman_transform_init_translate", "v:wii", nullptr, false},
+	{"pixman_transform_init_scale", "v:wii", nullptr, false},
+	{"pixman_transform_init_rotate", "v:wii", nullptr, false},
+	{"pixman_transform_translate", "i:wwii", nullptr, false},
+	{"pixman_transform_scale", "i:wwii", nullptr, false},
+	{"pixman_transform_rotate", "i:wwii", nullptr, false},
+	{"pixman_transform_is_identity", "i:p", nullptr, false},
+	{"pixman_transform_is_scale", "i:p", nullptr, false},
+	{"pixman_transform_is_int_translate", "i:p", nullptr, false},
+	{"pixman_transform_is_inverse", "i:pp", nullptr, false},
+	{"pixman_transform_bounds", "i:pw", nullptr, false},
 	{"pixman_transform_point_3d", "i:pw", nullptr, false},
 	{"pixman_transform_point", "i:pw", nullptr, false},
+	{"pixman_transform_point_31_16", "i:ppw", nullptr, false},
+	{"pixman_transform_point_31_16_3d", "v:ppw", nullptr, false},
+	{"pixman_transform_point_31_16_affine", "v:ppw", nullptr, false},
 	{"pixman_transform_multiply", "i:wpp", nullptr, false},
 	{"pixman_transform_invert", "i:wp", nullptr, false},
 	{"pixman_f_transform_multiply", "v:wpp", nullptr, false},
@@ -716,6 +613,10 @@ static const c64_host_sym_desc libfreetype_syms[] = {
 	{"FT_MulFix", "l:ll", nullptr, false},
 	{"FT_MulDiv", "l:lll", nullptr, false},
 	{"FT_DivFix", "l:ll", nullptr, false},
+	{"FT_RoundFix", "l:l", nullptr, false},
+	{"FT_CeilFix", "l:l", nullptr, false},
+	{"FT_FloorFix", "l:l", nullptr, false},
+	{"FT_SqrtFixed", "i:i", nullptr, false},
 	{"FT_Sin", "l:l", nullptr, false},
 	{"FT_Cos", "l:l", nullptr, false},
 	{"FT_Tan", "l:l", nullptr, false},
@@ -724,6 +625,9 @@ static const c64_host_sym_desc libfreetype_syms[] = {
 	{"FT_Vector_Length", "l:p", nullptr, false},
 	{"FT_Vector_Unit", "v:wl", nullptr, false},
 	{"FT_Vector_Rotate", "v:wl", nullptr, false},
+	{"FT_Vector_From_Polar", "v:wll", nullptr, false},
+	{"FT_Vector_Polarize", "v:pww", nullptr, false},
+	{"FT_Vector_Transform", "v:wp", nullptr, false},
 	{"FT_Matrix_Multiply", "v:pw", nullptr, false},
 	{"FT_Matrix_Invert", "i:w", nullptr, false},
 };
@@ -782,6 +686,7 @@ static const c64_host_sym_desc liblzma_syms[] = {
 	{"lzma_crc64", nullptr, thunk_lzma_crc64, false},
 	{"lzma_stream_buffer_bound", "l:l", nullptr, false},
 	{"lzma_easy_buffer_encode", nullptr, thunk_lzma_easy_buf_enc, false},
+	{"lzma_stream_buffer_decode", nullptr, thunk_lzma_stream_buf_dec, false},
 };
 
 static const char *const libbz2_names[] = {"libbz2.so.1.0", "libbz2.so.1", "libbz2.so", nullptr};

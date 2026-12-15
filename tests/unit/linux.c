@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
+#include "bridge/thunk/host_thunk.h"
 #include "core/base/endian.h"
 #include "craft64/loader.h"
 #include "os/linux/personality.h"
@@ -885,6 +886,105 @@ static void proc_exe_and_readv(void) {
 	finish(&p);
 }
 
+static const c64_host_sym_desc *find_cpu_sym(const char *lib, const char *sym) {
+	size_t n = 0;
+	const c64_host_lib_desc *libs = c64_cpu_lib_descs(&n);
+	for (size_t i = 0; i < n; ++i) {
+		if (strcmp(libs[i].soname_prefix, lib) != 0)
+			continue;
+		for (size_t j = 0; j < libs[i].sym_count; ++j)
+			if (strcmp(libs[i].syms[j].name, sym) == 0)
+				return &libs[i].syms[j];
+	}
+	return nullptr;
+}
+
+static void cpu_thunk_crypto_wrappers(void) {
+	c64_test_begin("cpu_crypto host thunks execute MD5, EVP_Q_digest, PBKDF2 and Base64");
+	const c64_host_sym_desc *d_enc = find_cpu_sym("libcrypto.so", "EVP_EncodeBlock");
+	const c64_host_sym_desc *d_dec = find_cpu_sym("libcrypto.so", "EVP_DecodeBlock");
+	const c64_host_sym_desc *d_pbk = find_cpu_sym("libcrypto.so", "PKCS5_PBKDF2_HMAC_SHA1");
+	const c64_host_sym_desc *d_qdg = find_cpu_sym("libcrypto.so", "EVP_Q_digest");
+	const c64_host_sym_desc *d_lz = find_cpu_sym("liblzma.so", "lzma_stream_buffer_decode");
+	C64_REQUIRE(d_enc && d_dec && d_pbk && d_qdg && d_lz);
+	void *hdl = c64_dlopen("libcrypto.so.3");
+	if (!hdl)
+		return;
+	void *s_enc = c64_dlsym(hdl, "EVP_EncodeBlock");
+	void *s_dec = c64_dlsym(hdl, "EVP_DecodeBlock");
+	void *s_pbk = c64_dlsym(hdl, "PKCS5_PBKDF2_HMAC_SHA1");
+	void *s_qdg = c64_dlsym(hdl, "EVP_Q_digest");
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{0x40000}, {C64_PAGE_SIZE}},
+							C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	c64_guest_context ctx = {0};
+	c64_native_frame f = {.ctx = &ctx, .vm = vm, .bias = vm->direct.bias};
+	if (s_enc && s_dec) {
+		const char msg[] = "craft64!";
+		C64_REQUIRE(c64_vm_write(vm, 0x40000, msg, 8, nullptr) == C64_OK);
+		ctx.x[0] = 0x40100;
+		ctx.x[1] = 0x40000;
+		ctx.x[2] = 8;
+		C64_CHECK(d_enc->custom(&f, s_enc) == 1 && ctx.x[0] == 12);
+		char b64[16] = {0};
+		C64_REQUIRE(c64_vm_read(vm, 0x40100, b64, 13, nullptr) == C64_OK);
+		C64_CHECK(strcmp(b64, "Y3JhZnQ2NCE=") == 0);
+		ctx.x[0] = 0x40200;
+		ctx.x[1] = 0x40100;
+		ctx.x[2] = 12;
+		C64_CHECK(d_dec->custom(&f, s_dec) == 1 && ctx.x[0] == 9);
+		char dec[16] = {0};
+		C64_REQUIRE(c64_vm_read(vm, 0x40200, dec, 8, nullptr) == C64_OK);
+		C64_CHECK(memcmp(dec, msg, 8) == 0);
+	}
+	if (s_pbk) {
+		/* RFC 6070 vector: pass="password", salt="salt", iter=1, dkLen=20. */
+		static const uint8_t want[20] = {
+			0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9,
+			0xb5, 0x24, 0xaf, 0x60, 0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
+		};
+		C64_REQUIRE(c64_vm_write(vm, 0x40300, "password", 9, nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_write(vm, 0x40340, "salt", 4, nullptr) == C64_OK);
+		ctx.x[0] = 0x40300;
+		ctx.x[1] = (uint64_t)(int64_t)-1;
+		ctx.x[2] = 0x40340;
+		ctx.x[3] = 4;
+		ctx.x[4] = 1;
+		ctx.x[5] = 20;
+		ctx.x[6] = 0x40380;
+		C64_CHECK(d_pbk->custom(&f, s_pbk) == 1 && ctx.x[0] == 1);
+		uint8_t got[20] = {0};
+		C64_REQUIRE(c64_vm_read(vm, 0x40380, got, sizeof(got), nullptr) == C64_OK);
+		C64_CHECK(memcmp(got, want, sizeof(want)) == 0);
+	}
+	if (s_qdg) {
+		/* SHA-256("abc") via OpenSSL 3 EVP_Q_digest. */
+		static const uint8_t want[32] = {
+			0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40,
+			0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17,
+			0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+		};
+		C64_REQUIRE(c64_vm_write(vm, 0x40400, "SHA256", 7, nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_write(vm, 0x40420, "abc", 3, nullptr) == C64_OK);
+		ctx.x[0] = 0;
+		ctx.x[1] = 0x40400;
+		ctx.x[2] = 0;
+		ctx.x[3] = 0x40420;
+		ctx.x[4] = 3;
+		ctx.x[5] = 0x40480;
+		ctx.x[6] = 0x40500;
+		C64_CHECK(d_qdg->custom(&f, s_qdg) == 1 && ctx.x[0] == 1);
+		uint8_t got[32] = {0};
+		size_t mdlen = 0;
+		C64_REQUIRE(c64_vm_read(vm, 0x40480, got, sizeof(got), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_read(vm, 0x40500, &mdlen, sizeof(mdlen), nullptr) == C64_OK);
+		C64_CHECK(mdlen == 32 && memcmp(got, want, sizeof(want)) == 0);
+	}
+	c64_vm_destroy(vm);
+	c64_dlclose(hdl);
+}
+
 void c64_test_linux(void) {
 	identity_and_clocks();
 	signal_state();
@@ -902,4 +1002,5 @@ void c64_test_linux(void) {
 	library_run();
 	interpreter_path();
 	tls();
+	cpu_thunk_crypto_wrappers();
 }

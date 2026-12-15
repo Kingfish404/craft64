@@ -11,26 +11,31 @@ typedef struct {
 	const c64_ir *unit;
 	uint32_t q_loaded, q_dirty;
 	unsigned q_size;
-	uint8_t f_loaded, f_dirty, f_double;
+	uint32_t f_loaded, f_dirty, f_double;
+	uint8_t f_reg[32];
 	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
 		defer_mutation, f_ever_used, fflags_pending, stride_proven, fp_batch_active, hoist_t3;
 	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
-	uint8_t fp_batch_f_dirty, fp_batch_f_double;
+	uint32_t fp_batch_f_dirty, fp_batch_f_double;
 	bool fp_batch_defer_flag, fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
 		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp, sfp_batch_active, sfp_batch_defer_flag;
-	uint32_t sfp_batch_origin, loop_q_pin, loop_q_ro, last_simd;
+	uint32_t sfp_batch_origin, loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
 	uint32_t last_aes_origin, last_aes_word_off;
 	uint8_t last_aes_rd;
 	bool last_aes_valid, last_aes_dec;
-	uint8_t sfp_batch_f_dirty, sfp_batch_f_double, sfp_batch_written, sfp_batch_tiny,
+	uint32_t sfp_batch_f_dirty, sfp_batch_f_double, sfp_batch_written, sfp_batch_tiny,
 		sfp_batch_tiny_dbl;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;
-	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg;
+	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
 	int loop_flag_delta, const_mem_disp;
 	uint64_t loop_flag_imm, page_base_hi;
+	struct {
+		uint64_t val;
+		uint8_t reg;
+	} loop_const[4];
 	bool loop_flag_wide, loop_flag_swapped, loop_flag_has_imm, loop_flag_is_fp, loop_flag_save,
-		const_mem_active, page_base_live;
+		const_mem_active, page_base_live, loop_const_live;
 	struct {
 		uint32_t dispatch, admit, ready, kind, local, budget_miss, flag_op;
 		bool has_budget_miss;
@@ -50,7 +55,7 @@ typedef struct {
 	struct rv_side_exit {
 		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
 		uint64_t target;
-		uint8_t f_dirty, f_double;
+		uint32_t f_dirty, f_double;
 		bool defer_in_stub, fallback_nzcv, flush_fflags;
 	} side[RV_SIDE_LIMIT];
 	uint32_t origin_pc[C64_BLOCK_INSNS];
@@ -60,7 +65,7 @@ typedef struct {
 	struct rv_vec_cold {
 		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t hi_tlb_br, hi_tlb_resume;
-		uint8_t f_dirty, f_double;
+		uint32_t f_dirty, f_double;
 		bool sync_exit, flush_fflags, defer_flag;
 		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
 	} vec_cold[C64_BLOCK_INSNS];
@@ -88,8 +93,9 @@ typedef struct {
 	struct rv_cold_access {
 		uint32_t op, point, fault, resume, commit, bail, pair_second, slow[4];
 		uint32_t q_dirty, q_loaded;
+		uint32_t f_dirty, f_double;
 		unsigned count;
-		uint8_t f_dirty, f_double, q_size;
+		uint8_t q_size;
 		bool flush_fflags;
 	} cold[C64_FAULTS];
 	c64_upper upper[RV_VALUES];
@@ -116,10 +122,12 @@ void rv_vector_emit(rv_emitter *e, unsigned origin);
 bool rv_v_crypto_native(const c64_helper *h, unsigned flags);
 void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
+void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t dbl_mask);
 void rv_vector_loop_sync(rv_emitter *e);
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size);
+void rv_vector_cold_f_reload(rv_emitter *e);
 void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty);
-void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
+void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uint32_t f_double,
 							bool flush_fflags);
 void rv_vector_cold(rv_emitter *e);
 void rv_measure(rv_emitter *e);
@@ -147,7 +155,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u);
 void rv_chain_return(rv_emitter *e);
 void rv_call_preserve(rv_emitter *e, bool restore);
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
-					uint8_t f_dirty, uint8_t f_double, bool flush_fflags);
+					uint32_t f_dirty, uint32_t f_double, bool flush_fflags);
 void rv_fault_defer_flags(rv_emitter *e, uint32_t fop);
 void rv_fault_zext(rv_emitter *e, uint32_t fop);
 void rv_fault_const_writes(rv_emitter *e, uint32_t fop);
@@ -216,6 +224,12 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u);
 void rv_plan_diamonds(rv_emitter *e, const c64_ir *u);
 bool rv_try_branchless_diamond(rv_emitter *e, const c64_ir *u, uint32_t op, bool is_self_loop,
 								uint32_t *next_op, uint32_t *next_i);
+void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u);
+void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop);
 void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop);
 void rv_select(rv_emitter *e, const c64_ir *u);
+static inline void rv_f_mark_used(rv_emitter *e, unsigned fr) {
+	if (fr >= 10u && fr < 18u)
+		e->f_ever_used = true;
+}
 #endif

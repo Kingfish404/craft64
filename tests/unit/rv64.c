@@ -1279,6 +1279,94 @@ static void opt11a_inline_helpers(void) {
 	}
 }
 
+static void opt15_fp_and_licm(void) {
+	if (!c64_native_available())
+		return;
+	c64_test_begin("OPT-15 dynamic v8..v31 FP cache, loop FP pinning and self-loop LICM match interpreter");
+	/* 1. Scalar FP self-loop using v8..v18 (both pinned accumulator d8/d9 and RO invariant d18). */
+	{
+		const uint32_t prog[] = {
+			0xfc408410u, /* ldr d16, [x0], #8 */
+			0xfc408431u, /* ldr d17, [x1], #8 */
+			0x1f512208u, /* fmadd d8, d16, d17, d8 */
+			0x1e722929u, /* fadd d9, d9, d18 */
+			0xf1000442u, /* subs x2, x2, #1 */
+			0x54ffff61u, /* b.ne -20 */
+			0xd4000001u, /* svc #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {C64_PAGE_SIZE}},
+								C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		double a[8] = {1.5, -2.25, 3.0, 0.5, 4.125, -1.75, 2.5, 6.0};
+		double b[8] = {2.0, 4.0, -1.5, 8.0, 0.25, 3.5, -2.0, 1.25};
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, a, sizeof(a), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50080, b, sizeof(b), nullptr) == C64_OK);
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		/* Case A: zero upper 64 bits (fast pinned loop). */
+		for (unsigned tc = 0; tc < 2; ++tc) {
+			c64_guest_context st = {.pc = {0x40000}};
+			st.x[0] = tc ? 0x50ff8u : 0x50000u; /* tc=1 faults on iteration 2 */
+			st.x[1] = 0x50080u;
+			st.x[2] = 8u;
+			double init8 = 10.0, init9 = -3.5, inc18 = 0.75;
+			memcpy(&st.v[8].lo, &init8, 8);
+			memcpy(&st.v[9].lo, &init9, 8);
+			memcpy(&st.v[18].lo, &inc18, 8);
+			if (tc == 1) {
+				/* Non-zero upper 64 bits on entry must be preserved if iteration 1 faults. */
+				st.x[0] = 0x51000u; /* unmapped -> faults on iteration 1 */
+				st.v[8].hi = UINT64_C(0x1122334455667788);
+			}
+			ref->context = jit->context = st;
+			c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 256});
+			c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 256});
+			C64_CHECK(r0.kind == j0.kind && r0.pc.value == j0.pc.value);
+			for (unsigned v = 8; v <= 18; ++v)
+				C64_CHECK(ref->context.v[v].lo == jit->context.v[v].lo &&
+							ref->context.v[v].hi == jit->context.v[v].hi);
+			C64_CHECK(ref->context.fpsr == jit->context.fpsr);
+		}
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+	/* 2. Self-loop LICM hoisting 64-bit constant materialization. */
+	{
+		const uint32_t prog[] = {
+			0xd28acf04u, /* movz x4, #0x5678 */
+			0xf2a24684u, /* movk x4, #0x1234, lsl #16 */
+			0xf2d579a4u, /* movk x4, #0xabcd, lsl #32 */
+			0xca040000u, /* eor x0, x0, x4 */
+			0x8b010000u, /* add x0, x0, x1 */
+			0xf1000442u, /* subs x2, x2, #1 */
+			0x54ffff41u, /* b.ne -24 */
+			0xd4000001u, /* svc #0 */
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_guest_context st = {.pc = {0x40000}};
+		st.x[0] = UINT64_C(0x0123456789abcdef);
+		st.x[1] = UINT64_C(0x13579bdf2468ace0);
+		st.x[2] = 64u;
+		ref->context = jit->context = st;
+		c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 1024});
+		c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 1024});
+		C64_CHECK(r0.kind == j0.kind && ref->context.x[0] == jit->context.x[0] &&
+					ref->context.x[4] == jit->context.x[4] &&
+					ref->context.x[2] == jit->context.x[2]);
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -1286,6 +1374,7 @@ void c64_test_rv64(void) {
 	compressed();
 	rvc_compress_roundtrip();
 	opt11a_inline_helpers();
+	opt15_fp_and_licm();
 	floating_encodings();
 	materialization();
 	predicates();

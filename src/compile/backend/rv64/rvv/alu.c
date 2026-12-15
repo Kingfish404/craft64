@@ -3,12 +3,12 @@
 #include <stddef.h>
 
 static void read_low64(rv_emitter *e, unsigned q, unsigned dst) {
-	if (q < 8 && (e->f_loaded & rv_v_bit(q)) &&
+	if (e->f_reg[q] && (e->f_loaded & rv_v_bit(q)) &&
 		((e->f_double | e->f_dirty) & rv_v_bit(q))) {
 		/* A scalar S write clears bits 63:32, a clean FLW cache fill
 			leaves those bits in the backing guest context. */
 		bool dbl = (e->f_double & rv_v_bit(q)) != 0;
-		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, dst, 10u + q, 0));
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, dst, e->f_reg[q], 0));
 		if (!dbl)
 			rv_extend(e, dst, dst, 32, false);
 	} else {
@@ -742,14 +742,15 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			break;
 		default: break;
 		}
-		if (d < 8) {
-			rv_put(e, rv_float(RV_FMOVE_FROM_INT, 1, 0, 10u + d, R_A0, 0));
+		unsigned fd = e->f_reg[d];
+		if (fd) {
+			rv_put(e, rv_float(RV_FMOVE_FROM_INT, 1, 0, fd, R_A0, 0));
 			e->q_loaded &= ~rv_v_bit(d);
 			e->q_dirty &= ~rv_v_bit(d);
-			e->f_loaded |= (uint8_t)rv_v_bit(d);
-			e->f_dirty |= (uint8_t)rv_v_bit(d);
-			e->f_double |= (uint8_t)rv_v_bit(d);
-			e->f_ever_used = true;
+			e->f_loaded |= rv_v_bit(d);
+			e->f_dirty |= rv_v_bit(d);
+			e->f_double |= rv_v_bit(d);
+			rv_f_mark_used(e, fd);
 		} else {
 			int off = rv_v_vec_offset(d);
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_A0, off));
@@ -776,7 +777,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	uint32_t reads = h->effects.read_vec, reserved = reads | rv_v_bit(d);
 	while (reads) {
 		unsigned rq = (unsigned)__builtin_ctz(reads);
-		if (rq < 8 && (e->f_dirty & rv_v_bit(rq))) {
+		if (e->f_dirty & rv_v_bit(rq)) {
 			rv_v_flush_scalar_one(e, rq);
 			e->q_loaded &= ~rv_v_bit(rq);
 		}
@@ -805,8 +806,6 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 	e->q_dirty |= rv_v_bit(d);
 	e->q_loaded |= rv_v_bit(d);
-	if (d < 8) {
-		e->f_loaded &= (uint8_t)~rv_v_bit(d);
-		e->f_dirty &= (uint8_t)~rv_v_bit(d);
-	}
+	e->f_loaded &= ~rv_v_bit(d);
+	e->f_dirty &= ~rv_v_bit(d);
 }

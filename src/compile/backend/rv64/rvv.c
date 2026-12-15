@@ -24,14 +24,14 @@ void rv_v_context_mem(rv_emitter *e, bool store, unsigned q) {
 	rv_put(e, rv_vmem(store, e->q_size, q, R_T0));
 }
 void rv_v_flush_scalar_one(rv_emitter *e, unsigned q) {
-	if (q < 8 && (e->f_dirty & rv_v_bit(q))) {
+	if (e->f_reg[q] && (e->f_dirty & rv_v_bit(q))) {
 		int off = rv_v_vec_offset(q);
 		bool dbl = (e->f_double & rv_v_bit(q)) != 0;
-		rv_put(e, rv_s(RV_FSTORE, dbl ? 3u : 2u, rv_ctx(e), 10u + q, off));
+		rv_put(e, rv_s(RV_FSTORE, dbl ? 3u : 2u, rv_ctx(e), e->f_reg[q], off));
 		if (!dbl)
 			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), 0, off + 4));
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
-		e->f_dirty &= (uint8_t)~rv_v_bit(q);
+		e->f_dirty &= ~rv_v_bit(q);
 	}
 }
 void rv_v_flush_fflags_nx(rv_emitter *e) {
@@ -54,7 +54,7 @@ void rv_v_flush_fflags_nx(rv_emitter *e) {
 	e->scalar_fp_pending = false;
 	e->rvv_fp_pending = false;
 }
-void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint8_t f_double,
+void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint32_t f_dirty, uint32_t f_double,
 							bool flush_fflags) {
 	if (q_dirty) {
 		rv_put(e, rv_vset(1));
@@ -64,15 +64,18 @@ void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint
 				rv_put(e, rv_vmem(true, 1, q, R_T0));
 			}
 	}
-	for (unsigned q = 0; q < 8; ++q)
-		if (f_dirty & rv_v_bit(q)) {
-			int off = rv_v_vec_offset(q);
-			bool dbl = (f_double & rv_v_bit(q)) != 0;
-			rv_put(e, rv_s(RV_FSTORE, dbl ? 3u : 2u, rv_ctx(e), 10u + q, off));
-			if (!dbl)
-				rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), 0, off + 4));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
-		}
+	while (f_dirty) {
+		unsigned q = (unsigned)__builtin_ctz(f_dirty);
+		f_dirty &= f_dirty - 1u;
+		if (!e->f_reg[q])
+			continue;
+		int off = rv_v_vec_offset(q);
+		bool dbl = (f_double & rv_v_bit(q)) != 0;
+		rv_put(e, rv_s(RV_FSTORE, dbl ? 3u : 2u, rv_ctx(e), e->f_reg[q], off));
+		if (!dbl)
+			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), 0, off + 4));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
+	}
 	if (flush_fflags) {
 		rv_put(e, rv_csr(R_T0, 2, 0, 1));          /* frflags t0 */
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 1)); /* NX bit only */
@@ -82,6 +85,17 @@ void rv_vector_cold_state(rv_emitter *e, uint32_t q_dirty, uint8_t f_dirty, uint
 		rv_put(e, rv_i(RV_IMM, R_T0, 6, R_T0, 16));
 		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
 		rv_bind(e, exact, rv_offset(e));
+	}
+}
+void rv_vector_cold_f_reload(rv_emitter *e) {
+	uint32_t m = e->f_loaded;
+	while (m) {
+		unsigned q = (unsigned)__builtin_ctz(m);
+		m &= m - 1u;
+		if (!e->f_reg[q])
+			continue;
+		bool dbl = (e->f_double & rv_v_bit(q)) != 0;
+		rv_put(e, rv_i(RV_FLOAD, e->f_reg[q], dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
 	}
 }
 static void snapshot(rv_emitter *e) {
@@ -114,11 +128,34 @@ void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask) {
 	e->q_dirty = mask;
 	e->q_size = 0;
 }
+void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t dbl_mask) {
+	uint32_t all = mask | ro_mask;
+	if (!all)
+		return;
+	uint32_t m = all;
+	while (m) {
+		unsigned q = (unsigned)__builtin_ctz(m);
+		m &= m - 1u;
+		bool dbl = (dbl_mask & rv_v_bit(q)) != 0;
+		rv_put(e, rv_i(RV_FLOAD, e->f_reg[q], dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
+		rv_f_mark_used(e, e->f_reg[q]);
+	}
+	e->loop_f_pin = mask;
+	e->loop_f_ro = ro_mask;
+	e->loop_f_double = dbl_mask;
+	e->f_loaded = all;
+	e->f_dirty = mask;
+	e->f_double = dbl_mask;
+}
 void rv_vector_loop_sync(rv_emitter *e) {
-	/* Flush scalar-FP dirty cache BEFORE reloading pinned RVV vectors so a
-		register written via fa0..fa7 is visible in ctx->v[] before reload_q. */
-	for (unsigned q = 0; q < 8; ++q)
+	/* Flush non-pinned scalar-FP dirty cache BEFORE reloading pinned RVV vectors so a
+		register written via f_reg[] is visible in ctx->v[] before reload_q. */
+	uint32_t flush_f = e->f_dirty & ~e->loop_f_pin;
+	while (flush_f) {
+		unsigned q = (unsigned)__builtin_ctz(flush_f);
+		flush_f &= flush_f - 1u;
 		rv_v_flush_scalar_one(e, q);
+	}
 	uint32_t all_pin = e->loop_q_pin | e->loop_q_ro;
 	uint32_t flush_q = e->q_dirty & ~e->loop_q_pin;
 	uint32_t reload_q = all_pin & ~e->q_loaded;
@@ -131,6 +168,14 @@ void rv_vector_loop_sync(rv_emitter *e) {
 		for (unsigned q = 0; q < 32; ++q)
 			if (reload_q & rv_v_bit(q))
 				rv_v_context_mem(e, false, q);
+	}
+	uint32_t all_f_pin = e->loop_f_pin | e->loop_f_ro;
+	uint32_t reload_f = all_f_pin & ~e->f_loaded;
+	while (reload_f) {
+		unsigned q = (unsigned)__builtin_ctz(reload_f);
+		reload_f &= reload_f - 1u;
+		bool dbl = (e->loop_f_double & rv_v_bit(q)) != 0;
+		rv_put(e, rv_i(RV_FLOAD, e->f_reg[q], dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
 	}
 	if (!e->loop_defers_fflags) {
 		rv_v_flush_fflags_nx(e);
@@ -145,7 +190,9 @@ void rv_vector_loop_sync(rv_emitter *e) {
 	e->q_loaded = all_pin;
 	e->q_dirty = e->loop_q_pin;
 	e->q_size = 0;
-	e->f_loaded = 0;
+	e->f_loaded = all_f_pin;
+	e->f_dirty = e->loop_f_pin;
+	e->f_double = e->loop_f_double;
 }
 void rv_vector_cold_store(rv_emitter *e, uint32_t q_dirty) {
 	if (!q_dirty)
@@ -173,8 +220,12 @@ void rv_vector_flush(rv_emitter *e) {
 		snapshot(e);
 		e->q_dirty = 0;
 	}
-	for (unsigned q = 0; q < 8; ++q)
+	uint32_t dirty = e->f_dirty;
+	while (dirty) {
+		unsigned q = (unsigned)__builtin_ctz(dirty);
+		dirty &= dirty - 1u;
 		rv_v_flush_scalar_one(e, q);
+	}
 	rv_v_flush_fflags_nx(e);
 	e->q_loaded = 0;
 	e->q_size = 0;
@@ -499,7 +550,7 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			} else {
 				for (unsigned k = 0; k < h->count; ++k) {
 					unsigned q = c64_transfer_register(h, k);
-					if (q < 8 && (e->f_dirty & rv_v_bit(q))) {
+					if (e->f_dirty & rv_v_bit(q)) {
 						rv_v_flush_scalar_one(e, q);
 						e->q_loaded &= ~rv_v_bit(q);
 					}
@@ -508,10 +559,18 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 				for (unsigned k = 0; k < h->count; ++k)
 					rv_v_load(e, c64_transfer_register(h, k));
 			}
+		} else if (h->id != C64_H_LD1R && h->load && h->count == 2 &&
+					(h->size == 4 || h->size == 8)) {
+			unsigned q0 = c64_transfer_register(h, 0), q1 = c64_transfer_register(h, 1);
+			if (q0 != q1 && e->f_reg[q0] && e->f_reg[q1]) {
+				rv_v_flush_scalar_one(e, q0);
+				rv_v_flush_one(e, q0);
+				pre_overwritten |= rv_v_bit(q0);
+			}
 		} else if (h->id != C64_H_LD1R && !h->load) {
 			for (unsigned k = 0; k < h->count; ++k) {
 				unsigned q = c64_transfer_register(h, k);
-				bool cached_f = q < 8 && (h->size == 4 || h->size == 8) &&
+				bool cached_f = e->f_reg[q] && (h->size == 4 || h->size == 8) &&
 								(e->f_loaded & rv_v_bit(q)) &&
 								(bool)(e->f_double & rv_v_bit(q)) == (h->size == 8);
 				if (!cached_f) {
@@ -527,7 +586,7 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 		vc = &e->vec_cold[e->vec_cold_count++];
 		*vc = (struct rv_vec_cold){.origin = i,
 									.q_dirty = e->q_dirty & ~pre_overwritten,
-									.f_dirty = (uint8_t)(e->f_dirty & ~pre_overwritten),
+									.f_dirty = e->f_dirty & ~pre_overwritten,
 									.f_double = e->f_double,
 									.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
 									.defer_flag = rv_v_needs_defer_flag(e, i)};
@@ -561,20 +620,32 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 				int base_disp = (int)h->offset;
 				unsigned w = h->size == 8 ? 3u : h->size == 4 ? 2u : h->size == 2 ? 1u : 0u;
 				if (h->load) {
-					if (h->count == 1 && (h->size == 4 || h->size == 8) &&
-						c64_transfer_register(h, 0) < 8) {
-						unsigned q = c64_transfer_register(h, 0);
-						vec_deopt(e, vc, h, i, 0);
-						rv_put(e, rv_i(RV_FLOAD, 10u + q, h->size == 8 ? 3u : 2u, base, base_disp));
-						e->q_loaded &= ~rv_v_bit(q);
-						e->q_dirty &= ~rv_v_bit(q);
-						e->f_loaded |= (uint8_t)rv_v_bit(q);
-						e->f_dirty |= (uint8_t)rv_v_bit(q);
-						if (h->size == 8)
-							e->f_double |= (uint8_t)rv_v_bit(q);
-						else
-							e->f_double &= (uint8_t)~rv_v_bit(q);
-						e->f_ever_used = true;
+					bool pair_f = h->count == 2 && (h->size == 4 || h->size == 8) &&
+									c64_transfer_register(h, 0) != c64_transfer_register(h, 1) &&
+									e->f_reg[c64_transfer_register(h, 0)] &&
+									e->f_reg[c64_transfer_register(h, 1)];
+					if ((h->count == 1 && (h->size == 4 || h->size == 8) &&
+						e->f_reg[c64_transfer_register(h, 0)]) || pair_f) {
+						for (unsigned k = 0; k < h->count; ++k) {
+							unsigned q = c64_transfer_register(h, k);
+							unsigned fr = e->f_reg[q];
+							vec_deopt(e, vc, h, i, k);
+							rv_put(e, rv_i(RV_FLOAD, fr, h->size == 8 ? 3u : 2u, base,
+											base_disp + (int)(k * h->size)));
+						}
+						for (unsigned k = 0; k < h->count; ++k) {
+							unsigned q = c64_transfer_register(h, k);
+							unsigned fr = e->f_reg[q];
+							e->q_loaded &= ~rv_v_bit(q);
+							e->q_dirty &= ~rv_v_bit(q);
+							e->f_loaded |= rv_v_bit(q);
+							e->f_dirty |= rv_v_bit(q);
+							if (h->size == 8)
+								e->f_double |= rv_v_bit(q);
+							else
+								e->f_double &= ~rv_v_bit(q);
+							rv_f_mark_used(e, fr);
+						}
 					} else {
 						for (unsigned k = 0; k < h->count; ++k) {
 							vec_deopt(e, vc, h, i, k);
@@ -588,21 +659,19 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 							rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff + 8));
 							e->q_loaded &= ~rv_v_bit(q);
 							e->q_dirty &= ~rv_v_bit(q);
-							if (q < 8) {
-								e->f_loaded &= (uint8_t)~rv_v_bit(q);
-								e->f_dirty &= (uint8_t)~rv_v_bit(q);
-							}
+							e->f_loaded &= ~rv_v_bit(q);
+							e->f_dirty &= ~rv_v_bit(q);
 						}
 					}
 				} else {
 					for (unsigned k = 0; k < h->count; ++k) {
 						unsigned q = c64_transfer_register(h, k);
-						bool cached_f = q < 8 && (h->size == 4 || h->size == 8) &&
+						bool cached_f = e->f_reg[q] && (h->size == 4 || h->size == 8) &&
 										(e->f_loaded & rv_v_bit(q)) &&
 										(bool)(e->f_double & rv_v_bit(q)) == (h->size == 8);
 						if (cached_f) {
 							vec_deopt(e, vc, h, i, k);
-							rv_put(e, rv_s(RV_FSTORE, h->size == 8 ? 3u : 2u, base, 10u + q,
+							rv_put(e, rv_s(RV_FSTORE, h->size == 8 ? 3u : 2u, base, e->f_reg[q],
 											base_disp + (int)(k * h->size)));
 						} else {
 							int voff = rv_v_vec_offset(q);
@@ -675,10 +744,8 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			}
 			e->q_dirty |= rv_v_bit(q);
 			e->q_loaded |= rv_v_bit(q);
-			if (q < 8) {
-				e->f_loaded &= (uint8_t)~rv_v_bit(q);
-				e->f_dirty &= (uint8_t)~rv_v_bit(q);
-			}
+			e->f_loaded &= ~rv_v_bit(q);
+			e->f_dirty &= ~rv_v_bit(q);
 		}
 	} else if (h->lane) {
 		unsigned w = h->size == 8 ? 3u : h->size == 4 ? 2u : h->size == 2 ? 1u : 0u;
@@ -701,10 +768,8 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_put(e, rv_s(RV_STORE, w, rv_ctx(e), load_tmps[k], rv_v_vec_offset(q) + lane_disp));
 				e->q_loaded &= ~rv_v_bit(q);
 				e->q_dirty &= ~rv_v_bit(q);
-				if (q < 8) {
-					e->f_loaded &= (uint8_t)~rv_v_bit(q);
-					e->f_dirty &= (uint8_t)~rv_v_bit(q);
-				}
+				e->f_loaded &= ~rv_v_bit(q);
+				e->f_dirty &= ~rv_v_bit(q);
 			}
 		} else {
 			for (unsigned k = 0; k < h->count; ++k) {
@@ -735,7 +800,7 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_v_config(e, 1);
 			for (unsigned k = 0; k < h->count; ++k) {
 				unsigned q = c64_transfer_register(h, k);
-				if (q < 8 && (e->f_dirty & rv_v_bit(q))) {
+				if (e->f_dirty & rv_v_bit(q)) {
 					rv_v_flush_scalar_one(e, q);
 					e->q_loaded &= ~rv_v_bit(q);
 				}
@@ -764,29 +829,39 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 				unsigned q = h->rd + k;
 				e->q_dirty |= rv_v_bit(q);
 				e->q_loaded |= rv_v_bit(q);
-				if (q < 8) {
-					e->f_loaded &= (uint8_t)~rv_v_bit(q);
-					e->f_dirty &= (uint8_t)~rv_v_bit(q);
-				}
+				e->f_loaded &= ~rv_v_bit(q);
+				e->f_dirty &= ~rv_v_bit(q);
 			}
 		}
 	} else if (h->size < 16) {
 		unsigned w = h->size == 8 ? 3u : h->size == 4 ? 2u : h->size == 2 ? 1u : 0u;
 		if (h->load) {
-			if (h->count == 1 && (h->size == 4 || h->size == 8) &&
-				c64_transfer_register(h, 0) < 8) {
-				unsigned q = c64_transfer_register(h, 0);
-				vec_deopt(e, vc, h, i, 0);
-				rv_put(e, rv_i(RV_FLOAD, 10u + q, h->size == 8 ? 3u : 2u, R_A0, 0));
-				e->q_loaded &= ~rv_v_bit(q);
-				e->q_dirty &= ~rv_v_bit(q);
-				e->f_loaded |= (uint8_t)rv_v_bit(q);
-				e->f_dirty |= (uint8_t)rv_v_bit(q);
-				if (h->size == 8)
-					e->f_double |= (uint8_t)rv_v_bit(q);
-				else
-					e->f_double &= (uint8_t)~rv_v_bit(q);
-				e->f_ever_used = true;
+			bool pair_f = h->count == 2 && (h->size == 4 || h->size == 8) &&
+							c64_transfer_register(h, 0) != c64_transfer_register(h, 1) &&
+							e->f_reg[c64_transfer_register(h, 0)] &&
+							e->f_reg[c64_transfer_register(h, 1)];
+			if ((h->count == 1 && (h->size == 4 || h->size == 8) &&
+				e->f_reg[c64_transfer_register(h, 0)]) || pair_f) {
+				for (unsigned k = 0; k < h->count; ++k) {
+					unsigned q = c64_transfer_register(h, k);
+					unsigned fr = e->f_reg[q];
+					vec_deopt(e, vc, h, i, k);
+					rv_put(e, rv_i(RV_FLOAD, fr, h->size == 8 ? 3u : 2u, R_A0,
+									(int)(k * h->size)));
+				}
+				for (unsigned k = 0; k < h->count; ++k) {
+					unsigned q = c64_transfer_register(h, k);
+					unsigned fr = e->f_reg[q];
+					e->q_loaded &= ~rv_v_bit(q);
+					e->q_dirty &= ~rv_v_bit(q);
+					e->f_loaded |= rv_v_bit(q);
+					e->f_dirty |= rv_v_bit(q);
+					if (h->size == 8)
+						e->f_double |= rv_v_bit(q);
+					else
+						e->f_double &= ~rv_v_bit(q);
+					rv_f_mark_used(e, fr);
+				}
 			} else {
 				for (unsigned k = 0; k < h->count; ++k) {
 					vec_deopt(e, vc, h, i, k);
@@ -800,21 +875,19 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 					rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff + 8));
 					e->q_loaded &= ~rv_v_bit(q);
 					e->q_dirty &= ~rv_v_bit(q);
-					if (q < 8) {
-						e->f_loaded &= (uint8_t)~rv_v_bit(q);
-						e->f_dirty &= (uint8_t)~rv_v_bit(q);
-					}
+					e->f_loaded &= ~rv_v_bit(q);
+					e->f_dirty &= ~rv_v_bit(q);
 				}
 			}
 		} else {
 			for (unsigned k = 0; k < h->count; ++k) {
 				unsigned q = c64_transfer_register(h, k);
-				bool cached_f = q < 8 && (h->size == 4 || h->size == 8) &&
+				bool cached_f = e->f_reg[q] && (h->size == 4 || h->size == 8) &&
 								(e->f_loaded & rv_v_bit(q)) &&
 								(bool)(e->f_double & rv_v_bit(q)) == (h->size == 8);
 				if (cached_f) {
 					vec_deopt(e, vc, h, i, k);
-					rv_put(e, rv_s(RV_FSTORE, h->size == 8 ? 3u : 2u, R_A0, 10u + q,
+					rv_put(e, rv_s(RV_FSTORE, h->size == 8 ? 3u : 2u, R_A0, e->f_reg[q],
 									(int)(k * h->size)));
 				} else {
 					int voff = rv_v_vec_offset(q);
@@ -831,7 +904,7 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 		for (unsigned k = 0; k < h->count; ++k) {
 			unsigned q = c64_transfer_register(h, k);
 			if (!h->load) {
-				if (q < 8 && (e->f_dirty & rv_v_bit(q))) {
+				if (e->f_dirty & rv_v_bit(q)) {
 					rv_v_flush_scalar_one(e, q);
 					e->q_loaded &= ~rv_v_bit(q);
 				}
@@ -844,10 +917,8 @@ static void memory(rv_emitter *e, const c64_helper *h, unsigned i) {
 			if (h->load) {
 				e->q_dirty |= rv_v_bit(q);
 				e->q_loaded |= rv_v_bit(q);
-				if (q < 8) {
-					e->f_loaded &= (uint8_t)~rv_v_bit(q);
-					e->f_dirty &= (uint8_t)~rv_v_bit(q);
-				}
+				e->f_loaded &= ~rv_v_bit(q);
+				e->f_dirty &= ~rv_v_bit(q);
 			}
 		}
 	}

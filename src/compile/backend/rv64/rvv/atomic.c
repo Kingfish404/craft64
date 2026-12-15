@@ -431,12 +431,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
 		else if (e->q_size)
 			rv_put(e, rv_vset(e->q_size));
-		for (unsigned q = 0; q < 8; ++q)
-			if (e->f_loaded & (1u << q)) {
-				bool dbl = (e->f_double & (1u << q)) != 0;
-				rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
-							(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
-			}
+		rv_vector_cold_f_reload(e);
 		rv_bind(e, same, rv_offset(e));
 		return;
 	}
@@ -459,11 +454,32 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_A2, 8));
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff));
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff + 8));
+			e->q_loaded &= ~rv_v_bit(h->rd);
+			e->q_dirty &= ~rv_v_bit(h->rd);
+			e->f_loaded &= ~rv_v_bit(h->rd);
+			e->f_dirty &= ~rv_v_bit(h->rd);
+		} else if (e->f_reg[h->rd]) {
+			unsigned fr = e->f_reg[h->rd];
+			atomic_deopt(e, vc, C64_ACCESS_READ, h->size, i);
+			rv_put(e, rv_i(RV_FLOAD, fr, h->size == 8 ? 3u : 2u, R_A2, 0));
+			e->q_loaded &= ~rv_v_bit(h->rd);
+			e->q_dirty &= ~rv_v_bit(h->rd);
+			e->f_loaded |= rv_v_bit(h->rd);
+			e->f_dirty |= rv_v_bit(h->rd);
+			if (h->size == 8)
+				e->f_double |= rv_v_bit(h->rd);
+			else
+				e->f_double &= ~rv_v_bit(h->rd);
+			rv_f_mark_used(e, fr);
 		} else {
 			atomic_deopt(e, vc, C64_ACCESS_READ, h->size, i);
 			rv_put(e, rv_i(RV_LOAD, R_T0, h->size == 8 ? 3u : 6u, R_A2, 0));
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff));
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff + 8));
+			e->q_loaded &= ~rv_v_bit(h->rd);
+			e->q_dirty &= ~rv_v_bit(h->rd);
+			e->f_loaded &= ~rv_v_bit(h->rd);
+			e->f_dirty &= ~rv_v_bit(h->rd);
 		}
 		rv_count(e, offsetof(c64_native_frame, direct_loads));
 		return;

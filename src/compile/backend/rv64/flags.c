@@ -62,12 +62,7 @@ static void resolve_call(rv_emitter *e) {
 		rv_vector_cold_reload(e, e->q_loaded, (uint8_t)e->q_size);
 	else if (e->q_size)
 		rv_put(e, rv_vset(e->q_size));
-	for (unsigned q = 0; q < 8; ++q)
-		if (e->f_loaded & (1u << q)) {
-			bool dbl = (e->f_double & (1u << q)) != 0;
-			rv_put(e, rv_i(RV_FLOAD, 10u + q, dbl ? 3u : 2u, rv_ctx(e),
-						(int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128))));
-		}
+	rv_vector_cold_f_reload(e);
 }
 
 void rv_predicate(rv_emitter *e, c64_condition cond) {

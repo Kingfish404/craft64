@@ -124,6 +124,22 @@ void rv_li(rv_emitter *e, unsigned rd, uint64_t v) {
 			return;
 		}
 	}
+	if (e->loop_const_live) {
+		for (unsigned k = 0; k < e->loop_const_count; ++k) {
+			unsigned reg = e->loop_const[k].reg;
+			if (rd == reg)
+				continue;
+			int64_t diff = (int64_t)(v - e->loop_const[k].val);
+			if (diff == 0) {
+				rv_move(e, rd, reg);
+				return;
+			}
+			if (diff >= -2048 && diff <= 2047) {
+				rv_addi(e, rd, reg, (int)diff);
+				return;
+			}
+		}
+	}
 	uint64_t upper = (v - (uint64_t)(int64_t)low) >> 12;
 	if (v == c64_sign_extend(v, 32)) {
 		rv_put(e, rv_u(RV_LUI, rd, (unsigned)upper & 0xfffff));
