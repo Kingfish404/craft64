@@ -14,9 +14,9 @@ Instructions for AI coding and operations agents working in **CRaft64** (an AArc
   - `os/` - `format/` (`elf/`, `macho/`), `linux/` (sandbox & `--desktop` threads/fork/exec/IPC/VFS/signals), `darwin/` (Darwin personality & libSystem), `loader/` (warm ELF loader).
   - `cli/` - Launcher (`craft64`) and standalone compiler worker (`craft64-compiler-worker`).
 - `tests/` - Unit tests, AArch64 oracle corpus, formal SMT/C checks (`formal/`), libFuzzer & RV64 differential/MT fuzzers (`fuzz/`), CLI/integration/desktop/concurrency/app/game/benchmark harnesses (`bench/`, `integration/`).
-- `tools/` - Build, cross-packaging, RV64 installer/QEMU helpers, static hygiene/doc/name/architecture checks (`check/`), and desktop helpers (`tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
+- `tools/` - Build, cross-packaging, RV64 installer/QEMU helpers, static hygiene/doc/name/app/architecture checks (`check/`), unified app/shell/binfmt/completion helpers (`tools/app/craft64-app`, `tools/shell/craft64-shell`, `tools/binfmt/craft64-binfmt`, `tools/completions/`), and desktop helpers (`tools/desktop/craft64-desktop-register`, `tools/desktop/craft64-appctl`, `tools/desktop/craft64-wm-decor`, `tools/desktop/craft64-virgl-server`).
 - `docs/` - Architecture, ABI/IPC/memory specs, build guides, and RV64 benchmark reports.
-- `app/` - Machine-readable desktop application runbooks (`README.md`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`, `obsidian.md`, `qq.md`).
+- `app/` - Agent-oriented application deployment runbooks (`README.md`, `schema.json`, `steam.md`, `wps.md`, `weixin.md`, `easyeda-pro.md`, `feishu.md`, `dingtalk.md`, `obsidian.md`, `qq.md`, `sublime-text.md`, `reaper.md`, `geekbench.md`, plus `cli/`, `android/`, `darwin/`, `container/`).
 
 ## Build & Test Commands
 
@@ -53,6 +53,6 @@ RV64_HOST=<user@rv64-host> ./tools/rv64/install.sh
 
 ## Desktop Application Runbooks (`app/`)
 
-- Follow [app/README.md](app/README.md) when installing, configuring, or launching ARM64 desktop applications under `--desktop`.
-- **Mandatory risk confirmation**: Before following any runbook in `app/`, check for a `[!CAUTION]` / `AGENT CONFIRMATION REQUIRED` banner (notably [app/weixin.md](app/weixin.md) for WeChat account-ban risk). Present the warning and obtain explicit user confirmation before setting up or logging into that application.
-- Never install ARM64 payloads into host `/usr`, never overwrite a running `craft64` binary in place (stage + atomic `mv`), and use `craft64-appctl` for process cleanup.
+- Follow [app/README.md](app/README.md) and [app/schema.json](app/schema.json) when deploying, registering, or launching ARM64 applications (`craft64 app validate/register/run/quit`, `craft64 shell`).
+- **Mandatory risk confirmation**: Before following any runbook in `app/`, check for a `[!CAUTION]` / `AGENT CONFIRMATION REQUIRED` banner (notably [app/weixin.md](app/weixin.md) for WeChat account-ban risk). Present the warning and obtain explicit user confirmation before passing `--accept-risk`, setting up, or logging into that application.
+- Never install ARM64 payloads into host `/usr`, never overwrite a running `craft64` binary in place (stage + atomic `mv`), and use `craft64 app quit <id>` (or `craft64-appctl`) for process cleanup. Validate `app/` runbooks statically with `python3 -B tools/check/apps.py` (included in `make doc-check`).

@@ -14,17 +14,33 @@ Per-application runbooks live directly in this tree rather than in a centrally d
 
 ## 0. Agent Runbook Standards (Mandatory for AI Agents)
 
-These Markdown files under `app/` are designed as authoritative machine-readable runbooks for AI coding/operations agents. Any agent executing a runbook MUST follow these rules:
+These Markdown files under `app/` serve as an Agent-oriented deployment knowledge base paired with [schema.json](schema.json) and deterministic `craft64 app` / `craft64 shell` / `craft64 binfmt` tooling. After an AI Agent deploys and registers an application once, daily launches through desktop icons or `craft64 app run <id>` run completely independently without the repository, network, or Agent.
+
+Any AI Agent executing a runbook MUST follow this standard workflow:
+
+```text
+1. Read app/README.md and target app/<app>.md
+2. Check for [!CAUTION] / AGENT CONFIRMATION REQUIRED and obtain explicit user approval
+3. Obtain the official ARM64 package (or use a user-supplied local package) and inspect layout/dependencies
+4. Complete one-time compatibility adjustments (missing rootfs libs, conflicting bundled libs)
+5. Write local <app-dir>/app.json conforming to app/schema.json
+6. craft64 app validate <app-dir> --json
+7. craft64 app register <app-dir> [--accept-risk] [--json]
+8. craft64 app run <id> --dry-run --json
+9. Launch and verify functionality -> craft64 app quit <id> -> verify craft64 app status
+```
+
+Mandatory rules:
 
 1. **Mandatory Pre-Setup Risk Confirmation (`AGENT CONFIRMATION REQUIRED`)**:
    - Before reading past the header or running any install/config/launch commands for an application, check whether its runbook contains a `[!CAUTION]` / `AGENT CONFIRMATION REQUIRED` notice (for example, [weixin.md](weixin.md) warns that logging into WeChat under a binary translator carries an account-ban risk and users should avoid primary accounts).
-   - Whenever such a notice is present, the agent **MUST** explicitly present the warning to the user and receive **explicit confirmation** before setting up the application or launching its login flow.
-2. **No Hardcoded Usernames, Private Hosts, or Display Numbers**:
+   - Whenever such a notice is present, the agent **MUST** explicitly present the warning to the user and receive **explicit confirmation** before passing `--accept-risk`, setting up the application, or launching its login flow.
+2. **Version-Free Deployment**:
+   - Runbooks document verified compatibility requirements and known upstream differences rather than hard-pinning upstream versions or download URLs. Adapt to upstream archive layout changes when generating `<app-dir>/app.json`.
+3. **No Hardcoded Usernames, Private Hosts, or Display Numbers**:
    - Always resolve paths dynamically from `$HOME`, `${XDG_CONFIG_HOME:-$HOME/.config}`, `${XDG_DATA_HOME:-$HOME/.local/share}`, `${DISPLAY:-:0}`, and `${XAUTHORITY:-$HOME/.Xauthority}`. Do not hardcode machine-specific hostnames, usernames, or private VNC paths into scripts or documentation.
-3. **Standard Runbook Structure**:
-   - Every per-app runbook (`app/<app>.md`) follows a uniform layout: optional top `[!CAUTION]` confirmation gate -> `Binary Acquisition` -> `Dependencies & Rootfs Requirements` -> `Launcher Script` -> `Desktop Registration` -> `Verification` -> `Clean Termination & Known Pitfalls`.
 4. **Non-Destructive, Reproducible Setup**:
-   - Never install ARM64 payloads into host `/usr`, never overwrite a running `craft64` binary in place, and always use `craft64-appctl` for process cleanup.
+   - Never install ARM64 payloads into host `/usr`, never overwrite a running `craft64` binary in place, always use `craft64 app quit <id>` (or legacy wrapper `craft64-appctl`) for process cleanup, and note that `craft64 app uninstall <id>` always preserves user data.
 
 ## 1. Standard Directory & XDG Layout
 
@@ -32,16 +48,15 @@ Follow the **XDG Base Directory Specification**, **XDG Desktop Entry Specificati
 
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
-| Translator binaries & CLI wrappers | `$HOME/.local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-appctl`, `craft64-wm-decor`, `craft64-virgl-server`, `craft64-steam-compat`, desktop symlinks `craft64-<app>` -> `$HOME/Applications/<app>/run-<app>.sh`, and single-file CLI wrappers (`<cmd>` / `craft64-<cmd>`). |
+| Translator binaries & unified CLI helpers | `$HOME/.local/bin/` or `/usr/local/bin/` | `craft64`, `craft64-compiler-worker`, `craft64-app`, `craft64-shell`, `craft64-binfmt`, `craft64-desktop-register`, `craft64-appctl` (compatibility wrapper), `craft64-wm-decor`, `craft64-virgl-server`. Launch apps via `craft64 app run <id>` instead of per-app `craft64-<app>` symlinks. |
 | Single-file ARM64 CLI binaries | `$HOME/Applications/bin/` | Standalone single-binary ARM64 CLI tools (e.g., `herdr-linux-aarch64`), kept separate from multi-file GUI bundles under `$HOME/Applications/<app>/`. |
-| Self-contained ARM64 GUI app payloads | `$HOME/Applications/<app>/` | Extracted `.deb` / AppImage / archive contents + `run-<app>.sh` for desktop GUI applications. Never install ARM64 binaries into host `/usr`. |
-| Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (214 packages recorded in `packages.tsv`), passed via `--rootfs`. |
-| Application icons (source) | `$HOME/Applications/icons/` | Canonical PNG (`128x128` / `256x256`) and SVG icons named `craft64-<app>.{png,svg}`. |
-| XDG themed icons | `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/{128x128,256x256,scalable}/apps/` | Copy `craft64-<app>.{png,svg}` here and run `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor`. |
-| XDG application menu entries | `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-<app>.desktop` | Mode `0755`. Refresh index with `update-desktop-database ~/.local/share/applications`. |
-| Desktop shortcuts | `$HOME/Desktop/<App>.desktop` | Exact copies of the `.desktop` entry (mode `0755`) for `pcmanfm-qt` desktop icon rendering. |
-| App user configuration | `${XDG_CONFIG_HOME:-$HOME/.config}/<vendor>/` | Note: some remote desktop sessions override `XDG_CONFIG_HOME` for the window manager while guest apps read `$HOME/.config/<vendor>`. |
-| App persistent data / cache | `${XDG_DATA_HOME:-$HOME/.local/share}/` & `${XDG_CACHE_HOME:-$HOME/.cache}/` | Keep caches/user state out of `$HOME/Applications/<app>/` when possible so payloads remain reproducible. |
+| Self-contained ARM64 app payloads & manifest | `$HOME/Applications/<id>/` | Extracted payload + declarative `app.json` ([schema.json](schema.json)); for Android APKs, `app.json` + `app.apk` + `icon.png` sharing `$HOME/Applications/atl-rootfs/`. Never install ARM64 binaries into host `/usr`. |
+| Persistent app registry | `${XDG_DATA_HOME:-$HOME/.local/share}/craft64/apps/<id>.json` | Managed by `craft64-app`: records canonical `app_dir` (1:1 bijection with `id`), `ownership` (`managed` or `external`), `managed_files`, and `risk_accepted_sha256`. |
+| Runtime instance ledger | `${XDG_RUNTIME_DIR:-/tmp/craft64-$UID}/craft64/apps/<id>/<iid>.json` | Managed by `craft64-app`: tracks per-instance PID, PGID, start ticks, and detached helper cleanup. |
+| Tab-completion cache | `${XDG_CACHE_HOME:-$HOME/.cache}/craft64/apps.tsv` | Derived from the persistent registry (`craft64 app reindex`) and read directly by Bash/Zsh/Fish completions without launching Python. |
+| Shared ARM64 desktop sysroot | `$HOME/Applications/desktop-rootfs/` | Ubuntu 24.04 (`noble`) ARM64 user-space libraries (recorded in `packages.tsv`), auto-discovered by `craft64`. |
+| XDG themed icons & desktop entries | `${XDG_DATA_HOME:-$HOME/.local/share}/{icons/hicolor,applications}/` | Installed automatically by `craft64 app register` via `craft64-desktop-register` (`.desktop` `Exec=` invokes the installed absolute `craft64-app` binary directly, with `StartupWMClass`, `MimeType`, `components` actions, and GVFS trust metadata on `$HOME/Desktop/`). |
+| App user configuration & data | `${XDG_CONFIG_HOME:-$HOME/.config}/<vendor>/`, `${XDG_DATA_HOME:-$HOME/.local/share}/` | Kept outside `$HOME/Applications/<id>/` and always preserved by `craft64 app unregister` / `uninstall`. |
 
 ## 2. Shared ARM64 Desktop Rootfs (`desktop-rootfs`)
 
@@ -64,7 +79,7 @@ Every Craft64 desktop application MUST provide a valid XDG `.desktop` entry in `
 1. **Absolute `Exec=` paths**: Desktop sessions (such as `lxqt-session` / `openbox`) often omit `$HOME/.local/bin` from `PATH`. Always use full paths (`/home/<user>/.local/bin/craft64-<app> %U`).
 2. **Absolute `Icon=` path**: Install the icon into `~/.local/share/icons/hicolor/{128x128,256x256}/apps/craft64-<app>.png` (and `scalable/apps/` when SVG is available), and point `Icon=` in `.desktop` files to the absolute file path (e.g., `Icon=/home/<user>/.local/share/icons/hicolor/256x256/apps/craft64-<app>.png`) so LXQt/`pcmanfm-qt` renders it immediately without showing a `?` placeholder.
 3. **`StartupWMClass=`**: Set to the window's X11 `WM_CLASS` (verify with `xprop WM_CLASS`) so taskbars and launchers associate running windows with the entry.
-4. **Right-Click Desktop Actions (`Actions=`)**: Always include at least a `Quit` action (and `Restart` or sub-app actions where useful) backed by `craft64-appctl`, because closing the main window of CEF/Qt apps (Steam, WeChat, WPS) leaves helper or tray daemons running in the background:
+4. **Right-Click Desktop Actions (`Actions=`)**: Generated automatically by `craft64 app register` (backed by the installed `craft64-app` binary, plus component actions when `components` is declared), because closing the main window of CEF/Qt apps (Steam, WeChat, WPS) leaves helper or tray daemons running in the background:
 
 ```ini
 Actions=Restart;Quit;
@@ -72,12 +87,12 @@ Actions=Restart;Quit;
 [Desktop Action Restart]
 Name=Restart <App>
 Name[zh_CN]=重启 <App>
-Exec=/home/<user>/.local/bin/craft64-appctl restart <app>
+Exec=/home/<user>/.local/bin/craft64-app restart <app>
 
 [Desktop Action Quit]
 Name=Quit <App> Completely
 Name[zh_CN]=彻底退出 <App>
-Exec=/home/<user>/.local/bin/craft64-appctl quit <app>
+Exec=/home/<user>/.local/bin/craft64-app quit <app>
 ```
 
 After updating `.desktop` files or icons, run:
@@ -99,7 +114,7 @@ update-desktop-database "$HOME/.local/share/applications"
    sleep 0.1
    touch -c "$HOME/Desktop/<App>.desktop"
    ```
-   - Or run the bundled helper `tools/desktop/craft64-trust-desktop` (installed to `$HOME/.local/bin/craft64-trust-desktop`), which marks all user `$HOME/Desktop/*.desktop` shortcuts trusted and triggers the inotify refresh automatically.
+   - `craft64 app register` (via `craft64-desktop-register`) automatically marks installed `$HOME/Desktop/*.desktop` shortcuts trusted and triggers the inotify refresh. If you manually add other desktop shortcuts, [tools/desktop/craft64-trust-desktop](../tools/desktop/craft64-trust-desktop) can batch-trust `$HOME/Desktop/*.desktop`.
    - Verify with `gio info -a "metadata::trust,metadata::trusted" "$HOME/Desktop/<App>.desktop"` (both must report `true`).
 
 ### 3.2 Panel Launcher (`tint2`) & Window-Frame Right-Click Menu (`openbox`)
@@ -109,7 +124,7 @@ On lightweight X11 desktop sessions running `openbox` (`$XDG_CONFIG_HOME/openbox
 - **Panel launcher icons (`tint2`)**: Add `launcher_item_app = /home/<user>/.local/share/applications/craft64-<app>.desktop` in `tint2rc`, then reload live with `kill -USR1 "$(pgrep -x tint2)"`.
 - **Window-frame right-click menu (`程序框右键菜单`)**: Openbox's default `client-menu` only sends `WM_DELETE_WINDOW` (`Close`), which does not terminate background helpers (`steamwebhelper`, `wpscloudsvr`, `promecefpluginhost`). Register a custom `craft64-client-menu` in `openbox/menu.xml` and bind Titlebar/Bottom/Icon right-click and `Alt+Space` in `openbox/rc.xml` to `craft64-client-menu`, including:
   - `Close Window / 关闭窗口` (`<action name="Close"/>`)
-  - `Quit App Completely / 彻底退出应用` (`<action name="Execute"><command>/home/<user>/.local/bin/craft64-appctl kill-active</command></action>`)
+  - `Quit App Completely / 彻底退出应用` (`<action name="Execute"><command>/home/<user>/.local/bin/craft64-app kill-active</command></action>`)
 - **Native decorations for frameless CSD apps (fixing window dragging permanently)**: Some frameless CSD applications running in software CEF mode (notably Steam's `CBrowserComposerSystem`, where CEF's native X11 child window intercepts `ButtonPress` before SDL3's `SDL_SetWindowHitTest`) fail to initiate `_NET_WM_MOVERESIZE` drags on Openbox. Even worse, in Openbox 3.6.x a client's `_MOTIF_WM_HINTS` (`decorations=0`) overrides `<application><decor>yes</decor></application>` in `openbox/rc.xml` whenever `steamwebhelper` maps or recreates a window. Deploy the event-driven X11 helper [tools/desktop/craft64-wm-decor](../tools/desktop/craft64-wm-decor) to `$HOME/.local/bin/craft64-wm-decor` (0% idle CPU, blocked in `XNextEvent`) and auto-start it from `run-steam.sh` alongside `<decor>yes</decor>` rules in `openbox/rc.xml`. Whenever a non-override-redirect `steam`/`steamwebhelper` `NORMAL`/`DIALOG` window (`>= 300x200`, not fullscreen) sets `_MOTIF_WM_HINTS` with `decorations == 0`, `craft64-wm-decor` immediately deletes `_MOTIF_WM_HINTS`, keeping native Openbox titlebar dragging, edge resizing, and right-click `Quit App Completely` intact across helper restarts while leaving popup menus and fullscreen games undecorated:
 
 ```xml
@@ -135,14 +150,20 @@ openbox --reconfigure
 ```
 *(If `openbox` is installed in a non-standard prefix or lacks `LD_LIBRARY_PATH`, you can also send an `_OB_CONTROL = 1` X11 `ClientMessage` to the root window.)*
 
-### 3.3 Unified Lifecycle Helper (`craft64-appctl`)
+### 3.3 Unified App & Shell Lifecycle (`craft64 app` / `craft64 shell`)
 
-Deploy [tools/desktop/craft64-appctl](../tools/desktop/craft64-appctl) to `$HOME/.local/bin/craft64-appctl` (`chmod +x`) for safe, full-tree lifecycle management across all Craft64 applications (including children re-executed in-process via `--cmdline-fd` when launchers export `CRAFT64_APP=<app>`):
+Use `craft64 app` (implemented by [tools/app/craft64-app](../tools/app/craft64-app); [tools/desktop/craft64-appctl](../tools/desktop/craft64-appctl) remains as a thin compatibility wrapper) for deterministic manifest validation, desktop registration, launching, and strict instance-level process cleanup:
 
-- `craft64-appctl status`: Shows running state, process count, and total RSS for `steam`, `weixin`, `wps`, `easyeda-pro`, `feishu`, `dingtalk`, `obsidian`, and `qq`.
-- `craft64-appctl quit <steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq|all>`: Sends `SIGTERM` to all matching Craft64 processes for that app, waits up to 2 s for clean flush, sends `SIGKILL` to any remaining stragglers, and cleans stale IPC (such as Steam `/dev/shm` handles).
-- `craft64-appctl restart <steam|weixin|wps|easyeda-pro|feishu|dingtalk|obsidian|qq>`: Cleanly quits then relaunches the app detached.
-- `craft64-appctl kill-active`: Invoked by Openbox's window-frame right-click menu; inspects `_NET_ACTIVE_WINDOW` via `xprop`, maps `_NET_WM_PID` / process ancestry / `WM_CLASS` to the owning Craft64 application, and terminates the entire process tree while protecting core desktop services (`openbox`, `tint2`, `labwc`, `wayvnc`, `Xwayland`, `pcmanfm-qt`, `lxqt-*`, `Xtigervnc`, `sshd`, `craft64-wm-decor`, `craft64-virgl-server`).
+- `craft64 app validate <app-dir|id> [--json]`: Validates `app.json` against [schema.json](schema.json) and verifies local executable/icon/hook paths.
+- `craft64 app register <app-dir> [--accept-risk] [--json]`: Registers `<app-dir>` with strict 1:1 `id <-> app_dir` uniqueness, generates icons and `.desktop` entries (with `Restart`, `Quit`, and `components` actions), and updates `apps.tsv` for Tab completion.
+- `craft64 app install <pkg.deb|app.apk> [--id <id>] [--name <name>] [--accept-risk] [--json]`: Locally unpacks a `.deb` or `.apk` into a fresh `$HOME/Applications/<id>/` directory, generates an initial `app.json`, and registers it (`ownership: "managed"`).
+- `craft64 app run <id> [--component <c>] [--dry-run [--json]] [--accept-risk] [-- <app-args...>]`: Launches the application (or prints a side-effect-free JSON launch plan with `--dry-run --json`), injecting pre-exec `CRAFT64_APP` and `CRAFT64_APP_INSTANCE` tags.
+- `craft64 app status [id] [--json]`: Reports live instances, PIDs, and PSS/RSS memory usage.
+- `craft64 app quit <id|all> [--instance <iid>] [--json]`: Cleanly stops one instance (requiring instance-level ownership evidence) or all instances of an app (`SIGTERM` -> 2 s grace -> `SIGKILL`), retaining the ledger until detached `setsid` helpers exit, then runs optional `hooks.post_quit`.
+- `craft64 app restart <id> [--accept-risk]`: Validates launch preconditions and risk confirmation before stopping and relaunching.
+- `craft64 app unregister <id>` / `craft64 app uninstall <id>`: Refuses while instances are alive; `uninstall` removes only `managed` payloads and desktop files while always preserving user data.
+- `craft64 app reindex [--refresh-desktop]`: Rebuilds `apps.tsv` strictly from the persistent registry.
+- `craft64 shell [linux|android|darwin|container] [-- <cmd...>]`: Enters an interactive ARM64 compatibility shell while preserving controlling terminal, signals, and guest exit codes.
 
 ### 3.4 Wayland + Xwayland / `wayvnc` Desktop Sessions (e.g., LXQt Wayland / `labwc`)
 
@@ -191,10 +212,10 @@ On RV64 distributions that run a Wayland compositor (`labwc`) + `Xwayland :0` + 
    - Leave `--artifact-cache` unset by default (only pass `--artifact-cache "$CRAFT64_ARTIFACT_CACHE"` when explicitly overridden) so `craft64` enables its zero-disk-I/O cross-process `/dev/shm` shared translation cache (`/dev/shm/craft64-<uid>/memo-*.shm`) without writing per-block files to disk.
    - Host library thunks (`libc`, `libm`, `vDSO`, `libz`, `libzstd`, `libcrypto`, `libpixman`) are enabled automatically in desktop mode; `CRAFT64_HOST_THUNKS=1` explicitly enables extended host thunks.
 3. **Never Run Broad `pkill -9 -f craft64`**:
-   - Broad `pkill` patterns can kill your own SSH shell command line or unrelated services. Always use `craft64-appctl quit <app>` or narrow bracketed patterns (`pkill -9 -f "[s]teamrtarm64"`, `pkill -9 -f "[w]ps-office/office6"`).
+   - Broad `pkill` patterns can kill your own SSH shell command line or unrelated services. Always use `craft64 app quit <id>` (or `craft64-appctl quit <id>`) or narrow bracketed patterns (`pkill -9 -f "[s]teamrtarm64"`, `pkill -9 -f "[w]ps-office/office6"`).
 4. **Atomic Binary Deployment on RV64 Hosts**:
    - Never overwrite a running `~/.local/bin/craft64` in place (`ETXTBSY` or corrupt active mapping). Stage to `~/.local/bin/craft64.new`, `chmod +x`, and atomically `mv -f ~/.local/bin/craft64.new ~/.local/bin/craft64`.
 5. **Detached Background Daemons**:
-   - WPS spawns `wpscloudsvr` and `promecefpluginhost` in new sessions (`setsid`); Steam spawns `steamwebhelper` children; WeChat spawns `crashpad_handler`; Feishu keeps `backend`, `monitor`, `jsruntime_service`, and a tray icon alive; DingTalk minimizes to tray with `dtwebview` helpers. Always verify cleanup with `craft64-appctl status` before running CPU/memory benchmarks.
+   - WPS spawns `wpscloudsvr` and `promecefpluginhost` in new sessions (`setsid`); Steam spawns `steamwebhelper` children; WeChat spawns `crashpad_handler`; Feishu keeps `backend`, `monitor`, `jsruntime_service`, and a tray icon alive; DingTalk minimizes to tray with `dtwebview` helpers. Always verify cleanup with `craft64 app status` before running CPU/memory benchmarks.
 6. **Clean Benchmark Environment**:
-   - Stop heavy desktop apps (`craft64-appctl quit all`) and verify low load (`uptime`) and free RAM (`free -h`) before running performance suites.
+   - Stop heavy desktop apps (`craft64 app quit all`) and verify low load (`uptime`) and free RAM (`free -h`) before running performance suites.

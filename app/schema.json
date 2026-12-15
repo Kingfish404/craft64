@@ -1,0 +1,235 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://craft64.invalid/schemas/app-v1.json",
+	"title": "CRaft64 Local Application Manifest (app.json)",
+	"type": "object",
+	"additionalProperties": false,
+	"required": ["schema", "id", "name", "domain"],
+	"properties": {
+		"schema": {
+			"type": "integer",
+			"const": 1
+		},
+		"id": {
+			"type": "string",
+			"pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+			"not": {
+				"enum": [
+					"all",
+					"help",
+					"validate",
+					"register",
+					"unregister",
+					"install",
+					"uninstall",
+					"list",
+					"info",
+					"run",
+					"status",
+					"quit",
+					"restart",
+					"kill-active",
+					"reindex"
+				]
+			}
+		},
+		"name": {
+			"type": "string",
+			"minLength": 1
+		},
+		"domain": {
+			"type": "string",
+			"enum": ["linux", "android", "android-apk", "darwin"]
+		},
+		"ui": {
+			"type": "string",
+			"enum": ["gui", "terminal", "cli"],
+			"default": "gui"
+		},
+		"exec": {
+			"type": "string",
+			"minLength": 1
+		},
+		"apk": {
+			"type": "string",
+			"minLength": 1
+		},
+		"launcher": {
+			"type": "string",
+			"minLength": 1
+		},
+		"components": {
+			"type": "object",
+			"minProperties": 1,
+			"additionalProperties": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["exec"],
+				"properties": {
+					"exec": {
+						"type": "string",
+						"minLength": 1
+					},
+					"label": {
+						"type": "string",
+						"minLength": 1
+					},
+					"args": {
+						"type": "array",
+						"items": {"type": "string"}
+					}
+				}
+			}
+		},
+		"default_component": {
+			"type": "string",
+			"minLength": 1
+		},
+		"default_component_with_args": {
+			"type": "string",
+			"minLength": 1
+		},
+		"component_env": {
+			"type": "string",
+			"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+		},
+		"runtime_args": {
+			"type": "array",
+			"items": {"type": "string"}
+		},
+		"args": {
+			"type": "array",
+			"items": {"type": "string"}
+		},
+		"gpu": {
+			"type": "array",
+			"minItems": 1,
+			"uniqueItems": true,
+			"items": {
+				"type": "string",
+				"enum": ["virgl", "thunk", "sw"]
+			}
+		},
+		"gpu_args": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"virgl": {
+					"type": "array",
+					"items": {"type": "string"}
+				},
+				"thunk": {
+					"type": "array",
+					"items": {"type": "string"}
+				},
+				"sw": {
+					"type": "array",
+					"items": {"type": "string"}
+				}
+			}
+		},
+		"rootfs": {
+			"type": "string",
+			"minLength": 1
+		},
+		"cwd": {
+			"type": "string",
+			"minLength": 1
+		},
+		"ld_library_path": {
+			"type": "array",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
+		"env": {
+			"type": "object",
+			"additionalProperties": {
+				"type": "string"
+			}
+		},
+		"unset_env": {
+			"type": "array",
+			"items": {
+				"type": "string",
+				"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+			}
+		},
+		"hooks": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"pre_launch": {
+					"type": "string",
+					"minLength": 1
+				},
+				"post_quit": {
+					"type": "string",
+					"minLength": 1
+				}
+			}
+		},
+		"icon": {
+			"type": "string",
+			"minLength": 1
+		},
+		"wm_class": {
+			"type": "string",
+			"minLength": 1
+		},
+		"desktop_file": {
+			"type": "string",
+			"minLength": 1
+		},
+		"shortcut": {
+			"type": "string",
+			"minLength": 1
+		},
+		"categories": {
+			"type": "array",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
+		"mime_types": {
+			"type": "array",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
+		"process_match": {
+			"type": "array",
+			"items": {
+				"type": "string",
+				"minLength": 1
+			}
+		},
+		"risk": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["level", "confirm_required", "summary"],
+			"properties": {
+				"level": {
+					"type": "string",
+					"enum": ["low", "medium", "high"]
+				},
+				"confirm_required": {
+					"type": "boolean"
+				},
+				"summary": {
+					"type": "string",
+					"minLength": 1
+				}
+			}
+		}
+	},
+	"oneOf": [
+		{"required": ["exec"]},
+		{"required": ["components"]},
+		{"required": ["apk"]},
+		{"required": ["launcher"]}
+	]
+}

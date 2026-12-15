@@ -41,9 +41,27 @@ void c64_cli_options_destroy(c64_cli_options *options);
 void c64_cli_usage(FILE *stream);
 [[nodiscard]] const char *c64_cli_engine_name(c64_engine_mode mode);
 
+typedef enum {
+	C64_GUEST_UNKNOWN = 0,
+	C64_GUEST_ELF_STATIC,
+	C64_GUEST_ELF_GLIBC,
+	C64_GUEST_ELF_MUSL,
+	C64_GUEST_ELF_ANDROID,
+	C64_GUEST_ELF_OTHER_DYN,
+	C64_GUEST_MACHO
+} c64_guest_abi;
+
+typedef struct {
+	c64_guest_abi abi;
+	char interp[256];
+} c64_guest_probe;
+
 /* Resolve default paths without opening a channel or creating cache storage. */
 void c64_cli_default_cache(c64_cli_options *options, const char *runtime);
 [[nodiscard]] bool c64_cli_default_worker(c64_cli_options *options, const char *launcher);
+[[nodiscard]] c64_guest_probe c64_cli_probe_binary(const c64_image_config *image);
+[[nodiscard]] bool c64_cli_default_rootfs_for(c64_cli_options *options, const char *launcher,
+											const c64_guest_probe *probe);
 [[nodiscard]] bool c64_cli_default_rootfs(c64_cli_options *options, const char *launcher);
 
 #endif

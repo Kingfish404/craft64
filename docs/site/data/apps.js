@@ -10,7 +10,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Steam Client", zh: "Steam 客户端" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "EGL/GLES3 thunk or virpipe", zh: "EGL/GLES3 直通或 virpipe" },
-			command: "craft64-steam",
+			command: "craft64 app run steam",
 			runbook: "app/steam.md",
 			summary: {
 				en: "Runs the Store, Library, and Friends desktop client with native window dragging.",
@@ -25,7 +25,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Stardew Valley", zh: "星露谷物语" },
 			platform: "x86-64 via box64 / felix86",
 			gpuLabel: { en: "Mesa virpipe", zh: "Mesa virpipe" },
-			command: "craft64-steam",
+			command: "craft64 app run steam",
 			runbook: "app/steam.md",
 			summary: {
 				en: "Delegates x86-64 game execution from ARM64 Steam directly to native RV64 box64 or felix86 (--x86-64-runner --replace-fex).",
@@ -40,7 +40,7 @@ window.C64_APPS_DATA = {
 			name: { en: "EasyEDA Pro", zh: "嘉立创 EDA 专业版" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Mesa virpipe WebGL", zh: "Mesa virpipe WebGL" },
-			command: "craft64-easyeda-pro",
+			command: "craft64 app run easyeda-pro",
 			runbook: "app/easyeda-pro.md",
 			summary: {
 				en: "Full schematic and PCB desktop IDE with hardware-accelerated WebGL rendering.",
@@ -55,7 +55,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Obsidian", zh: "Obsidian 笔记" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Host EGL/GLES3 thunk", zh: "宿主 EGL/GLES3 直通" },
-			command: "craft64-obsidian",
+			command: "craft64 app run obsidian",
 			runbook: "app/obsidian.md",
 			summary: {
 				en: "Electron knowledge base and Markdown editor running with zero-daemon GPU thunks.",
@@ -70,7 +70,7 @@ window.C64_APPS_DATA = {
 			name: { en: "WPS Office", zh: "WPS Office" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Qt XCB / EGL", zh: "Qt XCB / EGL" },
-			command: "craft64-wps",
+			command: "craft64 app run wps",
 			runbook: "app/wps.md",
 			summary: {
 				en: "Opens Writer, Spreadsheets, and Presentation with host CJK font inheritance.",
@@ -100,7 +100,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Android APKs (RAR & Pinball)", zh: "Android APK 应用（RAR 与弹球）" },
 			platform: "Android APK · ATL",
 			gpuLabel: { en: "ART + GTK4 / X11", zh: "ART + GTK4 / X11" },
-			command: "craft64-android-apk",
+			command: "craft64 app run rar",
 			runbook: "app/android/apk-apps.md",
 			summary: {
 				en: "Runs unmodified Android .apk apps (RAR 7.01, Vector Pinball) directly as native X11 windows without root or Waydroid.",
@@ -145,11 +145,11 @@ window.C64_APPS_DATA = {
 			name: { en: "Feishu / Lark", zh: "飞书" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Host EGL/GLES3 thunk", zh: "宿主 EGL/GLES3 直通" },
-			command: "craft64-feishu",
+			command: "craft64 app run feishu",
 			runbook: "app/feishu.md",
 			summary: {
-				en: "Multi-process Electron collaboration client with full craft64-appctl lifecycle control.",
-				zh: "多进程企业协作客户端，配套 craft64-appctl 完整进程树管理。"
+				en: "Multi-process Electron collaboration client with full craft64 app lifecycle control.",
+				zh: "多进程企业协作客户端，配套 craft64 app 完整进程树管理。"
 			}
 		},
 		{
@@ -160,7 +160,7 @@ window.C64_APPS_DATA = {
 			name: { en: "DingTalk", zh: "钉钉" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Qt XCB / EGL", zh: "Qt XCB / EGL" },
-			command: "craft64-dingtalk",
+			command: "craft64 app run dingtalk",
 			runbook: "app/dingtalk.md",
 			summary: {
 				en: "Qt desktop client and embedded webview with XDG menu and tray cleanup.",
@@ -175,7 +175,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Linux QQ", zh: "Linux QQ" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Host EGL/GLES3 thunk", zh: "宿主 EGL/GLES3 直通" },
-			command: "craft64-qq",
+			command: "craft64 app run qq",
 			runbook: "app/qq.md",
 			summary: {
 				en: "Electron NT messaging client with native ARM64 Node addons and Route 1 graphics.",
@@ -190,7 +190,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Sublime Text 4", zh: "Sublime Text 4" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "GTK3 / Cairo X11", zh: "GTK3 / Cairo X11" },
-			command: "craft64-sublime-text",
+			command: "craft64 app run sublime-text",
 			runbook: "app/sublime-text.md",
 			summary: {
 				en: "Official ARM64 Sublime Text 4 code editor packaged rootlessly with Xwayland rendering fixes.",
@@ -205,7 +205,7 @@ window.C64_APPS_DATA = {
 			name: { en: "REAPER DAW", zh: "REAPER 音频工作站" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "GTK3 / ALSA & PulseAudio", zh: "GTK3 / 音频直通" },
-			command: "craft64-reaper",
+			command: "craft64 app run reaper",
 			runbook: "app/reaper.md",
 			summary: {
 				en: "Official Linux aarch64 digital audio workstation with rootless desktop registration.",
@@ -220,7 +220,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Geekbench 6", zh: "Geekbench 6" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "CLI / CPU Benchmark", zh: "命令行 / CPU 基准测试" },
-			command: "craft64-geekbench6",
+			command: "craft64 app run geekbench6",
 			runbook: "app/geekbench.md",
 			summary: {
 				en: "Runs the official Linux ARM64 Geekbench 6 CPU single- and multi-core benchmark suite.",
@@ -235,7 +235,7 @@ window.C64_APPS_DATA = {
 			name: { en: "WeChat / Weixin", zh: "微信 Linux" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "Qt XCB / EGL", zh: "Qt XCB / EGL" },
-			command: "craft64-weixin",
+			command: "craft64 app run weixin",
 			runbook: "app/weixin.md",
 			summary: {
 				en: "Launches the official Linux ARM64 desktop package and renders its login window.",

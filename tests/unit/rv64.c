@@ -1121,6 +1121,33 @@ static void rvc_compress_roundtrip(void) {
 	};
 	for (size_t i = 0; i < C64_COUNT(reject); ++i)
 		C64_CHECK(rv_try_compress(reject[i]) == 0u);
+
+	/* RVV instructions must remain 4-byte aligned even after odd compressed scalar runs. */
+	const uint32_t rvv_seq[] = {
+		rv_i(RV_IMM, 10, 0, 10, 1),    /* compressible c.addi */
+		rv_vmem(false, 8, 5, 10),      /* vle64.v -> must align to 4B */
+		rv_i(RV_IMM, 10, 0, 10, 1),    /* compressible c.addi */
+		0xc1717057u,                   /* vsetivli -> must align to 4B */
+		0xce0122d7u,                   /* vwsub.vv -> stays 4B aligned */
+		rv_i(RV_IMM, 11, 0, 11, 2),    /* compressible c.addi */
+		rv_vmem(true, 8, 5, 11),       /* vse64.v -> must align to 4B */
+		rv_i(RV_JALR, 0, 0, R_RA, 0),  /* compressible c.jr ra */
+	};
+	uint16_t comp[C64_COUNT(rvv_seq)] = {0};
+	uint16_t off_map[C64_COUNT(rvv_seq) + 1] = {0};
+	uint32_t total = rv_rvc_plan(rvv_seq, (uint32_t)C64_COUNT(rvv_seq), nullptr, nullptr, comp, off_map);
+	C64_CHECK((total & 3u) == 0u);
+	C64_CHECK((off_map[1] & 3u) == 0u);
+	C64_CHECK((off_map[3] & 3u) == 0u);
+	C64_CHECK((off_map[4] & 3u) == 0u);
+	C64_CHECK((off_map[6] & 3u) == 0u);
+	C64_CHECK(comp[0] == 0u && comp[2] == 0u && comp[5] == 0u);
+	C64_CHECK(comp[7] != 0u);
+	uint8_t emitted[64] = {0};
+	rv_rvc_emit(rvv_seq, 0, (uint32_t)C64_COUNT(rvv_seq), comp, off_map, emitted);
+	uint32_t got_w = 0;
+	memcpy(&got_w, emitted + off_map[4], 4u);
+	C64_CHECK(got_w == 0xce0122d7u);
 }
 
 static void opt11a_inline_helpers(void) {

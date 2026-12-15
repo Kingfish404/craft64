@@ -30,87 +30,48 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
   glib-compile-schemas "$HOME/Applications/desktop-rootfs/usr/share/glib-2.0/schemas"
   ```
 
-## 3. Launcher Script (`$HOME/Applications/obsidian/run-obsidian.sh`)
+## 3. Declarative Manifest & Registration (`$HOME/Applications/obsidian/app.json`)
 
-Symlink `$HOME/.local/bin/craft64-obsidian` -> `$HOME/Applications/obsidian/run-obsidian.sh`. Leave `--artifact-cache` unset by default so `craft64` enables its zero-disk-I/O cross-process shared-memory JIT cache (`/dev/shm/craft64-<uid>/memo-*.shm`):
+Write `$HOME/Applications/obsidian/app.json` (no custom launcher script required):
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-export CRAFT64_APP="obsidian"
-dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-apps_dir="$(dirname "$dir")"
-rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
-app_dir="$dir/current"
-
-export DISPLAY="${DISPLAY:-:0}"
-export XDG_SESSION_TYPE="x11"
-unset WAYLAND_DISPLAY
-export LD_LIBRARY_PATH="$app_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ELECTRON_DISABLE_SANDBOX=1
-
-if [ -n "${CRAFT64_GPU_MODE:-}" ]; then
-  gpu_mode="$CRAFT64_GPU_MODE"
-elif [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
-  gpu_mode="thunk"
-else
-  gpu_mode="sw"
-fi
-
-extra_flags=(--no-sandbox --no-zygote --disable-dev-shm-usage --gtk-version=3 --password-store=basic)
-case "$gpu_mode" in
-  thunk)
-    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
-    if [ "${OBSIDIAN_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    else
-      extra_flags+=(--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist)
-    fi
-    ;;
-  virgl)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=virpipe
-    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
-    export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
-    export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
-    export CRAFT64_GRAPHICS_THUNKS=0
-    if [ "${OBSIDIAN_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    fi
-    ;;
-  *)
-    export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
-    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-swrast}"
-    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
-    if [ "${OBSIDIAN_GPU:-0}" != "1" ]; then
-      extra_flags+=(--disable-gpu --disable-gpu-compositing)
-    fi
-    ;;
-esac
-
-if [ -n "${OBSIDIAN_DEBUG_PORT:-}" ]; then
-  extra_flags+=(--remote-debugging-port="$OBSIDIAN_DEBUG_PORT")
-fi
-
-cache_args=()
-if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
-  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
-fi
-
-exec "${CRAFT64_BIN:-craft64}" \
-  --desktop \
-  "${cache_args[@]}" \
-  --rootfs "$rootfs" \
-  -- "$app_dir/obsidian" "${extra_flags[@]}" "$@"
+<!-- schema: app.json -->
+```json
+{
+	"schema": 1,
+	"id": "obsidian",
+	"name": "Obsidian",
+	"domain": "linux",
+	"exec": "current/obsidian",
+	"args": [
+		"--no-sandbox",
+		"--no-zygote",
+		"--disable-dev-shm-usage",
+		"--gtk-version=3",
+		"--password-store=basic"
+	],
+	"gpu": ["thunk", "sw"],
+	"gpu_args": {
+		"thunk": ["--use-gl=angle", "--use-angle=gles-egl", "--ignore-gpu-blocklist"],
+		"sw": ["--disable-gpu", "--disable-gpu-compositing"]
+	},
+	"ld_library_path": ["current"],
+	"env": {
+		"ELECTRON_DISABLE_SANDBOX": "1"
+	},
+	"icon": "current/resources/icon.png",
+	"wm_class": "obsidian",
+	"mime_types": ["x-scheme-handler/obsidian"],
+	"categories": ["Office", "Utility", "TextEditor"]
+}
 ```
 
-Make executable and symlink:
+Validate, register (automatically installs icon, `.desktop` with `x-scheme-handler/obsidian` and `Restart`/`Quit` actions, and trusted `~/Desktop/Obsidian.desktop`), dry-run, and launch:
 
 ```sh
-chmod +x "$HOME/Applications/obsidian/run-obsidian.sh"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$HOME/Applications/obsidian/run-obsidian.sh" "$HOME/.local/bin/craft64-obsidian"
+craft64 app validate "$HOME/Applications/obsidian" --json
+craft64 app register "$HOME/Applications/obsidian"
+craft64 app run obsidian --dry-run --json
+craft64 app run obsidian
 ```
 
 ## 4. Runtime Notes & Configuration
@@ -122,59 +83,12 @@ ln -sfn "$HOME/Applications/obsidian/run-obsidian.sh" "$HOME/.local/bin/craft64-
 
 ## 5. Desktop Registration
 
-1. Install themed icons from `resources/icon.png`:
-   ```sh
-   mkdir -p "$HOME/Applications/icons" \
-     "$HOME/.local/share/icons/hicolor/128x128/apps" \
-     "$HOME/.local/share/icons/hicolor/256x256/apps" \
-     "$HOME/.local/share/icons/hicolor/512x512/apps"
-   cp -f "$HOME/Applications/obsidian/current/resources/icon.png" \
-     "$HOME/Applications/icons/craft64-obsidian.png"
-   for sz in 128x128 256x256 512x512; do
-     cp -f "$HOME/Applications/obsidian/current/resources/icon.png" \
-       "$HOME/.local/share/icons/hicolor/$sz/apps/craft64-obsidian.png"
-   done
-   ```
-2. Install `$HOME/.local/share/applications/craft64-obsidian.desktop` (and copy to `$HOME/Desktop/Obsidian.desktop`, mode `0755`, replacing `/home/<user>` with `$HOME`):
-   ```ini
-   [Desktop Entry]
-   Type=Application
-   Version=1.5
-   Name=Obsidian
-   Comment=Obsidian Knowledge Base (ARM64 via Craft64)
-   Exec=/home/<user>/.local/bin/craft64-obsidian %U
-   Icon=/home/<user>/.local/share/icons/hicolor/512x512/apps/craft64-obsidian.png
-   Terminal=false
-   Categories=Office;Utility;TextEditor;
-   MimeType=x-scheme-handler/obsidian;
-   StartupWMClass=obsidian
-   Actions=Restart;Quit;
-
-   [Desktop Action Restart]
-   Name=Restart Obsidian
-   Name[zh_CN]=重启 Obsidian
-   Exec=/home/<user>/.local/bin/craft64-appctl restart obsidian
-
-   [Desktop Action Quit]
-   Name=Quit Obsidian Completely
-   Name[zh_CN]=彻底退出 Obsidian
-   Exec=/home/<user>/.local/bin/craft64-appctl quit obsidian
-   ```
-3. Mark the desktop shortcut as trusted (prevents `pcmanfm-qt` exclamation-mark `!` badge) and refresh desktop caches:
-   ```sh
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/Obsidian.desktop" metadata::trust true
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/Obsidian.desktop" metadata::trusted true
-   touch "$HOME/Desktop/Obsidian.desktop"
-   gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor"
-   update-desktop-database "$HOME/.local/share/applications"
-   ```
+- `craft64 app register "$HOME/Applications/obsidian"` installs themed icons, `~/.local/share/applications/craft64-obsidian.desktop` (`StartupWMClass=obsidian`, `MimeType=x-scheme-handler/obsidian;`, `Restart` and `Quit` actions), and trusted `~/Desktop/Obsidian.desktop`.
 
 ## 6. Clean Termination & Known Pitfalls
 
 - Obsidian runs 4-5 Electron processes (`browser`, `gpu-process`, `NetworkService`, `StorageService`, `renderer`).
-- **Always terminate completely with** `craft64-appctl quit obsidian` (or right-click icon -> `Quit Obsidian Completely`), then verify `obsidian stopped` via `craft64-appctl status`.
+- **Always terminate completely with** `craft64 app quit obsidian` (or right-click icon -> `Quit Obsidian Completely`), then verify `obsidian stopped` via `craft64 app status obsidian`.
 
 ## 7. Verified RV64 Results
 

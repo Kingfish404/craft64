@@ -60,7 +60,7 @@ When modifying tracked interfaces or tests, update their corresponding ledgers i
 | AArch64 decoder opcodes / helpers | `tests/oracle/corpus.tsv`, `docs/testing/instructions.tsv` (`unit-tests --evidence`) |
 | Linux syscall dispatch (`src/os/linux/syscall.c`) | `docs/testing/contracts.tsv`, `docs/specs/linux-abi.md` |
 | Tracked unit tests referenced in `contracts.tsv` | Refresh the corresponding `test_source_sha256` column in `docs/testing/contracts.tsv` |
-| CLI options (`src/cli/options.c`) | `docs/cli.md` (checked for exact parity with `--help`) |
+| CLI options or subcommands (`src/cli/options.c`, `src/cli/subcmd.def`) | `docs/cli.md`, `tools/completions/*` (checked by `tools/check/docs.py` and `tools/check/apps.py`) |
 | Artifact keys / record wire format | `src/compile/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tests/integration/wire.sh` |
 | Version bump (`C64_VERSION` in `include/craft64/types.h`) | `CITATION.cff` (`version` field) |
 
@@ -68,7 +68,7 @@ When modifying tracked interfaces or tests, update their corresponding ledgers i
 
 - Keep documentation free of dates, private hostnames, personal usernames, and machine-specific paths.
 - In `README.md` and `docs/**/*.md`, put executable `craft64`, `make`, or `qemu-*` command examples inside fenced shell blocks (not inline backticks) so `tools/check/docs.py` can validate them automatically.
-- Follow [`app/README.md`](app/README.md) for desktop application runbooks. Never install ARM64 payloads into host `/usr`, and preserve `[!CAUTION]` risk-confirmation banners where applicable.
+- Follow [`app/README.md`](app/README.md) and [`app/schema.json`](app/schema.json) for desktop application runbooks (`<!-- schema: app.json -->` blocks are statically validated by `tools/check/apps.py` during `make doc-check` without executing shell blocks). Never install ARM64 payloads into host `/usr`, and preserve `[!CAUTION]` risk-confirmation banners where applicable.
 - All repository files and release archives must pass `./tools/check/names.sh` with `0 findings`.
 
 ## Commit & Pull Request Guidelines

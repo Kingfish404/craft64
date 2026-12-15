@@ -32,200 +32,60 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
   glib-compile-schemas "$HOME/Applications/desktop-rootfs/usr/share/glib-2.0/schemas"
   ```
 
-## 3. Launcher Script (`$HOME/Applications/feishu/run-feishu.sh`)
+## 3. Declarative Manifest & Registration (`$HOME/Applications/feishu/app.json`)
 
-Symlink `$HOME/.local/bin/craft64-feishu` -> `$HOME/Applications/feishu/run-feishu.sh`:
+Write `$HOME/Applications/feishu/app.json` (optionally pairing `hooks.pre_launch` with a small local `patch-feishu-config.py` if slow-core watchdog suppression in `${XDG_CONFIG_HOME:-$HOME/.config}/LarkShell/` is desired before launch):
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-export CRAFT64_APP="feishu"
-dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-apps_dir="$(dirname "$dir")"
-rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
-app_dir="$dir/opt/bytedance/feishu"
-
-export DISPLAY="${DISPLAY:-:0}"
-if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
-  export XAUTHORITY="$HOME/.Xauthority"
-fi
-export XDG_SESSION_TYPE="x11"
-unset WAYLAND_DISPLAY
-export GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"
-export LD_LIBRARY_PATH="$app_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ELECTRON_DISABLE_SANDBOX=1
-
-gpu_mode="${CRAFT64_GPU_MODE:-}"
-if [ -z "$gpu_mode" ]; then
-  if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
-    gpu_mode="thunk"
-  elif [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
-    gpu_mode="virgl"
-  else
-    gpu_mode="sw"
-  fi
-fi
-
-# Resolve the active XDG config directory (important for remote-desktop sessions
-# that override XDG_CONFIG_HOME) and configure GPU + slow-core watchdog overrides.
-suppress_watchdog="${FEISHU_SUPPRESS_WATCHDOG:-1}"
-enable_hw_gpu=0
-if [ "$gpu_mode" != "sw" ] && [ "${FEISHU_GPU:-1}" != "0" ]; then
-  enable_hw_gpu=1
-fi
-if [ "$enable_hw_gpu" = "1" ] || [ "$suppress_watchdog" != "0" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    ENABLE_HW_GPU="$enable_hw_gpu" SUPPRESS_WATCHDOG="$suppress_watchdog" python3 - <<'PY' 2>/dev/null || true
-import glob, json, os
-from pathlib import Path
-
-xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-cfg = Path(xdg_cfg) / "LarkShell"
-cfg.mkdir(parents=True, exist_ok=True)
-hw_gpu = os.environ.get("ENABLE_HW_GPU") == "1"
-suppress = os.environ.get("SUPPRESS_WATCHDOG") != "0"
-
-if hw_gpu:
-	local = cfg / "Local State"
-	ls = {}
-	if local.exists():
-		try:
-			ls = json.loads(local.read_text())
-		except Exception:
-			ls = {}
-	ls["hardware_acceleration_mode"] = {"enabled": True}
-	local.write_text(json.dumps(ls))
-
-want_en = []
-want_dis = []
-if hw_gpu:
-	want_en.append("lark.linux_enable_gpu_by_default")
-if suppress:
-	want_en.extend([
-		"lark.core.disable_page_recovery_toolbar",
-		"lark.core.pc.mock_fg_from_cmd",
-	])
-	want_dis.extend([
-		"lark.core.blank_paint_toast",
-		"lark.pc.enable_frame_self_heartbeat_atomic_detect",
-		"lark.unresponsive.dialog",
-	])
-
-targets = [cfg / "Remote_Feature_Default"] + [Path(p) for p in sorted(glob.glob(str(cfg / "Remote_Feature_*")))]
-seen = set()
-patched = False
-for p in targets:
-	if not p.exists():
-		continue
-	rp = p.resolve()
-	if rp in seen:
-		continue
-	seen.add(rp)
-	try:
-		rf = json.loads(rp.read_text())
-	except Exception:
-		rf = {"content": {"disabled": [], "enabled": []}, "header": "269485321,1797043596,2066528917"}
-	c = rf.setdefault("content", {})
-	en = [x for x in c.get("enabled", []) if x not in want_dis]
-	dis = [x for x in c.get("disabled", []) if x not in want_en]
-	for x in want_en:
-		if x not in en:
-			en.append(x)
-	for x in want_dis:
-		if x not in dis:
-			dis.append(x)
-	c["enabled"] = en
-	c["disabled"] = dis
-	rp.write_text(json.dumps(rf))
-	patched = True
-
-if not patched:
-	(cfg / "Remote_Feature_Default").write_text(json.dumps({
-		"content": {"disabled": want_dis, "enabled": want_en},
-		"header": "269485321,1797043596,2066528917",
-	}))
-PY
-  fi
-fi
-
-extra_flags=(--no-sandbox --disable-dev-shm-usage)
-if [ "$suppress_watchdog" != "0" ]; then
-  en_fgs="lark.core.disable_page_recovery_toolbar"
-  if [ "$enable_hw_gpu" = "1" ]; then
-    en_fgs="$en_fgs,lark.linux_enable_gpu_by_default"
-  fi
-  extra_flags+=(
-    --enable-fgs="$en_fgs"
-    --disable-fgs="lark.core.blank_paint_toast,lark.pc.enable_frame_self_heartbeat_atomic_detect,lark.unresponsive.dialog"
-  )
-fi
-case "$gpu_mode" in
-  thunk)
-    export CRAFT64_GRAPHICS_THUNKS=1
-    export LIBGL_ALWAYS_SOFTWARE=0
-    unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
-    if [ "${FEISHU_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    else
-      extra_flags+=(--num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0)
-    fi
-    ;;
-  virgl)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=virpipe
-    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
-    export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
-    export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
-    export CRAFT64_GRAPHICS_THUNKS=0
-    if [ "${FEISHU_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    fi
-    ;;
-  *)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export MESA_LOADER_DRIVER_OVERRIDE=swrast
-    export GALLIUM_DRIVER=llvmpipe
-    if [ "${FEISHU_GPU:-0}" != "1" ]; then
-      extra_flags+=(--disable-gpu --num-raster-threads=1 --disable-smooth-scrolling --disable-threaded-animation --animation-duration-scale=0)
-    fi
-    ;;
-esac
-
-# Activate [DevtoolsMode] to keep Messenger inside the warm profile_main
-# renderer instead of spawning renderer-messenger-standalone (which hits a
-# 20 s SIGKILL watchdog loop on lower-clocked RV64 cores without zygote).
-debug_port="${FEISHU_DEBUG_PORT:-9222}"
-if [ -n "$debug_port" ] && [ "$debug_port" != "off" ] && [ "$debug_port" != "0" ]; then
-  extra_flags+=(--remote-debugging-port="$debug_port")
-fi
-
-# Give utility processes (notably jsruntime_service) sufficient handshake time
-# beyond Chromium's 15 s EnsureConnected() default while cold-loading 7-8
-# processes simultaneously on RV64 boards.
-ipc_timeout="${FEISHU_IPC_TIMEOUT:-120}"
-if [ -n "$ipc_timeout" ] && [ "$ipc_timeout" != "0" ]; then
-  extra_flags+=(--ipc-connection-timeout="$ipc_timeout")
-fi
-
-cache_args=()
-if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
-  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
-fi
-exec "${CRAFT64_BIN:-craft64}" \
-  --desktop \
-  "${cache_args[@]}" \
-  --rootfs "$rootfs" \
-  -- "$app_dir/feishu" "${extra_flags[@]}" "$@"
+<!-- schema: app.json -->
+```json
+{
+	"schema": 1,
+	"id": "feishu",
+	"name": "Feishu",
+	"domain": "linux",
+	"exec": "opt/bytedance/feishu/feishu",
+	"args": [
+		"--no-sandbox",
+		"--no-zygote",
+		"--disable-dev-shm-usage",
+		"--gtk-version=3",
+		"--ipc-connection-timeout=120"
+	],
+	"gpu": ["thunk", "virgl", "sw"],
+	"gpu_args": {
+		"thunk": ["--use-gl=angle", "--use-angle=gles-egl", "--ignore-gpu-blocklist"],
+		"sw": [
+			"--disable-gpu",
+			"--disable-gpu-compositing",
+			"--num-raster-threads=1",
+			"--disable-smooth-scrolling",
+			"--disable-threaded-animation",
+			"--animation-duration-scale=0"
+		]
+	},
+	"ld_library_path": ["opt/bytedance/feishu"],
+	"env": {
+		"ELECTRON_DISABLE_SANDBOX": "1"
+	},
+	"icon": "opt/bytedance/feishu/product_logo_256.png",
+	"wm_class": "Bytedance-feishu",
+	"categories": ["Network", "InstantMessaging"],
+	"process_match": ["opt/bytedance/feishu/feishu"]
+}
 ```
 
-Make executable and symlink:
+Validate, register, dry-run, and launch:
 
 ```sh
-chmod +x "$HOME/Applications/feishu/run-feishu.sh"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feishu"
+craft64 app validate "$HOME/Applications/feishu" --json
+craft64 app register "$HOME/Applications/feishu"
+craft64 app run feishu --dry-run --json
+craft64 app run feishu
 ```
+
+### Optional Slow-Core Watchdog Pre-Launch Hook (`hooks.pre_launch`)
+
+On slower RV64 cores (e.g., SpacemiT K1), if you want to seed `${XDG_CONFIG_HOME:-$HOME/.config}/LarkShell/Remote_Feature_*` before launch to suppress Feishu's non-fatal page-recovery toolbar, place an executable script in `$HOME/Applications/feishu/patch-feishu-config.py` that sets `hardware_acceleration_mode.enabled = True` in `Local State` and enables `lark.core.disable_page_recovery_toolbar` / `lark.core.pc.mock_fg_from_cmd` in `Remote_Feature_*`, then reference `"hooks": {"pre_launch": "patch-feishu-config.py"}` in `app.json`.
 
 ## 4. Runtime Notes & Configuration
 
@@ -243,61 +103,12 @@ ln -sfn "$HOME/Applications/feishu/run-feishu.sh" "$HOME/.local/bin/craft64-feis
 
 ## 5. Desktop Registration
 
-1. Install themed icons:
-   ```sh
-   mkdir -p "$HOME/Applications/icons" \
-     "$HOME/.local/share/icons/hicolor/128x128/apps" \
-     "$HOME/.local/share/icons/hicolor/256x256/apps" \
-     "$HOME/.local/share/icons/hicolor/scalable/apps"
-   cp -f "$HOME/Applications/feishu/opt/bytedance/feishu/product_logo_128.png" \
-     "$HOME/Applications/icons/craft64-feishu.png"
-   cp -f "$HOME/Applications/feishu/opt/bytedance/feishu/product_logo_128.png" \
-     "$HOME/.local/share/icons/hicolor/128x128/apps/craft64-feishu.png"
-   cp -f "$HOME/Applications/feishu/opt/bytedance/feishu/product_logo_256.png" \
-     "$HOME/.local/share/icons/hicolor/256x256/apps/craft64-feishu.png"
-   cp -f "$HOME/Applications/feishu/opt/bytedance/feishu/product_logo_256.svg" \
-     "$HOME/.local/share/icons/hicolor/scalable/apps/craft64-feishu.svg"
-   ```
-2. Install `$HOME/.local/share/applications/craft64-feishu.desktop` (and copy to `$HOME/Desktop/Feishu.desktop`, mode `0755`, replacing `/home/<user>` with `$HOME`):
-   ```ini
-   [Desktop Entry]
-   Type=Application
-   Version=1.5
-   Name=Feishu
-   Name[zh_CN]=飞书
-   Comment=Feishu Desktop (ARM64 via Craft64)
-   Exec=/home/<user>/.local/bin/craft64-feishu %U
-   Icon=/home/<user>/.local/share/icons/hicolor/256x256/apps/craft64-feishu.png
-   Terminal=false
-   Categories=Network;InstantMessaging;Office;
-   StartupWMClass=Bytedance-feishu
-   Actions=Restart;Quit;
-
-   [Desktop Action Restart]
-   Name=Restart Feishu
-   Name[zh_CN]=重启 飞书
-   Exec=/home/<user>/.local/bin/craft64-appctl restart feishu
-
-   [Desktop Action Quit]
-   Name=Quit Feishu Completely
-   Name[zh_CN]=彻底退出 飞书
-   Exec=/home/<user>/.local/bin/craft64-appctl quit feishu
-   ```
-3. Mark the desktop shortcut as trusted (prevents `pcmanfm-qt` exclamation-mark `!` badge) and refresh desktop caches:
-   ```sh
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/Feishu.desktop" metadata::trust true
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/Feishu.desktop" metadata::trusted true
-   touch "$HOME/Desktop/Feishu.desktop"
-   gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor"
-   update-desktop-database "$HOME/.local/share/applications"
-   ```
+- `craft64 app register "$HOME/Applications/feishu"` installs themed icons, `~/.local/share/applications/craft64-feishu.desktop` (`StartupWMClass=Bytedance-feishu`, `Categories=Network;InstantMessaging;`, `Restart` and `Quit` actions), and trusted `~/Desktop/Feishu.desktop`.
 
 ## 6. Clean Termination & Known Pitfalls
 
 - Feishu spawns 7-8 processes across `browser`, `monitor`, `backend`, `jsruntime_service`, `NetworkService`, `StorageService`, and `renderer`, and keeps a system-tray icon alive when the main window is closed.
-- **Always terminate completely with** `craft64-appctl quit feishu` (or right-click icon -> `Quit Feishu Completely`), then verify `feishu stopped` via `craft64-appctl status`.
+- **Always terminate completely with** `craft64 app quit feishu` (or right-click icon -> `Quit Feishu Completely`), then verify `feishu stopped` via `craft64 app status feishu`.
 
 ## 7. Verified RV64 Results
 

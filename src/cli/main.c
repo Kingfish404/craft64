@@ -2,6 +2,7 @@
 #include "runtime/executor/executor.h"
 #include "core/base/monotonic.h"
 #include "cli/options.h"
+#include "cli/subcmd.h"
 #include "core/base/format.h"
 #include "craft64/darwin.h"
 #include "os/darwin/darwin.h"
@@ -110,50 +111,69 @@ static c64_binfmt_context detect_binfmt(void) {
 	return ctx;
 }
 
-static bool try_read_macho_file(const char *path, uint8_t **out_buf, size_t *out_len) {
+#if defined(C64_ENABLE_DARWIN) && C64_ENABLE_DARWIN
+static bool try_read_macho_image(const c64_image_config *image, uint8_t **out_buf, size_t *out_len) {
 	*out_buf = nullptr;
 	*out_len = 0;
-	if (!path || !*path)
+	if (image == nullptr)
 		return false;
-	int fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return false;
+	int fd = -1;
+	bool owned = false;
+	if (image->use_program_fd && image->program_fd >= 0) {
+		fd = image->program_fd;
+	} else {
+		const char *path =
+			image->program ? image->program
+						: (image->argc > 0 && image->argv ? image->argv[0] : nullptr);
+		if (!path || !*path)
+			return false;
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return false;
+		owned = true;
+	}
 	uint8_t head[4] = {0};
-	ssize_t n = read(fd, head, sizeof(head));
+	ssize_t n = pread(fd, head, sizeof(head), 0);
 	if (n != 4 || !c64_macho_is_file((c64_byte_span){head, 4})) {
-		close(fd);
+		if (owned)
+			close(fd);
 		return false;
 	}
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4 ||
 		(uint64_t)st.st_size > 256u * 1024u * 1024u) {
-		close(fd);
+		if (owned)
+			close(fd);
 		return false;
 	}
 	size_t total = (size_t)st.st_size;
 	uint8_t *buf = malloc(total);
 	if (!buf) {
-		close(fd);
+		if (owned)
+			close(fd);
 		return false;
 	}
 	memcpy(buf, head, 4);
 	size_t pos = 4;
 	while (pos < total) {
-		ssize_t r = read(fd, buf + pos, total - pos);
+		ssize_t r = pread(fd, buf + pos, total - pos, (off_t)pos);
 		if (r <= 0) {
 			if (r < 0 && errno == EINTR)
 				continue;
 			free(buf);
-			close(fd);
+			if (owned)
+				close(fd);
 			return false;
 		}
 		pos += (size_t)r;
 	}
-	close(fd);
+	if (owned)
+		close(fd);
 	*out_buf = buf;
 	*out_len = total;
 	return true;
 }
+#endif
 
 static bool desktop_route1_gpu_active(void) {
 	const char *gt = getenv("CRAFT64_GRAPHICS_THUNKS");
@@ -209,6 +229,12 @@ int main(int argc, char **argv) {
 	c64_set_host_argv(argc, argv);
 	c64_cli_options options;
 	c64_binfmt_context binfmt = detect_binfmt();
+	int sub_status = 0;
+	if (c64_cli_try_subcmd(argc, argv, &binfmt, &sub_status)) {
+		if (binfmt.has_execfd)
+			close(binfmt.execfd);
+		return sub_status;
+	}
 	int code = c64_cli_parse_binfmt(argc, argv, environ, c64_host_capabilities().available_cpus,
 									&binfmt, &options);
 	if (code != 0) {
@@ -228,19 +254,19 @@ int main(int argc, char **argv) {
 		puts("craft64 " C64_VERSION);
 		return 0;
 	}
+	if (options.image_fd >= 0)
+		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
+	c64_guest_probe probe = c64_cli_probe_binary(&options.image);
 	if (!options.image.rootfs && !options.rootfs_disabled)
-		(void)c64_cli_default_rootfs(&options, argv[0]);
+		(void)c64_cli_default_rootfs_for(&options, argv[0], &probe);
 	apply_desktop_env_defaults(&options);
 	if (options.run.loader_repeat == 1 && !options.run.desktop)
 		options.run.services.output = stream_output;
-	if (options.image_fd >= 0)
-		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
-	const char *prog_path =
-		options.image.program ? options.image.program
-							: (options.image.argc > 0 ? options.image.argv[0] : nullptr);
+#if defined(C64_ENABLE_DARWIN) && C64_ENABLE_DARWIN
 	uint8_t *macho_buf = nullptr;
 	size_t macho_len = 0;
-	if (options.executor_fd < 0 && try_read_macho_file(prog_path, &macho_buf, &macho_len)) {
+	if (options.executor_fd < 0 && probe.abi == C64_GUEST_MACHO &&
+		try_read_macho_image(&options.image, &macho_buf, &macho_len)) {
 		if (binfmt.has_execfd)
 			close(binfmt.execfd);
 		if (options.image_fd >= 0)
@@ -293,6 +319,7 @@ int main(int argc, char **argv) {
 		c64_cli_options_destroy(&options);
 		return code;
 	}
+#endif
 	c64_loader *loader = nullptr;
 	uint64_t started = c64_monotonic_ns();
 	c64_status st =

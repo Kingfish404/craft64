@@ -51,88 +51,40 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
    ln -sfn "$HOME/Applications/desktop-rootfs/usr/lib/aarch64-linux-gnu/libz.so.1" "$REL/libz.so.1"
    ```
 
-## 3. Launcher Script (`$HOME/Applications/dingtalk/run-dingtalk.sh`)
+## 3. Declarative Manifest & Registration (`$HOME/Applications/dingtalk/app.json`)
 
-Symlink `$HOME/.local/bin/craft64-dingtalk` -> `$HOME/Applications/dingtalk/run-dingtalk.sh`. Changing working directory (`cd "$rel_dir"`) is **mandatory** so `./libz.so.1` and relative Qt/resource lookups succeed:
+After completing the one-time bundled syslib quarantine in Section 2, create a version-free `current` symlink pointing to the detected release directory (`ln -sfn "$REL" "$HOME/Applications/dingtalk/current"`) and write `$HOME/Applications/dingtalk/app.json` (`cwd: "current"` is mandatory so `./libz.so.1` and relative Qt/resource lookups resolve cleanly):
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-export CRAFT64_APP="dingtalk"
-dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-apps_dir="$(dirname "$dir")"
-rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
-files_dir="$dir/app/opt/apps/com.alibabainc.dingtalk/files"
-rel_dir="$(find "$files_dir" -maxdepth 1 -mindepth 1 -type d -name '*-Release.*' | sort | tail -n 1)"
-if [ -z "$rel_dir" ] || [ ! -x "$rel_dir/com.alibabainc.dingtalk" ]; then
-  echo "craft64-dingtalk: could not find DingTalk release directory under $files_dir" >&2
-  exit 1
-fi
-
-export DISPLAY="${DISPLAY:-:0}"
-if [ -z "${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
-  export XAUTHORITY="$HOME/.Xauthority"
-fi
-export XDG_SESSION_TYPE="x11"
-unset WAYLAND_DISPLAY
-export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
-export QT_ENABLE_REGEXP_JIT="${QT_ENABLE_REGEXP_JIT:-0}"
-export QT_PLUGIN_PATH="$rel_dir:$rel_dir/plugins"
-export LD_LIBRARY_PATH="$rel_dir:$rel_dir/plugins/dtwebview${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-gpu_mode="${CRAFT64_GPU_MODE:-}"
-if [ -z "$gpu_mode" ]; then
-  if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
-    gpu_mode="thunk"
-  elif [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
-    gpu_mode="virgl"
-  else
-    gpu_mode="sw"
-  fi
-fi
-
-case "$gpu_mode" in
-  thunk)
-    export CRAFT64_GRAPHICS_THUNKS=1
-    export QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-xcb_egl}"
-    export QT_OPENGL="${QT_OPENGL:-es2}"
-    export LIBGL_ALWAYS_SOFTWARE=0
-    unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
-    ;;
-  virgl)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=virpipe
-    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
-    export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
-    export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
-    export CRAFT64_GRAPHICS_THUNKS=0
-    ;;
-  *)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export MESA_LOADER_DRIVER_OVERRIDE=swrast
-    export GALLIUM_DRIVER=llvmpipe
-    ;;
-esac
-
-cache_args=()
-if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
-  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
-fi
-cd "$rel_dir"
-exec "${CRAFT64_BIN:-craft64}" \
-  --desktop \
-  "${cache_args[@]}" \
-  --rootfs "$rootfs" \
-  -- "$rel_dir/com.alibabainc.dingtalk" --no-sandbox --disable-gpu --disable-gpu-compositing "$@"
+<!-- schema: app.json -->
+```json
+{
+	"schema": 1,
+	"id": "dingtalk",
+	"name": "DingTalk",
+	"domain": "linux",
+	"exec": "current/com.alibabainc.dingtalk",
+	"args": ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"],
+	"cwd": "current",
+	"gpu": ["thunk", "virgl", "sw"],
+	"ld_library_path": ["current", "current/plugins/dtwebview"],
+	"env": {
+		"QT_QPA_PLATFORM": "xcb",
+		"QT_ENABLE_REGEXP_JIT": "0"
+	},
+	"icon": "current/Resources/image/common/about/logo.png",
+	"wm_class": "com.alibabainc.dingtalk",
+	"categories": ["Network", "InstantMessaging"],
+	"process_match": ["current/com.alibabainc.dingtalk"]
+}
 ```
 
-Make executable and symlink:
+Validate, register, dry-run, and launch:
 
 ```sh
-chmod +x "$HOME/Applications/dingtalk/run-dingtalk.sh"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$HOME/Applications/dingtalk/run-dingtalk.sh" "$HOME/.local/bin/craft64-dingtalk"
+craft64 app validate "$HOME/Applications/dingtalk" --json
+craft64 app register "$HOME/Applications/dingtalk"
+craft64 app run dingtalk --dry-run --json
+craft64 app run dingtalk
 ```
 
 ## 4. Runtime Notes & Configuration
@@ -144,57 +96,12 @@ ln -sfn "$HOME/Applications/dingtalk/run-dingtalk.sh" "$HOME/.local/bin/craft64-
 
 ## 5. Desktop Registration
 
-1. Install themed icon:
-   ```sh
-   REL="$(find "$HOME/Applications/dingtalk/app/opt/apps/com.alibabainc.dingtalk/files" \
-     -maxdepth 1 -mindepth 1 -type d -name '*-Release.*' | sort | tail -n 1)"
-   mkdir -p "$HOME/Applications/icons" \
-     "$HOME/.local/share/icons/hicolor/128x128/apps" \
-     "$HOME/.local/share/icons/hicolor/256x256/apps"
-   cp -f "$REL/Resources/image/common/about/logo.png" "$HOME/Applications/icons/craft64-dingtalk.png"
-   cp -f "$REL/Resources/image/common/about/logo.png" "$HOME/.local/share/icons/hicolor/128x128/apps/craft64-dingtalk.png"
-   cp -f "$REL/Resources/image/common/about/logo.png" "$HOME/.local/share/icons/hicolor/256x256/apps/craft64-dingtalk.png"
-   ```
-2. Install `$HOME/.local/share/applications/craft64-dingtalk.desktop` (and copy to `$HOME/Desktop/DingTalk.desktop`, mode `0755`, replacing `/home/<user>` with `$HOME`):
-   ```ini
-   [Desktop Entry]
-   Type=Application
-   Version=1.5
-   Name=DingTalk
-   Name[zh_CN]=钉钉
-   Comment=DingTalk Desktop (ARM64 via Craft64)
-   Exec=/home/<user>/.local/bin/craft64-dingtalk %U
-   Icon=/home/<user>/.local/share/icons/hicolor/256x256/apps/craft64-dingtalk.png
-   Terminal=false
-   Categories=Network;InstantMessaging;Office;
-   StartupWMClass=com.alibabainc.dingtalk
-   Actions=Restart;Quit;
-
-   [Desktop Action Restart]
-   Name=Restart DingTalk
-   Name[zh_CN]=重启 钉钉
-   Exec=/home/<user>/.local/bin/craft64-appctl restart dingtalk
-
-   [Desktop Action Quit]
-   Name=Quit DingTalk Completely
-   Name[zh_CN]=彻底退出 钉钉
-   Exec=/home/<user>/.local/bin/craft64-appctl quit dingtalk
-   ```
-3. Mark the desktop shortcut as trusted (prevents `pcmanfm-qt` exclamation-mark `!` badge) and refresh desktop caches:
-   ```sh
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/DingTalk.desktop" metadata::trust true
-   DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
-     gio set -t string "$HOME/Desktop/DingTalk.desktop" metadata::trusted true
-   touch "$HOME/Desktop/DingTalk.desktop"
-   gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor"
-   update-desktop-database "$HOME/.local/share/applications"
-   ```
+- `craft64 app register "$HOME/Applications/dingtalk"` installs themed icons, `~/.local/share/applications/craft64-dingtalk.desktop` (`StartupWMClass=com.alibabainc.dingtalk`, `Categories=Network;InstantMessaging;`, `Restart` and `Quit` actions), and trusted `~/Desktop/DingTalk.desktop`.
 
 ## 6. Clean Termination & Known Pitfalls
 
 - Closing the login or chat window minimizes DingTalk to the system tray while keeping `dtwebview` helpers running.
-- **Always terminate completely with** `craft64-appctl quit dingtalk` (or right-click icon -> `Quit DingTalk Completely`), then verify `dingtalk stopped` via `craft64-appctl status`.
+- **Always terminate completely with** `craft64 app quit dingtalk` (or right-click icon -> `Quit DingTalk Completely`), then verify `dingtalk stopped` via `craft64 app status dingtalk`.
 
 ## 7. Verified RV64 Results
 

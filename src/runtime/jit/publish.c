@@ -474,6 +474,9 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	}
 	if (st == C64_OK) {
 		if (ar) {
+			c64_rx_prefault_range(rx_base, hot_n);
+			if (cold_n)
+				c64_rx_prefault_range(cold_rx, cold_n);
 			ar->used += hot_n + padding;
 			if (use_cold_hi)
 				ar->cold_hi_used += cold_n;

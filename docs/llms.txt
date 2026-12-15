@@ -21,9 +21,9 @@ CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO 
 
 ## Application Runbooks (`app/`)
 
-All desktop, CLI, Android, and Darwin runbooks use a rootless `$HOME/Applications/` layout and `craft64-appctl` for multi-process lifecycle management. Container runbooks register `craft64-static` once with `sudo` via `binfmt_misc` (`POCF`), after which rootless Podman and Distrobox run unmodified ARM64 images with zero emulator files inside the container.
+All desktop, CLI, Android, and Darwin runbooks use a rootless `$HOME/Applications/` layout with `app.json` manifests and `craft64 app` (`craft64-app`) for validation, desktop registration, launching, and multi-process lifecycle management. Container runbooks register `craft64-static` once with `sudo` via `binfmt_misc` (`POCF`), after which rootless Podman and Distrobox run unmodified ARM64 images with zero emulator files inside the container.
 
-- [Applications Guide](https://github.com/Kingfish404/craft64/blob/main/app/README.md): Directory layout, shared ARM64 desktop rootfs, XDG desktop registration, GPU routing, and `craft64-appctl`.
+- [Applications Guide](https://github.com/Kingfish404/craft64/blob/main/app/README.md): Directory layout, `app/schema.json`, shared ARM64 desktop rootfs, XDG desktop registration, GPU routing, and `craft64 app` / `craft64 shell`.
 
 ### Linux ARM64 Desktop & CLI
 - [Steam Client (ARM64) + Delegated x86-64](https://github.com/Kingfish404/craft64/blob/main/app/steam.md): ARM64 Steam Store/Library UI and single-layer delegated x86-64 games (such as Stardew Valley) via native RV64 `box64` / `felix86` (`--x86-64-runner --replace-fex`).

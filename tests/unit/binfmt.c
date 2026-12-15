@@ -2,6 +2,7 @@
 #include "test.h"
 #include "core/base/endian.h"
 #include "cli/options.h"
+#include "cli/subcmd.h"
 #include "craft64/loader.h"
 #include "os/linux/desktop/internal.h"
 
@@ -374,10 +375,150 @@ static void x86_runner_dispatch_unit(void) {
 }
 #endif
 
+static void subcmd_dispatch_unit(void) {
+	c64_test_begin("fixed 3-subcommand table and skip rules");
+	C64_CHECK(c64_cli_is_subcmd("app"));
+	C64_CHECK(c64_cli_is_subcmd("shell"));
+	C64_CHECK(c64_cli_is_subcmd("binfmt"));
+	C64_CHECK(!c64_cli_is_subcmd("install"));
+	C64_CHECK(!c64_cli_is_subcmd("unknown"));
+	C64_CHECK(!c64_cli_is_subcmd(""));
+	C64_CHECK(!c64_cli_is_subcmd(nullptr));
+
+	int status = 0;
+	char *app_argv[] = {"/nonexistent/craft64", "app", "list"};
+	c64_binfmt_context bf = {.preserve_argv0 = true, .has_execfd = false, .execfd = -1};
+	C64_CHECK(!c64_cli_try_subcmd(3, app_argv, &bf, &status));
+
+	char *path_argv[] = {"/nonexistent/craft64", "./app"};
+	C64_CHECK(!c64_cli_try_subcmd(2, path_argv, nullptr, &status));
+
+	char *opt_argv[] = {"/nonexistent/craft64", "--help"};
+	C64_CHECK(!c64_cli_try_subcmd(2, opt_argv, nullptr, &status));
+
+	const char *old_no = getenv("CRAFT64_NO_SUBCMD");
+	char *saved_no = old_no ? strdup(old_no) : nullptr;
+	C64_REQUIRE(setenv("CRAFT64_NO_SUBCMD", "1", 1) == 0);
+	C64_CHECK(!c64_cli_try_subcmd(3, app_argv, nullptr, &status));
+	if (saved_no) {
+		(void)setenv("CRAFT64_NO_SUBCMD", saved_no, 1);
+		free(saved_no);
+	} else {
+		(void)unsetenv("CRAFT64_NO_SUBCMD");
+	}
+}
+
+static void probe_and_android_symlink_rootfs(void) {
+	c64_test_begin("unified program_fd binary probe, static ELF non-glibc and Android symlink rootfs");
+	char dir[] = "/tmp/craft64-probe-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+
+	/* 1. Static ELF via program_fd with offset at EOF -> C64_GUEST_ELF_STATIC. */
+	char static_elf[192];
+	C64_REQUIRE(snprintf(static_elf, sizeof(static_elf), "%s/static.elf", dir) > 0);
+	uint8_t sbuf[128] = {0};
+	c64_test_elf_header(sbuf, 2, 0x400080, 1);
+	c64_test_phdr(sbuf + 64, 1, 5, 0, 0x400000, sizeof(sbuf), sizeof(sbuf), 4096);
+	int fd = open(static_elf, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, sbuf, sizeof(sbuf)) == (ssize_t)sizeof(sbuf));
+	c64_image_config img = {.use_program_fd = true, .program_fd = fd};
+	c64_guest_probe sp = c64_cli_probe_binary(&img);
+	C64_CHECK(sp.abi == C64_GUEST_ELF_STATIC && sp.interp[0] == '\0');
+	close(fd);
+
+	c64_cli_options opts = {0};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &sp));
+	C64_CHECK(opts.image.rootfs == nullptr);
+	opts = (c64_cli_options){.binfmt_active = true};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &sp));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, "/") == 0);
+
+	/* 2. Android ELF with PT_INTERP=/system/bin/linker64 + guest absolute symlink inside android-rootfs. */
+	char android_elf[192];
+	C64_REQUIRE(snprintf(android_elf, sizeof(android_elf), "%s/android.elf", dir) > 0);
+	uint8_t abuf[256] = {0};
+	const char interp[] = "/system/bin/linker64";
+	c64_test_elf_header(abuf, 2, 0x4000c0, 1);
+	c64_test_phdr(abuf + 64, 3, 4, 128, 0, sizeof(interp), sizeof(interp), 1); /* PT_INTERP */
+	memcpy(abuf + 128, interp, sizeof(interp));
+	fd = open(android_elf, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, abuf, sizeof(abuf)) == (ssize_t)sizeof(abuf));
+	close(fd);
+
+	c64_image_config aimg = {.program = android_elf};
+	c64_guest_probe ap = c64_cli_probe_binary(&aimg);
+	C64_CHECK(ap.abi == C64_GUEST_ELF_ANDROID && strcmp(ap.interp, interp) == 0);
+
+	/* Construct android-rootfs with /system/bin/linker64 -> /apex/com.android.runtime/bin/linker64. */
+	char aroot[192], p_sys[224], p_sysbin[224], p_apex[224], p_rt[256], p_rtbin[256], p_real[288], p_link[288];
+	C64_REQUIRE(snprintf(aroot, sizeof(aroot), "%s/android-rootfs", dir) > 0);
+	C64_REQUIRE(snprintf(p_sys, sizeof(p_sys), "%s/system", aroot) > 0);
+	C64_REQUIRE(snprintf(p_sysbin, sizeof(p_sysbin), "%s/system/bin", aroot) > 0);
+	C64_REQUIRE(snprintf(p_apex, sizeof(p_apex), "%s/apex", aroot) > 0);
+	C64_REQUIRE(snprintf(p_rt, sizeof(p_rt), "%s/apex/com.android.runtime", aroot) > 0);
+	C64_REQUIRE(snprintf(p_rtbin, sizeof(p_rtbin), "%s/apex/com.android.runtime/bin", aroot) > 0);
+	C64_REQUIRE(snprintf(p_real, sizeof(p_real), "%s/apex/com.android.runtime/bin/linker64", aroot) > 0);
+	C64_REQUIRE(snprintf(p_link, sizeof(p_link), "%s/system/bin/linker64", aroot) > 0);
+	C64_REQUIRE(mkdir(aroot, 0700) == 0 && mkdir(p_sys, 0700) == 0 && mkdir(p_sysbin, 0700) == 0 &&
+				mkdir(p_apex, 0700) == 0 && mkdir(p_rt, 0700) == 0 && mkdir(p_rtbin, 0700) == 0);
+	fd = open(p_real, O_CREAT | O_WRONLY, 0600);
+	C64_REQUIRE(fd >= 0);
+	close(fd);
+	C64_REQUIRE(symlink("/apex/com.android.runtime/bin/linker64", p_link) == 0);
+
+	const char *old_ar = getenv("CRAFT64_ANDROID_ROOTFS");
+	char *saved_ar = old_ar ? strdup(old_ar) : nullptr;
+	C64_REQUIRE(setenv("CRAFT64_ANDROID_ROOTFS", aroot, 1) == 0);
+	opts = (c64_cli_options){0};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &ap));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, aroot) == 0);
+	if (saved_ar) {
+		(void)setenv("CRAFT64_ANDROID_ROOTFS", saved_ar, 1);
+		free(saved_ar);
+	} else {
+		(void)unsetenv("CRAFT64_ANDROID_ROOTFS");
+	}
+
+	/* 3. Mach-O probe via program_fd (when Darwin enabled). */
+	char macho_file[192];
+	C64_REQUIRE(snprintf(macho_file, sizeof(macho_file), "%s/hello.macho", dir) > 0);
+	const uint8_t mhdr[8] = {0xcfu, 0xfau, 0xedu, 0xfeu, 0x0cu, 0x00u, 0x00u, 0x01u};
+	fd = open(macho_file, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, mhdr, sizeof(mhdr)) == (ssize_t)sizeof(mhdr));
+	c64_image_config mimg = {.use_program_fd = true, .program_fd = fd};
+	c64_guest_probe mp = c64_cli_probe_binary(&mimg);
+#if defined(C64_ENABLE_DARWIN) && C64_ENABLE_DARWIN
+	C64_CHECK(mp.abi == C64_GUEST_MACHO);
+	opts = (c64_cli_options){0};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &mp));
+#else
+	C64_CHECK(mp.abi == C64_GUEST_UNKNOWN);
+#endif
+	close(fd);
+
+	(void)unlink(macho_file);
+	(void)unlink(p_link);
+	(void)unlink(p_real);
+	(void)rmdir(p_rtbin);
+	(void)rmdir(p_rt);
+	(void)rmdir(p_apex);
+	(void)rmdir(p_sysbin);
+	(void)rmdir(p_sys);
+	(void)rmdir(aroot);
+	(void)unlink(android_elf);
+	(void)unlink(static_elf);
+	(void)rmdir(dir);
+}
+
 void c64_test_binfmt(void) {
 	binfmt_cli_modes();
 	binfmt_program_fd_exec();
 	rootfs_user_discovery();
+	subcmd_dispatch_unit();
+	probe_and_android_symlink_rootfs();
 #ifdef __linux__
 	x86_runner_dispatch_unit();
 #endif

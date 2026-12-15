@@ -51,8 +51,9 @@ RV64_HOST=<user@rv64-host> ./tools/container/setup-binfmt.sh
 Or if you installed the `.deb` release package (which ships `/usr/bin/craft64-static`), switch the system `binfmt_misc` handler to the static binary:
 
 ```sh
-sudo craft64-binfmt register --static --interpreter /usr/bin/craft64-static --flags POCF --systemd
-craft64-binfmt status
+sudo craft64 binfmt register --static --interpreter /usr/bin/craft64-static --flags POCF --systemd
+craft64 binfmt status --container
+craft64 shell container --image alpine:latest
 ```
 
 To deploy both dynamic `craft64` and static `craft64-static` to `$HOME/.local/bin` via the general RV64 installer:

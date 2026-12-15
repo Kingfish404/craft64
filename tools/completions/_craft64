@@ -1,0 +1,225 @@
+#compdef craft64 craft64-app craft64-shell craft64-binfmt
+# Zsh completion for craft64 and its subcommand helpers (reads apps.tsv directly).
+
+_craft64_tsv_file() {
+	print -r -- "${XDG_CACHE_HOME:-$HOME/.cache}/craft64/apps.tsv"
+}
+
+_craft64_runtime_dir() {
+	if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+		print -r -- "${XDG_RUNTIME_DIR}/craft64/apps"
+	else
+		print -r -- "/tmp/craft64-${UID}/apps"
+	fi
+}
+
+_craft64_ids() {
+	local tsv="$(_craft64_tsv_file)"
+	local -a items
+	if [[ -r "$tsv" ]]; then
+		local id dom name comps
+		while IFS=$'\t' read -r id dom name comps; do
+			[[ -n "$id" ]] && items+=("${id}:${name} (${dom})")
+		done < "$tsv"
+	fi
+	_describe -t apps 'registered app' items
+}
+
+_craft64_components_for() {
+	local target="$1"
+	local tsv="$(_craft64_tsv_file)"
+	local -a comps
+	if [[ -r "$tsv" && -n "$target" ]]; then
+		local id dom name ccsv
+		while IFS=$'\t' read -r id dom name ccsv; do
+			if [[ "$id" == "$target" && -n "$ccsv" ]]; then
+				comps=(${(s:,:)ccsv})
+				break
+			fi
+		done < "$tsv"
+	fi
+	_describe -t components 'component' comps
+}
+
+_craft64_instances_for() {
+	local target="$1"
+	local rdir="$(_craft64_runtime_dir)/${target}"
+	local -a insts
+	if [[ -d "$rdir" ]]; then
+		local f
+		for f in "$rdir"/*.json(N); do
+			insts+=(${f:t:r})
+		done
+	fi
+	_describe -t instances 'running instance' insts
+}
+
+_craft64_app_cmd() {
+	local -a actions=(
+		'validate:Validate an app.json manifest'
+		'register:Register an application directory'
+		'unregister:Unregister an application (keeps files)'
+		'install:Install a local .deb or .apk package'
+		'uninstall:Remove a managed application (preserves user data)'
+		'list:List registered applications'
+		'info:Show registration and manifest info'
+		'run:Launch a registered application'
+		'status:Show running application instances'
+		'quit:Stop an application or instance'
+		'restart:Validate, stop, and relaunch an application'
+		'kill-active:Stop the app owning the active X11 window'
+		'reindex:Rebuild apps.tsv cache from persistent registry'
+	)
+	if (( CURRENT == 2 )); then
+		_describe -t actions 'app action' actions
+		return
+	fi
+	local action="${words[2]}"
+	case "$action" in
+		run)
+			if (( CURRENT == 3 )); then
+				_craft64_ids
+			elif [[ "${words[CURRENT-1]}" == "--component" ]]; then
+				_craft64_components_for "${words[3]}"
+			else
+				_arguments \
+					'--component[Select component]:component:->comp' \
+					'--dry-run[Print resolved launch plan without executing]' \
+					'--accept-risk[Acknowledge high-risk confirmation]' \
+					'--json[JSON output (only with --dry-run)]'
+			fi
+			;;
+		quit)
+			if (( CURRENT == 3 )); then
+				local -a active=('all:Stop all registered applications')
+				local rdir="$(_craft64_runtime_dir)"
+				local d
+				for d in "$rdir"/*(N/); do
+					local -a jsons=("$d"/*.json(N))
+					(( ${#jsons} > 0 )) && active+=("${d:t}:running")
+				done
+				_describe -t active 'active app' active
+				_craft64_ids
+			elif [[ "${words[CURRENT-1]}" == "--instance" ]]; then
+				_craft64_instances_for "${words[3]}"
+			else
+				_arguments '--instance[Stop one instance]:instance:' '--json[JSON output]'
+			fi
+			;;
+		info|status|unregister|uninstall)
+			(( CURRENT == 3 )) && _craft64_ids || _arguments '--json[JSON output]'
+			;;
+		restart)
+			(( CURRENT == 3 )) && _craft64_ids || _arguments '--accept-risk[Acknowledge risk]'
+			;;
+		validate)
+			(( CURRENT == 3 )) && { _craft64_ids; _files -/; } || _arguments '--json[JSON output]'
+			;;
+		register)
+			(( CURRENT == 3 )) && _files -/ || _arguments '--accept-risk' '--no-shortcut' '--json'
+			;;
+		install)
+			(( CURRENT == 3 )) && _files -g '*.(deb|apk)' || _arguments '--id:id:' '--name:name:' '--accept-risk' '--no-shortcut' '--json'
+			;;
+		list)
+			_arguments '--domain[Filter by domain]:domain:(linux android android-apk darwin)' '--json'
+			;;
+		reindex)
+			_arguments '--refresh-desktop[Regenerate desktop entries]' '--json'
+			;;
+	esac
+}
+
+_craft64_shell_cmd() {
+	local -a envs=(
+		'linux:ARM64 Linux rootfs shell'
+		'android:ARM64 Android Bionic/Termux shell'
+		'darwin:ARM64 Darwin managed shell'
+		'container:ARM64 OCI container shell'
+	)
+	if (( CURRENT == 2 )); then
+		_describe -t envs 'environment' envs
+		return
+	fi
+	_arguments \
+		'-c[Run a shell command string non-interactively]:cmd:' \
+		'--rootfs[Guest rootfs path]:dir:_files -/' \
+		'--sandbox[Use sandbox mode]' \
+		'--prefix[Darwin prefix]:dir:_files -/' \
+		'--image[Container image]:image:' \
+		'--name[Container name]:name:' \
+		'--backend[Container backend]:backend:(auto podman distrobox)' \
+		'--ephemeral[Start fresh --rm container]' \
+		'--help[Show help]'
+}
+
+_craft64_binfmt_cmd() {
+	local -a cmds=(
+		'print:Print binfmt_misc registration line'
+		'systemd-conf:Print systemd-binfmt drop-in'
+		'status:Inspect binfmt_misc status'
+		'register:Register binfmt_misc entry (root)'
+		'reload:Re-register to refresh F-pinned inode (root)'
+		'unregister:Remove binfmt_misc entry (root)'
+		'verify:Execute an AArch64 ELF directly'
+	)
+	if (( CURRENT == 2 )); then
+		_describe -t cmds 'binfmt command' cmds
+		return
+	fi
+	_arguments \
+		'--interpreter[Absolute path to craft64]:file:_files' \
+		'--static[Prefer craft64-static]' \
+		'--container[Strictly check container readiness]' \
+		'--darwin[Target ARM64 Mach-O entry]' \
+		'--all[Target ELF and Mach-O entries]' \
+		'--flags[POCF flags]:flags:(POCF POC PO OCF)' \
+		'--name[Registration name]:name:' \
+		'--systemd[Install or remove /etc/binfmt.d drop-in]' \
+		'--disable-competing[Disable competing AArch64 handlers]' \
+		'--help[Show help]'
+}
+
+case "$service" in
+	craft64-app)
+		_craft64_app_cmd
+		;;
+	craft64-shell)
+		_craft64_shell_cmd
+		;;
+	craft64-binfmt)
+		_craft64_binfmt_cmd
+		;;
+	*)
+		if (( CURRENT == 2 )); then
+			local -a subcmds=(
+				'app:Validate, register, install, launch and manage applications'
+				'shell:Enter an interactive ARM64 shell (linux|android|darwin|container)'
+				'binfmt:Inspect or manage Linux binfmt_misc registrations'
+			)
+			_describe -t subcmds 'subcommand' subcmds
+			_files
+		else
+			case "${words[2]}" in
+				app)
+					shift words
+					(( CURRENT-- ))
+					_craft64_app_cmd
+					;;
+				shell)
+					shift words
+					(( CURRENT-- ))
+					_craft64_shell_cmd
+					;;
+				binfmt)
+					shift words
+					(( CURRENT-- ))
+					_craft64_binfmt_cmd
+					;;
+				*)
+					_files
+					;;
+			esac
+		fi
+		;;
+esac

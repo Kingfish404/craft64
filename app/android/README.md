@@ -11,9 +11,9 @@ Android applications use self-contained user-space rootfs directories (zero `roo
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
 | Android ARM64 Bionic rootfs | `$HOME/Applications/android-rootfs/` | LineageOS 20.0 / Android 13 API 33 `waydroid_arm64` userspace (`/system/bin/linker64`, `/system/lib64/`, flattened `/apex/*`, `/dev/__properties__/`, `/linkerconfig/ld.config.txt`). |
-| Android Translation Layer (ATL) rootfs | `$HOME/Applications/atl-rootfs/` | Alpine Edge `aarch64` userspace (`android-translation-layer`, `art_standalone`, `bionic_translation`, GTK4) for running Android `.apk` applications. |
-| Android app launchers & APKs | `$HOME/Applications/android/` & `$HOME/Applications/android-apks/` | Wrapper scripts, models/APKs, and symlinks in `$HOME/.local/bin/craft64-android-*`. |
-| Desktop icons & `.desktop` entries | `$HOME/Applications/icons/` & `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` | Standard XDG entries with absolute `Exec=` and `Icon=` paths and GVFS trust metadata on `$HOME/Desktop/*.desktop`. |
+| Android Translation Layer (ATL) rootfs | `$HOME/Applications/atl-rootfs/` | Alpine Edge `aarch64` userspace (`android-translation-layer`, `art_standalone`, `bionic_translation`, GTK4) shared by per-app APK directories (`$HOME/Applications/<id>/{app.json,app.apk,icon.png}`). |
+| Android interactive shell | `craft64 shell android` | Launches Termux `bash` or `/system/bin/sh` (`mksh`; never `toybox sh`) with Bionic paths and `CRAFT64_HOST_THUNKS=0`. |
+| Android APK management | `craft64 app install <file.apk>` / `craft64 app run <id>` | Unpacks into a new `$HOME/Applications/<id>/` directory, registers icons/XDG MIME, and isolates concurrent APKs. |
 
 ## One-Command Provisioning
 

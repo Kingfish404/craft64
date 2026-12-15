@@ -231,12 +231,24 @@ uint16_t rv_try_compress(uint32_t w) {
 	}
 }
 
+static inline bool rvc_needs_align4(uint32_t w) {
+	unsigned op = w & 127u;
+	if (op == RV_VECTOR || op == 0x77u)
+		return true;
+	if (op == RV_FLOAD || op == RV_FSTORE) {
+		unsigned f3 = (w >> 12) & 7u;
+		return f3 == 0u || f3 >= 5u;
+	}
+	return false;
+}
+
 uint32_t rv_rvc_plan(const uint32_t *words, uint32_t word_count, const uint64_t *pin32_bits,
 					const uint64_t *align4_bits, uint16_t *comp_out, uint16_t *off_map) {
 	uint32_t cur = 0;
 	uint32_t last_c = UINT32_MAX;
 	for (uint32_t i = 0; i < word_count; ++i) {
-		if (align4_bits && (align4_bits[i >> 6] & (UINT64_C(1) << (i & 63u)))) {
+		if ((align4_bits && (align4_bits[i >> 6] & (UINT64_C(1) << (i & 63u)))) ||
+			rvc_needs_align4(words[i])) {
 			if (cur & 2u) {
 				if (last_c != UINT32_MAX) {
 					comp_out[last_c] = 0u;

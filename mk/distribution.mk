@@ -26,7 +26,7 @@ rv64-release-rva23:
 
 static-cli: $(BUILD_DIR)/craft64-static
 STATIC_DLOBJ := $(call objects,src/bridge/thunk/dl_static.c)
-$(BUILD_DIR)/craft64-static: $(CLIOBJ) $(STATIC_DLOBJ) $(LIB)
+$(BUILD_DIR)/craft64-static: $(CLIOBJ) $(CLI_STATIC_SUBCMD_OBJ) $(STATIC_DLOBJ) $(LIB)
 	$(LINK) -static -o $@ $^ -lm $(THREAD_FLAGS)
 
 bench-inputs: fixtures
@@ -77,7 +77,7 @@ release-bundle: package deb ## Build kits, .deb packages, source archive and SHA
 		src="craft64-$$version-src.tar.gz"; \
 		tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
 			--transform="s|^|craft64-$$version/|" -cf - \
-			Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs | \
+			Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE app include mk packaging src tests tools docs | \
 			gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
 		./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
 		(cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \

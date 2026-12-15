@@ -16,12 +16,16 @@ stage=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 common="$stage/common"
 
-install -d "$common"/{rootfs,host/lib,tools/rv64,lib,include/craft64,share/binfmt.d,share/binfmts,notices}
+install -d "$common"/{rootfs,host/lib,tools/rv64,lib,include/craft64,share/binfmt.d,share/binfmts,share/craft64,share/bash-completion/completions,share/zsh/site-functions,share/fish/completions,notices}
 install -m644 LICENSE "$common"
 install tools/rv64/detect-isa.sh "$common/tools/rv64"
 install -m644 include/craft64/*.h "$common/include/craft64/"
 install -m644 packaging/binfmt/craft64-aarch64.conf "$common/share/binfmt.d/"
 install -m644 packaging/binfmt/craft64-aarch64.binfmt "$common/share/binfmts/craft64-aarch64"
+install -m644 app/schema.json "$common/share/craft64/app-schema.json"
+install -m644 tools/completions/craft64.bash "$common/share/bash-completion/completions/craft64"
+install -m644 tools/completions/_craft64 "$common/share/zsh/site-functions/_craft64"
+install -m644 tools/completions/craft64.fish "$common/share/fish/completions/craft64.fish"
 
 rootfs_src=${AARCH64_SYSROOT:-${AARCH64_ROOTFS:?}/usr/aarch64-linux-gnu}
 if [[ $kind == devkit ]]; then
@@ -48,7 +52,7 @@ if [[ $kind == devkit ]]; then
 	install -m644 tests/integration/devkit.mk "$common/Makefile"
 	install tests/integration/rv64-smoke.sh "$common/tests/integration"
 	install tests/bench/*.sh tests/bench/measure.py "$common/tests/bench"
-	cp -R Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE include mk packaging src tests tools docs "$common/source/craft64/"
+	cp -R Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE app include mk packaging src tests tools docs "$common/source/craft64/"
 	install -m644 "$build/cross/aarch64-linux/programs.txt" "$common/fixtures"
 	while IFS= read -r f; do install "$build/cross/aarch64-linux/$f" "$common/fixtures/"; done < "$common/fixtures/programs.txt"
 	for suffix in '' -long; do
@@ -149,8 +153,9 @@ for tier in rv64gc rva22 rva23; do
 	cp -a "$common" "$pkg"
 	mkdir "$pkg/bin"
 	install "$obj"/{craft64,craft64-static,craft64-compiler-worker} "$pkg/bin/"
-	install -m755 tools/binfmt/craft64-binfmt "$pkg/bin/craft64-binfmt"
-	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths}.o "$pkg/lib/"
+	install -m755 tools/app/craft64-app tools/shell/craft64-shell tools/binfmt/craft64-binfmt \
+		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl "$pkg/bin/"
+	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd}.o "$pkg/lib/"
 	{
 		printf 'version=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
 		if [[ $kind == devkit ]]; then

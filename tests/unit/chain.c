@@ -625,13 +625,16 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 	c64_arena_pool_stats(&pool_count, &pool_bytes);
 	C64_CHECK((pool_count == 0) == (pool_bytes == 0));
 
-	/* 1. Rebind onto a new VM with identical code at 0x40000: reactivates without recompiling. */
+	/* 1. Rebind onto a new VM with identical code at 0x40000: reactivates without recompiling.
+		Release the previous VM before opening the next Direct-VA aperture (matching real execve
+		and avoiding 39-bit Sv39 VA exhaustion on RV64 hardware). */
 	c64_engine *e2 = c64_test_chain_program(0x40000, prog1, C64_COUNT(prog1));
 	C64_REQUIRE(e2);
 	j->stats = (c64_jit_stats){0};
 	j->reactivated_blocks = j->recompile_cold = j->recompile_source = j->recompile_epoch = 0;
-	c64_jit_rebind_exec(e2, j);
 	e->jit = nullptr;
+	c64_engine_destroy(e);
+	c64_jit_rebind_exec(e2, j);
 	r = c64_engine_run(e2, (c64_budget){0});
 	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e2->context.x[0] == 11);
 	C64_CHECK(j->reactivated_blocks >= 1 && j->stats.compile_requests == 0);
@@ -642,8 +645,9 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 	C64_REQUIRE(c64_vm_write(e3->vm, 0x40020, prog3, sizeof(prog3), nullptr) == C64_OK);
 	j->stats = (c64_jit_stats){0};
 	j->reactivated_blocks = j->recompile_cold = j->recompile_source = j->recompile_epoch = 0;
-	c64_jit_rebind_exec(e3, j);
 	e2->jit = nullptr;
+	c64_engine_destroy(e2);
+	c64_jit_rebind_exec(e3, j);
 	r = c64_engine_run(e3, (c64_budget){0});
 	C64_CHECK(r.kind == C64_EXIT_SYSCALL && e3->context.x[0] == 22);
 	C64_CHECK(j->recompile_source == 1 && j->recompile_cold == 0 && j->recompile_epoch == 0);
@@ -658,8 +662,9 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 	c64_engine *e4 = c64_test_chain_program(0x40000, prog2, C64_COUNT(prog2));
 	C64_REQUIRE(e4);
 	__atomic_store_n(&e4->vm->threaded, true, __ATOMIC_RELEASE);
-	c64_jit_rebind(e4, j);
 	e3->jit = nullptr;
+	c64_engine_destroy(e3);
+	c64_jit_rebind(e4, j);
 	/* Force a flags mismatch against the previously compiled single-thread open-budget block. */
 	j->open_budget = false;
 	j->flags &= ~(unsigned)C64_OPEN_BUDGET;
@@ -670,9 +675,6 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 				j->recompile_cold + j->recompile_source + j->recompile_epoch);
 
 	c64_engine_destroy(e4);
-	c64_engine_destroy(e3);
-	c64_engine_destroy(e2);
-	c64_engine_destroy(e);
 	(void)c64_arena_pool_trim(0);
 	c64_arena_pool_stats(&pool_count, &pool_bytes);
 	C64_CHECK(pool_count == 0 && pool_bytes == 0);

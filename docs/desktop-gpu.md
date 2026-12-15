@@ -4,7 +4,7 @@ With `--desktop --rootfs <arm64-sysroot>` (or `CRAFT64_DESKTOP=1`), CRaft64 enab
 
 ## Verified desktop applications
 
-Step-by-step installation, XDG desktop registration, lifecycle management (`craft64-appctl`), and troubleshooting runbooks live in [app/README.md](../app/README.md):
+Step-by-step installation, XDG desktop registration, lifecycle management (`craft64-app`), and troubleshooting runbooks live in [app/README.md](../app/README.md):
 
 | Application | Runbook | Notes |
 | --- | --- | --- |

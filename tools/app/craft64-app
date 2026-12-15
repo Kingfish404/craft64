@@ -1,0 +1,1493 @@
+#!/usr/bin/env python3
+"""CRaft64 unified application validator, registry, launcher and lifecycle manager."""
+import argparse, hashlib, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time, zipfile
+from pathlib import Path
+
+EXIT_OK, EXIT_USAGE = 0, 2
+EXIT_VALIDATION, EXIT_NOT_FOUND, EXIT_ENV_MISSING, EXIT_RISK_REQUIRED, EXIT_RUNTIME = 10, 11, 12, 13, 14
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+RESERVED_IDS = frozenset({
+	"all", "help", "validate", "register", "unregister", "install", "uninstall",
+	"list", "info", "run", "status", "quit", "restart", "kill-active", "reindex",
+})
+ALLOWED_DOMAINS = frozenset({"linux", "android", "android-apk", "darwin"})
+ALLOWED_UIS = frozenset({"gui", "terminal", "cli"})
+ALLOWED_GPUS = frozenset({"virgl", "thunk", "sw"})
+ALLOWED_RISK_LEVELS = frozenset({"low", "medium", "high"})
+ALLOWED_TOP_KEYS = frozenset({
+	"schema", "id", "name", "domain", "ui", "exec", "apk", "launcher",
+	"components", "default_component", "default_component_with_args", "component_env",
+	"runtime_args", "args", "gpu", "gpu_args", "rootfs", "cwd", "ld_library_path",
+	"env", "unset_env", "hooks", "icon", "wm_class", "desktop_file", "shortcut",
+	"categories", "mime_types", "process_match", "risk",
+})
+PROTECTED_DESKTOP_PROCS = frozenset({
+	"openbox", "tint2", "labwc", "wayvnc", "Xwayland", "pcmanfm-qt",
+	"Xtigervnc", "sshd", "craft64-wm-decor", "craft64-virgl-server",
+	"lxqt-session", "lxqt-panel", "lxqt-runner", "lxqt-notificationd",
+	"dbus-daemon", "systemd", "init",
+})
+SHARED_ATL_FORBIDDEN = ("ld-musl-aarch64.so.1", "android-translation-layer", "atl-rootfs")
+
+def xdg_data_home(): return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+def xdg_cache_home(): return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+def registry_dir(): return xdg_data_home() / "craft64/apps"
+def cache_tsv_path(): return xdg_cache_home() / "craft64/apps.tsv"
+def canonical_path(path): return str(Path(path).expanduser().resolve())
+
+def runtime_apps_root():
+	base = os.environ.get("XDG_RUNTIME_DIR")
+	return (Path(base) / "craft64/apps") if base else Path(f"/tmp/craft64-{os.getuid()}/apps")
+
+def resolve_craft64_bin():
+	if os.environ.get("CRAFT64_BIN"):
+		return os.environ["CRAFT64_BIN"]
+	for cand in (Path(__file__).resolve().parent / "craft64", Path.home() / ".local/bin/craft64"):
+		if cand.is_file() and os.access(cand, os.X_OK):
+			return str(cand)
+	return shutil.which("craft64") or ""
+
+def resolve_desktop_register_bin():
+	env_bin = os.environ.get("CRAFT64_DESKTOP_REGISTER_BIN")
+	if env_bin and Path(env_bin).is_file():
+		return env_bin
+	self_dir = Path(__file__).resolve().parent
+	for cand in (self_dir / "craft64-desktop-register", self_dir.parent / "desktop/craft64-desktop-register"):
+		if cand.is_file() and os.access(cand, os.X_OK):
+			return str(cand)
+	return shutil.which("craft64-desktop-register") or ""
+
+def risk_digest(risk):
+	if not isinstance(risk, dict) or not risk.get("confirm_required"):
+		return ""
+	return hashlib.sha256(f"{risk.get('level', '')}\n{risk.get('summary', '')}".encode("utf-8")).hexdigest()
+
+def emit_json(command, ok, code, data=None, warnings=None, errors=None):
+	print(json.dumps({
+		"schema": 1, "command": command, "ok": bool(ok), "code": code,
+		"data": data if data is not None else {}, "warnings": warnings or [], "errors": errors or [],
+	}, indent="\t"))
+
+def respond(as_json, command, rc, code, data=None, warnings=None, errors=None, ok_msg=None):
+	warnings, errors = warnings or [], errors or []
+	if as_json:
+		emit_json(command, rc == EXIT_OK, code, data=data, warnings=warnings, errors=errors)
+		return rc
+	if rc == EXIT_OK:
+		if ok_msg:
+			print(ok_msg)
+		for w in warnings:
+			print(f"warning: {w}", file=sys.stderr)
+	else:
+		for e in errors:
+			print(f"craft64-app: {e}", file=sys.stderr)
+	return rc
+
+def is_lexical_relative(rel_path):
+	return isinstance(rel_path, str) and bool(rel_path) and not os.path.isabs(rel_path) and ".." not in Path(rel_path).parts
+
+def is_safe_relative(app_dir, rel_path):
+	if not is_lexical_relative(rel_path):
+		return None
+	base = Path(app_dir).resolve()
+	target = (base / rel_path).resolve()
+	try:
+		target.relative_to(base)
+		return target
+	except ValueError:
+		return None
+
+def validate_manifest_dict(manifest, app_dir=None, check_files=True):
+	errors, warnings = [], []
+	if not isinstance(manifest, dict):
+		return ["app.json must be a JSON object"], warnings
+
+	unknown = sorted(set(manifest.keys()) - ALLOWED_TOP_KEYS)
+	if unknown:
+		errors.append(f"unknown keys: {', '.join(unknown)}")
+	if manifest.get("schema") != 1 or isinstance(manifest.get("schema"), bool):
+		errors.append("schema must be integer 1")
+
+	app_id = manifest.get("id")
+	if not isinstance(app_id, str) or not ID_RE.match(app_id):
+		errors.append("id must match ^[a-z0-9][a-z0-9-]{0,63}$")
+	elif app_id in RESERVED_IDS:
+		errors.append(f"id '{app_id}' is a reserved CLI name")
+	if not isinstance(manifest.get("name"), str) or not manifest["name"].strip():
+		errors.append("name must be a non-empty string")
+	domain = manifest.get("domain")
+	if domain not in ALLOWED_DOMAINS:
+		errors.append(f"domain must be one of {sorted(ALLOWED_DOMAINS)}")
+	if manifest.get("ui", "gui") not in ALLOWED_UIS:
+		errors.append(f"ui must be one of {sorted(ALLOWED_UIS)}")
+
+	entries = [k for k in ("exec", "components", "apk", "launcher") if k in manifest]
+	if len(entries) != 1:
+		errors.append("exactly one of exec, components, apk, or launcher must be specified")
+	entry_kind = entries[0] if len(entries) == 1 else None
+	if entry_kind == "apk" and domain != "android-apk":
+		errors.append("apk entry is only valid with domain 'android-apk'")
+	if domain == "android-apk" and entry_kind not in ("apk", "launcher"):
+		errors.append("domain 'android-apk' requires apk (or launcher) entry")
+
+	for lk in ("runtime_args", "args", "ld_library_path", "categories", "mime_types", "process_match"):
+		if lk in manifest:
+			val = manifest[lk]
+			if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+				errors.append(f"{lk} must be a list of strings")
+			elif lk in ("ld_library_path", "categories", "mime_types", "process_match") and any(not x for x in val):
+				errors.append(f"{lk} entries must be non-empty strings")
+
+	if "unset_env" in manifest:
+		ue = manifest["unset_env"]
+		if not isinstance(ue, list) or not all(isinstance(x, str) and ENV_NAME_RE.match(x) for x in ue):
+			errors.append("unset_env must be a list of valid environment variable names")
+	if "gpu" in manifest:
+		gpu = manifest["gpu"]
+		if not isinstance(gpu, list) or not gpu or not all(x in ALLOWED_GPUS for x in gpu) or len(set(gpu)) != len(gpu):
+			errors.append("gpu must be a non-empty unique list of 'virgl', 'thunk', 'sw'")
+	if "gpu_args" in manifest:
+		ga = manifest["gpu_args"]
+		if not isinstance(ga, dict) or any(
+			gk not in ALLOWED_GPUS or not isinstance(gv, list) or not all(isinstance(x, str) for x in gv)
+			for gk, gv in ga.items()
+		):
+			errors.append("gpu_args must map valid GPU modes to lists of strings")
+	if "env" in manifest:
+		ev = manifest["env"]
+		if not isinstance(ev, dict) or not all(isinstance(k, str) and ENV_NAME_RE.match(k) and isinstance(v, str) for k, v in ev.items()):
+			errors.append("env must map valid environment variable names to strings")
+	for sk in ("rootfs", "cwd", "icon", "wm_class", "desktop_file", "shortcut"):
+		if sk in manifest and (not isinstance(manifest[sk], str) or not manifest[sk].strip()):
+			errors.append(f"{sk} must be a non-empty string")
+
+	if "components" in manifest:
+		comps = manifest["components"]
+		if not isinstance(comps, dict) or not comps:
+			errors.append("components must be a non-empty object")
+		else:
+			for ck, cv in comps.items():
+				if not isinstance(ck, str) or not ck or not isinstance(cv, dict):
+					errors.append(f"components.{ck} must be an object")
+					continue
+				bad_ck = set(cv.keys()) - {"exec", "label", "args"}
+				if bad_ck:
+					errors.append(f"components.{ck} has unknown keys: {', '.join(sorted(bad_ck))}")
+				if not isinstance(cv.get("exec"), str) or not cv["exec"]:
+					errors.append(f"components.{ck}.exec must be a non-empty string")
+				if "label" in cv and (not isinstance(cv["label"], str) or not cv["label"]):
+					errors.append(f"components.{ck}.label must be a non-empty string")
+				if "args" in cv and (not isinstance(cv["args"], list) or not all(isinstance(x, str) for x in cv["args"])):
+					errors.append(f"components.{ck}.args must be a list of strings")
+			for dk in ("default_component", "default_component_with_args"):
+				if dk in manifest and manifest[dk] not in comps:
+					errors.append(f"{dk} '{manifest[dk]}' is not defined in components")
+	else:
+		for dk in ("default_component", "default_component_with_args", "component_env"):
+			if dk in manifest:
+				errors.append(f"{dk} requires components")
+
+	if "component_env" in manifest and (not isinstance(manifest["component_env"], str) or not ENV_NAME_RE.match(manifest["component_env"])):
+		errors.append("component_env must be a valid environment variable name")
+	if "hooks" in manifest:
+		hk = manifest["hooks"]
+		if not isinstance(hk, dict) or (set(hk.keys()) - {"pre_launch", "post_quit"}) or any(not isinstance(v, str) or not v for v in hk.values()):
+			errors.append("hooks may only map pre_launch and post_quit to non-empty relative paths")
+	if "risk" in manifest:
+		rk = manifest["risk"]
+		if not isinstance(rk, dict) or set(rk.keys()) != {"level", "confirm_required", "summary"}:
+			errors.append("risk must contain exactly level, confirm_required, and summary")
+		else:
+			if rk.get("level") not in ALLOWED_RISK_LEVELS:
+				errors.append("risk.level must be 'low', 'medium', or 'high'")
+			if not isinstance(rk.get("confirm_required"), bool):
+				errors.append("risk.confirm_required must be a boolean")
+			if not isinstance(rk.get("summary"), str) or not rk["summary"].strip():
+				errors.append("risk.summary must be a non-empty string")
+
+	if domain == "android-apk" and "process_match" in manifest:
+		for pm in manifest["process_match"]:
+			if any(tok in pm for tok in SHARED_ATL_FORBIDDEN):
+				errors.append(f"android-apk process_match must not match shared ATL runtime token '{pm}'")
+
+	for rk in ("exec", "launcher", "apk", "cwd", "icon"):
+		if rk in manifest and not is_lexical_relative(manifest[rk]):
+			errors.append(f"{rk} must be a relative path without '..'")
+	for lk in ("ld_library_path", "process_match"):
+		if lk in manifest and isinstance(manifest[lk], list):
+			for item in manifest[lk]:
+				if not is_lexical_relative(item):
+					errors.append(f"{lk} entry '{item}' must be a relative path without '..'")
+	if "components" in manifest and isinstance(manifest["components"], dict):
+		for ck, cv in manifest["components"].items():
+			if isinstance(cv, dict) and "exec" in cv and not is_lexical_relative(cv["exec"]):
+				errors.append(f"components.{ck}.exec must be a relative path without '..'")
+	if "hooks" in manifest and isinstance(manifest["hooks"], dict):
+		for hn, hv in manifest["hooks"].items():
+			if not is_lexical_relative(hv):
+				errors.append(f"hooks.{hn} must be a relative path without '..'")
+
+	if check_files and app_dir is not None and not errors:
+		base = Path(app_dir).resolve()
+		if not base.is_dir():
+			return [f"app directory does not exist: {base}"], warnings
+		if entry_kind in ("exec", "launcher"):
+			tgt = is_safe_relative(base, manifest[entry_kind])
+			if tgt is None or not tgt.is_file() or not os.access(tgt, os.X_OK):
+				errors.append(f"{entry_kind} target must be an executable file inside app directory: {manifest[entry_kind]}")
+		elif entry_kind == "apk":
+			tgt = is_safe_relative(base, manifest["apk"])
+			if tgt is None or not tgt.is_file():
+				errors.append(f"apk file does not exist inside app directory: {manifest['apk']}")
+		elif entry_kind == "components":
+			for ck, cv in manifest["components"].items():
+				tgt = is_safe_relative(base, cv["exec"])
+				if tgt is None or not tgt.is_file() or not os.access(tgt, os.X_OK):
+					errors.append(f"components.{ck}.exec must be an executable file inside app directory")
+		if "cwd" in manifest:
+			cpath = is_safe_relative(base, manifest["cwd"])
+			if cpath is None or not cpath.is_dir():
+				errors.append("cwd must be an existing relative directory inside app directory")
+		for hn, hrel in (manifest.get("hooks") or {}).items():
+			hp = is_safe_relative(base, hrel)
+			if hp is None or not hp.is_file() or not os.access(hp, os.X_OK):
+				errors.append(f"hooks.{hn} must be an executable file inside app directory")
+		if "icon" in manifest:
+			ip = is_safe_relative(base, manifest["icon"])
+			if ip is None:
+				errors.append("icon must stay inside app directory")
+			elif not ip.is_file():
+				warnings.append(f"icon file not found: {ip}")
+		if "rootfs" in manifest and not Path(manifest["rootfs"]).expanduser().is_dir():
+			warnings.append(f"configured rootfs directory not found: {manifest['rootfs']}")
+		elif domain == "android-apk":
+			atl_root = Path(os.environ.get("CRAFT64_ATL_ROOTFS") or (Path.home() / "Applications/atl-rootfs"))
+			if not (atl_root / "lib/ld-musl-aarch64.so.1").exists():
+				warnings.append(f"ATL rootfs not ready at {atl_root}")
+	return errors, warnings
+
+def load_registry_all():
+	rdir = registry_dir()
+	records = {}
+	if not rdir.is_dir():
+		return records
+	for p in sorted(rdir.glob("*.json")):
+		try:
+			rec = json.loads(p.read_text(encoding="utf-8"))
+			if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+				records[rec["id"]] = rec
+		except (OSError, json.JSONDecodeError):
+			continue
+	return records
+
+def load_registry(app_id):
+	p = registry_dir() / f"{app_id}.json"
+	if not p.is_file():
+		return None
+	try:
+		return json.loads(p.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError):
+		return None
+
+def save_registry(rec):
+	rdir = registry_dir()
+	rdir.mkdir(parents=True, exist_ok=True)
+	tmp = rdir / f".{rec['id']}.json.tmp.{os.getpid()}"
+	tmp.write_text(json.dumps(rec, indent="\t") + "\n", encoding="utf-8")
+	os.replace(tmp, rdir / f"{rec['id']}.json")
+
+def delete_registry(app_id):
+	p = registry_dir() / f"{app_id}.json"
+	if p.is_file():
+		p.unlink()
+
+def rebuild_apps_tsv():
+	rows, warnings = [], []
+	for app_id, rec in sorted(load_registry_all().items()):
+		mpath = Path(rec.get("app_dir", "")) / "app.json"
+		if not mpath.is_file():
+			warnings.append(f"{app_id}: missing app.json at {mpath} (registration preserved)")
+			continue
+		try:
+			manifest = json.loads(mpath.read_text(encoding="utf-8"))
+		except (OSError, json.JSONDecodeError) as exc:
+			warnings.append(f"{app_id}: invalid JSON in {mpath}: {exc} (registration preserved)")
+			continue
+		if manifest.get("id") != app_id:
+			warnings.append(f"{app_id}: app.json id mismatch (got {manifest.get('id')!r}, registration preserved)")
+			continue
+		domain = str(manifest.get("domain", "linux")).replace("\t", " ")
+		name = str(manifest.get("name", app_id)).replace("\t", " ")
+		comps = ",".join(sorted((manifest.get("components") or {}).keys()))
+		rows.append(f"{app_id}\t{domain}\t{name}\t{comps}")
+	tsv = cache_tsv_path()
+	tsv.parent.mkdir(parents=True, exist_ok=True)
+	tmp = tsv.parent / f".apps.tsv.tmp.{os.getpid()}"
+	tmp.write_text(("\n".join(rows) + "\n") if rows else "", encoding="utf-8")
+	os.replace(tmp, tsv)
+	return len(rows), warnings
+
+def read_proc_stat(pid):
+	try:
+		raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+	except OSError:
+		return None
+	rparen = raw.rfind(")")
+	if rparen < 0:
+		return None
+	fields = raw[rparen + 2:].split()
+	if len(fields) < 20:
+		return None
+	try:
+		return {
+			"pid": pid, "comm": raw[raw.find("(") + 1:rparen], "state": fields[0],
+			"ppid": int(fields[1]), "pgid": int(fields[2]), "start_time": int(fields[19]),
+		}
+	except ValueError:
+		return None
+
+def read_proc_environ(pid):
+	try:
+		raw = Path(f"/proc/{pid}/environ").read_bytes()
+	except OSError:
+		return {}
+	out = {}
+	for part in raw.split(b"\x00"):
+		if b"=" in part:
+			k, v = part.split(b"=", 1)
+			out[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+	return out
+
+def read_proc_cmdline(pid):
+	try:
+		raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+	except OSError:
+		return []
+	return [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p] if raw else []
+
+def read_proc_pss_kb(pid):
+	for fname, prefix in (("smaps_rollup", "Pss:"), ("status", "VmRSS:")):
+		try:
+			for line in Path(f"/proc/{pid}/{fname}").read_text(encoding="utf-8", errors="replace").splitlines():
+				if line.startswith(prefix):
+					return int(line.split()[1])
+		except (OSError, ValueError, IndexError):
+			pass
+	return 0
+
+def scan_all_procs():
+	self_pid = os.getpid()
+	procs = {}
+	for entry in os.listdir("/proc"):
+		if entry.isdigit():
+			pid = int(entry)
+			if pid > 1 and pid != self_pid:
+				st = read_proc_stat(pid)
+				if st is not None and st["state"] not in ("Z", "X", "x"):
+					procs[pid] = st
+	return procs
+
+def instance_dir(app_id):
+	return runtime_apps_root() / app_id
+
+def load_instances(app_id):
+	idir = instance_dir(app_id)
+	items = []
+	if not idir.is_dir():
+		return items
+	for p in sorted(idir.glob("*.json")):
+		try:
+			rec = json.loads(p.read_text(encoding="utf-8"))
+			if isinstance(rec, dict) and isinstance(rec.get("instance_id"), str):
+				rec["_file"] = str(p)
+				items.append(rec)
+		except (OSError, json.JSONDecodeError):
+			continue
+	return items
+
+def save_instance(app_id, rec):
+	idir = instance_dir(app_id)
+	idir.mkdir(parents=True, exist_ok=True)
+	tmp = idir / f".{rec['instance_id']}.tmp.{os.getpid()}"
+	tmp.write_text(json.dumps(rec, indent="\t") + "\n", encoding="utf-8")
+	target = idir / f"{rec['instance_id']}.json"
+	os.replace(tmp, target)
+	return str(target)
+
+def collect_instance_pids(rec, procs, env_cache):
+	iid, main_pid, main_start = rec["instance_id"], rec.get("pid"), rec.get("start_time_ticks")
+	rec_pgid, own_pgid = rec.get("pgid"), bool(rec.get("own_pgid"))
+	main_alive = isinstance(main_pid, int) and main_pid in procs and procs[main_pid]["start_time"] == main_start
+	matched, warnings = ({main_pid} if main_alive else set()), []
+
+	for pid, st in procs.items():
+		proc_iid = env_cache.setdefault(pid, read_proc_environ(pid)).get("CRAFT64_APP_INSTANCE")
+		if proc_iid and proc_iid != iid:
+			continue
+		if proc_iid == iid or (main_alive and own_pgid and isinstance(rec_pgid, int) and st["pgid"] == rec_pgid):
+			matched.add(pid)
+
+	if not main_alive and own_pgid and isinstance(rec_pgid, int):
+		ambiguous = [
+			pid for pid, st in procs.items()
+			if st["pgid"] == rec_pgid and pid not in matched
+			and not env_cache.setdefault(pid, read_proc_environ(pid)).get("CRAFT64_APP_INSTANCE")
+		]
+		if ambiguous:
+			warnings.append(f"instance {iid}: main pid {main_pid} exited; skipped unverified pgid {rec_pgid} pids {sorted(ambiguous)}")
+	return sorted(matched), main_alive, warnings
+
+def collect_app_pids(app_id, manifest, app_dir, procs, env_cache, instance_id=None, prune_dead=False):
+	instances = load_instances(app_id)
+	all_pids, live_instances, warnings = set(), [], []
+
+	if instance_id is not None:
+		target = [r for r in instances if r["instance_id"] == instance_id]
+		if not target:
+			return [], [], [f"instance '{instance_id}' not found for app '{app_id}'"], False
+		rec = target[0]
+		pids, main_alive, w = collect_instance_pids(rec, procs, env_cache)
+		warnings.extend(w)
+		if pids:
+			all_pids.update(pids)
+			live_instances.append({"instance_id": instance_id, "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids})
+		elif prune_dead:
+			Path(rec["_file"]).unlink(missing_ok=True)
+		return sorted(all_pids), live_instances, warnings, True
+
+	for rec in instances:
+		pids, main_alive, w = collect_instance_pids(rec, procs, env_cache)
+		warnings.extend(w)
+		if pids:
+			all_pids.update(pids)
+			live_instances.append({"instance_id": rec["instance_id"], "pid": rec.get("pid"), "main_alive": main_alive, "pids": pids})
+		elif prune_dead:
+			Path(rec["_file"]).unlink(missing_ok=True)
+
+	match_paths = []
+	if manifest and app_dir:
+		base = Path(app_dir).resolve()
+		if manifest.get("domain") == "android-apk":
+			if manifest.get("apk"):
+				match_paths.append(str((base / manifest["apk"]).resolve()))
+		elif manifest.get("process_match"):
+			match_paths = [str((base / rel).resolve()) for rel in manifest["process_match"]]
+		elif manifest.get("exec"):
+			match_paths = [str((base / manifest["exec"]).resolve())]
+		elif manifest.get("components"):
+			match_paths = [str((base / cv["exec"]).resolve()) for cv in manifest["components"].values()]
+
+	my_pid = os.getpid()
+	for pid, st in procs.items():
+		if pid == my_pid or pid in all_pids or st["comm"] in PROTECTED_DESKTOP_PROCS:
+			continue
+		proc_app = env_cache.setdefault(pid, read_proc_environ(pid)).get("CRAFT64_APP")
+		if proc_app:
+			if proc_app == app_id:
+				all_pids.add(pid)
+			continue
+		if match_paths:
+			argv = read_proc_cmdline(pid)
+			if not argv or any("craft64-app" in tok for tok in argv[:2]):
+				continue
+			if manifest.get("domain") == "android-apk":
+				if any(mp in argv for mp in match_paths):
+					all_pids.add(pid)
+			elif any(mp in " ".join(argv) for mp in match_paths):
+				all_pids.add(pid)
+	return sorted(all_pids), live_instances, warnings, True
+
+def select_gpu_mode(manifest):
+	explicit = os.environ.get("CRAFT64_GPU_MODE", "").strip()
+	if explicit:
+		return explicit if explicit in ALLOWED_GPUS else "sw"
+	prefs = manifest.get("gpu")
+	if not prefs:
+		return None
+	virgl_sock = os.environ.get("CRAFT64_VIRGL_SOCKET") or "/tmp/.virgl_test"
+	for mode in prefs:
+		if mode == "virgl" and os.path.exists(virgl_sock):
+			return "virgl"
+		if mode == "thunk" and os.access("/dev/dri/renderD128", os.R_OK | os.W_OK):
+			return "thunk"
+		if mode == "sw":
+			return "sw"
+	return "sw"
+
+def gpu_env_for_mode(mode):
+	if mode == "virgl":
+		return {
+			"CRAFT64_GRAPHICS_THUNKS": "0",
+			"LIBGL_ALWAYS_SOFTWARE": "1",
+			"GALLIUM_DRIVER": "virpipe",
+			"MESA_GL_VERSION_OVERRIDE": os.environ.get("MESA_GL_VERSION_OVERRIDE") or "3.3",
+			"MESA_GLSL_VERSION_OVERRIDE": os.environ.get("MESA_GLSL_VERSION_OVERRIDE") or "330",
+			"MESA_GLES_VERSION_OVERRIDE": os.environ.get("MESA_GLES_VERSION_OVERRIDE") or "3.2",
+		}, ["MESA_LOADER_DRIVER_OVERRIDE"]
+	if mode == "thunk":
+		return {"CRAFT64_GRAPHICS_THUNKS": "1", "LIBGL_ALWAYS_SOFTWARE": "0"}, ["GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE"]
+	if mode == "sw":
+		return {
+			"CRAFT64_GRAPHICS_THUNKS": "0", "LIBGL_ALWAYS_SOFTWARE": "1",
+			"GALLIUM_DRIVER": "llvmpipe", "MESA_LOADER_DRIVER_OVERRIDE": "swrast",
+		}, []
+	return {}, []
+
+def detect_display():
+	if os.environ.get("DISPLAY"):
+		return None
+	uid = os.geteuid()
+	xdir = Path("/tmp/.X11-unix")
+	if xdir.is_dir():
+		for sock in sorted(xdir.glob("X*")):
+			try:
+				if sock.is_socket() and sock.stat().st_uid == uid and sock.name[1:].isdigit():
+					return f":{sock.name[1:]}"
+			except OSError:
+				continue
+	return ":0"
+
+def detect_xauthority(disp):
+	if os.environ.get("XAUTHORITY"):
+		return None
+	target = disp or os.environ.get("DISPLAY") or ":0"
+	for entry in Path("/proc").iterdir():
+		if not entry.name.isdigit():
+			continue
+		try:
+			args = [a for a in (entry / "cmdline").read_bytes().decode("utf-8", errors="replace").split("\0") if a]
+		except OSError:
+			continue
+		if not args or os.path.basename(args[0]) not in ("Xorg", "Xwayland", "Xvnc", "Xtigervnc"):
+			continue
+		if target in args and "-auth" in args:
+			idx = args.index("-auth")
+			if idx + 1 < len(args) and os.access(args[idx + 1], os.R_OK):
+				return args[idx + 1]
+	home_auth = Path.home() / ".Xauthority"
+	return str(home_auth) if home_auth.is_file() else None
+
+def resolve_launch_plan(app_id, reg, manifest, component=None, user_args=None):
+	user_args = list(user_args or [])
+	app_dir = Path(reg["app_dir"]).resolve()
+	domain, ui = manifest["domain"], manifest.get("ui", "gui")
+	craft64_bin = resolve_craft64_bin()
+	warnings, env_set, env_unset = [], {}, []
+
+	if not craft64_bin or not (Path(craft64_bin).is_file() and os.access(craft64_bin, os.X_OK)):
+		warnings.append("craft64 binary not found in PATH or CRAFT64_BIN")
+
+	if domain == "linux" and ui == "gui":
+		env_set["XDG_SESSION_TYPE"] = "x11"
+		env_unset.append("WAYLAND_DISPLAY")
+		disp = detect_display()
+		if disp:
+			env_set["DISPLAY"] = disp
+		xauth = detect_xauthority(disp)
+		if xauth:
+			env_set["XAUTHORITY"] = xauth
+		if not os.environ.get("GSETTINGS_SCHEMA_DIR"):
+			rf_cand = Path(manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS") or (Path.home() / "Applications/desktop-rootfs")).expanduser()
+			if (rf_cand / "usr/share/glib-2.0/schemas").is_dir():
+				env_set["GSETTINGS_SCHEMA_DIR"] = str(rf_cand / "usr/share/glib-2.0/schemas")
+
+	gpu_mode = select_gpu_mode(manifest)
+	if gpu_mode is not None:
+		g_set, g_unset = gpu_env_for_mode(gpu_mode)
+		env_set.update(g_set)
+		for u in g_unset:
+			if u not in env_unset:
+				env_unset.append(u)
+
+	if manifest.get("ld_library_path"):
+		dirs = [str((app_dir / rel).resolve()) for rel in manifest["ld_library_path"]]
+		cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+		env_set["LD_LIBRARY_PATH"] = ":".join(dirs + ([cur_ld] if cur_ld else []))
+
+	for k, v in (manifest.get("env") or {}).items():
+		env_set[k] = v
+		if k in env_unset:
+			env_unset.remove(k)
+	for u in (manifest.get("unset_env") or []):
+		env_set.pop(u, None)
+		if u not in env_unset:
+			env_unset.append(u)
+
+	cwd = str((app_dir / manifest["cwd"]).resolve()) if manifest.get("cwd") else str(app_dir)
+	hooks = {hk: str((app_dir / hrel).resolve()) for hk, hrel in (manifest.get("hooks") or {}).items()}
+	risk = manifest.get("risk")
+	digest = risk_digest(risk)
+	risk_info = {
+		"confirm_required": bool(risk and risk.get("confirm_required")),
+		"level": risk.get("level") if risk else None,
+		"summary": risk.get("summary") if risk else None,
+		"accepted": (not digest) or (reg.get("risk_accepted_sha256") == digest),
+		"digest": digest,
+	}
+
+	if "launcher" in manifest:
+		rootfs = manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS") or "auto"
+		if gpu_mode is not None:
+			env_set["CRAFT64_GPU_MODE"] = gpu_mode
+		if rootfs != "auto":
+			env_set["CRAFT64_ROOTFS"] = str(Path(rootfs).expanduser())
+		return {
+			"id": app_id, "domain": domain, "ui": ui, "mode": "custom_launcher",
+			"launcher": str((app_dir / manifest["launcher"]).resolve()), "craft64_bin": craft64_bin,
+			"rootfs": rootfs, "gpu_mode": gpu_mode, "cwd": cwd, "argv": None, "static_argv": None,
+			"user_args": user_args, "env_set": env_set, "env_unset": env_unset, "hooks": hooks,
+			"risk": risk_info, "note": "custom launcher determines final craft64 argv dynamically",
+			"warnings": warnings,
+		}
+
+	if domain == "android-apk":
+		atl_root = Path(manifest.get("rootfs") or os.environ.get("CRAFT64_ATL_ROOTFS") or (Path.home() / "Applications/atl-rootfs")).expanduser().resolve()
+		apk_path = str((app_dir / manifest["apk"]).resolve())
+		user_env = manifest.get("env") or {}
+		user_unset = manifest.get("unset_env") or []
+		for u in ("WAYLAND_DISPLAY", "GDK_GL"):
+			if u not in env_unset and u not in user_env:
+				env_unset.append(u)
+		for k, v in {
+			"XDG_SESSION_TYPE": "x11", "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo",
+			"CRAFT64_GRAPHICS_THUNKS": os.environ.get("CRAFT64_ATL_THUNKS", "0"),
+			"LIBGL_ALWAYS_SOFTWARE": os.environ.get("CRAFT64_ATL_SWGL", "1"),
+			"LD_LIBRARY_PATH": "/usr/lib:/lib", "XDG_DATA_DIRS": "/usr/share",
+		}.items():
+			if k not in user_env and k not in user_unset:
+				env_set.setdefault(k, v)
+		disp = detect_display() or ":0"
+		if not os.environ.get("DISPLAY") and "DISPLAY" not in user_env:
+			env_set.setdefault("DISPLAY", disp)
+		xauth = detect_xauthority(disp)
+		if xauth and "XAUTHORITY" not in user_env:
+			env_set.setdefault("XAUTHORITY", xauth)
+		runtime_args = list(manifest.get("runtime_args") or [])
+		if "--desktop" not in runtime_args and "--sandbox" not in runtime_args:
+			runtime_args = ["--desktop", *runtime_args]
+		if "--rootfs" not in runtime_args:
+			runtime_args.extend(["--rootfs", str(atl_root)])
+		argv = [
+			craft64_bin or "craft64", *runtime_args, "--",
+			str(atl_root / "lib/ld-musl-aarch64.so.1"), "/usr/bin/android-translation-layer",
+			"-X", "-Xnoimage-dex2oat", *(manifest.get("args") or []), *user_args, apk_path,
+		]
+		return {
+			"id": app_id, "domain": domain, "ui": ui, "mode": "android-apk",
+			"craft64_bin": craft64_bin, "rootfs": str(atl_root), "gpu_mode": gpu_mode, "cwd": cwd,
+			"argv": argv, "env_set": env_set, "env_unset": env_unset, "hooks": hooks,
+			"risk": risk_info, "warnings": warnings,
+		}
+
+	selected_comp, comp_args = None, []
+	if "components" in manifest:
+		comps = manifest["components"]
+		selected_comp = (
+			component
+			or (os.environ.get(manifest["component_env"]) if manifest.get("component_env") else None)
+			or (manifest.get("default_component_with_args") if user_args else None)
+			or manifest.get("default_component")
+			or sorted(comps.keys())[0]
+		)
+		if selected_comp not in comps:
+			raise KeyError(f"unknown component '{selected_comp}' (available: {', '.join(sorted(comps))})")
+		target_exec = str((app_dir / comps[selected_comp]["exec"]).resolve())
+		comp_args = list(comps[selected_comp].get("args") or [])
+	else:
+		target_exec = str((app_dir / manifest["exec"]).resolve())
+
+	runtime_args = list(manifest.get("runtime_args") or [])
+	if domain in ("linux", "android") and "--desktop" not in runtime_args and "--sandbox" not in runtime_args:
+		runtime_args = ["--desktop", *runtime_args]
+	explicit_rootfs = manifest.get("rootfs") or os.environ.get("CRAFT64_ROOTFS")
+	if explicit_rootfs:
+		rootfs_report = str(Path(explicit_rootfs).expanduser())
+		if "--rootfs" not in runtime_args:
+			runtime_args.extend(["--rootfs", rootfs_report])
+	else:
+		rootfs_report = "auto"
+	if os.environ.get("CRAFT64_ARTIFACT_CACHE") and "--artifact-cache" not in runtime_args:
+		runtime_args.extend(["--artifact-cache", os.environ["CRAFT64_ARTIFACT_CACHE"]])
+
+	app_args = list(manifest.get("args") or [])
+	if gpu_mode and manifest.get("gpu_args") and gpu_mode in manifest["gpu_args"]:
+		app_args.extend(manifest["gpu_args"][gpu_mode])
+	app_args.extend(comp_args)
+	return {
+		"id": app_id, "domain": domain, "ui": ui, "mode": "direct", "component": selected_comp,
+		"craft64_bin": craft64_bin, "rootfs": rootfs_report, "gpu_mode": gpu_mode, "cwd": cwd,
+		"argv": [craft64_bin or "craft64", *runtime_args, "--", target_exec, *app_args, *user_args],
+		"env_set": env_set, "env_unset": env_unset, "hooks": hooks, "risk": risk_info, "warnings": warnings,
+	}
+
+def ensure_risk_accepted(app_id, manifest, reg, accept_risk_flag, allow_gui_prompt=False):
+	risk = manifest.get("risk")
+	digest = risk_digest(risk)
+	if not digest:
+		return True, ""
+	if (reg is not None and reg.get("risk_accepted_sha256") == digest) or accept_risk_flag:
+		return True, digest
+
+	summary = risk["summary"]
+	msg = f"[{risk['level'].upper()} RISK] {app_id}: {summary}"
+	if sys.stdin.isatty() and sys.stderr.isatty():
+		sys.stderr.write(f"\nCAUTION: {msg}\nType 'yes' to acknowledge this risk and continue: ")
+		sys.stderr.flush()
+		try:
+			return sys.stdin.readline().strip().lower() == "yes", digest
+		except OSError:
+			return False, digest
+
+	if allow_gui_prompt and os.environ.get("DISPLAY"):
+		for tool, argv in (
+			("zenity", ["--question", "--title", f"CRaft64 Risk Confirmation ({app_id})", "--text", msg]),
+			("kdialog", ["--title", f"CRaft64 Risk Confirmation ({app_id})", "--warningyesno", msg]),
+			("yad", ["--title", f"CRaft64 Risk Confirmation ({app_id})", "--text", msg]),
+		):
+			exe = shutil.which(tool)
+			if exe:
+				res = subprocess.run([exe, *argv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+				return res.returncode == 0, digest
+		gdbus = shutil.which("gdbus")
+		if gdbus:
+			subprocess.run([
+				gdbus, "call", "--session", "--dest", "org.freedesktop.Notifications",
+				"--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify",
+				"CRaft64", "0", "dialog-warning", f"Risk confirmation required: {app_id}",
+				f"{summary}\nRun 'craft64 app run {app_id}' in a terminal to confirm.", "[]", "{}", "6000",
+			], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+	return False, digest
+
+def resolve_app_target(arg):
+	p = Path(arg).expanduser()
+	if p.is_file() and p.name == "app.json":
+		return p.parent.resolve(), p.resolve(), None
+	if p.is_dir():
+		return p.resolve(), (p / "app.json").resolve(), None
+	reg = load_registry(arg)
+	if reg is not None:
+		adir = Path(reg["app_dir"]).resolve()
+		return adir, (adir / "app.json").resolve(), reg
+	return None, None, None
+
+def cmd_validate(args):
+	app_dir, mpath, _ = resolve_app_target(args.target)
+	if app_dir is None or not mpath.is_file():
+		return respond(args.json, "validate", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"app.json not found for '{args.target}'"])
+	try:
+		manifest = json.loads(mpath.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError) as exc:
+		return respond(args.json, "validate", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"failed to parse {mpath}: {exc}"])
+	errors, warnings = validate_manifest_dict(manifest, app_dir=app_dir, check_files=True)
+	ok = not errors
+	data = {
+		"id": manifest.get("id") if isinstance(manifest, dict) else None,
+		"app_dir": str(app_dir), "manifest": str(mpath),
+		"risk": manifest.get("risk") if isinstance(manifest, dict) else None,
+	}
+	return respond(
+		args.json, "validate", EXIT_OK if ok else EXIT_VALIDATION, "OK" if ok else "VALIDATION_ERROR",
+		data=data, warnings=warnings, errors=errors, ok_msg=f"valid: {data['id']} ({app_dir})",
+	)
+
+def register_app_dir(app_dir, ownership_default="external", accept_risk=False, no_shortcut=False):
+	app_dir = Path(app_dir).expanduser().resolve()
+	mpath = app_dir / "app.json"
+	if not mpath.is_file():
+		return EXIT_NOT_FOUND, "NOT_FOUND", {}, [], [f"missing app.json in {app_dir}"]
+	try:
+		manifest = json.loads(mpath.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError) as exc:
+		return EXIT_VALIDATION, "VALIDATION_ERROR", {}, [], [f"invalid JSON in {mpath}: {exc}"]
+
+	errors, warnings = validate_manifest_dict(manifest, app_dir=app_dir, check_files=True)
+	if errors:
+		return EXIT_VALIDATION, "VALIDATION_ERROR", {}, warnings, errors
+
+	app_id, canon_dir = manifest["id"], str(app_dir)
+	all_regs = load_registry_all()
+	existing = all_regs.get(app_id)
+	if existing is not None and canonical_path(existing["app_dir"]) != canon_dir:
+		return EXIT_VALIDATION, "CONFLICT", {}, warnings, [
+			f"id '{app_id}' is already registered for '{existing['app_dir']}'; run 'craft64 app unregister {app_id}' first"
+		]
+	for other_id, other_rec in all_regs.items():
+		if other_id != app_id and canonical_path(other_rec["app_dir"]) == canon_dir:
+			return EXIT_VALIDATION, "CONFLICT", {}, warnings, [
+				f"directory '{canon_dir}' is already registered under id '{other_id}'; run 'craft64 app unregister {other_id}' first"
+			]
+
+	confirmed, digest = ensure_risk_accepted(app_id, manifest, existing, accept_risk, allow_gui_prompt=False)
+	if not confirmed:
+		return EXIT_RISK_REQUIRED, "RISK_CONFIRMATION_REQUIRED", {"id": app_id, "risk": manifest.get("risk")}, warnings, [
+			f"high-risk app '{app_id}' requires confirmation (re-run interactively or pass --accept-risk after user consent)"
+		]
+
+	reg_helper = resolve_desktop_register_bin()
+	old_managed = list(existing.get("managed_files", [])) if existing else []
+	new_managed = []
+	if reg_helper and manifest.get("ui", "gui") != "cli":
+		if old_managed:
+			subprocess.run([reg_helper, "--unregister", *old_managed], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+		cmd = [reg_helper, "--manifest", str(mpath), "--app-dir", canon_dir, "--app-bin", str(Path(__file__).resolve()), "--json"]
+		if no_shortcut:
+			cmd.append("--no-shortcut")
+		res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+		if res.returncode == 0 and res.stdout.strip():
+			try:
+				new_managed = json.loads(res.stdout).get("managed_files", [])
+			except json.JSONDecodeError:
+				warnings.append("desktop registration returned non-JSON output")
+		else:
+			warnings.append(f"desktop registration skipped or failed: {res.stderr.strip()}")
+
+	rec = {
+		"id": app_id, "app_dir": canon_dir,
+		"ownership": existing["ownership"] if existing else ownership_default,
+		"managed_files": new_managed, "risk_accepted_sha256": digest, "registered_at": int(time.time()),
+	}
+	save_registry(rec)
+	_, idx_w = rebuild_apps_tsv()
+	warnings.extend(idx_w)
+	return EXIT_OK, "OK", rec, warnings, []
+
+def cmd_register(args):
+	rc, code, data, warnings, errors = register_app_dir(args.app_dir, "external", args.accept_risk, args.no_shortcut)
+	msg = f"registered: {data['id']} ({data['ownership']}) -> {data['app_dir']}" if rc == EXIT_OK else None
+	return respond(args.json, "register", rc, code, data=data, warnings=warnings, errors=errors, ok_msg=msg)
+
+def load_manifest_safe(app_dir):
+	p = Path(app_dir) / "app.json"
+	if not p.is_file():
+		return None
+	try:
+		return json.loads(p.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError):
+		return None
+
+def unregister_or_uninstall(app_id, remove_managed_dir):
+	reg = load_registry(app_id)
+	if reg is None:
+		return EXIT_NOT_FOUND, "NOT_FOUND", {}, [], [f"app '{app_id}' is not registered"]
+	if remove_managed_dir and reg.get("ownership") != "managed":
+		return EXIT_VALIDATION, "VALIDATION_ERROR", {}, [], [
+			f"app '{app_id}' has ownership '{reg.get('ownership')}' (use 'craft64 app unregister {app_id}' instead)"
+		]
+
+	app_dir = Path(reg["app_dir"]).resolve()
+	manifest = load_manifest_safe(app_dir)
+
+	live_pids, _, warnings, _ = collect_app_pids(app_id, manifest, app_dir, scan_all_procs(), {}, prune_dead=True)
+	if live_pids:
+		return EXIT_RUNTIME, "RUNTIME_ERROR", {"id": app_id, "live_pids": live_pids}, warnings, [
+			f"app '{app_id}' still has running processes ({live_pids}); run 'craft64 app quit {app_id}' first"
+		]
+
+	reg_helper = resolve_desktop_register_bin()
+	managed_files = list(reg.get("managed_files", []))
+	if reg_helper and managed_files:
+		subprocess.run([reg_helper, "--unregister", *managed_files], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+	removed_dir = None
+	if remove_managed_dir and app_dir.is_dir():
+		shutil.rmtree(app_dir)
+		removed_dir = str(app_dir)
+
+	delete_registry(app_id)
+	shutil.rmtree(instance_dir(app_id), ignore_errors=True)
+	_, idx_w = rebuild_apps_tsv()
+	warnings.extend(idx_w)
+	return EXIT_OK, "OK", {"id": app_id, "removed_managed_files": managed_files, "removed_app_dir": removed_dir}, warnings, []
+
+def cmd_unregister(args):
+	rc, code, data, w, e = unregister_or_uninstall(args.id, False)
+	return respond(args.json, "unregister", rc, code, data, w, e, f"unregistered: {args.id} (app directory and user data preserved)")
+
+def cmd_uninstall(args):
+	rc, code, data, w, e = unregister_or_uninstall(args.id, True)
+	return respond(args.json, "uninstall", rc, code, data, w, e, f"uninstalled: {args.id} (user data preserved)")
+
+def slugify_id(raw):
+	s = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:64].strip("-")
+	return f"app-{s or 'pkg'}"[:64].strip("-") if (not s or not s[0].isalnum() or s in RESERVED_IDS) else s
+
+def extract_apk_metadata(apk_path, dest_dir, override_name=None, fallback_name=None):
+	name, wm_class, icon_rel, icon_zip_path = override_name or fallback_name or apk_path.stem, None, None, None
+	aapt = shutil.which("aapt2") or shutil.which("aapt")
+	if aapt:
+		res = subprocess.run([aapt, "dump", "badging", str(apk_path)], capture_output=True, text=True, check=False)
+		if res.returncode == 0:
+			m_pkg = re.search(r"package:\s+name='([^']+)'", res.stdout)
+			if m_pkg:
+				wm_class = m_pkg.group(1)
+			if not override_name:
+				m_lbl = re.search(r"application-label:'([^']+)'", res.stdout)
+				if m_lbl:
+					name = m_lbl.group(1)
+			icons = re.findall(r"application-icon-\d+:'([^']+\.png)'", res.stdout)
+			if icons:
+				icon_zip_path = icons[-1]
+	try:
+		with zipfile.ZipFile(apk_path, "r") as zf:
+			chosen = icon_zip_path if (icon_zip_path and icon_zip_path in zf.namelist()) else None
+			if not chosen:
+				cands = [i for i in zf.infolist() if i.filename.endswith(".png") and ("ic_launcher" in i.filename or "mipmap" in i.filename)]
+				if cands:
+					cands.sort(key=lambda i: ("xxxhdpi" in i.filename, "xxhdpi" in i.filename, "ic_launcher" in i.filename, i.file_size))
+					chosen = cands[-1].filename
+			if chosen:
+				(dest_dir / "icon.png").write_bytes(zf.read(chosen))
+				icon_rel = "icon.png"
+	except zipfile.BadZipFile:
+		pass
+	return name, wm_class, icon_rel
+
+def parse_simple_desktop(path):
+	out, in_main = {}, False
+	try:
+		lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+	except OSError:
+		return out
+	for line in lines:
+		s = line.strip()
+		if not s or s.startswith("#"):
+			continue
+		if s.startswith("["):
+			in_main = (s == "[Desktop Entry]")
+		elif in_main and "=" in s:
+			k, v = s.split("=", 1)
+			out.setdefault(k.strip(), v.strip())
+	return out
+
+def extract_desktop_exec_token(exec_line):
+	try:
+		tokens = shlex.split(exec_line)
+	except ValueError:
+		return ""
+	i = 0
+	if i < len(tokens) and os.path.basename(tokens[i]) == "env":
+		i += 1
+		while i < len(tokens) and (tokens[i].startswith("-") or "=" in tokens[i]):
+			i += 1
+	while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("/"):
+		i += 1
+	return tokens[i] if i < len(tokens) else ""
+
+def cmd_install(args):
+	pkg = Path(args.package).expanduser().resolve()
+	if not pkg.is_file():
+		return respond(args.json, "install", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"package not found: {pkg}"])
+	suffix = pkg.suffix.lower()
+	if suffix not in (".deb", ".apk"):
+		return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"unsupported format '{suffix}' (supported: .deb, .apk)"])
+
+	apps_base = Path(os.environ.get("CRAFT64_APPS_DIR") or (Path.home() / "Applications")).expanduser().resolve()
+	apps_base.mkdir(parents=True, exist_ok=True)
+
+	if suffix == ".apk":
+		app_id = args.id or slugify_id(pkg.stem)
+		if not ID_RE.match(app_id) or app_id in RESERVED_IDS:
+			return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"invalid or reserved app id '{app_id}'"])
+		dest = apps_base / app_id
+		if load_registry(app_id) is not None or dest.exists():
+			return respond(args.json, "install", EXIT_VALIDATION, "CONFLICT", errors=[f"target id or directory already exists: {dest}"])
+		stage = Path(tempfile.mkdtemp(prefix=f".install-{app_id}-", dir=apps_base))
+		try:
+			shutil.copy2(pkg, stage / "app.apk")
+			name, wm_class, icon_rel = extract_apk_metadata(stage / "app.apk", stage, override_name=args.name, fallback_name=pkg.stem)
+			manifest = {"schema": 1, "id": app_id, "name": name, "domain": "android-apk", "apk": "app.apk"}
+			if icon_rel:
+				manifest["icon"] = icon_rel
+			if wm_class:
+				manifest["wm_class"] = wm_class
+			(stage / "app.json").write_text(json.dumps(manifest, indent="\t") + "\n", encoding="utf-8")
+			os.replace(stage, dest)
+		except Exception as exc:
+			shutil.rmtree(stage, ignore_errors=True)
+			return respond(args.json, "install", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
+
+		rc, code, data, w, e = register_app_dir(dest, "managed", args.accept_risk, args.no_shortcut)
+		if rc == EXIT_OK and resolve_desktop_register_bin():
+			subprocess.run(
+				[resolve_desktop_register_bin(), "--register-apk-mime", "--app-bin", str(Path(__file__).resolve())],
+				stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+			)
+		return respond(args.json, "install", rc, code, data, w, e, f"installed: {app_id} -> {dest}")
+
+	dpkg_deb = shutil.which("dpkg-deb")
+	if not dpkg_deb:
+		return respond(args.json, "install", EXIT_ENV_MISSING, "ENV_MISSING", errors=["dpkg-deb is required to unpack .deb packages"])
+	pkg_name = pkg.stem.split("_")[0]
+	f_res = subprocess.run([dpkg_deb, "-f", str(pkg), "Package"], capture_output=True, text=True, check=False)
+	if f_res.returncode == 0 and f_res.stdout.strip():
+		pkg_name = f_res.stdout.strip()
+	app_id = args.id or slugify_id(pkg_name)
+	if not ID_RE.match(app_id) or app_id in RESERVED_IDS:
+		return respond(args.json, "install", EXIT_VALIDATION, "VALIDATION_ERROR", errors=[f"invalid or reserved app id '{app_id}'"])
+	dest = apps_base / app_id
+	if load_registry(app_id) is not None or dest.exists():
+		return respond(args.json, "install", EXIT_VALIDATION, "CONFLICT", errors=[f"target id or directory already exists: {dest}"])
+
+	stage = Path(tempfile.mkdtemp(prefix=f".install-{app_id}-", dir=apps_base))
+	try:
+		x_res = subprocess.run([dpkg_deb, "-x", str(pkg), str(stage)], capture_output=True, text=True, check=False)
+		if x_res.returncode != 0:
+			raise RuntimeError(f"dpkg-deb -x failed: {x_res.stderr.strip()}")
+		desktop_files = sorted(stage.glob("usr/share/applications/*.desktop"))
+		desk = parse_simple_desktop(desktop_files[0]) if desktop_files else {}
+		name = args.name or desk.get("Name") or pkg_name
+		exec_rel = None
+		if desk.get("Exec"):
+			raw_cmd = extract_desktop_exec_token(desk["Exec"])
+			if raw_cmd:
+				cand = stage / raw_cmd.lstrip("/")
+				if cand.is_file() and os.access(cand, os.X_OK):
+					exec_rel = str(cand.relative_to(stage))
+		if exec_rel is None:
+			for search in ("opt", "usr/bin", "usr/local/bin"):
+				sdir = stage / search
+				if sdir.is_dir():
+					for f in sorted(sdir.rglob("*")):
+						if f.is_file() and not f.is_symlink() and os.access(f, os.X_OK):
+							try:
+								if f.read_bytes()[:4] == b"\x7fELF":
+									exec_rel = str(f.relative_to(stage))
+									break
+							except OSError:
+								pass
+				if exec_rel:
+					break
+		if exec_rel is None:
+			raise RuntimeError("could not detect an executable ELF inside .deb (extract manually and write app.json)")
+
+		icon_rel = None
+		for ext in ("*.png", "*.svg"):
+			icons = sorted(stage.glob(f"usr/share/icons/**/{ext}")) + sorted(stage.glob(f"usr/share/pixmaps/{ext}"))
+			if icons:
+				icons.sort(key=lambda p: ("256" in str(p), "512" in str(p), "128" in str(p), p.stat().st_size))
+				icon_rel = str(icons[-1].relative_to(stage))
+				break
+		manifest = {"schema": 1, "id": app_id, "name": name, "domain": "linux", "exec": exec_rel}
+		if icon_rel:
+			manifest["icon"] = icon_rel
+		if desk.get("StartupWMClass"):
+			manifest["wm_class"] = desk["StartupWMClass"]
+		if desk.get("MimeType"):
+			mimes = [m for m in desk["MimeType"].split(";") if m]
+			if mimes:
+				manifest["mime_types"] = mimes
+		(stage / "app.json").write_text(json.dumps(manifest, indent="\t") + "\n", encoding="utf-8")
+		os.replace(stage, dest)
+	except Exception as exc:
+		shutil.rmtree(stage, ignore_errors=True)
+		return respond(args.json, "install", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
+
+	rc, code, data, w, e = register_app_dir(dest, "managed", args.accept_risk, args.no_shortcut)
+	return respond(args.json, "install", rc, code, data, w, e, f"installed: {app_id} -> {dest}")
+
+def cmd_list(args):
+	procs, env_cache, items, warnings = scan_all_procs(), {}, [], []
+	for app_id, rec in sorted(load_registry_all().items()):
+		app_dir = Path(rec["app_dir"])
+		mpath = app_dir / "app.json"
+		if not mpath.is_file():
+			warnings.append(f"{app_id}: missing app.json at {mpath}")
+			continue
+		try:
+			manifest = json.loads(mpath.read_text(encoding="utf-8"))
+		except (OSError, json.JSONDecodeError) as exc:
+			warnings.append(f"{app_id}: invalid app.json: {exc}")
+			continue
+		if args.domain and manifest.get("domain") != args.domain:
+			continue
+		pids, _, _, _ = collect_app_pids(app_id, manifest, app_dir, procs, env_cache, prune_dead=True)
+		items.append({
+			"id": app_id, "name": manifest.get("name", app_id), "domain": manifest.get("domain", "linux"),
+			"ui": manifest.get("ui", "gui"), "ownership": rec.get("ownership", "external"),
+			"app_dir": rec["app_dir"], "running": bool(pids), "pids": len(pids),
+		})
+	if args.json:
+		emit_json("list", True, "OK", data={"apps": items}, warnings=warnings)
+		return EXIT_OK
+	if not items:
+		print("No registered applications.")
+	for it in items:
+		state = f"running ({it['pids']} procs)" if it["running"] else "stopped"
+		print(f"{it['id']:16s}  {it['domain']:11s}  {it['ownership']:8s}  {state:18s}  {it['name']}")
+	for w in warnings:
+		print(f"warning: {w}", file=sys.stderr)
+	return EXIT_OK
+
+def cmd_info(args):
+	reg = load_registry(args.id)
+	if reg is None:
+		return respond(args.json, "info", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"app '{args.id}' is not registered"])
+	app_dir = Path(reg["app_dir"]).resolve()
+	mpath = app_dir / "app.json"
+	if not mpath.is_file():
+		return respond(args.json, "info", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"missing app.json at {mpath}"])
+	manifest = json.loads(mpath.read_text(encoding="utf-8"))
+	pids, live_insts, warnings, _ = collect_app_pids(args.id, manifest, app_dir, scan_all_procs(), {}, prune_dead=True)
+	data = {"registration": reg, "manifest": manifest, "running": bool(pids), "pids": pids, "instances": live_insts}
+	if args.json:
+		emit_json("info", True, "OK", data=data, warnings=warnings)
+		return EXIT_OK
+	print(f"id:        {args.id}\nname:      {manifest.get('name')}\ndomain:    {manifest.get('domain')} (ui={manifest.get('ui', 'gui')})")
+	print(f"ownership: {reg.get('ownership')}\napp_dir:   {reg.get('app_dir')}\nrunning:   {'yes' if pids else 'no'} (pids={len(pids)}, instances={len(live_insts)})")
+	return EXIT_OK
+
+def cmd_status(args):
+	records = load_registry_all()
+	if args.id and args.id not in records:
+		return respond(args.json, "status", EXIT_NOT_FOUND, "NOT_FOUND", errors=[f"app '{args.id}' is not registered"])
+	target_ids = [args.id] if args.id else sorted(records)
+	procs, env_cache, statuses, warnings = scan_all_procs(), {}, [], []
+	for app_id in target_ids:
+		app_dir = Path(records[app_id]["app_dir"])
+		manifest = load_manifest_safe(app_dir)
+		pids, live_insts, w, _ = collect_app_pids(app_id, manifest, app_dir, procs, env_cache, prune_dead=True)
+		warnings.extend(w)
+		statuses.append({"id": app_id, "running": bool(pids), "pids": pids, "instances": live_insts, "pss_kb": sum(read_proc_pss_kb(p) for p in pids)})
+	if args.json:
+		emit_json("status", True, "OK", data={"apps": statuses}, warnings=warnings)
+		return EXIT_OK
+	for st in statuses:
+		if st["running"]:
+			print(f"{st['id']:16s} running  instances={len(st['instances'])}  procs={len(st['pids'])}  pss={st['pss_kb'] / 1024.0:.1f} MiB")
+		else:
+			print(f"{st['id']:16s} stopped")
+	for w in warnings:
+		print(f"warning: {w}", file=sys.stderr)
+	return EXIT_OK
+
+def quit_single_app(app_id, instance_id=None):
+	reg = load_registry(app_id)
+	if reg is None:
+		return EXIT_NOT_FOUND, "NOT_FOUND", {}, [], [f"app '{app_id}' is not registered"]
+	app_dir = Path(reg["app_dir"]).resolve()
+	manifest = load_manifest_safe(app_dir)
+
+	pids, _, warnings, found = collect_app_pids(app_id, manifest, app_dir, scan_all_procs(), {}, instance_id=instance_id, prune_dead=True)
+	if not found:
+		return EXIT_NOT_FOUND, "NOT_FOUND", {}, [], warnings
+
+	sent_term = []
+	for p in pids:
+		try:
+			os.kill(p, signal.SIGTERM)
+			sent_term.append(p)
+		except OSError:
+			pass
+	if sent_term:
+		deadline = time.monotonic() + 2.0
+		while time.monotonic() < deadline:
+			remain, _, _, _ = collect_app_pids(app_id, manifest, app_dir, scan_all_procs(), {}, instance_id=instance_id)
+			if not remain:
+				break
+			time.sleep(0.1)
+
+	remain, _, w2, found2 = collect_app_pids(app_id, manifest, app_dir, scan_all_procs(), {}, instance_id=instance_id)
+	if found2:
+		warnings.extend(w2)
+	sent_kill = []
+	for p in remain:
+		try:
+			os.kill(p, signal.SIGKILL)
+			sent_kill.append(p)
+		except OSError:
+			pass
+	if sent_kill:
+		time.sleep(0.1)
+
+	after, _, w3, found3 = collect_app_pids(app_id, manifest, app_dir, scan_all_procs(), {}, instance_id=instance_id, prune_dead=True)
+	if found3:
+		warnings.extend(w3)
+	if instance_id is None and manifest and (manifest.get("hooks") or {}).get("post_quit"):
+		pq = is_safe_relative(app_dir, manifest["hooks"]["post_quit"])
+		if pq is not None and pq.is_file() and os.access(pq, os.X_OK):
+			subprocess.run([str(pq)], cwd=str(app_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+	return EXIT_OK, "OK", {"id": app_id, "instance_id": instance_id, "terminated": sent_term, "killed": sent_kill, "remaining": after}, warnings, []
+
+def cmd_quit(args):
+	if args.id == "all":
+		if args.instance:
+			return respond(args.json, "quit", EXIT_USAGE, "USAGE_ERROR", errors=["--instance cannot be used with 'quit all'"])
+		results, warnings = [], []
+		for app_id in sorted(load_registry_all()):
+			_, _, data, w, _ = quit_single_app(app_id)
+			results.append(data)
+			warnings.extend(w)
+		if args.json:
+			emit_json("quit", True, "OK", data={"apps": results}, warnings=warnings)
+			return EXIT_OK
+		for r in results:
+			if r.get("terminated") or r.get("killed"):
+				print(f"stopped: {r['id']}")
+		return EXIT_OK
+	rc, code, data, w, e = quit_single_app(args.id, instance_id=args.instance)
+	return respond(args.json, "quit", rc, code, data, w, e, f"stopped: {args.id}")
+
+def execute_launch_plan(plan, reg, manifest, detach=False):
+	app_id = plan["id"]
+	if not plan["craft64_bin"] or not (Path(plan["craft64_bin"]).is_file() and os.access(plan["craft64_bin"], os.X_OK)):
+		return EXIT_ENV_MISSING, "craft64 binary not found (set CRAFT64_BIN or install craft64 in PATH)"
+	if plan["mode"] == "android-apk":
+		atl_loader = Path(plan["rootfs"]) / "lib/ld-musl-aarch64.so.1"
+		if not atl_loader.exists():
+			return EXIT_ENV_MISSING, f"ATL rootfs not ready: missing {atl_loader}"
+		(Path.home() / ".local/share/android_translation_layer").mkdir(parents=True, exist_ok=True)
+
+	iid = f"{app_id}-{int(time.time())}-{secrets.token_hex(4)}"
+	env = dict(os.environ)
+	for u in plan["env_unset"]:
+		env.pop(u, None)
+	env.update(plan["env_set"])
+	env.update({"CRAFT64_APP": app_id, "CRAFT64_APP_INSTANCE": iid, "CRAFT64_APP_DIR": reg["app_dir"], "CRAFT64_BIN": plan["craft64_bin"]})
+
+	if plan["hooks"].get("pre_launch"):
+		h_res = subprocess.run([plan["hooks"]["pre_launch"]], cwd=plan["cwd"], env=env, check=False)
+		if h_res.returncode != 0:
+			return EXIT_RUNTIME, f"pre_launch hook failed with exit code {h_res.returncode}"
+
+	cmd = [plan["launcher"], *plan["user_args"]] if plan["mode"] == "custom_launcher" else plan["argv"]
+	own_session = (plan["ui"] == "gui") or detach
+	popen_kwargs = {"cwd": plan["cwd"], "env": env, "start_new_session": own_session}
+	if detach:
+		popen_kwargs.update({"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})
+
+	proc = subprocess.Popen(cmd, **popen_kwargs)
+	st = read_proc_stat(proc.pid)
+	save_instance(app_id, {
+		"id": app_id, "instance_id": iid, "pid": proc.pid,
+		"pgid": st["pgid"] if st else (proc.pid if own_session else os.getpgrp()),
+		"own_pgid": bool(own_session), "start_time_ticks": st["start_time"] if st else 0, "started_at": int(time.time()),
+	})
+	if detach:
+		return EXIT_OK, ""
+
+	def forward_sig(signum, _frame):
+		try:
+			os.kill(proc.pid, signum)
+		except OSError:
+			pass
+
+	prev_int, prev_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+	if own_session:
+		signal.signal(signal.SIGINT, forward_sig)
+		signal.signal(signal.SIGTERM, forward_sig)
+	try:
+		rc = proc.wait()
+	finally:
+		if own_session:
+			signal.signal(signal.SIGINT, prev_int)
+			signal.signal(signal.SIGTERM, prev_term)
+
+	collect_app_pids(app_id, manifest, Path(reg["app_dir"]), scan_all_procs(), {}, instance_id=iid, prune_dead=True)
+	return (128 + (-rc) if rc < 0 else rc), ""
+
+def prepare_run(app_id, component=None, user_args=None, accept_risk=False, dry_run=False, allow_gui_prompt=False):
+	reg = load_registry(app_id)
+	if reg is None:
+		return EXIT_NOT_FOUND, "NOT_FOUND", None, None, None, [f"app '{app_id}' is not registered"]
+	app_dir = Path(reg["app_dir"]).resolve()
+	mpath = app_dir / "app.json"
+	if not mpath.is_file():
+		return EXIT_NOT_FOUND, "NOT_FOUND", None, None, None, [f"missing app.json at {mpath}"]
+	try:
+		manifest = json.loads(mpath.read_text(encoding="utf-8"))
+	except (OSError, json.JSONDecodeError) as exc:
+		return EXIT_VALIDATION, "VALIDATION_ERROR", None, None, None, [f"invalid JSON in {mpath}: {exc}"]
+	errors, _ = validate_manifest_dict(manifest, app_dir=app_dir, check_files=True)
+	if errors:
+		return EXIT_VALIDATION, "VALIDATION_ERROR", None, None, None, errors
+	try:
+		plan = resolve_launch_plan(app_id, reg, manifest, component=component, user_args=user_args)
+	except KeyError as exc:
+		return EXIT_USAGE, "USAGE_ERROR", None, None, None, [str(exc)]
+	if dry_run:
+		return EXIT_OK, "OK", plan, reg, manifest, []
+	confirmed, digest = ensure_risk_accepted(app_id, manifest, reg, accept_risk, allow_gui_prompt=allow_gui_prompt)
+	if not confirmed:
+		return EXIT_RISK_REQUIRED, "RISK_CONFIRMATION_REQUIRED", plan, reg, manifest, [f"high-risk app '{app_id}' requires confirmation before launch"]
+	if digest and reg.get("risk_accepted_sha256") != digest:
+		reg["risk_accepted_sha256"] = digest
+		save_registry(reg)
+	return EXIT_OK, "OK", plan, reg, manifest, []
+
+def cmd_run(args):
+	if args.json and not args.dry_run:
+		print("craft64-app: --json is only allowed together with --dry-run on 'run'", file=sys.stderr)
+		return EXIT_USAGE
+	rc, code, plan, reg, manifest, errors = prepare_run(
+		args.id, args.component, args.app_args, args.accept_risk, args.dry_run, allow_gui_prompt=(not sys.stdin.isatty()),
+	)
+	if args.dry_run:
+		if rc != EXIT_OK:
+			return respond(args.json, "run.dry_run", rc, code, errors=errors)
+		out = {k: v for k, v in plan.items() if k not in ("craft64_bin", "warnings")}
+		if args.json:
+			emit_json("run.dry_run", True, "OK", data=out, warnings=plan.get("warnings"))
+			return EXIT_OK
+		print(f"id:       {plan['id']} (mode={plan['mode']}, gpu={plan['gpu_mode']}, rootfs={plan['rootfs']})\ncwd:      {plan['cwd']}")
+		print(f"argv:     {shlex.join(plan['argv'])}" if plan["argv"] is not None else f"launcher: {plan['launcher']} ({plan.get('note')})")
+		for w in plan.get("warnings") or []:
+			print(f"warning: {w}", file=sys.stderr)
+		return EXIT_OK
+	if rc != EXIT_OK:
+		for e in errors:
+			print(f"craft64-app: {e}", file=sys.stderr)
+		return rc
+	run_rc, err = execute_launch_plan(plan, reg, manifest, detach=False)
+	if err:
+		print(f"craft64-app: {err}", file=sys.stderr)
+	return run_rc
+
+def cmd_restart(args):
+	rc, _, plan, reg, manifest, errors = prepare_run(args.id, accept_risk=args.accept_risk, allow_gui_prompt=(not sys.stdin.isatty()))
+	if rc != EXIT_OK:
+		for e in errors:
+			print(f"craft64-app: {e}", file=sys.stderr)
+		return rc
+	if not plan["craft64_bin"] or not (Path(plan["craft64_bin"]).is_file() and os.access(plan["craft64_bin"], os.X_OK)):
+		print("craft64-app: craft64 binary not found", file=sys.stderr)
+		return EXIT_ENV_MISSING
+	if plan["mode"] == "android-apk" and not (Path(plan["rootfs"]) / "lib/ld-musl-aarch64.so.1").exists():
+		print(f"craft64-app: ATL rootfs not ready at {plan['rootfs']}", file=sys.stderr)
+		return EXIT_ENV_MISSING
+	q_rc, _, _, _, q_errs = quit_single_app(args.id)
+	if q_rc != EXIT_OK:
+		for e in q_errs:
+			print(f"craft64-app: {e}", file=sys.stderr)
+		return q_rc
+	run_rc, err = execute_launch_plan(plan, reg, manifest, detach=True)
+	if err:
+		print(f"craft64-app: {err}", file=sys.stderr)
+	return run_rc
+
+def cmd_kill_active(_args):
+	xprop = shutil.which("xprop")
+	if not xprop:
+		print("craft64-app: xprop is required for kill-active", file=sys.stderr)
+		return EXIT_ENV_MISSING
+	res = subprocess.run([xprop, "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, check=False)
+	m_win = re.search(r"(0x[0-9a-fA-F]+)", res.stdout)
+	if not m_win or m_win.group(1) == "0x0":
+		return EXIT_OK
+	w_res = subprocess.run([xprop, "-id", m_win.group(1), "_NET_WM_PID"], capture_output=True, text=True, check=False)
+	m_pid = re.search(r"=\s*(\d+)", w_res.stdout)
+	if not m_pid:
+		return EXIT_OK
+	pid = int(m_pid.group(1))
+	st = read_proc_stat(pid)
+	if st is None or st["comm"] in PROTECTED_DESKTOP_PROCS:
+		return EXIT_OK
+	cur, seen = pid, set()
+	while cur > 1 and cur not in seen:
+		seen.add(cur)
+		cst = read_proc_stat(cur)
+		if cst is None or cst["comm"] in PROTECTED_DESKTOP_PROCS:
+			return EXIT_OK
+		app_id = read_proc_environ(cur).get("CRAFT64_APP")
+		if app_id and load_registry(app_id) is not None:
+			return quit_single_app(app_id)[0]
+		cur = cst["ppid"]
+	procs, env_cache = scan_all_procs(), {}
+	for app_id, rec in sorted(load_registry_all().items()):
+		app_dir = Path(rec["app_dir"])
+		manifest = load_manifest_safe(app_dir)
+		if manifest is not None and pid in collect_app_pids(app_id, manifest, app_dir, procs, env_cache)[0]:
+			return quit_single_app(app_id)[0]
+	return EXIT_OK
+
+def cmd_reindex(args):
+	warnings, refreshed = [], []
+	if args.refresh_desktop:
+		reg_helper = resolve_desktop_register_bin()
+		if not reg_helper:
+			warnings.append("craft64-desktop-register not found; skipped desktop refresh")
+		else:
+			for app_id, rec in sorted(load_registry_all().items()):
+				app_dir = Path(rec["app_dir"]).resolve()
+				mpath = app_dir / "app.json"
+				if not mpath.is_file():
+					warnings.append(f"{app_id}: missing app.json, skipped desktop refresh")
+					continue
+				try:
+					manifest = json.loads(mpath.read_text(encoding="utf-8"))
+				except (OSError, json.JSONDecodeError) as exc:
+					warnings.append(f"{app_id}: invalid app.json ({exc}), skipped desktop refresh")
+					continue
+				if manifest.get("ui", "gui") == "cli":
+					continue
+				res = subprocess.run(
+					[reg_helper, "--manifest", str(mpath), "--app-dir", str(app_dir), "--app-bin", str(Path(__file__).resolve()), "--json"],
+					capture_output=True, text=True, check=False,
+				)
+				if res.returncode == 0 and res.stdout.strip():
+					try:
+						rec["managed_files"] = json.loads(res.stdout).get("managed_files", [])
+						save_registry(rec)
+						refreshed.append(app_id)
+					except json.JSONDecodeError:
+						warnings.append(f"{app_id}: desktop refresh returned invalid JSON")
+	count, idx_w = rebuild_apps_tsv()
+	warnings.extend(idx_w)
+	data = {"indexed": count, "cache": str(cache_tsv_path()), "refreshed_desktop": refreshed}
+	return respond(args.json, "reindex", EXIT_OK, "OK", data, warnings, ok_msg=f"reindexed {count} app(s) -> {cache_tsv_path()}")
+
+def build_parser():
+	parser = argparse.ArgumentParser(prog="craft64 app", description="Manage and launch CRaft64 applications.")
+	sub = parser.add_subparsers(dest="subcmd")
+	specs = [
+		("validate", "Validate an app.json manifest", cmd_validate, [("target", {}), ("--json", {"action": "store_true"})]),
+		("register", "Register an application directory", cmd_register, [
+			("app_dir", {}), ("--accept-risk", {"action": "store_true"}),
+			("--no-shortcut", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+		]),
+		("unregister", "Unregister an application (keeps app directory)", cmd_unregister, [("id", {}), ("--json", {"action": "store_true"})]),
+		("install", "Install a local .deb or .apk package into a new directory", cmd_install, [
+			("package", {}), ("--id", {}), ("--name", {}), ("--accept-risk", {"action": "store_true"}),
+			("--no-shortcut", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+		]),
+		("uninstall", "Remove a managed application (preserves user data)", cmd_uninstall, [("id", {}), ("--json", {"action": "store_true"})]),
+		("list", "List registered applications", cmd_list, [("--domain", {"choices": sorted(ALLOWED_DOMAINS)}), ("--json", {"action": "store_true"})]),
+		("info", "Show application registration and manifest details", cmd_info, [("id", {}), ("--json", {"action": "store_true"})]),
+		("run", "Launch a registered application", cmd_run, [
+			("id", {}), ("--component", {}), ("--dry-run", {"action": "store_true"}),
+			("--accept-risk", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+		]),
+		("status", "Show running status of applications", cmd_status, [("id", {"nargs": "?"}), ("--json", {"action": "store_true"})]),
+		("quit", "Stop an application or a specific instance", cmd_quit, [("id", {}), ("--instance", {}), ("--json", {"action": "store_true"})]),
+		("restart", "Validate, stop, and relaunch an application", cmd_restart, [("id", {}), ("--accept-risk", {"action": "store_true"})]),
+		("kill-active", "Quit the CRaft64 app owning the active X11 window", cmd_kill_active, []),
+		("reindex", "Rebuild apps.tsv completion cache from persistent registry", cmd_reindex, [
+			("--refresh-desktop", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+		]),
+	]
+	for name, help_text, func, arg_specs in specs:
+		p = sub.add_parser(name, help=help_text)
+		for arg_name, kw in arg_specs:
+			p.add_argument(arg_name, **kw)
+		p.set_defaults(func=func)
+	return parser
+
+def main(argv=None):
+	raw = list(sys.argv[1:] if argv is None else argv)
+	app_args = []
+	if raw and raw[0] == "run" and "--" in raw:
+		sep = raw.index("--")
+		app_args, raw = raw[sep + 1:], raw[:sep]
+	parser = build_parser()
+	args = parser.parse_args(raw)
+	if not args.subcmd:
+		parser.print_help()
+		return EXIT_USAGE
+	if args.subcmd == "run":
+		args.app_args = app_args
+	return args.func(args)
+
+
+if __name__ == "__main__":
+	sys.exit(main())

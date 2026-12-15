@@ -735,6 +735,10 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		c64_store_le32(anchor_rw + 4, rv_i(RV_LOAD, R_T2, 3, R_T1, low));
 	}
 
+	c64_rx_prefault_range(rx_base, hot_n);
+	if (cold_n)
+		c64_rx_prefault_range(cold_rx, cold_n);
+
 	c64_shared_block *sb = shared_alloc_block(srx);
 	if (!sb) {
 		pthread_mutex_unlock(&srx->lock);

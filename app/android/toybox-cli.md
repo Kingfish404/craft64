@@ -62,4 +62,4 @@ Expected output:
 ## 5. Clean Termination & Known Pitfalls
 
 - **Namespace isolation in Bionic `linker64`**: Executables placed outside `/system/bin/`, `/system/xbin/`, or `/data/local/tmp/` inside the Android rootfs may fail to locate `libm.so`/`libc++.so` unless their directory is listed in `/linkerconfig/ld.config.txt`. Keep Android guest executables in `$HOME/Applications/android-rootfs/system/bin/` or `/data/local/tmp/`.
-- **Clean termination**: CLI utilities exit on completion; if a long-running Android shell session needs cleanup, use `craft64-appctl`.
+- **Interactive shell & clean termination**: Use `craft64 shell android` (runs `/system/bin/sh` `mksh`, not `toybox sh`) for interactive Android sessions; CLI utilities exit on completion.

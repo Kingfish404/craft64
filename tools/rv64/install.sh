@@ -72,49 +72,64 @@ if [[ $RV64_CROSS == 1 ]] && command -v "$RV64_CROSS_CC" >/dev/null; then
 	if [[ $RV64_STATIC == 1 ]]; then targets+=(static-cli); fi
 	if [[ $RV64_VERIFY == 1 ]]; then targets+=(unit); fi
 	make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
-	bins=("$out/craft64" "$out/craft64-compiler-worker")
-	if [[ $RV64_STATIC == 1 ]]; then bins+=("$out/craft64-static" "tools/binfmt/craft64-binfmt"); fi
+	bins=(
+		"$out/craft64" "$out/craft64-compiler-worker"
+		"tools/app/craft64-app" "tools/shell/craft64-shell" "tools/binfmt/craft64-binfmt"
+		"tools/desktop/craft64-desktop-register" "tools/desktop/craft64-appctl"
+		"app/schema.json"
+		"tools/completions/craft64.bash" "tools/completions/_craft64" "tools/completions/craft64.fish"
+	)
+	if [[ $RV64_STATIC == 1 ]]; then bins+=("$out/craft64-static"); fi
 	if [[ $RV64_VERIFY == 1 ]]; then bins+=("$out/unit-tests"); fi
 	remote_tmp=$(ssh -- "$RV64_HOST" mktemp -d /tmp/craft64-install.XXXXXXXX)
 	scp -q "${bins[@]}" "$RV64_HOST:$remote_tmp/"
 	if [[ $RV64_VERIFY == 1 ]]; then
 		remote_dir=$(remote <<<'dir=${RV64_REMOTE_DIR/#\~/$HOME}; mkdir -p -- "$dir/tests"; printf "%s\n" "$dir"')
-        if ssh -- "$RV64_HOST" 'command -v rsync >/dev/null'; then
-            rsync -a -s --exclude='*.o' --exclude='*.d' tests/ "$RV64_HOST:$remote_dir/tests/"
-        else
-            tar --exclude='*.o' --exclude='*.d' -cf - tests/ |
-                ssh -- "$RV64_HOST" "tar -xf - -C $(printf '%q' "$remote_dir")"
-        fi
-    fi
-    remote <<REMOTE
+		if ssh -- "$RV64_HOST" 'command -v rsync >/dev/null'; then
+			rsync -a -s --exclude='*.o' --exclude='*.d' tests/ "$RV64_HOST:$remote_dir/tests/"
+		else
+			tar --exclude='*.o' --exclude='*.d' -cf - tests/ |
+				ssh -- "$RV64_HOST" "tar -xf - -C $(printf '%q' "$remote_dir")"
+		fi
+	fi
+	remote <<REMOTE
 trap 'rm -rf -- "$remote_tmp"' EXIT
 prefix=\$(realpath -m -- "\${RV64_PREFIX/#\\~\\//\$HOME/}")
 if [[ \$RV64_VERIFY == 1 ]]; then
-    dir=\${RV64_REMOTE_DIR/#\~\//\$HOME/}
-    if [[ -n \$RV64_EXPECT_VLEN ]]; then
-        (cd -- "\$dir" && CRAFT64_EXPECT_VLEN="\$RV64_EXPECT_VLEN" "$remote_tmp/unit-tests")
-    else
-        (cd -- "\$dir" && "$remote_tmp/unit-tests")
-    fi
+	dir=\${RV64_REMOTE_DIR/#\~\//\$HOME/}
+	if [[ -n \$RV64_EXPECT_VLEN ]]; then
+		(cd -- "\$dir" && CRAFT64_EXPECT_VLEN="\$RV64_EXPECT_VLEN" "$remote_tmp/unit-tests")
+	else
+		(cd -- "\$dir" && "$remote_tmp/unit-tests")
+	fi
 fi
-mkdir -p -- "\$prefix/bin"
-install -m 755 "$remote_tmp/craft64" "\$prefix/bin/craft64.new"
-install -m 755 "$remote_tmp/craft64-compiler-worker" "\$prefix/bin/craft64-compiler-worker.new"
-mv -f "\$prefix/bin/craft64.new" "\$prefix/bin/craft64"
-mv -f "\$prefix/bin/craft64-compiler-worker.new" "\$prefix/bin/craft64-compiler-worker"
+mkdir -p -- "\$prefix/bin" "\$prefix/share/craft64" \
+	"\$prefix/share/bash-completion/completions" \
+	"\$prefix/share/zsh/site-functions" \
+	"\$prefix/share/fish/completions"
+for b in craft64 craft64-compiler-worker craft64-app craft64-shell craft64-binfmt craft64-desktop-register craft64-appctl; do
+	install -m 755 "$remote_tmp/\$b" "\$prefix/bin/\$b.new"
+	mv -f "\$prefix/bin/\$b.new" "\$prefix/bin/\$b"
+done
 if [[ \$RV64_STATIC == 1 ]]; then
 	install -m 755 "$remote_tmp/craft64-static" "\$prefix/bin/craft64-static.new"
-	install -m 755 "$remote_tmp/craft64-binfmt" "\$prefix/bin/craft64-binfmt.new"
 	mv -f "\$prefix/bin/craft64-static.new" "\$prefix/bin/craft64-static"
-	mv -f "\$prefix/bin/craft64-binfmt.new" "\$prefix/bin/craft64-binfmt"
+fi
+install -m 644 "$remote_tmp/schema.json" "\$prefix/share/craft64/app-schema.json"
+install -m 644 "$remote_tmp/craft64.bash" "\$prefix/share/bash-completion/completions/craft64"
+install -m 644 "$remote_tmp/_craft64" "\$prefix/share/zsh/site-functions/_craft64"
+install -m 644 "$remote_tmp/craft64.fish" "\$prefix/share/fish/completions/craft64.fish"
+if [[ -d "\$HOME/.oh-my-zsh/custom" ]]; then
+	mkdir -p -- "\$HOME/.oh-my-zsh/custom/completions"
+	install -m 644 "$remote_tmp/_craft64" "\$HOME/.oh-my-zsh/custom/completions/_craft64"
 fi
 export PATH="\$prefix/bin:\$PATH"
 craft64 --version
 installed=\$(which craft64)
 printf '%s\n' "\$installed"
-[[ \$installed == "\$prefix/bin/craft64" && -x "\$prefix/bin/craft64-compiler-worker" ]]
+[[ \$installed == "\$prefix/bin/craft64" && -x "\$prefix/bin/craft64-compiler-worker" && -x "\$prefix/bin/craft64-app" ]]
 REMOTE
-    exit 0
+	exit 0
 fi
 
 RV64_REMOTE_DIR=$(remote <<'REMOTE'

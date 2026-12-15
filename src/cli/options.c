@@ -1,4 +1,5 @@
 #include "cli/options.h"
+#include "cli/subcmd.h"
 #include "core/base/checked.h"
 
 #include <stddef.h>
@@ -102,13 +103,16 @@ const char *c64_cli_engine_name(c64_engine_mode mode) {
 }
 
 void c64_cli_usage(FILE *stream) {
-	fputs("Usage: craft64 [OPTIONS] [--] PROGRAM [ARG ...]\n\n", stream);
+	fputs("Usage: craft64 [OPTIONS] [--] PROGRAM [ARG ...]\n", stream);
+	fputs("       craft64 <subcmd> [ARG ...]\n\n", stream);
 	for (size_t i = 0; i < COUNT(option_table); ++i) {
 		const option *opt = &option_table[i];
 		if (opt->description)
 			fprintf(stream, "  %-20s %-16s %s\n", opt->name, opt->parameter ? opt->parameter : "", opt->description);
 	}
-	fputs("  --                                    End launcher options\n\nEnvironment\n", stream);
+	fputs("  --                                    End launcher options\n", stream);
+	c64_cli_subcmd_usage(stream);
+	fputs("\nEnvironment\n", stream);
 	for (size_t i = 0; i < COUNT(env_table); ++i)
 		fprintf(stream, "  %-33s %s\n", env_table[i].name, env_table[i].description);
 }

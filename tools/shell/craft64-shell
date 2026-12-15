@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# Unified ARM64 compatibility environment shell launcher (linux|android|darwin|container).
+set -euo pipefail
+
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+usage() {
+	cat <<'EOF'
+Usage: craft64 shell [linux|android|darwin|container] [options] [-c CMD | -- <cmd...>]
+
+Environments:
+  linux       ARM64 Linux rootfs shell (default)
+  android     ARM64 Android Bionic / Termux shell (/system/bin/sh mksh; never toybox sh)
+  darwin      ARM64 macOS / Darwin managed shell (Homebrew shims & CRAFT64_DARWIN_PREFIX)
+  container   ARM64 OCI container shell via podman or distrobox (requires binfmt --container)
+
+Common options:
+  -c CMD              Run a shell command string non-interactively
+  --rootfs PATH       Override guest rootfs directory (linux/android)
+  --sandbox           Use --sandbox instead of --desktop (linux)
+  --prefix PATH       Override Darwin prefix (default: ~/.brew-macos)
+  --image REF         Container image for new runs (default: ${CRAFT64_CONTAINER_IMAGE:-alpine:latest})
+  --name NAME         Existing container name to attach to (default: craft64-arm64)
+  --backend TOOL      Container backend: auto|podman|distrobox (default: auto)
+  --ephemeral         Always start a fresh --rm container instead of attaching to --name
+  -h, --help          Show this help
+EOF
+}
+
+resolve_craft64_bin() {
+	if [ -n "${CRAFT64_BIN:-}" ] && [ -x "$CRAFT64_BIN" ]; then
+		printf '%s\n' "$CRAFT64_BIN"
+		return 0
+	fi
+	for cand in \
+		"$SELF_DIR/craft64" \
+		"$HOME/.local/bin/craft64" \
+		/usr/local/bin/craft64 \
+		/usr/bin/craft64
+	do
+		if [ -x "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	command -v craft64 2>/dev/null || true
+}
+
+resolve_binfmt_bin() {
+	if [ -n "${CRAFT64_BINFMT_BIN:-}" ] && [ -x "$CRAFT64_BINFMT_BIN" ]; then
+		printf '%s\n' "$CRAFT64_BINFMT_BIN"
+		return 0
+	fi
+	for cand in \
+		"$SELF_DIR/craft64-binfmt" \
+		"$SELF_DIR/../binfmt/craft64-binfmt" \
+		"$HOME/.local/bin/craft64-binfmt" \
+		/usr/local/bin/craft64-binfmt \
+		/usr/bin/craft64-binfmt
+	do
+		if [ -x "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	command -v craft64-binfmt 2>/dev/null || true
+}
+
+find_linux_rootfs() {
+	if [ -n "${1:-}" ] && [ -d "$1" ]; then
+		printf '%s\n' "$1"
+		return 0
+	fi
+	for cand in \
+		"${CRAFT64_ROOTFS:-}" \
+		"$HOME/Applications/desktop-rootfs" \
+		"${XDG_DATA_HOME:-$HOME/.local/share}/craft64/rootfs" \
+		/usr/share/craft64/rootfs \
+		/usr/local/share/craft64/rootfs
+	do
+		if [ -n "$cand" ] && [ -d "$cand" ] && { [ -e "$cand/lib/ld-linux-aarch64.so.1" ] || [ -e "$cand/lib/ld-musl-aarch64.so.1" ]; }; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_android_rootfs() {
+	if [ -n "${1:-}" ] && [ -d "$1" ]; then
+		printf '%s\n' "$1"
+		return 0
+	fi
+	for cand in \
+		"${CRAFT64_ANDROID_ROOTFS:-}" \
+		"$HOME/Applications/android-rootfs" \
+		"${XDG_DATA_HOME:-$HOME/.local/share}/craft64/android-rootfs" \
+		/usr/share/craft64/android-rootfs \
+		/usr/local/share/craft64/android-rootfs
+	do
+		if [ -n "$cand" ] && [ -d "$cand" ] && [ -e "$cand/system/bin/sh" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ENV_KIND="linux"
+if [ $# -gt 0 ]; then
+	case "$1" in
+		linux|android|darwin|container)
+			ENV_KIND="$1"
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+	esac
+fi
+
+OPT_ROOTFS=""
+OPT_SANDBOX=0
+OPT_PREFIX="${CRAFT64_DARWIN_PREFIX:-$HOME/.brew-macos}"
+OPT_IMAGE="${CRAFT64_CONTAINER_IMAGE:-alpine:latest}"
+OPT_NAME="craft64-arm64"
+OPT_BACKEND="auto"
+OPT_EPHEMERAL=0
+OPT_CMD=""
+HAS_OPT_CMD=0
+CMD_ARGS=()
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--)
+			shift
+			CMD_ARGS=("$@")
+			break
+			;;
+		-c)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for -c" >&2; exit 2; }
+			OPT_CMD="$2"; HAS_OPT_CMD=1; shift 2
+			;;
+		--rootfs)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --rootfs" >&2; exit 2; }
+			OPT_ROOTFS="$2"; shift 2
+			;;
+		--sandbox)
+			OPT_SANDBOX=1; shift
+			;;
+		--prefix)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --prefix" >&2; exit 2; }
+			OPT_PREFIX="$2"; shift 2
+			;;
+		--image)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --image" >&2; exit 2; }
+			OPT_IMAGE="$2"; shift 2
+			;;
+		--name)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --name" >&2; exit 2; }
+			OPT_NAME="$2"; shift 2
+			;;
+		--backend)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --backend" >&2; exit 2; }
+			OPT_BACKEND="$2"; shift 2
+			;;
+		--ephemeral)
+			OPT_EPHEMERAL=1; shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		-*)
+			echo "craft64-shell: unknown option '$1'" >&2
+			exit 2
+			;;
+		*)
+			CMD_ARGS=("$@")
+			break
+			;;
+	esac
+done
+
+run_linux_shell() {
+	local c64 rootfs shell_bin mode_flag
+	c64="$(resolve_craft64_bin)"
+	[ -n "$c64" ] || { echo "craft64-shell: craft64 binary not found" >&2; exit 12; }
+	rootfs="$(find_linux_rootfs "$OPT_ROOTFS" || true)"
+	[ -n "$rootfs" ] || {
+		echo "craft64-shell: ARM64 Linux rootfs not found (set --rootfs or CRAFT64_ROOTFS, or install ~/Applications/desktop-rootfs)" >&2
+		exit 12
+	}
+
+	shell_bin=""
+	for cand in "$rootfs/usr/bin/bash" "$rootfs/bin/bash" "$rootfs/usr/bin/sh" "$rootfs/bin/sh"; do
+		if [ -x "$cand" ]; then
+			shell_bin="$cand"
+			break
+		fi
+	done
+	[ -n "$shell_bin" ] || { echo "craft64-shell: no shell binary found inside $rootfs" >&2; exit 12; }
+
+	mode_flag="--desktop"
+	[ "$OPT_SANDBOX" -eq 1 ] && mode_flag="--sandbox"
+
+	local guest_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	[ -d "$HOME/Applications/bin" ] && guest_path="$HOME/Applications/bin:$guest_path"
+	[ -d "$HOME/.brew/bin" ] && guest_path="$HOME/.brew/bin:$HOME/.brew/sbin:$guest_path"
+
+	export CRAFT64_SHELL="linux"
+	export PATH="$guest_path"
+	export PS1="${PS1:-[craft64:linux \W]\$ }"
+	if [ -z "${SSL_CERT_FILE:-}" ] && [ -r "$rootfs/etc/ssl/certs/ca-certificates.crt" ]; then
+		export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+	fi
+
+	if [ "$HAS_OPT_CMD" -eq 1 ]; then
+		exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c "$OPT_CMD"
+	fi
+	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+		exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+	fi
+	exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -i
+}
+
+run_android_shell() {
+	local c64 aroot shell_bin termux_usr
+	c64="$(resolve_craft64_bin)"
+	[ -n "$c64" ] || { echo "craft64-shell: craft64 binary not found" >&2; exit 12; }
+	aroot="$(find_android_rootfs "$OPT_ROOTFS" || true)"
+	[ -n "$aroot" ] || {
+		echo "craft64-shell: ARM64 Android rootfs not found (set --rootfs or CRAFT64_ANDROID_ROOTFS, or install ~/Applications/android-rootfs)" >&2
+		exit 12
+	}
+
+	termux_usr="/data/data/com.termux/files/usr"
+	if [ -x "$aroot$termux_usr/bin/bash" ]; then
+		shell_bin="$aroot$termux_usr/bin/bash"
+	elif [ -x "$aroot/system/bin/sh" ]; then
+		# Always use Android /system/bin/sh (mksh); toybox sh is non-functional in this rootfs.
+		shell_bin="$aroot/system/bin/sh"
+	else
+		echo "craft64-shell: neither Termux bash nor /system/bin/sh found in $aroot" >&2
+		exit 12
+	fi
+
+	export CRAFT64_SHELL="android"
+	export CRAFT64_HOST_THUNKS=0
+	export ANDROID_ROOT="/system"
+	export ANDROID_DATA="/data"
+	export PREFIX="$termux_usr"
+	export PATH="$termux_usr/bin:/system/bin:/apex/com.android.runtime/bin"
+	export LD_LIBRARY_PATH="$termux_usr/lib:/system/lib64:/apex/com.android.runtime/lib64"
+	export PS1='[craft64:android $PWD]$ '
+
+	# Provide an apk-run helper in interactive sessions via mksh ENV.
+	local rc_dir="${XDG_RUNTIME_DIR:-/tmp}"
+	local rc_file="$rc_dir/craft64-android-shrc.$$"
+	if [ "$HAS_OPT_CMD" -eq 0 ] && [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+		cat > "$rc_file" <<'EOF'
+apk-run() {
+	if [ $# -lt 1 ]; then
+		echo "Usage: apk-run <app-id|file.apk>" >&2
+		return 2
+	fi
+	echo "Launch Android APKs from the host shell via: craft64 app run <id> or craft64 app install <file.apk>" >&2
+	return 0
+}
+EOF
+		export ENV="$rc_file"
+		trap 'rm -f "$rc_file"' EXIT
+	fi
+
+	if [ "$HAS_OPT_CMD" -eq 1 ]; then
+		exec "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c "$OPT_CMD"
+	fi
+	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+		exec "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+	fi
+	"$c64" --desktop --rootfs "$aroot" -- "$shell_bin"
+}
+
+run_darwin_shell() {
+	local prefix="$OPT_PREFIX"
+	export CRAFT64_SHELL="darwin"
+	export CRAFT64_DARWIN_PREFIX="$prefix"
+	export HOMEBREW_PREFIX="$prefix"
+	export HOMEBREW_CELLAR="$prefix/Cellar"
+	export HOMEBREW_REPOSITORY="$prefix"
+
+	local new_path="$PATH"
+	[ -d "$HOME/.local/bin" ] && new_path="$HOME/.local/bin:$new_path"
+	[ -d "$prefix/bin" ] && new_path="$prefix/bin:$new_path"
+	[ -d "$prefix/shims" ] && new_path="$prefix/shims:$new_path"
+	export PATH="$new_path"
+	export PS1='[craft64:darwin \W]\$ '
+
+	if [ "$HAS_OPT_CMD" -eq 1 ]; then
+		exec bash -c "$OPT_CMD"
+	fi
+	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+		exec bash -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+	fi
+	exec bash -i
+}
+
+run_container_shell() {
+	local binfmt_bin backend
+	binfmt_bin="$(resolve_binfmt_bin)"
+	[ -n "$binfmt_bin" ] || {
+		echo "craft64-shell: craft64-binfmt not found; cannot verify container binfmt_misc readiness" >&2
+		exit 12
+	}
+	if ! "$binfmt_bin" status --container >/dev/null; then
+		echo "craft64-shell: binfmt_misc is not container-ready. Run: sudo craft64 binfmt register --static --systemd" >&2
+		exit 12
+	fi
+
+	# Never leak host desktop rootfs into OCI containers.
+	unset CRAFT64_ROOTFS
+
+	backend="$OPT_BACKEND"
+	if [ "$backend" = "auto" ]; then
+		if command -v podman >/dev/null 2>&1; then
+			backend="podman"
+		elif command -v distrobox >/dev/null 2>&1; then
+			backend="distrobox"
+		else
+			echo "craft64-shell: neither podman nor distrobox found in PATH" >&2
+			exit 12
+		fi
+	fi
+
+	local tty_flags=()
+	if [ -t 0 ] && [ -t 1 ]; then
+		tty_flags=(-it)
+	elif [ ! -t 0 ]; then
+		tty_flags=(-i)
+	fi
+
+	if [ "$HAS_OPT_CMD" -eq 1 ]; then
+		CMD_ARGS=(/bin/sh -c "$OPT_CMD")
+	fi
+
+	case "$backend" in
+		podman)
+			command -v podman >/dev/null 2>&1 || { echo "craft64-shell: podman not found" >&2; exit 12; }
+			if [ "$OPT_EPHEMERAL" -eq 0 ] && podman container exists "$OPT_NAME" 2>/dev/null; then
+				if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+					exec podman exec "${tty_flags[@]}" "$OPT_NAME" "${CMD_ARGS[@]}"
+				fi
+				exec podman exec "${tty_flags[@]}" "$OPT_NAME" /bin/sh
+			fi
+			if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+				exec podman run --rm "${tty_flags[@]}" --arch arm64 "$OPT_IMAGE" "${CMD_ARGS[@]}"
+			fi
+			exec podman run --rm "${tty_flags[@]}" --arch arm64 "$OPT_IMAGE" /bin/sh
+			;;
+		distrobox)
+			command -v distrobox >/dev/null 2>&1 || { echo "craft64-shell: distrobox not found" >&2; exit 12; }
+			if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+				exec distrobox enter "$OPT_NAME" -- "${CMD_ARGS[@]}"
+			fi
+			exec distrobox enter "$OPT_NAME"
+			;;
+		*)
+			echo "craft64-shell: unsupported container backend '$backend' (expected auto|podman|distrobox)" >&2
+			exit 2
+			;;
+	esac
+}
+
+case "$ENV_KIND" in
+	linux) run_linux_shell ;;
+	android) run_android_shell ;;
+	darwin) run_darwin_shell ;;
+	container) run_container_shell ;;
+	*)
+		echo "craft64-shell: unknown environment '$ENV_KIND'" >&2
+		exit 2
+		;;
+esac

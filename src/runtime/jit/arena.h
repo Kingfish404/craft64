@@ -80,6 +80,26 @@ static inline uint32_t *c64_slab_rw_word(const c64_rx_slab *s, uint32_t *rx_p) {
 	return (uint32_t *)(void *)(s->arena->rw + ((uintptr_t)rx_p - (uintptr_t)s->arena->rx));
 }
 
+/* Pre-fault RX PTEs for newly written dual-mapped JIT code so instruction fetch
+	never takes a minor page fault mid-block across a 4 KiB page boundary. */
+static inline void c64_rx_prefault_range(const uint8_t *rx, size_t len) {
+	if (!rx || !len)
+		return;
+	size_t off = 0;
+	for (;;) {
+		volatile uint8_t byte = rx[off];
+		(void)byte;
+		if (len - 1u - off < C64_PAGE_SIZE) {
+			if (((uintptr_t)(rx + off) ^ (uintptr_t)(rx + len - 1u)) >= C64_PAGE_SIZE) {
+				volatile uint8_t tail = rx[len - 1u];
+				(void)tail;
+			}
+			break;
+		}
+		off += C64_PAGE_SIZE;
+	}
+}
+
 c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links);
 c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes);
 void c64_slab_release(c64_rx_slab *s);

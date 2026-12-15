@@ -27,5 +27,5 @@ RV64_HOST=<user@rv64-host> ./tools/rv64/setup-cross-env.sh --verify
 | --- | --- | --- |
 | Standalone Mach-O binaries & wrappers | `$HOME/Applications/darwin/` | Standalone `arm64`/`arm64e`/Universal binaries and wrapper scripts. |
 | macOS Homebrew prefix | `$HOME/.brew-macos/` | Standard upstream `Homebrew/brew` layout (`bin/`, `Cellar/`, `opt/`, `Library/`, `shims/`) for `arm64_sequoia` bottles. |
-| CLI entrypoints | `$HOME/.local/bin/` | `craft64-darwin-*` and `craft64-macos-*` launchers. |
+| CLI entrypoints | `craft64 shell darwin` & `$HOME/.local/bin/` | Managed Darwin shell (`CRAFT64_DARWIN_PREFIX`, Homebrew shims) plus `craft64-darwin-*` and `craft64-macos-*` launchers. Optional `binfmt_misc` dispatch: `sudo craft64 binfmt register --darwin`. |
 | Desktop registration | `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` | Uses absolute `Exec=` and `Icon=` paths and GVFS trust metadata on `$HOME/Desktop/*.desktop`. |

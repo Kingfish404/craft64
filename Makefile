@@ -99,8 +99,10 @@ UNIT := $(filter-out $(UNIT_EXCLUDE),$(shell find tests/unit -type f -name '*.c'
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
 LIBOBJ := $(call objects,$(LIBSRC))
 CLIOBJ := $(call objects,$(CLI_OPTIONS) src/cli/main.c)
+CLI_SUBCMD_OBJ := $(call objects,src/cli/subcmd.c)
+CLI_STATIC_SUBCMD_OBJ := $(call objects,src/cli/subcmd_static.c)
 WORKEROBJ := $(call objects,$(WORKER_SRC))
-TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS))
+TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS) src/cli/subcmd.c)
 LIB := $(BUILD_DIR)/libcraft64.a
 CLI := $(BUILD_DIR)/craft64
 TEST := $(BUILD_DIR)/unit-tests
@@ -125,7 +127,7 @@ $(LIB): $(LIBOBJ)
 	$(AR) rcs $@.tmp $^
 	@mv $@.tmp $@
 
-$(CLI): $(CLIOBJ) $(LIB)
+$(CLI): $(CLIOBJ) $(CLI_SUBCMD_OBJ) $(LIB)
 	$(LINK) -o $@ $^ $(LDLIBS)
 
 $(WORKER): $(WORKEROBJ)
@@ -140,6 +142,7 @@ run-tests: $(TEST) $(CLI) $(WORKER)
 	@$(RUNNER) $(TEST)
 	@sh tests/cli.sh $(CLI) $(RUNNER)
 	@sh tests/integration/binfmt.sh $(CLI) $(RUNNER)
+	@bash tests/integration/app_shell.sh
 	@sh tests/integration/worker.sh $(abspath $(TEST)) $(abspath $(WORKER)) $(RUNNER)
 	@sh tests/integration/cache.sh --unit $(abspath $(TEST)) $(RUNNER)
 
@@ -210,6 +213,7 @@ rv64-desktop-test: cross-build ## Verify --desktop runtime under RV64GC and RVA2
 		$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256
 
 doc-check: all unit cross-build package ## Check local links and execute documented examples
+	@python3 -B tools/check/apps.py
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" HOST_CLI="$(abspath $(CLI))" \
 		RV64_CLI="$(abspath $(BUILD_ROOT)/rv64/craft64)" RV64_RUN="$(RV64_RUN)" \
 		PACKAGE_DIR="$(PACKAGE_DIR)" AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" python3 tools/check/docs.py
@@ -219,6 +223,9 @@ BINDIR ?= $(PREFIX)/bin
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 DATADIR ?= $(PREFIX)/share/craft64
+BASHCOMPDIR ?= $(PREFIX)/share/bash-completion/completions
+ZSHCOMPDIR ?= $(PREFIX)/share/zsh/site-functions
+FISHCOMPDIR ?= $(PREFIX)/share/fish/completions
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 BINFMTDIR ?= $(if $(filter /usr,$(PREFIX)),/usr/lib/binfmt.d,$(PREFIX)/lib/binfmt.d)
 CRAFT64_VERSION := $(shell sed -n 's/^.define C64_VERSION "\([^"]*\)"/\1/p' include/craft64/types.h)
@@ -230,11 +237,20 @@ install: ## Build release and install binaries, headers, pkg-config and binfmt.d
 	@$(MAKE) --no-print-directory BUILD_DIR="$(INSTALL_BUILD_DIR)" CFLAGS="$(INSTALL_CFLAGS)" LTO="$(RELEASE_LTO)" install-files
 
 install-files: all
-	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(BINFMTDIR)"
-	@install -m755 "$(CLI)" "$(WORKER)" tools/binfmt/craft64-binfmt "$(DESTDIR)$(BINDIR)/"
+	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(INCLUDEDIR)/craft64" \
+		"$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(BINFMTDIR)" \
+		"$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(FISHCOMPDIR)"
+	@install -m755 "$(CLI)" "$(WORKER)" \
+		tools/app/craft64-app tools/shell/craft64-shell tools/binfmt/craft64-binfmt \
+		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl \
+		"$(DESTDIR)$(BINDIR)/"
 	@if [ -x "$(BUILD_DIR)/craft64-static" ]; then install -m755 "$(BUILD_DIR)/craft64-static" "$(DESTDIR)$(BINDIR)/"; fi
 	@install -m644 "$(LIB)" "$(DESTDIR)$(LIBDIR)/"
 	@install -m644 include/craft64/*.h "$(DESTDIR)$(INCLUDEDIR)/craft64/"
+	@install -m644 app/schema.json "$(DESTDIR)$(DATADIR)/app-schema.json"
+	@install -m644 tools/completions/craft64.bash "$(DESTDIR)$(BASHCOMPDIR)/craft64"
+	@install -m644 tools/completions/_craft64 "$(DESTDIR)$(ZSHCOMPDIR)/_craft64"
+	@install -m644 tools/completions/craft64.fish "$(DESTDIR)$(FISHCOMPDIR)/craft64.fish"
 	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' \
 		-e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' -e 's|@VERSION@|$(CRAFT64_VERSION)|g' \
 		packaging/craft64.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
@@ -247,6 +263,11 @@ install-files: all
 uninstall: ## Remove installed binaries, headers, pkg-config and binfmt.d
 	@rm -f "$(DESTDIR)$(BINDIR)/craft64" "$(DESTDIR)$(BINDIR)/craft64-static" \
 		"$(DESTDIR)$(BINDIR)/craft64-compiler-worker" "$(DESTDIR)$(BINDIR)/craft64-binfmt" \
+		"$(DESTDIR)$(BINDIR)/craft64-app" "$(DESTDIR)$(BINDIR)/craft64-shell" \
+		"$(DESTDIR)$(BINDIR)/craft64-desktop-register" "$(DESTDIR)$(BINDIR)/craft64-appctl" \
+		"$(DESTDIR)$(DATADIR)/app-schema.json" \
+		"$(DESTDIR)$(BASHCOMPDIR)/craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64" \
+		"$(DESTDIR)$(FISHCOMPDIR)/craft64.fish" \
 		"$(DESTDIR)$(LIBDIR)/libcraft64.a" "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc" \
 		"$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@rm -rf "$(DESTDIR)$(INCLUDEDIR)/craft64"

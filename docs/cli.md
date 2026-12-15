@@ -1,6 +1,18 @@
 # Launcher and environment
 
-The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Put each option value in its own argument. Parsing stops at the program or the delimiter. Everything after the program is guest argv, including names that look like runtime options. Repeated value options use the last value. Integers are unsigned decimal with overflow checking. [Option parser](../src/cli/options.c)
+The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]` (or a top-level subcommand `app`, `shell`, `binfmt`). Put each option value in its own argument. Parsing stops at the program or the delimiter. Everything after the program is guest argv, including names that look like runtime options. Repeated value options use the last value. Integers are unsigned decimal with overflow checking. [Option parser](../src/cli/options.c)
+
+## Subcommands
+
+The dynamic `craft64` launcher exposes three fixed Git-style subcommands that forward directly to sibling/PATH helpers (`craft64-<subcmd>`) without scanning `PATH` for arbitrary names or reading guest files (`craft64-static` keeps subcommand dispatch disabled for container/binfmt use). Pass `./<name>`, `-- <name>`, or `CRAFT64_NO_SUBCMD=1` to execute a guest binary named `app`, `shell`, or `binfmt`. [Subcommand table](../src/cli/subcmd.def)
+
+| Subcommand | Helper | Purpose |
+| --- | --- | --- |
+| `app` | `craft64-app` | Validate, register, locally install/uninstall, launch (with dry-run JSON plan), inspect status, and stop registered applications. |
+| `shell` | `craft64-shell` | Enter an interactive ARM64 shell (`linux`, `android`, `darwin`, or `container`). |
+| `binfmt` | `craft64-binfmt` | Print, inspect container readiness, register, reload, or remove Linux `binfmt_misc` entries (AArch64 ELF and optional ARM64 Mach-O; see [binfmt.md](binfmt.md)). |
+
+## Launcher options
 
 | Option | Values and effect |
 | --- | --- |
@@ -45,7 +57,10 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 
 | Variable | Behavior |
 | --- | --- |
-| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes sibling `../share/craft64/rootfs`, `../rootfs`, `$XDG_DATA_HOME/craft64/rootfs`, `$HOME/.local/share/craft64/rootfs`, `$HOME/Applications/desktop-rootfs`, `/usr/share/craft64/rootfs`, `/usr/local/share/craft64/rootfs`, `/usr/aarch64-linux-gnu` and `/` for `lib/ld-linux-aarch64.so.1`. |
+| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes the guest binary's `PT_INTERP` via `pread` and resolves candidates under guest symlink semantics (`c64_root_file`): `linker64` probes `CRAFT64_ANDROID_ROOTFS` and Android rootfs paths, `ld-musl-aarch64` probes `CRAFT64_ATL_ROOTFS` and standard paths, `ld-linux-aarch64` probes desktop/standard paths, and static ELFs use `/` under `binfmt_misc` or run directly without assuming glibc on the host. |
+| `CRAFT64_ANDROID_ROOTFS` | Optional Android Bionic rootfs override probed automatically when an ELF requests `linker64`. |
+| `CRAFT64_ATL_ROOTFS` | Optional Alpine musl / ATL rootfs override probed automatically when an ELF requests `ld-musl-aarch64.so.1`. |
+| `CRAFT64_NO_SUBCMD` | Set to `1` to bypass top-level subcommand forwarding (`app`, `shell`, `binfmt`) and always parse `argv[1]` as a guest program. |
 | `CRAFT64_ENGINE` | Default execution engine (`auto`, `interp` or `jit`). Overridden by `--engine`. |
 | `CRAFT64_JIT_PRETRANSLATE` | Default pretranslation mode (`off`, `entry` or `aot`). Overridden by `--jit-pretranslate`. |
 | `CRAFT64_ARTIFACT_CACHE` | Directory, `off` or empty. Default uses the in-memory `/dev/shm` shared cache (no per-block disk writes unless `--jit-pretranslate aot` or an explicit directory is set). When AOT uses the default location, it tries an owner-only `$XDG_RUNTIME_DIR/craft64-cache` and then `/tmp/craft64-cache-<euid>`. |

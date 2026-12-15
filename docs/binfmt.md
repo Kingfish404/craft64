@@ -20,21 +20,26 @@ The repository ships ready-to-install drop-ins for both `systemd-binfmt(8)` and 
 ```sh
 tools/binfmt/craft64-binfmt print --interpreter /usr/bin/craft64 --flags POCF
 tools/binfmt/craft64-binfmt print --static --interpreter /usr/bin/craft64-static --flags POCF
+tools/binfmt/craft64-binfmt print --darwin --interpreter /usr/bin/craft64 --flags POCF
 ```
 
 ### Installing on an RV64 Linux system
 
-1. **Debian / Ubuntu (`.deb`)**: install `craft64_<version>_riscv64.deb` (RV64GC) or `craft64-rva23_<version>_riscv64.deb` (RVA23+RVV 1.0). The package installs `/usr/bin/craft64`, `/usr/bin/craft64-static`, `/usr/share/craft64/rootfs`, `/usr/lib/binfmt.d/craft64-aarch64.conf` and `/usr/share/binfmts/craft64-aarch64`, and refreshes `binfmt_misc` in `postinst`.
+1. **Debian / Ubuntu (`.deb`)**: install `craft64_<version>_riscv64.deb` (RV64GC) or `craft64-rva23_<version>_riscv64.deb` (RVA23+RVV 1.0). The package installs `/usr/bin/craft64`, `/usr/bin/craft64-static`, `/usr/bin/craft64-app`, `/usr/bin/craft64-shell`, `/usr/bin/craft64-binfmt`, `/usr/share/craft64/rootfs`, `/usr/share/craft64/app-schema.json`, shell completions, `/usr/lib/binfmt.d/craft64-aarch64.conf` and `/usr/share/binfmts/craft64-aarch64`, and refreshes `binfmt_misc` in `postinst`.
 2. **Offline `.tar.gz` kit**: unpack the release tarball, verify `SHA256SUMS`, then run staged or system installation (`sudo` with the kit's `install` and `install-binfmt` targets).
-3. **Container-ready static registration (rootless Podman, Docker, `systemd-nspawn`, `chroot`, Distrobox)**: use `tools/container/setup-binfmt.sh` (or `--static` on `craft64-binfmt`) to register `craft64-static` with `POCF` so foreign-architecture containers run with zero emulator files inside the image. [Container setup guide](../app/container/README.md)
-4. **Manual registration or inspection**:
+3. **Container-ready static registration (rootless Podman, Docker, `systemd-nspawn`, `chroot`, Distrobox)**: use `tools/container/setup-binfmt.sh` (or `--static` on `craft64-binfmt`) to register `craft64-static` with `POCF` so foreign-architecture containers run with zero emulator files inside the image, and verify container readiness strictly with `craft64-binfmt status --container` (checks global `enabled`, entry `enabled`, `F` flag, and static linkage with no `PT_INTERP`). [Container setup guide](../app/container/README.md)
+4. **Optional ARM64 Mach-O registration**: pass `--darwin` (registers `craft64-macho-arm64` matching `\xcf\xfa\xed\xfe\x0c\x00\x00\x01` with full 8-byte mask) or `--all` (both AArch64 ELF and ARM64 Mach-O).
+5. **Manual registration or inspection** (also invokable via the `binfmt` subcommand on the dynamic `craft64` launcher):
 
 ```text
 sudo craft64-binfmt register --interpreter /usr/bin/craft64 --flags POCF --systemd
-sudo craft64-binfmt register --static --interpreter /usr/bin/craft64-static --flags POCF --systemd
+sudo craft64-binfmt register --static --interpreter /usr/bin/craft64-static --flags POCF --systemd --disable-competing
+sudo craft64-binfmt register --all --interpreter /usr/bin/craft64 --flags POCF --systemd
+sudo craft64-binfmt reload
 craft64-binfmt status
+craft64-binfmt status --container
 craft64-binfmt verify /path/to/aarch64-binary
-sudo craft64-binfmt unregister --systemd
+sudo craft64-binfmt unregister --all --systemd
 ```
 
 If another handler such as `qemu-aarch64` is already enabled for AArch64 ELFs, `craft64-binfmt status` prints a warning to stderr; `craft64-binfmt register --systemd` installs `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 after `/usr/lib/binfmt.d/qemu-aarch64.conf` across reboots (Linux `binfmt_misc` matches LIFO), or disable the competing entry before relying on transparent dispatch.

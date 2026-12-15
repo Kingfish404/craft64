@@ -164,10 +164,10 @@ verify_static_elf() {
 	local path=$1
 	[[ -x "$path" ]] || die "binary is not executable: $path"
 	if command -v readelf >/dev/null 2>&1; then
-		if readelf -Wl "$path" 2>/dev/null | grep -q 'Requesting program interpreter'; then
+		if LC_ALL=C readelf -Wl "$path" 2>/dev/null | grep -qE 'Requesting program interpreter|^[[:space:]]*INTERP[[:space:]]'; then
 			die "$path is dynamically linked (PT_INTERP present); container binfmt_misc requires craft64-static"
 		fi
-		if ! readelf -h "$path" 2>/dev/null | grep -qi 'RISC-V'; then
+		if ! LC_ALL=C readelf -h "$path" 2>/dev/null | grep -qi 'RISC-V'; then
 			die "$path is not a RISC-V ELF executable"
 		fi
 	fi

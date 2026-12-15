@@ -33,12 +33,23 @@ build_deb() {
 		"$root/usr/lib/binfmt.d" \
 		"$root/usr/share/binfmts" \
 		"$root/usr/share/craft64" \
+		"$root/usr/share/bash-completion/completions" \
+		"$root/usr/share/zsh/site-functions" \
+		"$root/usr/share/fish/completions" \
 		"$root/usr/share/doc/$pkgname"
 
 	install -m755 "$obj/craft64" "$root/usr/bin/craft64"
 	install -m755 "$obj/craft64-static" "$root/usr/bin/craft64-static"
 	install -m755 "$obj/craft64-compiler-worker" "$root/usr/bin/craft64-compiler-worker"
+	install -m755 tools/app/craft64-app "$root/usr/bin/craft64-app"
+	install -m755 tools/shell/craft64-shell "$root/usr/bin/craft64-shell"
 	install -m755 tools/binfmt/craft64-binfmt "$root/usr/bin/craft64-binfmt"
+	install -m755 tools/desktop/craft64-desktop-register "$root/usr/bin/craft64-desktop-register"
+	install -m755 tools/desktop/craft64-appctl "$root/usr/bin/craft64-appctl"
+	install -m644 app/schema.json "$root/usr/share/craft64/app-schema.json"
+	install -m644 tools/completions/craft64.bash "$root/usr/share/bash-completion/completions/craft64"
+	install -m644 tools/completions/_craft64 "$root/usr/share/zsh/site-functions/_craft64"
+	install -m644 tools/completions/craft64.fish "$root/usr/share/fish/completions/craft64.fish"
 	install -m644 "$obj/libcraft64.a" "$root/usr/lib/riscv64-linux-gnu/libcraft64.a"
 	install -m644 include/craft64/*.h "$root/usr/include/craft64/"
 	sed -e 's|@PREFIX@|/usr|g' \

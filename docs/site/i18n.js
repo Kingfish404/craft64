@@ -54,7 +54,7 @@ window.C64_I18N = {
 		status_caution: "Account risk",
 		runbook_link: "Read runbook",
 		gpu_section_title: "GPU routing, containers, and lifecycle",
-		gpu_section_sub: "Choose Route 1 host thunks or Route 2 Mesa virpipe for graphics, register craft64-static (POCF) for OCI containers, and manage process trees with craft64-appctl.",
+		gpu_section_sub: "Choose Route 1 host thunks or Route 2 Mesa virpipe for graphics, register craft64-static (POCF) for OCI containers, and manage process trees with craft64 app.",
 
 		footer_desc: "Zero-dependency C23 AArch64 compatibility runtime for RV64 Linux (Linux ELF, OCI containers, Android Bionic/APK, and Darwin Mach-O).",
 		footer_col_site: "Pages",
@@ -116,7 +116,7 @@ window.C64_I18N = {
 		status_caution: "账号风控提示",
 		runbook_link: "查看 Runbook",
 		gpu_section_title: "双路由 GPU、容器与进程管理",
-		gpu_section_sub: "通过 CRAFT64_GPU_MODE 切换图形加速路由，注册 craft64-static (POCF) 运行零模拟器容器，并使用 craft64-appctl 管理进程树。",
+		gpu_section_sub: "通过 CRAFT64_GPU_MODE 切换图形加速路由，注册 craft64-static (POCF) 运行零模拟器容器，并使用 craft64 app 管理进程树。",
 
 		footer_desc: "面向 RV64 Linux 的零依赖 C23 AArch64 兼容运行时（Linux ELF、OCI 容器、Android Bionic/APK 与 Darwin Mach-O）。",
 		footer_col_site: "页面",

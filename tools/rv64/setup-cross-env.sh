@@ -126,6 +126,14 @@ DISP="$(detect_display)"
 XAUTH="$(detect_xauthority "$DISP")"
 echo "Host=$(hostname) ISA=$(awk -F: '/^isa[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' /proc/cpuinfo) DISPLAY=${DISP:-none} XAUTHORITY=${XAUTH:-none}"
 craft64 --version
+if command -v craft64-app >/dev/null 2>&1; then
+	echo "[verify] Registered apps:"
+	craft64 app list
+fi
+if command -v craft64-shell >/dev/null 2>&1 && [[ -x "$HOME/Applications/android-rootfs/system/bin/sh" ]]; then
+	echo "[verify] Android shell (/system/bin/sh mksh):"
+	craft64 shell android -- /system/bin/sh -c 'echo ANDROID_SHELL_OK'
+fi
 
 if [[ -x "$HOME/.local/bin/craft64-android-toybox" ]]; then
 	echo "[verify] Android Bionic toybox:"

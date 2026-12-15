@@ -29,83 +29,44 @@ Runbook for obtaining, installing, configuring, registering, launching, and clea
   ```
 - Export `GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"` in the launcher so GTK3 file dialogs and settings do not abort on missing schemas.
 
-## 3. Launcher Script (`$HOME/Applications/easyeda-pro/run-easyeda-pro.sh`)
+## 3. Declarative Manifest & Registration (`$HOME/Applications/easyeda-pro/app.json`)
 
-Symlink `$HOME/.local/bin/craft64-easyeda-pro` -> `$HOME/Applications/easyeda-pro/run-easyeda-pro.sh`. When `craft64-virgl-server` is active (`/tmp/.virgl_test`), the launcher automatically selects `CRAFT64_GPU_MODE=virgl` so Chromium 136's GPU process renders WebGL and composited layers on the host GPU via `virpipe` (set `CRAFT64_GPU_MODE=sw` or `EASYEDA_GPU=0` to force software `--disable-gpu`):
+Write `$HOME/Applications/easyeda-pro/app.json` (no custom launcher script required):
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-apps_dir="$(dirname "$dir")"
-rootfs="${CRAFT64_ROOTFS:-$apps_dir/desktop-rootfs}"
-app_dir="$dir/easyeda-pro"
-
-export DISPLAY="${DISPLAY:-:0}"
-export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
-export XDG_SESSION_TYPE="x11"
-unset WAYLAND_DISPLAY
-export GSETTINGS_SCHEMA_DIR="$rootfs/usr/share/glib-2.0/schemas"
-export LD_LIBRARY_PATH="$app_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ELECTRON_DISABLE_SANDBOX=1
-
-gpu_mode="${CRAFT64_GPU_MODE:-}"
-if [ -z "$gpu_mode" ]; then
-  if [ -S "${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}" ]; then
-    gpu_mode="virgl"
-  else
-    gpu_mode="sw"
-  fi
-fi
-
-# EasyEDA Pro 4.1.126 enforces strict CLI flag validation; pass only its official
-# whitelisted Chromium/Electron flags (--no-sandbox --gtk-version=3 --disable-gpu).
-extra_flags=(--no-sandbox --gtk-version=3)
-case "$gpu_mode" in
-  virgl)
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export GALLIUM_DRIVER=virpipe
-    export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
-    export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
-    export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
-    export CRAFT64_GRAPHICS_THUNKS=0
-    if [ "${EASYEDA_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    fi
-    ;;
-  thunk)
-    export CRAFT64_GRAPHICS_THUNKS=1
-    export LIBGL_ALWAYS_SOFTWARE=0
-    unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
-    if [ "${EASYEDA_GPU:-1}" = "0" ]; then
-      extra_flags+=(--disable-gpu)
-    fi
-    ;;
-  *)
-    export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
-    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-swrast}"
-    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
-    if [ "${EASYEDA_GPU:-0}" != "1" ]; then
-      extra_flags+=(--disable-gpu)
-    fi
-    ;;
-esac
-
-if [ -n "${EASYEDA_DEBUG_PORT:-}" ]; then
-  extra_flags+=(--remote-debugging-port="$EASYEDA_DEBUG_PORT")
-fi
-
-cache_args=()
-if [ -n "${CRAFT64_ARTIFACT_CACHE:-}" ]; then
-  cache_args=(--artifact-cache "$CRAFT64_ARTIFACT_CACHE")
-fi
-exec "${CRAFT64_BIN:-craft64}" \
-  --desktop \
-  "${cache_args[@]}" \
-  --rootfs "$rootfs" \
-  -- "$app_dir/easyeda-pro" "${extra_flags[@]}" "$@"
+<!-- schema: app.json -->
+```json
+{
+	"schema": 1,
+	"id": "easyeda-pro",
+	"name": "EasyEDA Pro",
+	"domain": "linux",
+	"exec": "easyeda-pro/easyeda-pro",
+	"args": ["--no-sandbox", "--gtk-version=3"],
+	"gpu": ["virgl", "sw"],
+	"gpu_args": {
+		"sw": ["--disable-gpu"]
+	},
+	"ld_library_path": ["easyeda-pro"],
+	"env": {
+		"ELECTRON_DISABLE_SANDBOX": "1"
+	},
+	"icon": "easyeda-pro/icon/icon_256x256.png",
+	"wm_class": "EasyEDA Pro",
+	"mime_types": ["application/x-easyeda-pro"],
+	"categories": ["Development", "Electronics"]
+}
 ```
+
+Validate, register (automatically installs hicolor icon, `.desktop`, `~/Desktop/EasyEDA Pro.desktop` with GVFS trust, and `Restart`/`Quit` actions), dry-run, and launch:
+
+```sh
+craft64 app validate "$HOME/Applications/easyeda-pro" --json
+craft64 app register "$HOME/Applications/easyeda-pro"
+craft64 app run easyeda-pro --dry-run --json
+craft64 app run easyeda-pro
+```
+
+Pass `-- --remote-debugging-port=9222` to enable CDP debugging, or `CRAFT64_GPU_MODE=sw craft64 app run easyeda-pro` to force software `--disable-gpu`.
 
 ## 4. Runtime Notes & Configuration
 
@@ -117,19 +78,15 @@ exec "${CRAFT64_BIN:-craft64}" \
   - User config, SQLite DB (`web.db`), logs, and example projects: `$HOME/Documents/EasyEDA-Pro/`
   - First launch extracts ~50 MiB of bundled example `.eprj` projects into `$HOME/Documents/EasyEDA-Pro/example-projects/`.
 
-## 5. Desktop Registration
+## 5. Desktop Registration & MIME Types
 
-- Icons: `$HOME/Applications/icons/craft64-easyeda-pro.png` (`128x128`) and XDG hicolor sizes `128x128`, `256x256`, `512x512` under `~/.local/share/icons/hicolor/<size>/apps/craft64-easyeda-pro.png`.
-- MIME types: `~/.local/share/mime/packages/easyeda-pro.xml` (refresh via `update-mime-database ~/.local/share/mime`).
-- Desktop Entry: `~/.local/share/applications/craft64-easyeda-pro.desktop` (mirrored to `~/Desktop/EasyEDA-Pro.desktop`, mode `0755`, marked trusted via `gio set -t string ~/Desktop/EasyEDA-Pro.desktop metadata::trust true` and `metadata::trusted true` + `touch` so `pcmanfm-qt` shows no `!` badge), with `StartupWMClass=EasyEDA Pro`, project `MimeType=` associations, and right-click actions:
-  - `Restart`: `craft64-appctl restart easyeda-pro`
-  - `Quit`: `craft64-appctl quit easyeda-pro`
-- Pinned in `tint2rc` launcher and `openbox/menu.xml` (`Craft64 Applications` + window-frame right-click `Quit App Completely`).
+- `craft64 app register "$HOME/Applications/easyeda-pro"` automatically installs the icon, `~/.local/share/applications/craft64-easyeda-pro.desktop` (`Exec=<craft64-app> run easyeda-pro -- %U`, `StartupWMClass=EasyEDA Pro`, `Restart` and `Quit` actions), and trusted `~/Desktop/EasyEDA Pro.desktop`.
+- Optional project MIME types: copy `$HOME/Applications/easyeda-pro/easyeda-pro.xml` into `~/.local/share/mime/packages/` and run `update-mime-database ~/.local/share/mime`.
 
 ## 6. Clean Termination
 
 - EasyEDA Pro spawns multiple Electron processes (browser, zygotes, renderer, service worker, 3 Web Workers, network service, and `chrome_crashpad_handler`).
-- **Always terminate completely with** `craft64-appctl quit easyeda-pro` (or right-click titlebar -> `Quit App Completely` / right-click icon -> `Quit EasyEDA Pro Completely`), then verify `easyeda-pro stopped` via `craft64-appctl status`.
+- **Always terminate completely with** `craft64 app quit easyeda-pro` (or right-click titlebar -> `Quit App Completely` / right-click icon -> `Quit EasyEDA Pro Completely`), then verify `easyeda-pro stopped` via `craft64 app status easyeda-pro`.
 
 ## 7. Verified RV64 Results
 

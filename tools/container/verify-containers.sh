@@ -127,7 +127,7 @@ case "$flags_line" in
 	*) bad "binfmt_misc flags '$flags_line' missing F (fix-binary)" ;;
 esac
 if [[ -x "$interp_path" ]] && command -v readelf >/dev/null 2>&1; then
-	if readelf -Wl "$interp_path" 2>/dev/null | grep -q 'Requesting program interpreter'; then
+	if LC_ALL=C readelf -Wl "$interp_path" 2>/dev/null | grep -qE 'Requesting program interpreter|^[[:space:]]*INTERP[[:space:]]'; then
 		bad "interpreter $interp_path is dynamically linked; containers require craft64-static"
 	else
 		ok "interpreter $interp_path is statically linked (zero PT_INTERP)"
