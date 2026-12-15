@@ -282,6 +282,60 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	return C64_OK;
 }
 
+c64_jit_block *c64_chain_source(c64_jit *j, uint64_t pc) {
+	c64_jit_block *local = c64_jit_resident(j, pc);
+	if (local)
+		return local;
+	if (j->shared && c64_shared_rx_source(j->shared, pc, j->flags, &j->shared_scratch))
+		return &j->shared_scratch;
+	return nullptr;
+}
+
+c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *b, unsigned count, c64_jit_block **out) {
+	if (!count || count > C64_BLOCK_INSNS)
+		return C64_ERR_ARGUMENT;
+	c64_frozen r = {
+		.key = {.pc = b->key.pc,
+				.mapping_epoch = e->vm->mapping_epoch,
+				.generation = b->key.generation,
+				.profile = e->jit->profile,
+				.image = e->jit->image,
+				.abi = C64_NATIVE_ABI,
+				.exact = e->jit->exact,
+				.count = count,
+				.flags = b->key.flags},
+		.profile = e->profile,
+		.unguarded = b->unguarded,
+	};
+	c64_guest_pc pc = b->key.pc;
+	uint64_t lr = 0;
+	for (unsigned k = 0; k < count; ++k) {
+		uint32_t word;
+		c64_status fst = c64_vm_fetch(e->vm, pc.value, &word, nullptr);
+		if (fst != C64_OK)
+			return fst;
+		r.key.source[k] = word;
+		pc = c64_trace_step(pc, word, &lr);
+	}
+	c64_block_meta meta = c64_block_meta_from_key(&r.key);
+	c64_jit_block *p = &e->jit->prefix;
+	if (p->rx.base && !memcmp(&meta, &p->key, sizeof(meta))) {
+		*out = p;
+		return C64_OK;
+	}
+	c64_chain_discard_slab(e->jit, p);
+	c64_artifact a;
+	c64_status st = c64_jit_compile_local(e, &r, &a, p);
+	if (st == C64_OK) {
+		p->unguarded = r.unguarded;
+		if (e->jit->perf_map)
+			c64_profile_block(e->jit, p);
+		c64_chain_publish(e, p);
+		*out = p;
+	}
+	return st;
+}
+
 static c64_report_view fallback(c64_jit *j, c64_report_view v, bool helper) {
 	if (j->exact) {
 		++j->stats.fallbacks;
@@ -429,8 +483,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
 			uint64_t pc = e->context.pc.value;
-			const c64_chain_entry *ce = rv_chain_find(j->table, pc);
-			if (ce && (admitted >= C64_BLOCK_INSNS ||
+			const c64_chain_entry *ce = c64_jit_table_find(j, pc);
+			if (ce && j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared) &&
+				(admitted >= C64_BLOCK_INSNS ||
 						admitted >= rv_chain_meta_const(j->table)[ce - j->table].count)) {
 				entry = ce->entry;
 				if (c64_shared_rx_has_pending(j->shared))

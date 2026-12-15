@@ -1,7 +1,279 @@
 #include "test.h"
+#include "compile/backend/rv64/rv64.h"
 #include "runtime/jit/jit.h"
 #include "bridge/thunk/host_thunk.h"
+#include <stdio.h>
 #include <string.h>
+
+/* The two pot3d inner loops, including the actual load order and back edges. */
+static const uint32_t stencil[] = {
+	0x3ce06ae1, 0x3ce06b20, 0x3ce06a04, 0x3ce06b03, 0x6e61dc00, /* four LDR Q, FMUL */
+	0x3ce06882, 0x3ce06ac1, 0x4e63cc80, /* FMLA v0.2d, v4.2d, v3.2d */
+	0x3ce06844, 0x3ce06aa3, 0x4e61cc40, /* FMLA v0.2d, v2.2d, v1.2d */
+	0x3ce06822, 0x3ce06bc1, 0x4e63cc80,
+	0x3ce06b44, 0x3ce06a43, 0x4e61cc40,
+	0x3ce069e2, 0x3ce06a21, 0x4e63cc80, 0x4e61cc40,
+	0x3ca068c0, 0x91004000, 0xeb0000bf, 0x54fffd01, /* STR Q, ADD, CMP, B.NE */
+};
+static const uint32_t update[] = {
+	0x3ce168e2, 0x3ce16880, 0x4e61cc40, 0x3ca16880, /* two LDR Q, FMLA, STR Q */
+	0x3ce16842, 0x3ce16860, 0x4ee2cc20, 0x3ca16860, 0x3ca16840, /* FMLS, two STR Q */
+	0x91004021, 0xeb0100bf, 0x54fffea1,
+};
+
+static void pot3d_form(unsigned pc, const uint32_t *ops, unsigned n) {
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {pc}, .generation = 1, .mapping_epoch = 1, .count = n,
+							.abi = C64_NATIVE_ABI, .flags = C64_CHAIN | C64_RVV | C64_SCALAR_ISA |
+								C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD | C64_INDEX_GUARD}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	memcpy(r.key.source, ops, n * sizeof(*ops));
+	c64_artifact a;
+	c64_guest_pc edges[2];
+	unsigned count;
+	C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned hot = a.cold_offset / 4, begin = 0, end = 0;
+	for (unsigned i = 0; i < a.reloc_count; ++i) {
+		c64_reloc b = a.relocs[i];
+		if (b.kind == C64_RELOC_BRANCH && b.offset < a.cold_offset && b.target < b.offset &&
+			b.offset - b.target >= 4 * (end - begin)) {
+			begin = b.target / 4;
+			end = b.offset / 4 + 1;
+		}
+	}
+	C64_REQUIRE(begin < end && end <= hot);
+	/* Cold split size includes entry, exit and trampolines. Only count
+		per-iteration instructions from the back-edge target to its branch. */
+	unsigned spills = 0, configs = 0, checks = 0, reads = 0, direct = 0, wide = 0;
+	for (unsigned i = begin; i < end; ++i) {
+		uint32_t w = a.words[i], no_rd = w & ~(31u << 7);
+		spills += (no_rd & ~(7u << 12)) == rv_vmem(true, 1, 0, R_T0);
+		configs += (w & 0x707fu) == (RV_VECTOR | 0x7000u);
+		checks += (w & ~(31u << 15)) == rv_i(RV_IMM, R_T0, 5, 0, C64_APERTURE_BITS);
+		reads += no_rd == rv_csr(0, 2, 0, 1);
+		uint32_t op = w & ~(0x3ffu << 15);
+		direct += op == rv_vop(44, FVV, 0, 0, 0) || op == rv_vop(47, FVV, 0, 0, 0);
+	}
+	for (unsigned i = 0; i < a.deopt_count; ++i) {
+		const c64_deopt *d = &a.deopts[i];
+		if (d->reason != C64_DEOPT_MEMORY)
+			continue;
+		uint32_t w = a.words[d->offset / 4];
+		wide += d->size == 16 && w == rv_vmem(d->access == C64_ACCESS_WRITE, 8,
+											(w >> 7) & 31u, (w >> 15) & 31u);
+	}
+	printf("pot3d %#x hot=%u loop=%u spills=%u vset=%u aperture=%u frflags=%u relocs=%u e64=%u\n",
+			pc, hot, end - begin, spills, configs, checks, reads, a.reloc_count, wide);
+	C64_CHECK(!spills && !configs && !checks);
+	bool long_loop = ops == stencil;
+	C64_CHECK(wide == (long_loop ? 15u : 7u) && direct == (long_loop ? 6u : 2u));
+	C64_CHECK(reads == (long_loop ? 7u : 2u));
+	C64_CHECK(hot <= (long_loop ? 232u : 104u) && a.reloc_count <= (long_loop ? 60u : 28u));
+}
+
+static void pot3d_run(unsigned pc, const uint32_t *ops, unsigned n, bool replay) {
+	uint32_t program[C64_COUNT(stencil) + 1];
+	memcpy(program, ops, n * sizeof(*ops));
+	program[n] = 0xd4000001; /* svc #0 */
+	c64_engine *ref = c64_test_chain_program(pc, program, n + 1), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	const uint64_t one = UINT64_C(0x3ff0000000000000);
+	const unsigned index = ops == stencil ? 0u : 1u;
+	for (unsigned g = 0; g < 31; ++g) {
+		/* Also exercise addresses aligned to eight bytes but not sixteen. */
+		ref->context.x[g] = 0x52008u + 128u * g;
+		c64_vector128 row[3];
+		for (unsigned i = 0; i < C64_COUNT(row); ++i)
+			row[i] = (c64_vector128){one + g + i, one + ((uint64_t)g << 45)};
+		/* One invalid lane forces replay with a live, inexact accumulator.
+			The other lane detects applying the same FMA twice. */
+		if (replay && g == (index ? 2u : 24u))
+			row[1].hi = 0x7ff0000000001234;
+		C64_REQUIRE(c64_vm_write(ref->vm, ref->context.x[g], row, sizeof(row), nullptr) == C64_OK);
+	}
+	ref->context.v[1] = (c64_vector128){one + 1, one};
+	ref->context.x[index] = 0;
+	ref->context.x[5] = 48;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, 3 * n + 1});
+	c64_report_view actual = c64_engine_run(jit, (c64_budget){0});
+	C64_CHECK(first.kind == C64_EXIT_SYSCALL && first.kind == actual.kind && first.pc.value == actual.pc.value);
+	C64_CHECK(!memcmp(ref->context.x, jit->context.x, sizeof(ref->context.x)));
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr && ref->context.nzcv == jit->context.nzcv);
+	C64_CHECK((jit->context.fpsr & 17u) == (replay ? 17u : 16u));
+	uint8_t want[4096], got[4096];
+	C64_REQUIRE(c64_vm_read(ref->vm, 0x52000, want, sizeof(want), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_read(jit->vm, 0x52000, got, sizeof(got), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(want, got, sizeof(got)));
+	c64_jit_block *b = c64_jit_find(jit, (c64_guest_pc){pc}, nullptr);
+	C64_CHECK(b && b->rx.base && b->key.count == n && (b->key.flags & C64_INDEX_GUARD) && !b->guard_fails);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
+static void pot3d_page_straddle_and_upper_aperture(void) {
+	c64_test_begin("pot3d indexed loops stay guarded across 8B-aligned page straddles and >16 GiB bases");
+	uint32_t program[C64_COUNT(update) + 1];
+	memcpy(program, update, sizeof(update));
+	program[C64_COUNT(update)] = 0xd4000001; /* svc #0 */
+	/* Use a base in [16 GiB, 32 GiB) starting 8 bytes before a page boundary,
+		and iterate across three consecutive 4 KiB page boundaries (0xff8). */
+	const uint64_t base_page = UINT64_C(0x500000000);
+	const uint64_t span = 4u * 4096u;
+	c64_engine *ref = c64_test_chain_program(0x24888, program, C64_COUNT(program)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{base_page}, {span}}, 3) == C64_OK);
+	const uint64_t one = UINT64_C(0x3ff0000000000000);
+	uint64_t init[512];
+	for (unsigned i = 0; i < C64_COUNT(init); ++i)
+		init[i] = one + (uint64_t)(i & 31u);
+	for (uint64_t off = 0; off < span; off += sizeof(init))
+		C64_REQUIRE(c64_vm_write(ref->vm, base_page + off, init, sizeof(init), nullptr) == C64_OK);
+	ref->context.x[2] = base_page + 0x0ff8u;
+	ref->context.x[3] = base_page + 0x0ff8u;
+	ref->context.x[4] = base_page + 0x0ff8u;
+	ref->context.x[7] = base_page + 0x0ff8u;
+	ref->context.v[1] = (c64_vector128){one + 1, one};
+	ref->context.x[1] = 0;
+	ref->context.x[5] = 3u * 4096u; /* 768 iterations crossing 3 page boundaries at 0xff8 */
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, 800 * C64_COUNT(update)});
+	c64_report_view actual = c64_engine_run(jit, (c64_budget){0});
+	C64_CHECK(first.kind == C64_EXIT_SYSCALL && actual.kind == first.kind &&
+			actual.pc.value == first.pc.value);
+	C64_CHECK(!memcmp(ref->context.x, jit->context.x, sizeof(ref->context.x)));
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr && ref->context.nzcv == jit->context.nzcv);
+	uint8_t want[4096], got[4096];
+	for (uint64_t off = 0; off < span; off += sizeof(want)) {
+		C64_REQUIRE(c64_vm_read(ref->vm, base_page + off, want, sizeof(want), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_read(jit->vm, base_page + off, got, sizeof(got), nullptr) == C64_OK);
+		C64_CHECK(!memcmp(want, got, sizeof(got)));
+	}
+	c64_jit_block *b = c64_jit_find(jit, (c64_guest_pc){0x24888}, nullptr);
+	C64_CHECK(b && b->rx.base && (b->key.flags & C64_INDEX_GUARD) && !b->unguarded && !b->guard_fails);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
+static void indexed_forms(void) {
+	c64_test_begin("Indexed Q proof rejects changing bases, extensions and oversized steps");
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
+							.abi = C64_NATIVE_ABI, .flags = C64_CHAIN | C64_RVV | C64_SCALAR_ISA |
+								C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD | C64_INDEX_GUARD}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	const struct {
+		uint32_t load, step;
+		bool checked, wide;
+	} cases[] = {
+		{0x3ce06ae1, 0xd1004000, false, true}, /* sub x0, x0, #16 */
+		{0x3ce07ae1, 0x91000400, false, true}, /* x0, lsl #4 */
+		{0x3ce06ae1, 0x91000400, false, false}, /* byte stride loses alignment */
+		{0x3ce06ae1, 0x91400800, true, false}, /* step 8192 */
+		{0x3ce07ae1, 0x91400400, true, false}, /* scaled step 65536 */
+		{0x3ce06ae1, 0x910042f7, true, false}, /* mutable x23 */
+		{0x3ce0cae1, 0x91004000, true, false}, /* SXTW */
+		{0x3ce04ae1, 0x91004000, true, false}, /* UXTW */
+	};
+	c64_artifact a;
+	c64_guest_pc edges[2];
+	unsigned count;
+	for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
+		const uint32_t ops[] = {cases[i].load, 0x4e63cc41, cases[i].step, 0xeb0000bf, 0x54ffff81};
+		r.key.count = C64_COUNT(ops);
+		memcpy(r.key.source, ops, sizeof(ops));
+		C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+		C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+		uint32_t w = a.words[a.deopts[0].offset / 4];
+		C64_CHECK(w == rv_vmem(false, cases[i].wide ? 8u : 1u, (w >> 7) & 31u, R_A0));
+		bool checked = false;
+		for (unsigned j = 0; j < a.cold_offset / 4; ++j)
+			checked |= a.words[j] == rv_i(RV_IMM, R_T0, 5, R_A1, C64_APERTURE_BITS);
+		C64_CHECK(checked == cases[i].checked);
+	}
+
+	c64_test_begin("Scaled D and S addressing shares an entry proof across iterations");
+	const uint32_t scaled[] = {
+		0xfc607ae1, 0xfc207b01, /* ldr/str d1, [x23/x24, x0, lsl #3] */
+		0xbc607b22, 0xbc207b42, /* ldr/str s2, [x25/x26, x0, lsl #2] */
+		0x91000400, 0xeb0000bf, 0x54ffff41, 0xd4000001,
+	};
+	r.key.count = C64_COUNT(scaled) - 1;
+	memcpy(r.key.source, scaled, r.key.count * sizeof(*scaled));
+	C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned fused = 0;
+	for (unsigned j = 0; j < a.cold_offset / 4; ++j) {
+		uint32_t w = a.words[j];
+		C64_CHECK(w != rv_i(RV_IMM, R_T0, 5, R_A1, C64_APERTURE_BITS));
+		uint32_t op = w & ~(0x3ffu << 15);
+		fused += op == rv_scalar(RV_SH2ADD, R_A0, 0, 0) || op == rv_scalar(RV_SH3ADD, R_A0, 0, 0);
+	}
+	C64_CHECK(fused == 4);
+	c64_engine *jit = c64_test_chain_program(0x40000, scaled, C64_COUNT(scaled));
+	C64_REQUIRE(jit);
+	jit->profile = r.profile;
+	C64_REQUIRE(c64_vm_map(jit->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	uint8_t src[32], got[32];
+	for (unsigned i = 0; i < sizeof(src); ++i)
+		src[i] = (uint8_t)(37u * i + 19u);
+	C64_REQUIRE(c64_vm_write(jit->vm, 0x52000, src, sizeof(src), nullptr) == C64_OK);
+	jit->context.x[23] = jit->context.x[25] = 0x52000;
+	jit->context.x[24] = 0x52100;
+	jit->context.x[26] = 0x52200;
+	jit->context.x[5] = 4;
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	C64_CHECK(c64_engine_run(jit, (c64_budget){0}).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(jit->context.x[0] == 4);
+	C64_REQUIRE(c64_vm_read(jit->vm, 0x52100, got, sizeof(got), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(src, got, sizeof(src)));
+	C64_REQUIRE(c64_vm_read(jit->vm, 0x52200, got, 16, nullptr) == C64_OK);
+	C64_CHECK(!memcmp(src, got, 16));
+	c64_engine_destroy(jit);
+
+	c64_test_begin("Indexed Q load saves its old destination when all 32 vectors are dirty");
+	for (unsigned q = 0; q < 32; ++q)
+		r.key.source[q] = 0x4e208400u | q | q << 5 | q << 16; /* add vq.16b, vq.16b, vq.16b */
+	r.key.source[32] = 0x3ce06ae1; /* ldr q1, [x23, x0] */
+	r.key.count = 33;
+	C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned load = 0;
+	for (unsigned j = 0; j < a.deopt_count; ++j)
+		if (a.deopts[j].reason == C64_DEOPT_MEMORY)
+			load = a.deopts[j].offset / 4;
+	C64_REQUIRE(load != 0);
+	C64_CHECK(a.words[load] == rv_vmem(false, 1, 1, R_A0));
+	bool saved = false;
+	for (unsigned j = 0; j < load; ++j)
+		saved |= a.words[j] == rv_vmem(true, 1, 1, R_T0);
+	C64_CHECK(saved);
+}
 
 static void phase2_hot_lowerings(void) {
 	c64_test_begin("Phase 2 RVV/scalar hot lowerings (LDST, LD1_LANE, ADC/SBC, narrowing, widening, permutes, USHL, FP)");
@@ -429,6 +701,17 @@ static void unaligned_segment_load_store(void) {
 }
 
 void c64_test_rvv_lowerings(void) {
+	indexed_forms();
+	c64_test_begin("Indexed pot3d vector loop shapes");
+	pot3d_form(0x243f0, stencil, C64_COUNT(stencil));
+	pot3d_form(0x24888, update, C64_COUNT(update));
+	for (unsigned i = 0; i < 2; ++i) {
+		c64_test_begin("pot3d stencil loop matches the interpreter across FMLA and replay");
+		pot3d_run(0x243f0, stencil, C64_COUNT(stencil), i != 0);
+		c64_test_begin("pot3d update loop matches the interpreter across stores and FMLS replay");
+		pot3d_run(0x24888, update, C64_COUNT(update), i != 0);
+	}
+	pot3d_page_straddle_and_upper_aperture();
 	phase2_hot_lowerings();
 	dirty_lane_load_unguarded();
 	carry_arithmetic_and_prefetch();

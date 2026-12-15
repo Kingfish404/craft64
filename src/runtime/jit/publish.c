@@ -427,7 +427,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
 		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
-			*cell = (c64_bound_link){.count = 0,
+			*cell = (c64_bound_link){.count = ar_id == C64_LINK_NO_ARENA ? 8u : 0u,
 									.pc = 1,
 									.miss = (void *)(uintptr_t)1,
 									.arena_id = ar_id,

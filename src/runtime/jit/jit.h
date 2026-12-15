@@ -206,6 +206,93 @@ static inline uint32_t c64_jit_block_slot(const c64_jit *j, const c64_jit_block 
 	return b == &j->prefix ? C64_BLOCK_SLOT_PREFIX : (uint32_t)(b - j->blocks);
 }
 
+static inline size_t c64_jit_bucket_lower_bound(const c64_jit *j, uintptr_t start) {
+	size_t lo = 0, hi = j->bucket_count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (j->buckets[mid].start < start)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static inline size_t c64_jit_bucket_index(const c64_jit *j, const c64_host_bucket *bk, uintptr_t base) {
+	size_t lo = 0, hi = bk->count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if ((uintptr_t)c64_jit_bucket_block(j, bk->block_slots[mid])->rx.base < base)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static inline c64_jit_block *c64_jit_resident(c64_jit *j, uint64_t pc) {
+	size_t index = c64_jit_cache_index(j, pc);
+	size_t base = index * j->way_count;
+	const uint64_t *tags = &j->set_tags[base];
+	uint64_t want = pc | UINT64_C(1);
+	for (unsigned i = 0; i < j->way_count; ++i) {
+		if (tags[i] != want)
+			continue;
+		c64_jit_block *b = &j->blocks[base + i];
+		if (b->rx.base && b->key.pc.value == pc)
+			return b;
+	}
+	return nullptr;
+}
+
+static_assert(RV_CHAIN_TABLE_BYTES == (size_t)RV_CHAIN_PAGE_WORDS * 64u * 4096u);
+static inline bool c64_jit_table_live(const c64_jit *j, size_t idx) {
+	size_t pg = idx * sizeof(c64_chain_entry) >> 12;
+	return (j->table_pages[pg >> 6] & (UINT64_C(1) << (pg & 63u))) != 0;
+}
+
+static inline const c64_chain_entry *c64_jit_table_find(const c64_jit *j, uint64_t pc) {
+	return c64_jit_table_live(j, rv_chain_slot(pc)) ? rv_chain_find(j->table, pc) : nullptr;
+}
+
+/* Most recently published first. Keep the live prefix dense even after
+	invalidation so an empty tag cannot hide a subsequent match at PC zero. */
+static inline void c64_jit_table_insert(c64_jit *j, const c64_jit_block *b) {
+	size_t idx = rv_chain_slot(b->key.pc.value);
+	size_t pg = idx * sizeof(c64_chain_entry) >> 12;
+	j->table_pages[pg >> 6] |= UINT64_C(1) << (pg & 63u);
+	c64_chain_entry *set = j->table + idx;
+	c64_chain_meta *meta = rv_chain_meta(j->table) + idx;
+	unsigned w = 0;
+	while (w + 1 < RV_CHAIN_WAYS && set[w].entry && set[w].pc != b->key.pc.value)
+		++w;
+	for (; w; --w) {
+		set[w] = set[w - 1];
+		meta[w] = meta[w - 1];
+	}
+	set[0] = (c64_chain_entry){b->key.pc.value, b->rx.base};
+	meta[0] = (c64_chain_meta){(uint8_t)b->key.count, b->kills_flags};
+}
+
+static inline void c64_jit_table_remove(c64_jit *j, const c64_jit_block *b) {
+	size_t idx = rv_chain_slot(b->key.pc.value);
+	if (!c64_jit_table_live(j, idx))
+		return;
+	c64_chain_entry *set = j->table + idx;
+	c64_chain_meta *meta = rv_chain_meta(j->table) + idx;
+	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w) {
+		if (set[w].entry != b->rx.base || set[w].pc != b->key.pc.value)
+			continue;
+		for (; w + 1 < RV_CHAIN_WAYS; ++w) {
+			set[w] = set[w + 1];
+			meta[w] = meta[w + 1];
+		}
+		set[w] = (c64_chain_entry){0};
+		meta[w] = (c64_chain_meta){0};
+		break;
+	}
+}
+
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);
 c64_chain_entry *c64_chain_table_create(void);
 void c64_chain_table_reset(c64_chain_entry *table);

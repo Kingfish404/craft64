@@ -3,23 +3,21 @@
 typedef struct {
 	uint32_t edge[8];
 	unsigned count;
-	bool has_way1;
-	uint32_t way1_br, way1_hit;
+	uint32_t probe, resume;
+	bool bounded;
 } misses;
 static void reject(rv_emitter *e, misses *m, unsigned f, unsigned a, unsigned b) {
 	m->edge[m->count++] = rv_edge(e, rv_b(f, a, b, 0));
 }
+static void trampoline_call(rv_emitter *e, unsigned scratch, int slot) {
+	rv_put(e, rv_i(RV_LOAD, scratch, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
+	rv_put(e, rv_i(RV_JALR, R_T0, 0, scratch, slot));
+}
 static void bind_misses(rv_emitter *e, const misses *m) {
-	if (m->has_way1) {
-		rv_bind(e, m->way1_br, rv_offset(e));
-		for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1,
-							(int)(w * sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
-			uint32_t w_miss = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
-			rv_addi(e, R_T1, R_T1, (int)(w * sizeof(c64_chain_entry)));
-			rv_bind(e, rv_edge(e, rv_j(0, 0)), m->way1_hit);
-			rv_bind(e, w_miss, rv_offset(e));
-		}
+	if (m->resume) {
+		rv_bind(e, m->probe, rv_offset(e));
+		trampoline_call(e, R_T0, m->bounded ? RV_CHAIN_BOUNDED : RV_CHAIN_PROBE);
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), m->resume);
 	}
 	for (unsigned i = 0; i < m->count; ++i)
 		rv_bind(e, m->edge[i], rv_offset(e));
@@ -51,35 +49,121 @@ static c64_direct_link *lookup(rv_emitter *e, misses *m, bool known, uint64_t pc
 		return l;
 	}
 	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
-	rv_shift_i(e, R_T2, R_A1, RV_CHAIN_BITS, C64_SHIFT_LSR);
-	rv_alu(e, R_T2, 4, R_T2, R_A1, 0);
-	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	/* Compute the two halves of rv_chain_slot independently. */
+	rv_shift_i(e, R_T0, R_A1, 64 - 2 * RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_A1, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_alu(e, R_T2, 4, R_T2, R_T0, 0);
 	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
 	rv_shift_i(e, R_T2, R_T2, RV_CHAIN_SET_SHIFT, C64_SHIFT_LSL);
 	rv_alu(e, R_T1, 0, R_T1, R_T2, 0);
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, pc)));
-	m->has_way1 = true;
-	m->way1_br = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
-	m->way1_hit = rv_offset(e);
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, pc)));
+	m->bounded = !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ);
+	if (m->bounded) {
+		/* One measured branch handles a tag miss or a short slice.
+			The stub can recognize a primary hit by the tag in t2. */
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
+		rv_alu(e, R_A4, 4, R_T2, R_A1, 0);
+		rv_alu(e, R_T0, 6, R_T0, R_A4, 0);
+		m->probe = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else
+		m->probe = rv_edge(e, rv_b(1, R_T2, R_A1, 0));
 	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
+	m->resume = rv_offset(e);
 	reject(e, m, 0, R_T2, 0);
-	if (rv_has(e, C64_ASYNC_IRQ)) {
+	if (rv_has(e, C64_ASYNC_IRQ))
 		reject(e, m, 0, R_T3, 0);
-	} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, table)));
-		rv_alu(e, R_T1, 0, R_T1, R_T0, 32);
-		rv_shift_i(e, R_T1, R_T1, 3, C64_SHIFT_LSR);
-		rv_alu(e, R_T0, 0, R_T0, R_T1, 0);
-		rv_li(e, R_T1, RV_CHAIN_TABLE_BYTES);
-		rv_alu(e, R_T0, 0, R_T0, R_T1, 0);
-		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, offsetof(c64_chain_meta, count)));
-		reject(e, m, 6, R_T3, R_T0);
-	}
 	/* The owner validated each populated cell's source page in this mapping
 		and code epoch. Both memory tiers stop the native chain on an executable
 		write. The next entry validates the new epoch before another edge runs. */
 	return nullptr;
 }
+
+static void link_budget(rv_emitter *e, unsigned index) {
+	if (rv_has(e, C64_ASYNC_IRQ))
+		e->edge_path[index].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
+	else if (!rv_has(e, C64_OPEN_BUDGET)) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
+		e->edge_path[index].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else
+		return;
+	e->edge_path[index].has_budget_miss = true;
+}
+
+static void inline_jump(rv_emitter *e) {
+	rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+}
+
+/* Direct BL and every BLR hit use the same stack discipline. A direct
+	compact call gets patched to JAL ra. Other calls already have t2. */
+static void emit_call(rv_emitter *e, c64_direct_link *link, bool direct) {
+	if (e->art->link_count == C64_LINKS) {
+		e->status = C64_ERR_CAPACITY;
+		return;
+	}
+	uint32_t push = rv_offset(e);
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, floor)));
+	uint32_t full = rv_edge(e, rv_b(0, R_SP, R_T1, 0));
+	rv_addi(e, R_SP, R_SP, -16);
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_RA, 0));
+	if (link)
+		link->jump = rv_offset(e);
+	if (direct) {
+		link->address = link->jump;
+		unsigned index = (unsigned)(link - e->art->links);
+		e->edge_path[index].dispatch = rv_edge(e, rv_j(R_RA, 0));
+	} else
+		rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T2, 0));
+
+	/* RET supplies its actual target in a1. Preserve its a0/a2 exit
+		information through a mismatch or a bounded admission failure. */
+	rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
+	rv_addi(e, R_SP, R_SP, 16);
+	uint64_t expected = e->unit->term.next.value;
+	rv_li(e, R_T1, expected);
+	uint32_t mismatch = rv_edge(e, rv_b(1, R_A1, R_T1, 0));
+	rv_count(e, offsetof(c64_native_frame, ras_hits));
+	misses ret = {0};
+	if (!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES)) {
+		unsigned index = e->art->link_count++;
+		if (rv_has(e, C64_ASYNC_IRQ))
+			reject(e, &ret, 0, R_T3, 0);
+		else if (!rv_has(e, C64_OPEN_BUDGET)) {
+			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
+			reject(e, &ret, 1, R_T0, 0);
+		}
+		e->art->links[index] = (c64_direct_link){
+			.target = {expected}, .address = rv_offset(e), .jump = rv_offset(e)};
+		inline_jump(e);
+		e->edge_path[index].kind = C64_EXIT_BRANCH;
+		e->edge_path[index].local = e->unit->instructions;
+	} else {
+		c64_direct_link *continuation = lookup(e, &ret, true, expected);
+		rv_count(e, offsetof(c64_native_frame, chain_hits));
+		if (continuation)
+			continuation->jump = rv_offset(e);
+		rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+	}
+	rv_bind(e, mismatch, rv_offset(e));
+	rv_count(e, offsetof(c64_native_frame, ras_mismatches));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_T1, 0));
+	if (ret.count) {
+		bind_misses(e, &ret);
+		rv_count(e, offsetof(c64_native_frame, chain_misses));
+		if (rv_no_budget_count(e)) {
+			rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+			rv_li(e, R_A2, 0);
+		}
+		rv_chain_return(e);
+	}
+	rv_bind(e, full, rv_offset(e));
+	rv_count(e, offsetof(c64_native_frame, ras_overflows));
+	trampoline_call(e, R_T1, RV_SHADOW_COMPACT);
+	rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
+}
+
 void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool call) {
 	const c64_ir *u = e->unit;
 	misses miss = {0};
@@ -117,22 +201,13 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		}
 		rv_capsule_transfer(e, false);
 		rv_count(e, offsetof(c64_native_frame, chain_hits));
-		if (rv_has(e, C64_ASYNC_IRQ)) {
-			e->edge_path[index].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-			e->edge_path[index].has_budget_miss = true;
-		} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-			e->edge_path[index].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->edge_path[index].has_budget_miss = true;
-		}
+		link_budget(e, index);
 		c64_direct_link *l = &e->art->links[index];
 		*l = (c64_direct_link){.target = {pc}, .address = rv_offset(e), .jump = rv_offset(e)};
 		if (!e->art->key.exact && !(e->art->deferred_edges & (1u << index))) {
 			/* An unresolved edge reads its mutable target directly. The
 				publisher can still replace the first word with a same-slab JAL. */
-			rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
-			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
-			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+			inline_jump(e);
 		} else
 			e->edge_path[index].dispatch = rv_edge(e, rv_j(0, 0));
 		e->edge_path[index].kind = kind;
@@ -145,71 +220,18 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		}
 		unsigned index = e->art->link_count++;
 		rv_capsule_transfer(e, false);
-		rv_count(e, offsetof(c64_native_frame, chain_hits));
-		if (rv_has(e, C64_ASYNC_IRQ)) {
-			e->edge_path[index].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-			e->edge_path[index].has_budget_miss = true;
-		} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-			e->edge_path[index].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->edge_path[index].has_budget_miss = true;
-		}
-		uint32_t push = rv_offset(e);
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, floor)));
-		rv_addi(e, R_SP, R_SP, -16);
-		uint32_t full = rv_edge(e, rv_b(6, R_SP, R_T1, 0));
-		rv_put(e, rv_s(RV_STORE, 3, R_SP, R_RA, 0));
+		link_budget(e, index);
 		c64_direct_link *l = &e->art->links[index];
-		*l = (c64_direct_link){.target = {pc}, .address = rv_offset(e), .jump = rv_offset(e)};
-		/* 1-instruction call site: initially calls cold stub, patched to JAL ra, callee. */
-		e->edge_path[index].dispatch = rv_edge(e, rv_j(R_RA, 0));
+		*l = (c64_direct_link){.target = {pc}};
 		e->edge_path[index].kind = kind;
 		e->edge_path[index].local = u->instructions;
-		/* Return landing pad immediately follows the call instruction. */
-		rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
-		rv_addi(e, R_SP, R_SP, 16);
-		uint64_t expected = u->term.next.value;
-		rv_li(e, R_T1, expected);
-		uint32_t mismatch = rv_edge(e, rv_b(1, R_A1, R_T1, 0));
-		rv_count(e, offsetof(c64_native_frame, ras_hits));
-		unsigned ridx = e->art->link_count++;
-		rv_count(e, offsetof(c64_native_frame, chain_hits));
-		if (rv_has(e, C64_ASYNC_IRQ)) {
-			e->edge_path[ridx].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-			e->edge_path[ridx].has_budget_miss = true;
-		} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-			e->edge_path[ridx].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->edge_path[ridx].has_budget_miss = true;
-		}
-		c64_direct_link *rl = &e->art->links[ridx];
-		*rl = (c64_direct_link){.target = {expected}, .address = rv_offset(e), .jump = rv_offset(e)};
-		rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
-		rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-		e->edge_path[ridx].kind = C64_EXIT_BRANCH;
-		e->edge_path[ridx].local = u->instructions;
-		rv_bind(e, mismatch, rv_offset(e));
-		rv_count(e, offsetof(c64_native_frame, ras_mismatches));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-		rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-		rv_bind(e, full, rv_offset(e));
-		rv_count(e, offsetof(c64_native_frame, ras_overflows));
-		rv_put(e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
-		rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
+		emit_call(e, l, true);
 	} else if (!known && !e->art->key.exact && rv_has(e, C64_OPEN_BUDGET) &&
 				!rv_has(e, C64_ASYNC_IRQ) &&
 				e->art->link_count + (call ? 2u : 1u) <= C64_LINKS) {
 		/* Two-slot bimorphic inline cache (PIC) for indirect BR/BLR with
 			deduplicated pic_log and 0-store megamorphic bypass after 8 warmup misses. */
 		rv_capsule_transfer(e, false);
-		if (rv_has(e, C64_ASYNC_IRQ)) {
-			reject(e, &miss, 0, R_T3, 0);
-		} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-			reject(e, &miss, 1, R_T0, 0);
-		}
 		unsigned pidx = e->art->link_count++;
 		uint32_t pic_off = rv_offset(e);
 		e->art->links[pidx] = (c64_direct_link){
@@ -219,189 +241,46 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* c64_bound_link.pc (slot 0) */
 		uint32_t pic_miss0 = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8)); /* c64_bound_link.entry (slot 0) */
+		uint32_t pic_check = rv_offset(e);
+		reject(e, &miss, 0, R_T2, 0); /* Unaligned guest PC 1 matches an empty tag. */
 		uint32_t pic_hit = rv_offset(e);
-		if (call) {
-			uint32_t push = rv_offset(e);
-			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, floor)));
-			rv_addi(e, R_SP, R_SP, -16);
-			uint32_t full = rv_edge(e, rv_b(6, R_SP, R_T1, 0));
-			rv_put(e, rv_s(RV_STORE, 3, R_SP, R_RA, 0));
-			rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T2, 0));
-			rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
-			rv_addi(e, R_SP, R_SP, 16);
-			uint64_t expected = u->term.next.value;
-			rv_li(e, R_T1, expected);
-			uint32_t mismatch = rv_edge(e, rv_b(1, R_A1, R_T1, 0));
-			unsigned ridx = e->art->link_count++;
-			if (rv_has(e, C64_ASYNC_IRQ)) {
-				e->edge_path[ridx].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-				e->edge_path[ridx].has_budget_miss = true;
-			} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-				e->edge_path[ridx].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
-				e->edge_path[ridx].has_budget_miss = true;
-			}
-			c64_direct_link *rl = &e->art->links[ridx];
-			*rl = (c64_direct_link){.target = {expected}, .address = rv_offset(e), .jump = rv_offset(e)};
-			rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
-			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
+		if (call)
+			emit_call(e, nullptr, false);
+		else
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-			e->edge_path[ridx].kind = C64_EXIT_BRANCH;
-			e->edge_path[ridx].local = u->instructions;
-			rv_bind(e, mismatch, rv_offset(e));
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-			rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-			rv_bind(e, full, rv_offset(e));
-			rv_put(e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
-			rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-			rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
-		} else {
-			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-		}
 		/* Slot 1 bimorphic check (4 insns, 0 stores on hit). */
 		rv_bind(e, pic_miss0, rv_offset(e));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 32)); /* c64_bound_link.miss (slot 1 pc) */
 		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T2, R_A1, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 24)); /* c64_bound_link.fixed_entry (slot 1 entry) */
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_check);
 
 		/* Both slots missed: resolve target in chain table into R_T2. */
 		rv_bind(e, pic_miss1, rv_offset(e));
 		rv_move(e, R_A0, R_T1);
 		(void)lookup(e, &miss, false, 0);
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 16)); /* slot 0 pc */
-		rv_addi(e, R_T1, 0, 1);
-		uint32_t has_slot0 = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
-		/* First population of this PIC cell: record once in pic_log[], then fill slot 0. */
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
-		uint32_t pic_nojit = rv_edge(e, rv_b(0, R_T1, 0, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 8));
-		rv_put(e, rv_i(RV_IMM, R_A2, 3, R_T0, C64_PIC_LOG_CAP));
-		uint32_t pic_full = rv_edge(e, rv_b(0, R_A2, 0, 0));
-		rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T1, 0));
-		uint32_t pic_null = rv_edge(e, rv_b(0, R_A2, 0, 0));
-		rv_shift_i(e, R_T0, R_T0, 3, C64_SHIFT_LSL);
-		rv_alu(e, R_A2, 0, R_A2, R_T0, 0);
-		rv_put(e, rv_s(RV_STORE, 3, R_A2, R_A0, 0));
-		rv_shift_i(e, R_T0, R_T0, 3, C64_SHIFT_LSR);
-		rv_addi(e, R_T0, R_T0, 1);
-		rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T0, 8));
-		uint32_t pic_logged = rv_edge(e, rv_j(0, 0));
-		rv_bind(e, pic_full, rv_offset(e));
-		rv_bind(e, pic_null, rv_offset(e));
-		rv_addi(e, R_T0, 0, C64_PIC_LOG_CAP + 1);
-		rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T0, 8));
-		rv_bind(e, pic_nojit, rv_offset(e));
-		rv_bind(e, pic_logged, rv_offset(e));
-		uint32_t fill_slot0 = rv_offset(e);
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 16));    /* invalidate pc0 first (signal-safe) */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 8));  /* refill entry0 */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 16)); /* publish pc0 */
+		/* Frozen sites bypass the shared refill code without stores. */
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 8));
+		rv_bind(e, rv_edge(e, rv_b(0, R_T0, 0, 0)), pic_hit);
+		trampoline_call(e, R_T1, RV_CHAIN_REFILL);
 		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
-
-		/* Slot 0 already populated (and already in pic_log): check slot 1. */
-		rv_bind(e, has_slot0, rv_offset(e));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 32)); /* slot 1 pc */
-		rv_addi(e, R_T1, 0, 1);
-		uint32_t has_slot1 = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
-		uint32_t fill_slot1 = rv_offset(e);
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 32));    /* invalidate pc1 first (signal-safe) */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 24)); /* refill entry1 */
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 32)); /* publish pc1 */
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
-
-		/* Both slots occupied: allow up to 8 warmup replacements, then freeze (0 stores). */
-		rv_bind(e, has_slot1, rv_offset(e));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_A0, 0)); /* c64_bound_link.count */
-		rv_put(e, rv_i(RV_IMM, R_T1, 3, R_T0, 8));  /* sltiu t1, t0, 8 */
-		rv_bind(e, rv_edge(e, rv_b(0, R_T1, 0, 0)), pic_hit);
-		rv_addi(e, R_T0, R_T0, 1);
-		rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T0, 0));
-		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 1));
-		rv_bind(e, rv_edge(e, rv_b(1, R_T1, 0, 0)), fill_slot1);
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), fill_slot0);
-		if (miss.count) {
-			bind_misses(e, &miss);
-			rv_li(e, R_A2, u->entry.value);
-			rv_li(e, R_A0, kind | (uint64_t)u->instructions << 8);
-			rv_chain_return(e);
-		}
+		bind_misses(e, &miss);
+		rv_li(e, R_A2, u->entry.value);
+		rv_li(e, R_A0, kind | (uint64_t)u->instructions << 8);
+		rv_chain_return(e);
 		return;
 	} else {
 		c64_direct_link *link = lookup(e, &miss, known, pc);
 		rv_capsule_transfer(e, false);
 		rv_count(e, offsetof(c64_native_frame, chain_hits));
-		if (call) {
-			uint32_t push = rv_offset(e);
-			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, floor)));
-			rv_addi(e, R_T0, R_SP, -16);
-			uint32_t full = rv_edge(e, rv_b(6, R_T0, R_T1, 0));
-			rv_move(e, R_SP, R_T0);
-			rv_put(e, rv_s(RV_STORE, 3, R_SP, R_RA, 0));
+		if (call)
+			emit_call(e, link, false);
+		else {
 			if (link)
 				link->jump = rv_offset(e);
-			rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T2, 0));
-			/* RET delivers the actual guest target in a1 and the originating
-				block and exit token in a2/a0. These survive all miss checks. */
-			rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
-			rv_addi(e, R_SP, R_SP, 16);
-			uint64_t expected = u->term.next.value;
-			rv_li(e, R_T1, expected);
-			uint32_t mismatch = rv_edge(e, rv_b(1, R_A1, R_T1, 0));
-			rv_count(e, offsetof(c64_native_frame, ras_hits));
-			misses ret = {0};
-			if (rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) && !e->art->key.exact) {
-				if (e->art->link_count == C64_LINKS) {
-					e->status = C64_ERR_CAPACITY;
-					return;
-				}
-				unsigned index = e->art->link_count++;
-				rv_count(e, offsetof(c64_native_frame, chain_hits));
-				if (rv_has(e, C64_ASYNC_IRQ)) {
-					ret.edge[ret.count++] = rv_edge(e, rv_b(0, R_T3, 0, 0));
-				} else if (!rv_has(e, C64_OPEN_BUDGET)) {
-					rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
-					ret.edge[ret.count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-				}
-				c64_direct_link *l = &e->art->links[index];
-				*l = (c64_direct_link){.target = {expected},
-										.address = rv_offset(e),
-										.jump = rv_offset(e)};
-				rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
-				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
-				rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-				e->edge_path[index].kind = C64_EXIT_BRANCH;
-				e->edge_path[index].local = u->instructions;
-			} else {
-				c64_direct_link *ret_link = lookup(e, &ret, true, expected);
-				rv_count(e, offsetof(c64_native_frame, chain_hits));
-				if (ret_link)
-					ret_link->jump = rv_offset(e);
-				rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-			}
-			rv_bind(e, mismatch, rv_offset(e));
-			rv_count(e, offsetof(c64_native_frame, ras_mismatches));
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-			rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-			if (ret.count) {
-				bind_misses(e, &ret);
-				rv_count(e, offsetof(c64_native_frame, chain_misses));
-				if (!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ)) {
-					rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
-					rv_li(e, R_A2, 0);
-				}
-				rv_chain_return(e);
-			}
-			rv_bind(e, full, rv_offset(e));
-			rv_count(e, offsetof(c64_native_frame, ras_overflows));
-			/* Discard outstanding predictions, retaining the architectural LR. */
-			rv_put(e, rv_i(RV_LOAD, R_SP, 3, R_FRAME, offsetof(c64_native_frame, anchor)));
-			rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
-			rv_bind(e, rv_edge(e, rv_j(0, 0)), push);
+			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 		}
-		if (!call && link)
-			link->jump = rv_offset(e);
-		rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 	}
 	if (!miss.count)
 		return;

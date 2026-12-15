@@ -373,6 +373,11 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		rv_plan_vector_loop(e, u);
 		rv_plan_diamonds(e, u);
 		unsigned guards = rv_entry_guards(e, u, exits);
+		/* rv_entry_guards emits the upper-lane and FPCR checks together,
+			after the two optional integer checks and before pointer proofs.
+			Capture fpcr_checked here, before body operations can set it. */
+		unsigned fp_first = (e->word_guards ? 1u : 0u) + (e->nonneg32_guards ? 1u : 0u);
+		unsigned fp_guards = (e->loop_f_pin ? 1u : 0u) + (e->fpcr_checked ? 1u : 0u);
 		bool kills_flags = !u->libc_thunk && (!guards || !e->art->key.exact) &&
 							c64_ir_flags_killed(u);
 		if (kills_flags && u->vector_prefix) {
@@ -523,13 +528,20 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->loop_const_live = false;
 		rv_chain_tail(e, u);
 		rv_bind_diamonds(e);
-		uint32_t guard_p1 = UINT32_MAX, guard_p2 = UINT32_MAX;
+		uint32_t guard_p1 = UINT32_MAX, guard_p2 = UINT32_MAX, guard_fp = UINT32_MAX;
 		if (guards) {
 			unsigned p1 = e->pass1_guards <= guards ? e->pass1_guards : guards;
-			if (p1) {
+			if (fp_guards) {
+				uint32_t tramp_fp = rv_offset(e);
+				for (unsigned i = fp_first; i < fp_first + fp_guards; ++i)
+					rv_bind(e, exits[i], tramp_fp);
+				guard_fp = rv_edge(e, rv_j(0, 0));
+			}
+			if (p1 > fp_guards) {
 				uint32_t tramp1 = rv_offset(e);
 				for (unsigned i = 0; i < p1; ++i)
-					rv_bind(e, exits[i], tramp1);
+					if (i < fp_first || i >= fp_first + fp_guards)
+						rv_bind(e, exits[i], tramp1);
 				guard_p1 = rv_edge(e, rv_j(0, 0));
 			}
 			if (p1 < guards) {
@@ -541,7 +553,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		}
 		rv_side_stubs(e);
 		rv_split_cold(e);
-		if (guard_p1 != UINT32_MAX || guard_p2 != UINT32_MAX) {
+		if (guards) {
+			uint32_t to_ret = UINT32_MAX;
 			if (guard_p2 != UINT32_MAX) {
 				/* Pass-2 self-loop guards run after e->loop (iteration 2+); flush
 					loop-deferred state and non-core capsule registers before exiting. */
@@ -553,17 +566,20 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				rv_loop_flag_reconstruct(e, 0);
 				rv_fault_zext(e, 0);
 				rv_capsule_transfer(e, false);
-				if (guard_p1 != UINT32_MAX) {
-					uint32_t to_ret = rv_edge(e, rv_j(0, 0));
-					rv_bind(e, guard_p1, rv_offset(e));
-					rv_capsule_exit(e, 0);
-					rv_bind(e, to_ret, rv_offset(e));
-				}
-			} else {
-				/* Pass-1 entry guards run strictly before iteration 1 retires any insn. */
+				if (guard_p1 != UINT32_MAX || guard_fp != UINT32_MAX)
+					to_ret = rv_edge(e, rv_j(0, 0));
+			}
+			if (guard_fp != UINT32_MAX) {
+				rv_bind(e, guard_fp, rv_offset(e));
+				rv_li(e, R_T0, C64_REPLAY_EXIT);
+				rv_put(e, rv_s(RV_STORE, 2, R_FRAME, R_T0, offsetof(c64_native_frame, replay_exit)));
+			}
+			if (guard_p1 != UINT32_MAX || guard_fp != UINT32_MAX) {
+				/* Both pass-1 paths precede the first retired instruction. */
 				rv_bind(e, guard_p1, rv_offset(e));
 				rv_capsule_exit(e, 0);
 			}
+			rv_bind(e, to_ret, rv_offset(e));
 			rv_li(e, R_A2, u->entry.value);
 			rv_move(e, R_A1, R_A2);
 			rv_li(e, R_A0, C64_GUARD_EXIT);

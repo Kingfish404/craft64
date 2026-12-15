@@ -1,8 +1,137 @@
 #include "test.h"
+#include "compile/backend/rv64/rv64.h"
 #include "runtime/jit/jit.h"
 #include <string.h>
 
+static void indexed_q_fault(bool exact, bool store, bool bounded) {
+	c64_test_begin("Second-iteration page crossing preserves dirty Q1 and the first page");
+	const uint32_t prog[] = {
+		0x4e63cc41, /* fmla v1.2d, v2.2d, v3.2d */
+		store ? 0x3ca06ae1u : 0x3ce06ae1u, /* str/ldr q1, [x23, x0] */
+		0x91004000, 0xeb0000bf, 0x54ffff81, /* add x0, x0, #16, cmp x5, x0, b.ne */
+		0xd4000001,
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	const uint64_t one = 0x3ff0000000000000, two = 0x4000000000000000;
+	const uint64_t data[] = {one, two, 0xdeadcafebadc0ded};
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x52fe8, data, sizeof(data), nullptr) == C64_OK);
+	ref->context.x[23] = 0x52fe8;
+	ref->context.x[5] = 32;
+	ref->context.v[2] = (c64_vector128){two, two};
+	/* The second addition rounds to even in the high lane. IXC must
+		survive the fault alongside the original accumulator. */
+	ref->context.v[3] = (c64_vector128){one, one + 1};
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.jit_stats = exact;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, 16});
+	c64_report_view actual = c64_engine_run(jit, (c64_budget){bounded, 16});
+	C64_CHECK(first.kind == C64_EXIT_FAULT && actual.kind == first.kind);
+	C64_CHECK(actual.pc.value == 0x40004 && actual.fault.address.value == 0x53000);
+	C64_CHECK(actual.fault.kind == first.fault.kind && jit->context.x[0] == 16);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(jit->context.nzcv == ref->context.nzcv && jit->context.fpsr == ref->context.fpsr);
+	if (!store) {
+		C64_CHECK(jit->context.v[1].lo == 0x4008000000000000 && jit->context.v[1].hi == 0x4010000000000000);
+		C64_CHECK(jit->context.fpsr & 16u);
+	}
+	uint64_t last;
+	C64_REQUIRE(c64_vm_read(jit->vm, 0x52ff8, &last, sizeof(last), nullptr) == C64_OK);
+	C64_CHECK(last == data[2]);
+	c64_jit_block *b = c64_jit_find(jit, (c64_guest_pc){0x40000}, nullptr);
+	C64_REQUIRE(b && b->faults.count == 1 && b->faults.table);
+	const c64_fault_state *p = b->faults.table->points;
+	uint32_t w;
+	memcpy(&w, (const void *)c64_fault_host_pc(&b->faults, p), sizeof(w));
+	unsigned vd = (w >> 7) & 31u;
+	C64_CHECK(p->size == 16 && p->guest_pc.value == 0x40004);
+	C64_CHECK(w == rv_vmem(store, exact ? 1u : 8u, vd, (w >> 15) & 31u));
+	C64_CHECK(store ? vd == 1 : vd != 1);
+	if (exact)
+		C64_CHECK(c64_engine_jit_stats(jit).direct_faults == 1);
+	else
+		C64_CHECK(b->guard_fails == (store ? 0u : 1u));
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
+static void indexed_bounds(void) {
+	const struct {
+		uint64_t base, index;
+		bool reverse, fault, rejected;
+	} cases[] = {
+		{C64_APERTURE + 0x52000, 0, false, true, true},
+		{0x52000, C64_APERTURE, false, true, true},
+		{UINT64_MAX - 15, 0x52010, false, false, true}, /* sum wraps into mapped memory */
+		{0x52010, UINT64_MAX - 15, false, false, true},
+		{0x52001, 0, false, false, true},
+		{0x52000, 1, false, false, true},
+		{0x52020, 0, true, false, false}, /* index wraps to -16 on the back edge */
+		{0x52000, 0, true, true, false}, /* second iteration below mapped page */
+		{C64_APERTURE / 2 - 16, C64_APERTURE / 2 - 16, false, true, false},
+	};
+	for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
+		c64_test_begin("Indexed Q aperture, alignment, wrapped sums and descending loop");
+		const uint32_t prog[] = {
+			0x3ce06ae1, 0x4e63cc41, /* ldr q1, [x23, x0], fmla v1.2d, v2.2d, v3.2d */
+			cases[i].reverse ? 0xd1004000u : 0x91004000u,
+			0xeb0000bf, 0x54ffff81, 0xd4000001,
+		};
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+		bool top = cases[i].base + cases[i].index == C64_APERTURE - 32;
+		if (top)
+			C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{C64_APERTURE - 4096}, {4096}}, 3) == C64_OK);
+		uint8_t data[64];
+		for (unsigned j = 0; j < sizeof(data); ++j)
+			data[j] = (uint8_t)(j + 1);
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x52000, data, sizeof(data), nullptr) == C64_OK);
+		ref->context.x[23] = cases[i].base;
+		ref->context.x[0] = cases[i].index;
+		ref->context.x[5] = cases[i].reverse ? cases[i].index - 32 : cases[i].index + (top ? 48u : 16u);
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.va_mode = C64_VA_BIASED;
+		cfg.cache_mode = C64_CACHE_OFF;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		c64_report_view first = c64_engine_run(ref, (c64_budget){true, 16});
+		c64_report_view actual = c64_engine_run(jit, (c64_budget){0});
+		C64_CHECK(first.kind == (cases[i].fault ? C64_EXIT_FAULT : C64_EXIT_SYSCALL));
+		C64_CHECK(first.kind == actual.kind && first.pc.value == actual.pc.value);
+		if (cases[i].fault)
+			C64_CHECK(first.fault.address.value == actual.fault.address.value &&
+					first.fault.kind == actual.fault.kind);
+		if (top)
+			C64_CHECK(actual.fault.address.value == C64_APERTURE && jit->context.x[0] == cases[i].index + 32);
+		C64_CHECK(!memcmp(ref->context.x, jit->context.x, sizeof(ref->context.x)));
+		C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+		C64_CHECK(ref->context.nzcv == jit->context.nzcv && ref->context.fpsr == jit->context.fpsr);
+		c64_jit_block *b = c64_jit_find(jit, (c64_guest_pc){0x40000}, nullptr);
+		C64_REQUIRE(b && b->rx.base && (b->key.flags & C64_INDEX_GUARD));
+		C64_CHECK(b->guard_fails == (cases[i].rejected || cases[i].fault));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
 void c64_test_rvv_regressions(void) {
+	indexed_bounds();
+	indexed_q_fault(true, false, true);
+	indexed_q_fault(false, false, false);
+	indexed_q_fault(false, true, false);
+	indexed_q_fault(false, true, true);
 	c64_test_begin("differential-fuzz regressions (TBX alias, FCMP+CSEL, defer_flags, page-cross vle, loop fault NZCV)");
 	/* 1. TBX destination aliasing inside its own multi-register table. */
 	{

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "core/host/linux/host.h"
 #include "runtime/jit/arena.h"
+#include "runtime/jit/shared_rx.h"
 #include <stdlib.h>
 #include <string.h>
 #if C64_NATIVE
@@ -8,6 +9,69 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+static size_t find_arena_bucket(const c64_jit *j, uintptr_t pc) {
+	size_t lo = 0, hi = j->bucket_count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (j->buckets[mid].start <= pc)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo > 0) {
+		const c64_host_bucket *bk = &j->buckets[lo - 1];
+		if (bk->limit && pc >= bk->start && pc < bk->limit)
+			return lo - 1;
+	}
+	return SIZE_MAX;
+}
+
+static const c64_fault_map *lookup_fault_in_bucket(const c64_jit *j, const c64_host_bucket *bk,
+													uintptr_t pc) {
+	size_t i = c64_jit_bucket_index(j, bk, pc + 1);
+	if (!i)
+		return nullptr;
+	const c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i - 1]);
+	return pc - (uintptr_t)b->rx.base < b->rx.size ? &b->faults : nullptr;
+}
+
+const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc) {
+	if (pc == UINTPTR_MAX)
+		return nullptr;
+	size_t bi = find_arena_bucket(j, pc);
+	if (bi != SIZE_MAX) {
+		const c64_fault_map *m = lookup_fault_in_bucket(j, &j->buckets[bi], pc);
+		if (m)
+			return m;
+	}
+	if (j->bucket_count && j->buckets[0].start == 0) {
+		const c64_fault_map *m = lookup_fault_in_bucket(j, &j->buckets[0], pc);
+		if (m)
+			return m;
+	}
+	return c64_shared_rx_fault_map(j->shared, pc);
+}
+
+void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+	size_t bi = c64_jit_bucket_lower_bound(j, start);
+	if (bi >= j->bucket_count)
+		return;
+	c64_host_bucket *bk = &j->buckets[bi];
+	if (bk->start != start || bk->limit != limit)
+		return;
+	for (size_t i = 0; i < bk->count; ++i) {
+		c64_executable *rx = &c64_jit_bucket_block(j, bk->block_slots[i])->rx;
+		for (unsigned k = 0; k < rx->link_count; ++k) {
+			c64_bound_link *l = &rx->links[k];
+			if (!(l->meta & C64_LINK_HAS_RW))
+				continue;
+			if (l->meta & C64_LINK_PATCHED)
+				c64_link_patch(j, l, nullptr);
+			l->meta &= ~C64_LINK_HAS_RW;
+		}
+	}
+}
 
 c64_chain_entry *c64_chain_table_create(void) {
 #if C64_NATIVE

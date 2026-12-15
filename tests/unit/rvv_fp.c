@@ -1,6 +1,6 @@
 #include "test.h"
 #include "runtime/jit/jit.h"
-#include "compile/backend/rv64/rv64.h"
+#include "compile/backend/rv64/emitter.h"
 #include <string.h>
 
 /* Width bits Q:scalar:sz. Register comparisons use Rn=0, Rm=1, Rd=0. */
@@ -27,6 +27,15 @@ static const uint32_t accumulators[] = {
 	0x1f460020, /* fmadd d0, d1, d6, d0 */
 };
 
+static const uint32_t vector_accumulators[] = {
+	0x4ea01c02, /* mov v2.16b, v0.16b */
+	0x4ea11c23, /* mov v3.16b, v1.16b */
+	0x6e21dc04, /* fmul v4.4s, v0.4s, v1.4s */
+	0x4e21cc02, /* fmla v2.4s, v0.4s, v1.4s */
+	0x4ea4cc03, /* fmls v3.4s, v0.4s, v4.4s */
+	0x4e25d466, /* fadd v6.4s, v3.4s, v5.4s */
+};
+
 static void batch_form(c64_frozen *r, const uint32_t *ops, unsigned n, unsigned guards,
 						unsigned copies) {
 	memcpy(r->key.source, ops, n * sizeof(*ops));
@@ -36,16 +45,23 @@ static void batch_form(c64_frozen *r, const uint32_t *ops, unsigned n, unsigned 
 	unsigned count;
 	C64_REQUIRE(c64_jit_compile(r, &a, edges, &count) == C64_OK);
 	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	C64_REQUIRE(a.cold_offset && a.cold_offset / 4 < a.word_count);
 	unsigned reads = 0, moves = 0, calls = 0;
 	for (unsigned i = 0; i < a.word_count; ++i) {
 		uint32_t w = a.words[i];
-		reads += w == rv_csr(R_A0, 2, 0, 1);
+		if (w == rv_csr(R_A0, 2, 0, 1)) {
+			++reads;
+			C64_REQUIRE(i + 2 < a.cold_offset / 4);
+			C64_CHECK(a.words[i + 1] == rv_i(RV_IMM, R_T1, 7, R_A0, 0x1e));
+			C64_CHECK(a.words[i + 2] == rv_b(1, R_T1, 0, 0));
+		}
 		moves += (w & ~(31u << 7)) == rv_float(RV_FSGNJ, 1, 0, 0, 29, 29);
 	}
 	uint32_t target = 0;
 	for (unsigned i = 0; i < a.reloc_count; ++i) {
 		c64_reloc rloc = a.relocs[i];
 		if (a.words[rloc.offset / 4] == rv_j(R_T0, 0)) {
+			C64_CHECK(rloc.offset >= a.cold_offset && rloc.target >= a.cold_offset);
 			C64_CHECK(!calls || rloc.target == target);
 			target = rloc.target;
 			++calls;
@@ -54,7 +70,37 @@ static void batch_form(c64_frozen *r, const uint32_t *ops, unsigned n, unsigned 
 	C64_CHECK(reads == guards && calls == guards && moves == copies);
 }
 
+static void stride_bounds(void) {
+	c64_test_begin("Loop flag and aperture planners reject SUB with INT64_MIN stride");
+	/* Exercise the planners directly so folding cannot normalize the SUB. */
+	c64_ir_op ops[] = {
+		{.tag = C64_IR_IMPORT, .type = C64_I64, .dst = 1, .reg = 0},
+		{.tag = C64_IR_ADDRESS, .type = C64_ADDRESS, .dst = 2, .a = 1},
+		{.tag = C64_IR_LOAD, .type = C64_I64, .dst = 3, .a = 2, .size = 8},
+		{.tag = C64_IR_CONST, .type = C64_I64, .dst = 4},
+		{.tag = C64_IR_SUB, .type = C64_I64, .dst = 5, .a = 1, .b = 4},
+		{.tag = C64_IR_WRITE, .type = C64_I64, .reg = 0, .a = 5},
+		{.tag = C64_IR_IMPORT, .type = C64_I64, .dst = 6, .reg = 5},
+		{.tag = C64_IR_FLAGS, .type = C64_I64, .mode = 1, .a = 5, .b = 6},
+	};
+	uint32_t defs[] = {0, 1, 2, 3, 4, 6}, exits[33];
+	c64_ir u = {.ops = ops, .definitions = defs, .count = C64_COUNT(ops), .values = C64_COUNT(defs),
+				.entry = {0x40000}, .term = {.tag = C64_CONDITIONAL, .target = {0x40000}, .condition = C64_EQ}};
+	for (unsigned pass = 0; pass < 2; ++pass) {
+		ops[3].imm = pass ? (UINT64_C(1) << 63) : 16;
+		c64_artifact a = {.key.flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_OPEN_BUDGET,
+						.host = {[0] = R_A5, [5] = R_A6}};
+		rv_emitter e = {.art = &a, .unit = &u, .chain = true, .fused = true, .flag_op = 7,
+						.guarded = {[2] = true}, .locations = {[4] = R_A5, [5] = R_A6}};
+		rv_plan_loop_flag(&e, &u);
+		C64_CHECK(e.loop_flag_delta == (pass ? 0 : -16));
+		C64_CHECK(rv_entry_guards(&e, &u, exits) == 1);
+		C64_CHECK(e.stride_proven == !pass && e.pass1_guards == 1 - pass);
+	}
+}
+
 void c64_test_rvv_fp_forms(void) {
+	stride_bounds();
 	c64_test_begin("RVV mask compares, rounding, scalar arithmetic and D shifts compile and validate");
 	c64_frozen r = {.profile = c64_profile_default(),
 					.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
@@ -108,6 +154,10 @@ void c64_test_rvv_fp_forms(void) {
 	batch_form(&r, repeat, C64_COUNT(repeat), 2, 2);
 	const uint32_t five[] = {0x1e610802, 0x1e610803, 0x1e610804, 0x1e610805, 0x1e610806};
 	batch_form(&r, five, C64_COUNT(five), 2, 0);
+	c64_test_begin("Dirty vector FMLA and FMLS accumulators share the multiply and add guard");
+	batch_form(&r, vector_accumulators, C64_COUNT(vector_accumulators), 1, 0);
+	const uint32_t overwrite[] = {0x6e61dc02, 0x4e63d442}; /* keep the product until its probe */
+	batch_form(&r, overwrite, C64_COUNT(overwrite), 2, 0);
 
 	c64_test_begin("Long in-place FP loops fit the code and relocation limits without splitting");
 	r.key.flags |= C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD | C64_SCALAR_ISA;
@@ -348,6 +398,122 @@ static void scalar_tininess(void) {
 	fp_run(moves, C64_COUNT(moves), v, 0, 0, FP_NATIVE);
 }
 
+static c64_engine *native_program(const uint32_t *ops, unsigned n) {
+	c64_engine *e = c64_test_chain_program(0x40000, ops, n);
+	if (!e)
+		return nullptr;
+	e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	if (c64_engine_configure(e, &cfg) == C64_OK)
+		return e;
+	c64_engine_destroy(e);
+	return nullptr;
+}
+
+static void native_boundary(c64_engine *e, unsigned n, unsigned retired, uint64_t expected) {
+	c64_jit *j = e->jit;
+	c64_jit_block *b;
+	c64_guest_pc pc = e->context.pc;
+	C64_REQUIRE(c64_jit_lookup(e, pc, false, &b) == C64_OK && b->rx.base && b->key.count == n);
+	C64_REQUIRE(b->key.flags & C64_GUARD);
+	c64_native_frame f = {.ctx = &e->context, .vm = e->vm, .jit = j, .entry = b->rx.base,
+						.bias = e->vm->direct.bias, .table = j->table, .exact = j->open_budget ? 0u : 2u,
+						.exit = (uint8_t *)j->trampoline.base + j->exit_offset};
+	uint64_t token = c64_native_call(&j->trampoline, &f, n);
+	C64_CHECK(c64_native_result(&f, token) == expected);
+	C64_CHECK(f.source_pc == pc.value && e->context.pc.value == pc.value + 4 * retired);
+	if (!j->open_budget)
+		C64_CHECK(f.remaining == n - retired);
+}
+
+static void tiny_before_overflow(void) {
+	c64_test_begin("A minimum-normal product replays before a later OF or DZ reaches FPSR");
+	const uint64_t tiny = UINT64_C(1) << 52, one = 0x3ff0000000000000;
+	for (unsigned dz = 0; dz < 2; ++dz) {
+		const uint32_t ops[] = {
+			0x1e610800, /* fmul d0, d0, d1 */
+			dz ? 0x1e631842u : 0x1e630842u, /* fdiv or fmul d2, d2, d3 */
+			0xd4000001
+		};
+		c64_engine *e = native_program(ops, C64_COUNT(ops));
+		C64_REQUIRE(e);
+		for (unsigned inexact = 0; inexact < 2; ++inexact) {
+			/* (1 + 2^-52) * (1 - 2^-52) rounds up with NX but no RV64 UF. */
+			c64_vector128 v[32] = {{tiny + inexact, UINT64_MAX}, {one - 2 * inexact, 0},
+								{0x7fefffffffffffff, UINT64_MAX}, {dz ? 0 : one + tiny, 0}};
+			memcpy(e->context.v, v, sizeof(v));
+			e->context.fpsr = 0x08000000;
+			native_boundary(e, 3, 0, C64_REPLAY_EXIT);
+			C64_CHECK(e->context.fpsr == 0x08000000 && !memcmp(e->context.v, v, sizeof(v)));
+			fp_run(ops, 2, v, 0, (inexact ? UFC | IXC : 0u) | (dz ? DZC : OFC | IXC), FP_REPLAY);
+		}
+		/* UF bypasses the probe, merges all sticky bits and resumes natively. */
+		e->context.v[0].lo = 3;
+		e->context.v[1].lo = one - tiny;
+		native_boundary(e, 3, 3, C64_EXIT_SYSCALL | (3u << 8));
+		C64_CHECK(e->context.fpsr == (0x08000000u | UFC | IXC | (dz ? DZC : OFC)));
+		c64_engine_destroy(e);
+	}
+}
+
+static void prior_nx_replay(void) {
+	c64_test_begin("Only pre-batch NX is visible on replay with overflow in a different lane or operation");
+	const uint64_t one = 0x3ff0000000000000, tiny = UINT64_C(1) << 52, max = 0x7fefffffffffffff;
+	const uint32_t scalar[] = {0x1e6718c6, 0x1e6e1008, 0x1e610800, 0x1e630842, 0xd4000001};
+	const uint32_t vector[] = {0x1e6718c6, 0x6e61dc00, 0x6e63dc42, 0xd4000001};
+	const uint32_t lanes[] = {0x1e6718c6, 0x6e61dc00, 0xd4000001};
+	for (unsigned k = 0; k < 3; ++k) {
+		const uint32_t *ops = k == 0 ? scalar : k == 1 ? vector : lanes;
+		unsigned n = 5 - k, retired = k ? 1u : 2u;
+		c64_engine *e = native_program(ops, n);
+		C64_REQUIRE(e);
+		for (unsigned nx = 0; nx < 2; ++nx) {
+			c64_vector128 v[32] = {{tiny, k == 2 ? max : one}, {one, one + tiny},
+								{max, one}, {one + tiny, one}};
+			v[6].lo = one;
+			v[7].lo = one + tiny + nx * (tiny >> 1); /* 1/2 or 1/3 */
+			memcpy(e->context.v, v, sizeof(v));
+			e->context.pc.value = 0x40000;
+			e->context.fpsr = IOC;
+			native_boundary(e, n, retired, C64_REPLAY_EXIT);
+			C64_CHECK(e->context.fpsr == (IOC | (nx ? IXC : 0u)));
+			C64_CHECK(!memcmp(e->context.v, v, 4 * sizeof(*v)));
+			fp_run(ops, n - 1, v, 0, OFC | IXC, FP_REPLAY);
+		}
+		c64_engine_destroy(e);
+	}
+}
+
+static void loop_entry_replay(void) {
+	c64_test_begin("FPCR and pinned upper lanes replay a self-loop without training its pointer guard");
+	const uint32_t ops[] = {0x1e612800, 0xf9400022, 0xf10004e7, 0x54ffffa1, 0xd4000001};
+	c64_engine *e = native_program(ops, C64_COUNT(ops));
+	C64_REQUIRE(e);
+	e->jit->open_budget = true;
+	e->context.x[1] = 0x40000;
+	e->context.v[1].lo = 0x3ff0000000000000;
+	for (unsigned i = 0; i < 4; ++i) {
+		e->context.pc.value = 0x40000;
+		e->context.x[7] = 2;
+		e->context.fpcr = i < 2 ? DN : 0;
+		e->context.v[0] = (c64_vector128){0, i < 2 ? 0 : UINT64_MAX};
+		native_boundary(e, 4, 0, C64_REPLAY_EXIT);
+		c64_report_view r = c64_engine_run(e, (c64_budget){0});
+		C64_CHECK(r.kind == C64_EXIT_SYSCALL && e->context.v[0].lo == 0x4000000000000000 &&
+					!e->context.v[0].hi && !e->context.x[7]);
+		c64_jit_block *b = c64_jit_find(e, (c64_guest_pc){0x40000}, nullptr);
+		C64_REQUIRE(b && (b->key.flags & C64_GUARD) && !b->guard_fails && !b->unguarded);
+	}
+	e->context.pc.value = 0x40000;
+	e->context.x[1] = UINT64_MAX;
+	native_boundary(e, 4, 0, C64_GUARD_EXIT);
+	c64_engine_destroy(e);
+}
+
 static void scalar_d_shifts(void) {
 	c64_test_begin("USHR D all shift counts, dirty Q/D/S inputs and clean FLW backing bits");
 	c64_vector128 a = {UINT64_C(0xfedcba983f800000), UINT64_MAX};
@@ -418,6 +584,19 @@ static void vector_exceptions(void) {
 }
 
 static void vector_scratch_replay(void) {
+	c64_test_begin("A late NaN replays dirty vector accumulators and aliased widening inputs");
+	c64_vector128 input[32] = {{0x3f80000040000000, 0x3f0000003fc00000},
+								{0xbf80000040000000, 0x3f0000003f800000}};
+	fp_run(vector_accumulators, C64_COUNT(vector_accumulators), input, 0, 0, FP_NATIVE);
+	input[5].hi = 0xffc0004200000000;
+	fp_run(vector_accumulators, C64_COUNT(vector_accumulators), input, 0, 0, FP_REPLAY);
+	input[5].hi = 0x7f80000100000000;
+	fp_run(vector_accumulators, C64_COUNT(vector_accumulators), input, 0, IOC, FP_REPLAY);
+	const uint32_t aliases[] = {0x0e617800, 0x4e617821, 0x6e61dc00, 0x4e62d421};
+	fp_run(aliases, C64_COUNT(aliases), input, 0, 0, FP_NATIVE);
+	input[1].hi = 0xffc1234500000000;
+	fp_run(aliases, C64_COUNT(aliases), input, 0, 0, FP_REPLAY);
+
 	c64_test_begin("RVV replay preserves dirty registers evicted by result, mask and tininess scratch");
 	uint32_t ops[33];
 	c64_vector128 v[32];
@@ -579,11 +758,73 @@ static void fp_loop(void) {
 	c64_engine_destroy(jit);
 }
 
+static void nx_preserved_across_scalar_fp_mem(void) {
+	c64_test_begin("scalar FP batches separated by LDR/LDUR D reuse NX without extra frflags");
+	/* Two multi-op scalar FP batches separated by LDR D and LDUR D.
+		Batch 1 sets NX (1.0 + 2^-53); Batch 2's second op triggers NV replay
+		(0.0 / 0.0) while preserving Batch 1's NX into FPSR.IXC. */
+	const uint32_t ops[] = {
+		0x1e612802, /* fadd d2, d0, d1 (sets NX) */
+		0x1e610843, /* fmul d3, d2, d1 */
+		0xfd400404, /* ldr d4, [x0, #8] (direct_off) */
+		0xfc5f8005, /* ldur d5, [x0, #-8] (fast_guard else -> a3) */
+		0x1e642866, /* fadd d6, d3, d4 (exact) */
+		0x1e6518a7, /* fdiv d7, d5, d5 (0/0 -> NV replay) */
+		0xd4000001, /* svc #0 */
+	};
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
+							.count = C64_COUNT(ops) - 1, .abi = C64_NATIVE_ABI,
+							.flags = C64_CHAIN | C64_RVV | C64_SCALAR_ISA |
+								C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD | C64_INDEX_GUARD}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	memcpy(r.key.source, ops, r.key.count * sizeof(*ops));
+	c64_artifact a;
+	c64_guest_pc edges[2];
+	unsigned count;
+	C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned frflags = 0;
+	for (unsigned i = 0; i < a.cold_offset / 4; ++i)
+		frflags += (a.words[i] & ~(31u << 7)) == rv_csr(0, 2, 0, 1);
+	/* Exactly one frflags per batch (no extra frflags a3 between batches). */
+	C64_CHECK(frflags == 2);
+
+	c64_engine *ref = c64_test_chain_program(0x40000, ops, C64_COUNT(ops)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	const uint64_t mem[4] = {0, 0x3ff0000000000000, 0x4000000000000000, 0};
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x52008, mem, sizeof(mem), nullptr) == C64_OK);
+	ref->context.x[0] = 0x52010; /* [x0, #8]=2.0, [x0, #-8]=0.0 */
+	ref->context.v[0].lo = 0x3ff0000000000000; /* 1.0 */
+	ref->context.v[1].lo = 0x3ca0000000000001; /* tiny -> 1.0 + tiny sets NX */
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, 16});
+	c64_report_view actual = c64_engine_run(jit, (c64_budget){false, 0});
+	C64_CHECK(first.kind == C64_EXIT_SYSCALL && actual.kind == first.kind &&
+			actual.pc.value == first.pc.value);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr && jit->context.fpsr == (IOC | IXC));
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 void c64_test_rvv_fp_exec(void) {
 	scalar_product_difference();
 	scalar_exception_masks();
 	scalar_replay();
 	scalar_tininess();
+	tiny_before_overflow();
+	prior_nx_replay();
+	loop_entry_replay();
 	scalar_d_shifts();
 	vector_exceptions();
 	vector_scratch_replay();
@@ -592,4 +833,5 @@ void c64_test_rvv_fp_exec(void) {
 	fp_mask_comparisons();
 	mixed_fp_flags();
 	fp_loop();
+	nx_preserved_across_scalar_fp_mem();
 }

@@ -32,14 +32,10 @@ void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra);
 
 struct rv_vec_cold *rv_v_fp_cold(rv_emitter *e, unsigned i);
 void rv_v_guard_fflags(rv_emitter *e, struct rv_vec_cold *vc);
-typedef struct {
-	enum { RV_FP_SCALAR, RV_FP_VECTOR, RV_FP_PRECISION } kind;
-	unsigned size, tmp, mask;
-	uint32_t tiny_dsts; /* Host F or V registers holding possible minimum normals. */
-	bool sets_nx;
-} rv_fp_result;
+void rv_v_save_batch_nx(rv_emitter *e, unsigned i);
+void rv_v_fp_flags_stub(rv_emitter *e);
+void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub);
 void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_result result);
-bool rv_v_is_vec_fp_op(const c64_helper *h);
 typedef struct {
 	enum { RV_CMP_LE, RV_CMP_LT, RV_CMP_EQ } predicate; /* scalar FCOMPARE funct3 */
 	bool zero, reverse, absolute;

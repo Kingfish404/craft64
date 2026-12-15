@@ -10,9 +10,9 @@ enum {
 	/* Both retry the current instruction. Only a guard miss trains the memory tier. */
 	C64_GUARD_EXIT = 128,
 	C64_REPLAY_EXIT = 129,
-	RV_CHAIN_BITS = 16,
+	RV_CHAIN_BITS = 17,
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
-	RV_CHAIN_WAY_SHIFT = 1,
+	RV_CHAIN_WAY_SHIFT = 2,
 	RV_CHAIN_WAYS = 1u << RV_CHAIN_WAY_SHIFT,
 	RV_CHAIN_SET_BITS = RV_CHAIN_BITS - RV_CHAIN_WAY_SHIFT,
 	RV_CHAIN_SET_SHIFT = 4 + RV_CHAIN_WAY_SHIFT,
@@ -20,6 +20,12 @@ enum {
 	RV_CHAIN_META_BYTES = RV_CHAIN_SIZE * 2u,
 	RV_CHAIN_TOTAL_BYTES = RV_CHAIN_TABLE_BYTES + RV_CHAIN_META_BYTES,
 	RV_CHAIN_PAGE_WORDS = (RV_CHAIN_TABLE_BYTES / 4096u) / 64u,
+	/* Fixed JAL slots relative to ras_exit in the uncompressed trampoline.
+		Use x5 as the alternate link so x1 remains the guest prediction. */
+	RV_CHAIN_PROBE = -4,
+	RV_CHAIN_REFILL = -8,
+	RV_SHADOW_COMPACT = -12,
+	RV_CHAIN_BOUNDED = -16,
 	RV_SHADOW_DEPTH = 128,
 	C64_HI_TLB_BITS = 12,
 	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
@@ -28,8 +34,9 @@ enum {
 	C64_PIC_LOG_CAP = 1024
 };
 
+/* Fold adjacent groups of instruction address bits, independent of associativity. */
 static inline size_t rv_chain_slot(uint64_t pc) {
-	return (size_t)((((pc >> 2) ^ (pc >> (2 + RV_CHAIN_BITS))) &
+	return (size_t)((((pc >> 2) ^ (pc >> (2 + RV_CHAIN_SET_BITS))) &
 					((RV_CHAIN_SIZE / RV_CHAIN_WAYS) - 1u)) << RV_CHAIN_WAY_SHIFT);
 }
 
@@ -44,6 +51,7 @@ typedef struct {
 	void *entry;
 } c64_chain_entry;
 static_assert(sizeof(c64_chain_entry) == 16 || sizeof(void *) != 8);
+static_assert(RV_CHAIN_WAYS * sizeof(c64_chain_entry) == 64);
 
 typedef struct {
 	uint8_t count;

@@ -3,6 +3,36 @@
 static bool writeback(const c64_helper *h) {
 	return h->address_mode == C64_ADDR_PRE || h->address_mode == C64_ADDR_POST;
 }
+
+/* The entry proof admits only full X indices, no extensions or writeback. */
+static void indexed_address(rv_emitter *e, const c64_helper *h, unsigned dst) {
+	unsigned base = rv_v_gpr(e, h->rn, R_T1, true);
+	unsigned index = rv_v_gpr(e, h->rm, R_T2, false);
+	if (h->shift && h->shift <= 3 && rv_has(e, C64_ZBA)) {
+		rv_put(e, rv_scalar((rv_scalar_op)(RV_SH1ADD + h->shift - 1), dst, index, base));
+	} else {
+		if (h->shift) {
+			rv_shift_i(e, R_T2, index, h->shift, C64_SHIFT_LSL);
+			index = R_T2;
+		}
+		rv_alu(e, dst, 0, base, index, 0);
+	}
+	if (rv_has(e, C64_BIASED)) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+		rv_alu(e, dst, 0, dst, R_T0, 0);
+	}
+}
+
+static void guard_page(rv_emitter *e, struct rv_vec_cold *vc, unsigned addr, unsigned total) {
+	rv_addi(e, R_T0, addr, (int)total - 1);
+	rv_alu(e, R_T0, 4, R_T0, addr, 0);
+	if (rv_has(e, C64_ZBS))
+		rv_put(e, rv_scalar(RV_BEXTI, R_T0, R_T0, 12));
+	else
+		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+}
+
 static void address(rv_emitter *e, const c64_helper *h) {
 	unsigned base = rv_v_gpr(e, h->rn, R_T1, true);
 	if (!h->register_post && h->address_mode != C64_ADDR_REGISTER &&
@@ -152,12 +182,36 @@ static void vec_deopt(rv_emitter *e, struct rv_vec_cold *vc, const c64_helper *h
 										.resume = C64_RESUME_GUEST_FAULT};
 	vc->deopt[vc->deopt_count++] = idx;
 }
+/* Cold exits return through the trampoline, which restores host FCSR. Merge
+	NX without a branch (and hence without a relocation per memory or FP exit).
+	On batch replay only the flags from before the first operation are valid. */
+static void cold_nx(rv_emitter *e, bool saved) {
+	if (!saved)
+		rv_put(e, rv_csr(R_T0, 2, 0, 1));
+	rv_put(e, rv_i(RV_IMM, R_T0, 7, saved ? R_A3 : R_T0, 1));
+	rv_shift_i(e, R_T0, R_T0, 4, C64_SHIFT_LSL);
+	rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), offsetof(c64_guest_context, fpsr)));
+	rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, offsetof(c64_guest_context, fpsr)));
+}
+
 void rv_vector_cold(rv_emitter *e) {
+	uint32_t stub = rv_offset(e);
+	if (e->has_fp_flags)
+		rv_v_fp_flags_stub(e);
 	for (uint32_t c = 0; c < e->vec_cold_count; ++c) {
 		const struct rv_vec_cold *vc = &e->vec_cold[c];
+		if (vc->fp_resume)
+			rv_v_fp_dispatch(e, vc, stub);
+		bool emit_replay = vc->replay_fail && (vc->fail_count || vc->fp_resume);
+		uint32_t replay_off = rv_offset(e);
+		if (emit_replay) {
+			rv_li(e, R_T0, C64_REPLAY_EXIT);
+			rv_put(e, rv_s(RV_STORE, 2, R_FRAME, R_T0, offsetof(c64_native_frame, replay_exit)));
+		}
 		uint32_t slow_off = rv_offset(e);
 		for (uint32_t k = 0; k < vc->fail_count; ++k)
-			rv_bind(e, vc->fail[k], slow_off);
+			rv_bind(e, vc->fail[k], emit_replay ? replay_off : slow_off);
 		for (uint32_t k = 0; k < vc->deopt_count; ++k) {
 			e->art->deopts[vc->deopt[k]].slow = slow_off;
 			e->art->deopts[vc->deopt[k]].recovery = slow_off;
@@ -179,8 +233,9 @@ void rv_vector_cold(rv_emitter *e) {
 		if (e->defer_mutation)
 			rv_addi(e, R_T4, R_T4, 1);
 		rv_v_flush_deferred_zext(e, vc->origin, false);
-		rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, vc->flush_fflags,
-							vc->flush_vxsat);
+		if (vc->flush_fflags)
+			cold_nx(e, vc->saved_nx);
+		rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, false, vc->flush_vxsat);
 		rv_fault_defer_flags_origin(e, vc->origin);
 		rv_capsule_transfer(e, false);
 		if (!rv_no_budget_count(e))
@@ -218,6 +273,8 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	bool direct = rv_has(e, C64_DIRECT_VA);
 	bool fast_guard = direct && rv_has(e, C64_GUARD);
 	bool is_ldst = h->id == C64_H_LDST2 || h->id == C64_H_LDST3 || h->id == C64_H_LDST4;
+	unsigned load_tmp = 32, q_addr = R_A0;
+	unsigned q_elem = e->vec_indexed[i] ? e->vec_indexed[i] : 1u;
 	struct rv_vec_cold *vc = nullptr;
 	/* Prepare operand registers before recording cold state so any fault
 		or guard exit sees consistent architectural pre-instruction values. */
@@ -231,11 +288,17 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			}
 		} else if (is_ldst || h->size == 16) {
 			if (h->load) {
-				/* RVV unit-stride and segment loads may partially overwrite vd
-					before trapping on a page-crossing fault. Flush all targets
-					first and exclude them from cold dirty-vector writeback. */
+				/* A fault may leave a prefix of vd overwritten. Load into a
+					clean scratch when possible and keep the original dirty Q
+					in the cold snapshot until the whole transfer succeeds. */
 				for (unsigned k = 0; k < h->count; ++k) {
 					unsigned q = c64_transfer_register(h, k);
+					uint32_t reserved = e->q_dirty | e->loop_q_pin | e->loop_q_ro;
+					if (!is_ldst && h->count == 1 && (e->q_dirty & rv_v_bit(q)) &&
+						!(e->f_dirty & rv_v_bit(q)) && reserved != UINT32_MAX) {
+						load_tmp = rv_v_scratch(e, &reserved);
+						continue;
+					}
 					rv_v_flush_one(e, q);
 					rv_v_flush_scalar_one(e, q);
 					pre_overwritten |= rv_v_bit(q);
@@ -248,7 +311,7 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 						e->q_loaded &= ~rv_v_bit(q);
 					}
 				}
-				rv_v_config(e, 1);
+				rv_v_config(e, q_elem);
 				for (unsigned k = 0; k < h->count; ++k)
 					rv_v_load(e, c64_transfer_register(h, k));
 			}
@@ -306,10 +369,42 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			e->checked_gpr |= rv_v_bit(h->rn);
 			gpr_checked = true;
 		}
-		if (gpr_checked && direct_off) {
+		if (e->vec_indexed[i] && (h->load || skip_gen)) {
+			/* Keep the preceding FP group's flags live across Q/scalar transfers.
+				A fault still drains hardware NX at this instruction's own PC. */
+			if (i && e->nx_in_a3_at == i &&
+				(h->size == 16 || (h->size < 16 && h->count <= 2 && !is_ldst && !h->lane &&
+									h->id != C64_H_LD1R)))
+				e->nx_in_a3_at = i + 1;
+			else if (h->size == 16 && i && e->nx_in_a0_at == i) {
+				q_addr = R_A1;
+				e->nx_in_a0_at = i + 1;
+			} else if (h->size < 16 && h->count <= 2 && !is_ldst && !h->lane &&
+						h->id != C64_H_LD1R && i && e->nx_in_a0_at == i) {
+				rv_move(e, R_A3, R_A0);
+				e->nx_in_a3_at = i + 1;
+			}
+			indexed_address(e, h, q_addr);
+			if (!h->load && h->size == 16) {
+				/* Never commit half a vector before a second-page fault.
+					At 8-byte alignment only offset 4088 can straddle. Replay
+					transient page crossings without demoting the whole loop. */
+				vc->replay_fail = true;
+				if (q_elem == 8) {
+					rv_addi(e, R_T0, q_addr, 8);
+					rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSL);
+					vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+				} else
+					guard_page(e, vc, q_addr, total);
+			}
+		} else if (gpr_checked && direct_off) {
 			unsigned base = direct_base ? direct_base : rv_v_gpr(e, h->rn, R_A0, true);
 			if (h->size < 16 && !is_ldst && !h->lane && h->id != C64_H_LD1R && h->count <= 2 &&
 				h->offset + (uint64_t)total <= 2047) {
+				if (i && e->nx_in_a3_at == i)
+					e->nx_in_a3_at = i + 1;
+				else if (base != R_A0 && i && e->nx_in_a0_at == i)
+					e->nx_in_a0_at = i + 1;
 				/* Direct-offset scalar/pair FP access off an already-guarded base. */
 				int base_disp = (int)h->offset;
 				unsigned w = h->size == 8 ? 3u : h->size == 4 ? 2u : h->size == 2 ? 1u : 0u;
@@ -390,24 +485,28 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_move(e, R_A0, base);
 		} else {
 			address(e, h);
-			if (!gpr_checked) {
+			if (!gpr_checked && !e->vec_indexed[i]) {
 				rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
 				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 				if (simple_off && !writeback(h) && h->offset == 0)
 					e->checked_gpr |= rv_v_bit(h->rn);
+			} else {
+				vc->replay_fail = true;
 			}
-			if (!page_safe) {
-				rv_addi(e, R_T0, R_A1, (int)total - 1);
-				rv_alu(e, R_T0, 4, R_T0, R_A1, 0);
-				if (rv_has(e, C64_ZBS))
-					rv_put(e, rv_scalar(RV_BEXTI, R_T0, R_T0, 12));
-				else
-					rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
-				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			}
+			if (!page_safe || (!h->load && h->size == 16 && h->address_mode == C64_ADDR_REGISTER))
+				guard_page(e, vc, R_A1, total);
 			if (!h->load && !skip_gen) {
 				rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
 				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T4, 0, 0));
+			}
+			if ((h->load || skip_gen) && h->size < 16 && !is_ldst && !h->lane &&
+				h->id != C64_H_LD1R && h->count <= 2 && i) {
+				if (e->nx_in_a3_at == i)
+					e->nx_in_a3_at = i + 1;
+				else if (e->nx_in_a0_at == i) {
+					rv_move(e, R_A3, R_A0);
+					e->nx_in_a3_at = i + 1;
+				}
 			}
 			if (rv_has(e, C64_BIASED)) {
 				rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
@@ -594,7 +693,7 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			}
 		}
 	} else {
-		rv_v_config(e, 1);
+		rv_v_config(e, q_elem);
 		for (unsigned k = 0; k < h->count; ++k) {
 			unsigned q = c64_transfer_register(h, k);
 			if (!h->load) {
@@ -605,10 +704,12 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_v_load(e, q);
 			}
 			if (k)
-				rv_addi(e, R_A0, R_A0, 16);
+				rv_addi(e, q_addr, q_addr, 16);
 			vec_deopt(e, vc, h, i, k);
-			rv_put(e, rv_vmem(!h->load, 1, q, R_A0));
+			rv_put(e, rv_vmem(!h->load, q_elem, load_tmp < 32 ? load_tmp : q, q_addr));
 			if (h->load) {
+				if (load_tmp < 32)
+					rv_v_op(e, 23, VV, q, 0, load_tmp);
 				e->q_dirty |= rv_v_bit(q);
 				e->q_loaded |= rv_v_bit(q);
 				e->f_loaded &= ~rv_v_bit(q);

@@ -291,6 +291,76 @@ static void precision_loops(void) {
 	}
 }
 
+static void fp_code_size(c64_frozen *r, unsigned n, unsigned guards, unsigned flag_reads,
+						unsigned hot_limit, unsigned reloc_limit) {
+	c64_artifact a;
+	c64_guest_pc edges[2];
+	unsigned count;
+	r->key.count = n;
+	C64_REQUIRE(c64_jit_compile(r, &a, edges, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned hot = a.cold_offset / 4, reads = 0, calls = 0;
+	C64_REQUIRE(hot && hot < a.word_count);
+	for (unsigned i = 0; i < hot; ++i) {
+		reads += (a.words[i] & ~(31u << 7)) == rv_csr(0, 2, 0, 1);
+		C64_CHECK(a.words[i] != rv_j(R_T0, 0));
+	}
+	for (unsigned i = hot; i < a.word_count; ++i)
+		calls += a.words[i] == rv_j(R_T0, 0);
+	C64_CHECK(reads == flag_reads && calls == guards);
+	C64_CHECK(hot <= hot_limit && a.reloc_count <= reloc_limit);
+}
+
+static void fp_stencils(bool execute) {
+	c64_test_begin("Interleaved scalar D loads, arithmetic and stores fit a full Direct-VA block");
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
+							.abi = C64_NATIVE_ABI, .flags = C64_CHAIN | C64_RVV | C64_SCALAR_ISA |
+								C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	const uint32_t stencil[] = {
+		0xfd400000, 0x1e642801, 0xfd400022, 0x1f458441, /* ldr, fadd, ldr, fmsub */
+		0xfd400043, 0x1f460461, 0xfd000061, 0x1e632821, /* ldr, fmadd, str, fadd */
+		0xfd400400, 0x1f450401, 0xfd000461, 0xfd000882, /* ldr, fmadd, str, str */
+		0x91004000, 0x91002021, 0x91002042, 0x91004063, /* advance four pointers */
+	};
+	for (unsigned i = 0; i < C64_BLOCK_INSNS; ++i)
+		r.key.source[i] = stencil[i % C64_COUNT(stencil)];
+	fp_code_size(&r, 48, 15, 16, 264, 120); /* Includes the exit NX drain. */
+	fp_code_size(&r, 192, 60, 61, 960, 448);
+
+	c64_test_begin("Four FCVTL and four FCVTL2 feed one .2D multiply and add batch");
+	uint32_t *ops = r.key.source;
+	for (unsigned j = 0; j < 8; ++j) {
+		ops[j] = 0x0e617800u | ((j & 1) << 30) | ((j / 2) << 5) | (8 + j);
+		ops[j + 8] = 0x6e64dc00u | ((8 + j) << 5) | (8 + j);
+		ops[j + 16] = 0x4e60d400u | ((8 + j) << 16) | ((16 + j) << 5) | (16 + j);
+	}
+	ops[24] = 0xf10004e7; /* subs x7, x7, #1 */
+	ops[25] = 0x54fffce1; /* b.ne -100 */
+	fp_code_size(&r, 26, 1, 1, 200, 24);
+	if (!execute)
+		return;
+	ops[26] = 0xd4000001;
+	c64_engine *ref = c64_test_chain_program(0x40000, ops, 27), *jit;
+	C64_REQUIRE(ref);
+	ref->profile = r.profile;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK && precision_configure(jit, false));
+	for (unsigned pass = 0; pass < 2; ++pass) {
+		ref->context = (c64_guest_context){.pc = {0x40000}};
+		ref->context.x[7] = 3;
+		for (unsigned j = 0; j < 4; ++j)
+			ref->context.v[j] = (c64_vector128){0x3f80000040000000 + j, 0x3fc00000bf800000};
+		ref->context.v[4] = (c64_vector128){0x4000000000000000, 0x3fe0000000000000};
+		if (pass)
+			ref->context.v[23].hi = 0xfff8000000001234;
+		precision_compare(ref, jit, 0, pass != 0);
+	}
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 static void dirty_fault(unsigned bytes) {
 	c64_test_begin("32 dirty Q registers, SEW transition and a guard-page scalar SIGSEGV");
 	uint32_t words[34];
@@ -679,8 +749,9 @@ void c64_test_rvv(void) {
 	catalogue();
 	precision_encodings();
 	c64_test_rvv_fp_forms();
-	c64_test_begin("RVV feature qualification and encoded vector lengths");
 	c64_host_caps caps = c64_host_capabilities();
+	fp_stencils(caps.vlenb && c64_native_available());
+	c64_test_begin("RVV feature qualification and encoded vector lengths");
 	const char *expect = getenv("CRAFT64_EXPECT_VLEN");
 	if (expect)
 		C64_REQUIRE(caps.vlenb * 8 == (unsigned)atoi(expect));

@@ -1,5 +1,111 @@
 #include "compile/backend/rv64/emitter.h"
 
+#include "core/abi/jit_layout.h"
+
+/* t0 (x5) is the alternate link register throughout these leaf stubs.
+	Neither the guest's x30 nor the pending native return in ra changes. */
+static void stub_return(rv_emitter *e) {
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
+}
+
+/* Open/async calls already missed way zero. Bounded calls also enter
+	here with its tag in t2 when the remaining budget may be too small.
+	Leave a0/a1/a2 intact for PIC refill and RET. */
+static void probe_set(rv_emitter *e, bool bounded) {
+	uint32_t hit[RV_CHAIN_WAYS];
+	if (bounded)
+		hit[0] = rv_edge(e, rv_b(0, R_T2, R_A1, 0));
+	for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, (int)(w * sizeof(c64_chain_entry))));
+		hit[w] = rv_edge(e, rv_b(0, R_T2, R_A1, 0));
+	}
+	rv_move(e, R_T2, 0);
+	stub_return(e);
+	uint32_t found = rv_offset(e);
+	uint32_t check = 0;
+	if (bounded) {
+		rv_bind(e, hit[0], found);
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
+		rv_put(e, rv_i(RV_IMM, R_A4, 3, R_T3, C64_BLOCK_INSNS));
+		check = rv_edge(e, rv_b(1, R_A4, 0, 0));
+		stub_return(e);
+	}
+	for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
+		int off = (int)(w * sizeof(c64_chain_entry));
+		rv_bind(e, hit[w], rv_offset(e));
+		if (!bounded)
+			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, off + (int)offsetof(c64_chain_entry, entry)));
+		rv_addi(e, R_T1, R_T1, off);
+		if (bounded)
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), found);
+		else
+			stub_return(e);
+	}
+	if (bounded)
+		rv_bind(e, check, rv_offset(e)); /* Fall through to the common short slice check. */
+}
+
+/* a0 is the engine-private PIC, a1 the validated tag and t2 the RX target.
+	Log the first fill once. Overflow selects the full PIC walk at invalidation. */
+static void refill_pic(rv_emitter *e) {
+	rv_addi(e, R_A3, 0, 1);
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_A0, 16));
+	uint32_t occupied = rv_edge(e, rv_b(1, R_T1, R_A3, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+	uint32_t no_jit = rv_edge(e, rv_b(0, R_T1, 0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T1, offsetof(c64_jit_hot, pic_log_len)));
+	rv_put(e, rv_i(RV_IMM, R_A4, 3, R_A2, C64_PIC_LOG_CAP));
+	uint32_t full = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_T1, offsetof(c64_jit_hot, pic_log)));
+	uint32_t missing = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_shift_i(e, R_A3, R_A2, 3, C64_SHIFT_LSL);
+	rv_alu(e, R_A4, 0, R_A4, R_A3, 0);
+	rv_put(e, rv_s(RV_STORE, 3, R_A4, R_A0, 0));
+	rv_addi(e, R_A2, R_A2, 1);
+	uint32_t logged = rv_edge(e, rv_j(0, 0));
+	rv_bind(e, full, rv_offset(e));
+	rv_bind(e, missing, rv_offset(e));
+	rv_addi(e, R_A2, 0, C64_PIC_LOG_CAP + 1);
+	rv_bind(e, logged, rv_offset(e));
+	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A2, offsetof(c64_jit_hot, pic_log_len)));
+	uint32_t first = rv_offset(e);
+	rv_bind(e, no_jit, first);
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 16));
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 8));
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 16));
+	stub_return(e);
+	rv_bind(e, occupied, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_A0, 32));
+	uint32_t empty = rv_edge(e, rv_b(0, R_T1, R_A3, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_A0, 0));
+	rv_addi(e, R_T1, R_T1, 1);
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T1, 0));
+	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, 1));
+	rv_bind(e, rv_edge(e, rv_b(0, R_T1, 0, 0)), first);
+	rv_bind(e, empty, rv_offset(e));
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, 0, 32));
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, R_T2, 24));
+	rv_put(e, rv_s(RV_STORE, 3, R_A0, R_A1, 32));
+	stub_return(e);
+}
+
+/* Keep the youngest half on overflow. The oldest retained landing pad
+	must pop ras_exit, just like the very first call in a fresh trampoline. */
+static void compact_shadow(rv_emitter *e) {
+	enum { half = 16 * RV_SHADOW_DEPTH / 2 };
+	static_assert(half == 1024);
+	rv_addi(e, R_T1, R_SP, half - 16);
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
+	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half));
+	uint32_t copy = rv_offset(e);
+	rv_addi(e, R_T1, R_T1, -16);
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_T1, 0));
+	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half));
+	rv_bind(e, rv_edge(e, rv_b(1, R_T1, R_SP, 0)), copy);
+	rv_addi(e, R_SP, R_SP, half);
+	stub_return(e);
+}
+
 c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_offset,
 							size_t *slow_offset) {
 	*a = (c64_artifact){0};
@@ -27,66 +133,57 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 		if (rv_core[g])
 			rv_put(&e, rv_i(RV_LOAD, rv_core[g], 3, R_T6, (int)g * 8));
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, entry)));
-	rv_addi(&e, R_T1, R_SP, -2048);
+	rv_addi(&e, R_T1, R_SP, -16 * RV_SHADOW_DEPTH);
 	rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_T1, offsetof(c64_native_frame, floor)));
 	rv_put(&e, rv_i(RV_LOAD, R_RA, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-	/* Shared RAS underflow/mismatch fallback: stay in native code via the chain
-		table without clobbering R_RA, falling through to exit only on a miss. */
+	/* Every generated block accesses the same slots via ras_exit. */
+	static_assert(RV_SHADOW_COMPACT == -12 && RV_CHAIN_REFILL == -8 && RV_CHAIN_PROBE == -4);
+	static_assert(RV_CHAIN_BOUNDED == -16);
+	uint32_t bounded = rv_edge(&e, rv_j(0, 0));
+	uint32_t compact = rv_edge(&e, rv_j(0, 0));
+	uint32_t refill = rv_edge(&e, rv_j(0, 0));
+	uint32_t probe = rv_edge(&e, rv_j(0, 0));
 	*ras_offset = rv_offset(&e);
+	/* Underflow and mismatch still have a live ra. Load the mode while
+		computing rv_chain_slot and keep the open-budget hit contiguous. */
 	rv_put(&e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
-	rv_shift_i(&e, R_T2, R_A1, RV_CHAIN_BITS, C64_SHIFT_LSR);
-	rv_alu(&e, R_T2, 4, R_T2, R_A1, 0);
-	rv_shift_i(&e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_shift_i(&e, R_T0, R_A1, 64 - 2 * RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_shift_i(&e, R_T2, R_A1, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_alu(&e, R_T2, 4, R_T2, R_T0, 0);
+	rv_put(&e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, exact)));
 	rv_shift_i(&e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
 	rv_shift_i(&e, R_T2, R_T2, RV_CHAIN_SET_SHIFT, C64_SHIFT_LSL);
 	rv_alu(&e, R_T1, 0, R_T1, R_T2, 0);
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1, offsetof(c64_chain_entry, pc)));
-	uint32_t try_w1 = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
-	uint32_t w_hit = rv_offset(&e);
+	uint32_t secondary = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
 	rv_put(&e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
-	uint32_t m1 = rv_edge(&e, rv_b(0, R_T2, 0, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
-	uint32_t open_fast = rv_edge(&e, rv_b(0, R_T0, 0, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, table)));
-	rv_alu(&e, R_T1, 0, R_T1, R_T0, 32);
-	rv_shift_i(&e, R_T1, R_T1, 3, C64_SHIFT_LSR);
-	rv_alu(&e, R_T0, 0, R_T0, R_T1, 0);
-	rv_li(&e, R_T1, RV_CHAIN_TABLE_BYTES);
-	rv_alu(&e, R_T0, 0, R_T0, R_T1, 0);
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 4, R_T0, offsetof(c64_chain_meta, count)));
-	uint32_t m2 = rv_edge(&e, rv_b(6, R_T3, R_T0, 0));
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
-	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_T0, 1));
-	uint32_t prod = rv_edge(&e, rv_b(0, R_T0, 0, 0));
+	uint32_t admit = rv_offset(&e);
+	uint32_t absent = rv_edge(&e, rv_b(0, R_T2, 0, 0));
+	uint32_t check = rv_edge(&e, rv_b(1, R_A3, 0, 0));
+	uint32_t jump = rv_offset(&e);
+	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+	rv_bind(&e, secondary, rv_offset(&e));
+	uint32_t other = rv_edge(&e, rv_j(R_T0, 0));
+	rv_bind(&e, rv_edge(&e, rv_j(0, 0)), admit);
+	rv_bind(&e, check, rv_offset(&e));
+	rv_put(&e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
+	uint32_t enough = rv_edge(&e, rv_b(0, R_T0, 0, 0));
+	uint32_t short_slice = rv_edge(&e, rv_j(R_T0, 0));
+	uint32_t low = rv_edge(&e, rv_b(0, R_T2, 0, 0));
+	rv_bind(&e, enough, rv_offset(&e));
+	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_A3, 1));
+	rv_bind(&e, rv_edge(&e, rv_b(0, R_T0, 0, 0)), jump);
 	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, chain_hits)));
 	rv_addi(&e, R_T0, R_T0, 1);
 	rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, chain_hits)));
-	rv_bind(&e, open_fast, rv_offset(&e));
-	rv_bind(&e, prod, rv_offset(&e));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-	/* Out-of-line way-1..N check (same 64-byte cache line): zero hot-path overhead on way-0 hit. */
-	rv_bind(&e, try_w1, rv_offset(&e));
-	uint32_t m0 = UINT32_MAX;
-	for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
-		rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_T1,
-						(int)(w * sizeof(c64_chain_entry) + offsetof(c64_chain_entry, pc))));
-		uint32_t w_miss = rv_edge(&e, rv_b(1, R_T0, R_A1, 0));
-		rv_addi(&e, R_T1, R_T1, (int)(w * sizeof(c64_chain_entry)));
-		rv_bind(&e, rv_edge(&e, rv_j(0, 0)), w_hit);
-		if (w + 1u == RV_CHAIN_WAYS)
-			m0 = w_miss;
-		else
-			rv_bind(&e, w_miss, rv_offset(&e));
-	}
 	/* Cold RAS/chain-table miss: in open-budget or async-IRQ non-exact mode RET
 		omits a0/a2 on the hot path, so synthesize a valid C64_EXIT_BRANCH token. */
 	uint32_t ras_miss = rv_offset(&e);
-	rv_bind(&e, m0, ras_miss);
-	rv_bind(&e, m1, ras_miss);
-	rv_bind(&e, m2, ras_miss);
-	rv_put(&e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, exact)));
-	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_T0, 3));
+	rv_bind(&e, absent, ras_miss);
+	rv_bind(&e, low, ras_miss);
+	rv_put(&e, rv_i(RV_IMM, R_T0, 7, R_A3, 3));
 	uint32_t keep_exact = rv_edge(&e, rv_b(1, R_T0, 0, 0));
 	rv_li(&e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
 	rv_li(&e, R_A2, 0);
@@ -109,6 +206,29 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 		rv_put(&e, rv_i(RV_LOAD, saved[i], 3, R_SP, (int)i * 8));
 	rv_addi(&e, R_SP, R_SP, 208);
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	rv_bind(&e, probe, rv_offset(&e));
+	rv_bind(&e, other, rv_offset(&e));
+	probe_set(&e, false);
+	rv_bind(&e, refill, rv_offset(&e));
+	refill_pic(&e);
+	rv_bind(&e, compact, rv_offset(&e));
+	compact_shadow(&e);
+	rv_bind(&e, bounded, rv_offset(&e));
+	probe_set(&e, true);
+	/* Compare the matched entry's instruction count with the remaining
+		budget. Return a null target if we need an exact prefix. */
+	rv_bind(&e, short_slice, rv_offset(&e));
+	rv_put(&e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, table)));
+	rv_alu(&e, R_T1, 0, R_T1, R_A4, 32);
+	rv_shift_i(&e, R_T1, R_T1, 3, C64_SHIFT_LSR);
+	rv_alu(&e, R_A4, 0, R_A4, R_T1, 0);
+	rv_li(&e, R_T1, RV_CHAIN_TABLE_BYTES);
+	rv_alu(&e, R_T1, 0, R_A4, R_T1, 0);
+	rv_put(&e, rv_i(RV_LOAD, R_T1, 4, R_T1, offsetof(c64_chain_meta, count)));
+	uint32_t fits = rv_edge(&e, rv_b(7, R_T3, R_T1, 0));
+	rv_move(&e, R_T2, 0);
+	rv_bind(&e, fits, rv_offset(&e));
+	stub_return(&e);
 	/* Shared cold slow-memory trampoline: inline per-thread high-VA TLB fast path
 		(avoids saving 30 registers + C call on V8 Sandbox / >64 GiB accesses),
 		falling back to f->slow(f, addr, val, desc) on TLB miss or special pages.

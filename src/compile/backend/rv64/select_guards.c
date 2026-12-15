@@ -1,6 +1,23 @@
 #include "compile/backend/rv64/emitter.h"
 #include "core/vm/layout.h"
 
+/* A single X-register update by a constant. Magnitude is independent of
+	ADD versus SUB and stays defined even for an INT64_MIN immediate. */
+static uint64_t stride_magnitude(const c64_ir *u, const c64_ir_op *step, unsigned g) {
+	if ((step->tag != C64_IR_ADD && step->tag != C64_IR_SUB) ||
+		step->type != C64_I64 || !step->a || !step->b)
+		return 0;
+	const c64_ir_op *a = &u->ops[u->definitions[step->a - 1]];
+	const c64_ir_op *b = &u->ops[u->definitions[step->b - 1]];
+	if (a->tag != C64_IR_IMPORT || a->type != C64_I64 || a->reg != g || b->tag != C64_IR_CONST)
+		return 0;
+	return b->imm > INT64_MAX ? -b->imm : b->imm;
+}
+
+static bool full_double_op(const c64_helper *h) {
+	return h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS && h->size == 8 && h->length == 16;
+}
+
 static void pointer_guard(rv_emitter *e, uint32_t check, unsigned mask, unsigned shift) {
 	unsigned combined = 0;
 	for (unsigned g = 0; g < 32; ++g) {
@@ -28,14 +45,117 @@ static void pointer_guard(rv_emitter *e, uint32_t check, unsigned mask, unsigned
 		rv_shift_i(e, R_T0, combined, shift, C64_SHIFT_LSR);
 }
 
+/* On the first iteration each addend is below the aperture, so base + scaled
+	index stays inside the aperture plus the C64_INDEX_GUARD PROT_NONE tail.
+	Thereafter each effective address moves by at most one page, even across
+	X-register wrap. Every back edge must execute that same access, so it
+	cannot jump over the inaccessible head or tail. Unlike scalar slow calls,
+	a vector fault always leaves the block and invalidates the entry proof. */
+static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t written,
+									uint32_t vec_writes, bool fp64, uint32_t *exits) {
+	if (!rv_has(e, C64_INDEX_GUARD) || e->art->key.exact ||
+		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO))
+		return 0;
+	uint64_t stride[32] = {0};
+	uint32_t update[32] = {0}, seen = 0;
+	bool uniform = fp64;
+	for (uint32_t j = 0; j < u->count; ++j) {
+		const c64_ir_op *p = &u->ops[j];
+		if (p->tag == C64_IR_SIDE_EXIT)
+			return 0;
+		if (p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE)
+			uniform = false;
+		if (p->tag != C64_IR_WRITE)
+			continue;
+		uint32_t bit = rv_v_bit(p->reg);
+		if ((seen & bit) || p->type != C64_I64)
+			stride[p->reg] = 0;
+		else
+			stride[p->reg] = stride_magnitude(u, &u->ops[u->definitions[p->a - 1]], p->reg);
+		seen |= bit;
+		update[p->reg] = p->origin;
+	}
+	uint32_t check = 0, scaled = 0, aligned = 0;
+	unsigned shift = 0;
+	for (uint32_t i = 0; i < u->instructions; ++i) {
+		if (u->origins[i].opcode != C64_OP_SIMD)
+			continue;
+		c64_helper h;
+		if (!c64_helper_classify(u->origins[i].word, &h)) {
+			e->status = C64_ERR_FORMAT;
+			return 0;
+		}
+		if (full_double_op(&h))
+			continue;
+		unsigned ext = h.word >> 13 & 7u;
+		if (h.id != C64_H_V_INDEXED || h.size < 4 || h.rm == 31 ||
+			(ext != C64_UXTX && ext != C64_SXTX) ||
+			((written | vec_writes) & rv_v_bit(h.rn)) || (vec_writes & rv_v_bit(h.rm))) {
+			uniform = false;
+			continue;
+		}
+		uint32_t base = rv_v_bit(h.rn), index = rv_v_bit(h.rm);
+		uint64_t mag = stride[h.rm];
+		if ((written & index) && (!mag || mag > (4096u >> h.shift) || update[h.rm] <= i)) {
+			uniform = false;
+			continue;
+		}
+		check |= base;
+		if (h.shift) {
+			scaled |= index;
+			if (h.shift > shift)
+				shift = h.shift;
+		} else
+			check |= index;
+		e->vec_indexed[i] = 1;
+		if (fp64 && h.size == 16 && !((mag << h.shift) & 7u)) {
+			aligned |= base | (h.shift ? 0u : index);
+			e->vec_indexed[i] = 8;
+		} else
+			uniform = false;
+		if (mag)
+			e->stride_proven = true;
+	}
+	if (!check)
+		return 0;
+	unsigned n = 0;
+	const unsigned bits = C64_APERTURE_BITS;
+	if (aligned) {
+		rv_li(e, R_T2, (UINT64_MAX << bits) | 7u);
+		pointer_guard(e, aligned, R_T2, 0);
+		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	if (scaled) {
+		pointer_guard(e, scaled, 0, bits - shift);
+		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	if (check & ~(aligned | scaled)) {
+		pointer_guard(e, check & ~(aligned | scaled), 0, bits);
+		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	e->checked_gpr |= (check | scaled) & ~written;
+	/* Only full .2D arithmetic and proven Q transfers can reach this
+		back edge. All of them preserve VL=2, e64, m1, including FP resumes. */
+	if (uniform) {
+		e->vset_word = rv_vset(8);
+		e->q_size = 8;
+		rv_put(e, e->vset_word);
+	}
+	return n;
+}
+
 /* A single cold exit handles every failed entry proof before any guest
 	instruction retires. Self edges bypass guards for invariant registers. */
 unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 33]) {
 	uint32_t written = 0, pointers = 0, scaled_idx = 0, sxtw_idx = 0, small_idx = 0, vec_writes = 0;
+	bool indexed = false, fp64 = false;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
-		if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h))
+		if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h)) {
 			vec_writes |= h.effects.write_gpr;
+			indexed |= h.id == C64_H_V_INDEXED;
+			fp64 |= full_double_op(&h);
+		}
 	}
 	e->word_guards |= (e->loop_flag_sreg && !e->loop_flag_save) ? 0u : e->deferred_zext_iter1;
 	e->nonneg32_guards &= ~vec_writes;
@@ -156,41 +276,33 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			if (self && !(loop_proven & (UINT32_C(1) << g)) && !rv_has(e, C64_BIASED) &&
 				w_cnt == 1) {
 				const c64_ir_op *step = &u->ops[u->definitions[lv - 1]];
-				if ((step->tag == C64_IR_ADD || step->tag == C64_IR_SUB) &&
-					step->type == C64_I64 && step->a && step->b) {
-					const c64_ir_op *sa = &u->ops[u->definitions[step->a - 1]];
-					const c64_ir_op *sb = &u->ops[u->definitions[step->b - 1]];
-					if (sa->tag == C64_IR_IMPORT && sa->reg == g && sb->tag == C64_IR_CONST) {
-						int64_t raw = (int64_t)sb->imm;
-						uint64_t mag = raw < 0 ? (uint64_t)(-raw) : (uint64_t)raw;
-						if (mag > 0 && mag <= 4096) {
-							for (uint32_t j = 0; j < u->count; ++j) {
-								const c64_ir_op *q = &u->ops[j];
-								if (q->tag == C64_IR_SIDE_EXIT &&
-									(e->diamond_dst[j] || q->imm == u->entry.value))
-									break;
-								if ((q->tag != C64_IR_LOAD && q->tag != C64_IR_STORE) ||
-									!e->guarded[j])
-									continue;
-								c64_pointer_proof proof;
-								if (!c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), &proof) ||
-									proof.constant || proof.offset < -4096 || proof.offset > 4096)
-									continue;
-								bool ok_ptr =
-									!proof.indexed &&
-									u->ops[u->definitions[proof.base - 1]].reg == g;
-								bool ok_idx =
-									proof.index && !proof.index_sxtw && rv_has(e, C64_INDEX_GUARD) &&
-									mag <= 512 &&
-									u->ops[u->definitions[proof.index - 1]].reg == g &&
-									!((written | vec_writes) &
-										(UINT32_C(1) << u->ops[u->definitions[proof.base - 1]].reg));
-								if (ok_ptr || ok_idx) {
-									loop_proven |= UINT32_C(1) << g;
-									e->stride_proven = true;
-									break;
-								}
-							}
+				uint64_t mag = stride_magnitude(u, step, g);
+				if (mag > 0 && mag <= 4096) {
+					for (uint32_t j = 0; j < u->count; ++j) {
+						const c64_ir_op *q = &u->ops[j];
+						if (q->tag == C64_IR_SIDE_EXIT &&
+							(e->diamond_dst[j] || q->imm == u->entry.value))
+							break;
+						if ((q->tag != C64_IR_LOAD && q->tag != C64_IR_STORE) ||
+							!e->guarded[j])
+							continue;
+						c64_pointer_proof proof;
+						if (!c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), &proof) ||
+							proof.constant || proof.offset < -4096 || proof.offset > 4096)
+							continue;
+						bool ok_ptr =
+							!proof.indexed &&
+							u->ops[u->definitions[proof.base - 1]].reg == g;
+						bool ok_idx =
+							proof.index && !proof.index_sxtw && rv_has(e, C64_INDEX_GUARD) &&
+							mag <= 512 &&
+							u->ops[u->definitions[proof.index - 1]].reg == g &&
+							!((written | vec_writes) &
+								(UINT32_C(1) << u->ops[u->definitions[proof.base - 1]].reg));
+						if (ok_ptr || ok_idx) {
+							loop_proven |= UINT32_C(1) << g;
+							e->stride_proven = true;
+							break;
 						}
 					}
 				}
@@ -243,7 +355,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 							((vec_writes | e->aligned_bases) & (UINT32_C(1) << ig)))
 							continue;
 						int64_t step = (int64_t)ib->imm;
-						if (step <= 0 || ((uint64_t)step << shift) > 4096)
+						if (step <= 0 || (uint64_t)step > (4096u >> shift))
 							continue;
 						unsigned iw_cnt = 0;
 						bool iw_match = false;
@@ -310,11 +422,13 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			}
 		}
 		if (pass) {
-			e->pass1_guards = count;
-			e->loop = rv_offset(e);
 			e->q_size = 0;
 			e->vset_word = 0;
 			e->vset_pos = 0;
+			if (indexed)
+				count += vector_index_guards(e, u, written, vec_writes, fp64, exits + count);
+			e->pass1_guards = count;
+			e->loop = rv_offset(e);
 		}
 		uint32_t check = !self ? pointers
 								: (pointers & (pass ? (written & ~loop_proven)

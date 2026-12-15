@@ -656,6 +656,8 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 	unsigned fa = fused ? get_scalar_fp(e, h->ra, in_size, F2) : 0;
 	if (i >= e->sfp_batch_end) {
 		unsigned end = scalar_batch_end(e, h, i);
+		if (end > i + 1)
+			rv_v_save_batch_nx(e, i);
 		e->sfp_batch_cold = e->vec_cold_count;
 		if (!rv_v_fp_cold(e, i))
 			return;

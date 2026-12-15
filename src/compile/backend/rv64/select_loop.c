@@ -82,10 +82,10 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		if (op_a->tag != C64_IR_IMPORT || op_a->reg != ga || op_b->tag != C64_IR_CONST)
 			continue;
 		int64_t raw = (int64_t)(wide ? op_b->imm : c64_sign_extend(op_b->imm, 32));
-		if (step->tag == C64_IR_SUB)
-			raw = -raw;
 		if (!raw || raw < -2047 || raw > 2047)
 			continue;
+		if (step->tag == C64_IR_SUB)
+			raw = -raw;
 		const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2, R_A1};
 		unsigned sreg = 0;
 		bool is_fp = false;
@@ -214,7 +214,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
 	bool reads_fpsr = false, has_vxsat = false;
-	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0;
+	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0, indexed_loads = 0;
 	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_f32 = 0, sfp_f64 = 0,
 			sfp_bad = 0, sfp_no_pin = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
@@ -251,7 +251,12 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 						rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
 		if (is_128) {
 			vec_read |= h.effects.read_vec;
-			if (!h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL)
+			/* A preceding indexed load already made its Q register dirty.
+				Keep it pinned through an in-place multiply and the back edge. */
+			if (h.id == C64_H_V_INDEXED && h.load)
+				indexed_loads |= h.effects.write_vec;
+			if (!h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL &&
+				!(indexed_loads & h.effects.write_vec))
 				scalar_touched |= h.effects.write_vec;
 			else
 				vec_written |= h.effects.write_vec;

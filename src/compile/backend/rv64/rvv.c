@@ -429,7 +429,8 @@ struct rv_vec_cold *rv_v_alloc_vec_cold(rv_emitter *e, unsigned i) {
 								.f_double = e->f_double,
 								.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
 								.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat,
-								.defer_flag = rv_v_needs_defer_flag(e, i)};
+								.defer_flag = rv_v_needs_defer_flag(e, i),
+								.replay_fail = true};
 	return vc;
 }
 

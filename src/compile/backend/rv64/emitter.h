@@ -6,6 +6,13 @@
 /* Private state for lowering one already lifted unit. */
 enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128 };
 enum { RV_SF_ADD = 1, RV_SF_SUB = 2, RV_SF_OR = 3, RV_SF_XOR = 4 };
+enum { RV_FP_TINY_LIMIT = 8 };
+typedef struct {
+	enum { RV_FP_SCALAR, RV_FP_VECTOR, RV_FP_PRECISION } kind;
+	unsigned size, tmp, mask;
+	uint32_t tiny_dsts; /* Host F or V registers holding possible minimum normals. */
+	bool sets_nx;
+} rv_fp_result;
 typedef struct {
 	c64_artifact *art;
 	const c64_ir *unit;
@@ -17,16 +24,18 @@ typedef struct {
 	uint32_t f_loaded, f_dirty, f_double;
 	uint8_t f_reg[32];
 	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
-		defer_mutation, f_ever_used, fflags_pending, stride_proven, fp_batch_active, hoist_t3;
-	uint32_t fp_batch_origin, fp_batch_q_dirty, fp_batch_written, fp_batch_mul_dsts;
-	uint32_t fp_batch_f_dirty, fp_batch_f_double;
-	bool fp_batch_has_mul, loop_defers_fflags, scalar_fp_pending,
-		rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
+		defer_mutation, f_ever_used, fflags_pending, stride_proven, hoist_t3;
+	struct rv_fp_batch {
+		uint32_t origin, end, dsts, tiny;
+		bool sets_nx;
+	} fp_batch;
+	bool loop_defers_fflags, scalar_fp_pending, rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
 	uint32_t loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
 	uint32_t last_aes_origin, last_aes_word_off;
 	uint8_t last_aes_rd;
 	bool last_aes_valid, last_aes_dec;
-	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, fp_flags_stub;
+	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, nx_in_a0_at, nx_in_a3_at;
+	bool has_fp_flags;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
@@ -50,6 +59,9 @@ typedef struct {
 	c64_value a0_val;
 	c64_condition pred_cond;
 	unsigned tramp_count;
+	/* Per guest origin, zero means no indexed address proof. Otherwise
+		the value is the permitted RVV element width in bytes. */
+	uint8_t vec_indexed[C64_BLOCK_INSNS];
 	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
 		and cold records are initialized by their producers. */
 	uint8_t instrumentation[C64_CODE_WORDS];
@@ -66,9 +78,12 @@ typedef struct {
 	bool diamond_join[C64_BLOCK_INSNS];
 	struct rv_vec_cold {
 		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
+		uint32_t fp_branch, fp_resume;
+		rv_fp_result fp_probe;
+		uint8_t fp_acc, fp_backup; /* Distinct only for an in-place speculative FMA. */
 		uint32_t hi_tlb_br, hi_tlb_resume;
 		uint32_t f_dirty, f_double;
-		bool sync_exit, flush_fflags, flush_vxsat, defer_flag;
+		bool sync_exit, flush_fflags, flush_vxsat, defer_flag, saved_nx, replay_fail;
 		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
 	} vec_cold[C64_BLOCK_INSNS];
 	uint32_t last[RV_VALUES], uses[RV_VALUES];

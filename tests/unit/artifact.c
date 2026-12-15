@@ -90,6 +90,7 @@ static void codec(void) {
 		C64_CHECK(c64_artifact_validate(&b) == C64_ERR_FORMAT);                                        \
 	} while (0)
 	INVALID(b.key.abi++);
+	INVALID(b.key.abi = 10); /* Native code predating the replay marker contract. */
 	INVALID(b.key.pc.value += 2);
 	INVALID(b.key.exact = 2);
 	INVALID(b.relocs[0].offset++);

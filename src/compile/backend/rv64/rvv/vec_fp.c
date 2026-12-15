@@ -24,15 +24,24 @@ void rv_v_guard_fflags(rv_emitter *e, struct rv_vec_cold *vc) {
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 }
 
-/* Share one local routine per block. t0 is the alternate link register.
-	On NV leave both fflags and the nonzero t1 intact for the caller's replay.
-	Otherwise FPCR == 0 and all signaling self-compares passed, so the rounded
-	results are final. Only NX without UF can still need a tininess probe. */
-static void emit_fp_flags_stub(rv_emitter *e) {
-	uint32_t skip = rv_edge(e, rv_j(0, 0));
-	e->fp_flags_stub = rv_offset(e);
-	rv_put(e, rv_i(RV_IMM, R_T2, 7, R_A0, 16));
-	uint32_t invalid = rv_edge(e, rv_b(1, R_T2, 0, 0));
+/* An earlier lane or operation can set NX before another forces replay.
+	Save just the incoming flags in a3, which FP groups leave untouched. */
+void rv_v_save_batch_nx(rv_emitter *e, unsigned i) {
+	if (!e->fflags_pending && !e->loop_defers_fflags)
+		return;
+	if (i && e->nx_in_a3_at == i)
+		return;
+	if (i && e->nx_in_a0_at == i)
+		rv_move(e, R_A3, R_A0);
+	else
+		rv_put(e, rv_csr(R_A3, 2, 0, 1));
+}
+
+/* One cold routine per block. t0 is the alternate link register. Invalid
+	results and minimum-normal probe hits both arrive with t1 >= 16. */
+void rv_v_fp_flags_stub(rv_emitter *e) {
+	rv_put(e, rv_i(RV_IMM, R_T2, 3, R_T1, 16)); /* sltiu */
+	uint32_t invalid = rv_edge(e, rv_b(0, R_T2, 0, 0));
 	rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
 	/* Index by DZ:OF:UF. Low to high nibbles contain the corresponding
 		FPSR masks 0, 8, 4, 12, 2, 10, 6, 14. t1 already excludes NX. */
@@ -41,60 +50,53 @@ static void emit_fp_flags_stub(rv_emitter *e) {
 	rv_alu(e, R_T2, 5, R_T2, R_T1, 0);
 	rv_put(e, rv_i(RV_IMM, R_T2, 7, R_T2, 14));
 	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_A0, 1));
-	rv_put(e, rv_i(RV_IMM, R_A0, 7, R_A0, 2));
-	rv_alu(e, R_A0, 3, R_A0, R_T1, 0); /* sltu a0, UF, NX */
 	rv_shift_i(e, R_T1, R_T1, 4, C64_SHIFT_LSL);
 	rv_alu(e, R_T2, 6, R_T2, R_T1, 0);
 	rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), offsetof(c64_guest_context, fpsr)));
 	rv_alu(e, R_T2, 6, R_T2, R_T1, 0);
 	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T2, offsetof(c64_guest_context, fpsr)));
-	rv_addi(e, R_T1, 0, 0);
-	rv_bind(e, invalid, rv_offset(e));
+	if (e->art->key.exact)
+		rv_addi(e, R_T1, 0, 0);
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
-	rv_bind(e, skip, rv_offset(e));
+	rv_bind(e, invalid, rv_offset(e));
+	/* The resume JAL is pinned to four bytes by its relocation. Skip it
+		on replay. Measured code inserts counters, so use a branch there. */
+	rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, e->art->key.exact ? 0 : 4));
 }
 
-static uint32_t guard_arithmetic(rv_emitter *e, struct rv_vec_cold *vc) {
-	read_fflags(e);
-	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_A0, 0x1e));
-	uint32_t ordinary = rv_edge(e, rv_b(0, R_T1, 0, 0));
-	if (!e->fp_flags_stub)
-		emit_fp_flags_stub(e);
-	rv_bind(e, rv_edge(e, rv_j(R_T0, 0)), e->fp_flags_stub);
-	/* The same branch handles NV and all tiny checks below. In the
-		latter case t1 holds the nonzero minimum-normal comparison value. */
-	uint32_t replay = rv_offset(e);
-	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
-	rv_bind(e, ordinary, rv_offset(e));
-	return replay;
+/* Shift away the sign at the result width. Only a rounded minimum normal
+	can hide before-rounding tininess when RV64 reports NX without UF. */
+static void min_normal(rv_emitter *e, unsigned rd, unsigned size) {
+	if (size == 4)
+		rv_li(e, rd, 1u << 24);
+	else if (rv_has(e, C64_ZBS))
+		rv_put(e, rv_scalar(RV_BSETI, rd, 0, 53));
+	else {
+		rv_addi(e, rd, 0, 1);
+		rv_shift_i(e, rd, rd, 53, C64_SHIFT_LSL);
+	}
+}
+
+static void probe_result(rv_emitter *e, rv_fp_result r, unsigned q, unsigned cmp) {
+	if (r.kind == RV_FP_SCALAR) {
+		bool dbl = r.size == 8;
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_T0, q, 0));
+		rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
+	} else {
+		rv_v_op(e, 37, VI, r.tmp, q, 1);         /* vsll.vi */
+		rv_v_op(e, 24, VX, r.mask, r.tmp, cmp); /* vmseq.vx */
+		rv_v_op(e, 16, MVV, R_T0, r.mask, 16);  /* vcpop.m */
+	}
 }
 
 static void guard_tiny(rv_emitter *e, struct rv_vec_cold *vc, rv_fp_result r, uint32_t replay) {
-	/* Only an inexact result rounded to exactly +/-min_normal can hide
-		before-rounding tininess. Shift out the sign at the result width. */
-	bool dbl = r.size == 8;
-	if (dbl && rv_has(e, C64_ZBS))
-		rv_put(e, rv_scalar(RV_BSETI, R_T1, 0, 53));
-	else if (dbl) {
-		rv_addi(e, R_T1, 0, 1);
-		rv_shift_i(e, R_T1, R_T1, 53, C64_SHIFT_LSL);
-	} else {
-		rv_li(e, R_T1, 1u << 24);
-	}
+	min_normal(e, R_T1, r.size);
 	while (r.tiny_dsts) {
 		unsigned q = (unsigned)__builtin_ctz(r.tiny_dsts);
 		r.tiny_dsts &= r.tiny_dsts - 1u;
-		uint32_t branch;
-		if (r.kind == RV_FP_SCALAR) {
-			rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_T2, q, 0));
-			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T2, 1, R_T2, 1));
-			branch = rv_edge(e, rv_b(0, R_T2, R_T1, 0));
-		} else {
-			rv_v_op(e, 37, VI, r.tmp, q, 1);          /* vsll.vi */
-			rv_v_op(e, 24, VX, r.mask, r.tmp, R_T1); /* vmseq.vx */
-			rv_v_op(e, 16, MVV, R_T0, r.mask, 16);   /* vcpop.m */
-			branch = rv_edge(e, rv_b(1, R_T0, 0, 0));
-		}
+		probe_result(e, r, q, R_T1);
+		uint32_t branch = rv_edge(e, r.kind == RV_FP_SCALAR ? rv_b(0, R_T0, R_T1, 0)
+															: rv_b(1, R_T0, 0, 0));
 		if (replay == UINT32_MAX)
 			vc->fail[vc->fail_count++] = branch;
 		else
@@ -102,13 +104,70 @@ static void guard_tiny(rv_emitter *e, struct rv_vec_cold *vc, rv_fp_result r, ui
 	}
 }
 
+void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub) {
+	rv_bind(e, vc->fp_branch, rv_offset(e));
+	rv_fp_result r = vc->fp_probe;
+	if (r.tiny_dsts) {
+		/* OF/DZ can belong to a different operation or lane. Check for
+			before-rounding tininess before publishing any of its flags.
+			UF already entails UFC and IXC, so it never needs this probe. */
+		rv_put(e, rv_i(RV_IMM, R_T2, 7, R_A0, 2));
+		uint32_t uf = rv_edge(e, rv_b(1, R_T2, 0, 0));
+		min_normal(e, R_T2, r.size);
+		while (r.tiny_dsts) {
+			unsigned q = (unsigned)__builtin_ctz(r.tiny_dsts);
+			r.tiny_dsts &= r.tiny_dsts - 1u;
+			probe_result(e, r, q, R_T2);
+			if (r.kind == RV_FP_SCALAR) {
+				rv_alu(e, R_T0, 4, R_T0, R_T2, 0);
+				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1)); /* seqz */
+			}
+			/* A match forces the same replay as NV without another branch. */
+			rv_shift_i(e, R_T0, R_T0, 4, C64_SHIFT_LSL);
+			rv_alu(e, R_T1, 6, R_T1, R_T0, 0);
+		}
+		rv_bind(e, uf, rv_offset(e));
+	}
+	rv_bind(e, rv_edge(e, rv_j(R_T0, 0)), stub);
+	uint32_t invalid = UINT32_MAX;
+	if (e->art->key.exact)
+		invalid = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	rv_bind(e, rv_edge(e, rv_j(0, 0)), vc->fp_resume);
+	rv_bind(e, invalid, rv_offset(e));
+	/* Only replay reaches here. The FPCR check precedes the FMA and
+		jumps past this restore, while a successful dispatch resumed above. */
+	if (vc->fp_acc != vc->fp_backup)
+		rv_v_op(e, 23, VV, vc->fp_acc, 0, vc->fp_backup);
+}
+
 void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_result result) {
 	uint32_t replay = UINT32_MAX;
-	if (result.kind == RV_FP_PRECISION || !result.sets_nx)
+	bool arithmetic = result.kind != RV_FP_PRECISION && result.sets_nx;
+	if (!arithmetic) {
 		rv_v_guard_fflags(e, vc);
-	else
-		replay = guard_arithmetic(e, vc);
-	bool flush_nx_now = !e->loop_defers_fflags && i + 1 >= e->last_simd &&
+	} else {
+		e->has_fp_flags = true;
+		read_fflags(e);
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_A0, 0x1e));
+		/* The tiny probe leaves its nonzero comparison constant in t1.
+			Reuse this branch and its split-code trampoline for replay. */
+		replay = rv_offset(e);
+		vc->fp_branch = rv_edge(e, rv_b(1, R_T1, 0, 0));
+		if (vc->origin != i || result.kind == RV_FP_VECTOR) {
+			vc->fp_probe = result;
+			vc->saved_nx = vc->flush_fflags;
+		}
+	}
+	/* Adjacent groups can reuse this read. The partial-vector epilogue
+		uses a0 to zero the high half, so exclude those results. */
+	if (result.kind != RV_FP_VECTOR || (e->unit->origins[i].word & rv_v_bit(30)))
+		e->nx_in_a0_at = i + 1;
+	/* A suffix of guarded indexed transfers cannot change fflags. Drain
+		IXC with this read so a trailing store or loop exit sees it too. */
+	unsigned next = i + 1;
+	while (next < e->last_simd && e->vec_indexed[next])
+		++next;
+	bool flush_nx_now = !e->loop_defers_fflags && next >= e->last_simd &&
 						(result.sets_nx || e->fflags_pending);
 	if (result.tiny_dsts || flush_nx_now) {
 		uint32_t exact = rv_edge(e, rv_b(0, R_A0, 0, 0));
@@ -122,43 +181,38 @@ void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_res
 		}
 		rv_bind(e, exact, rv_offset(e));
 	}
-	/* The ordinary path may retain NX. The exception path has already
-		committed all sticky flags and leaves zero for any later drain. */
+	/* A successful cold dispatch cleared fflags and committed all sticky
+		bits, so skip both the ordinary NX probes and the final IXC drain. */
+	if (arithmetic)
+		vc->fp_resume = rv_offset(e);
 	e->fflags_pending = !flush_nx_now && (result.sets_nx || e->fflags_pending);
 }
 
-static void precision_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
-	bool widen = (h->word & rv_v_bit(12)) != 0, upper = h->length == 16;
+static void narrow_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
+	bool upper = h->length == 16;
 	/* Keep dirty destinations, aliases and FCVTN2's low half intact until
 		all guards pass. Allocate scratch before recording any cold spills. */
-	bool direct = (widen || !upper) && h->rd != h->rn && !(e->q_dirty & rv_v_bit(h->rd));
+	bool direct = !upper && h->rd != h->rn && !(e->q_dirty & rv_v_bit(h->rd));
 	unsigned result = direct ? h->rd : rv_v_scratch(e, &reserved);
 	unsigned mask = rv_v_scratch(e, &reserved);
-	unsigned tmp = widen ? 0u : rv_v_scratch(e, &reserved);
+	unsigned tmp = rv_v_scratch(e, &reserved);
 	struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
 	if (!vc)
 		return;
-	unsigned src = h->rn;
-	if (widen && upper) {
-		rv_v_op(e, 15, VI, mask, src, 1); /* vslidedown.vi at e64,m1 */
-		src = mask;
-	} else if (!widen && !upper) {
-		/* Tail-undisturbed narrowing keeps the high 64 bits zero. */
+	/* Tail-undisturbed narrowing keeps the high 64 bits zero. */
+	if (!upper)
 		rv_v_op(e, 23, VI, result, 0, 0);
-	}
 	/* VL=2, e32,mf2 makes the wide operand e64,m1 at every VLEN. */
 	rv_v_set_word(e, rv_v_half_config(4), 0);
-	rv_v_op(e, 18, FVV, result, src, widen ? RV_VFWCVT_F_F : RV_VFNCVT_F_F);
-	if (widen)
-		rv_v_config(e, 8);
+	rv_v_op(e, 18, FVV, result, h->rn, RV_VFNCVT_F_F);
 	/* Signaling vmflt catches canonicalized quiet NaNs for payload replay. */
 	rv_v_op(e, 27, FVV, mask, result, result);
-	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_PRECISION, .size = 4, .sets_nx = !widen,
-											.tiny_dsts = widen ? 0u : rv_v_bit(result),
+	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_PRECISION, .size = 4, .sets_nx = true,
+											.tiny_dsts = rv_v_bit(result),
 											.tmp = tmp, .mask = mask});
 	if (!direct) {
 		rv_v_config(e, 8);
-		if (!widen && upper)
+		if (upper)
 			rv_v_op(e, 14, VI, h->rd, result, 1); /* vslideup.vi preserves lane 0 */
 		else
 			rv_v_op(e, 23, VV, h->rd, 0, result);
@@ -280,21 +334,92 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	}
 }
 
-bool rv_v_is_vec_fp_op(const c64_helper *h) {
-	return !h->count && h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS && rv_vector_form(h);
+/* Widening is exact except for NaN handling and produces full .2D vectors.
+	Narrowing, partial results and changes of result width end the run. */
+static unsigned batch_width(const c64_helper *h) {
+	if (h->id == C64_H_VFP_PRECISION && (h->word & rv_v_bit(12)))
+		return 8;
+	if (h->length == 16 && h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS)
+		return h->size;
+	return 0;
+}
+
+static bool product(c64_helper_id id) {
+	return id == C64_H_VFMUL || id == C64_H_VFMLA || id == C64_H_VFMLS;
+}
+
+static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
+	unsigned width = batch_width(h);
+	if (!width)
+		return;
+	struct rv_fp_batch batch = {.origin = i, .end = i};
+	c64_helper next;
+	for (;;) {
+		uint32_t bit = rv_v_bit(h->rd);
+		/* Keep each pending product live until its probe. Leave room for
+			the next instruction's inputs, mask and shifted result scratch. */
+		if ((batch.tiny & bit) || __builtin_popcount(batch.dsts | bit) > 24)
+			break;
+		if (product(h->id)) {
+			if (__builtin_popcount(batch.tiny) == RV_FP_TINY_LIMIT)
+				break;
+			batch.tiny |= bit;
+		}
+		batch.dsts |= bit;
+		batch.sets_nx |= h->id != C64_H_VFP_PRECISION;
+		unsigned end = ++batch.end;
+		if (end == e->unit->instructions || e->diamond_join[end] ||
+			e->unit->origins[end].opcode != C64_OP_SIMD ||
+			!c64_helper_classify(e->unit->origins[end].word, &next) ||
+			batch_width(&next) != width || !rv_vector_form(&next))
+			break;
+		h = &next;
+	}
+	if (batch.end == i + 1)
+		return;
+	/* Save old accumulators once. All speculative writes, including FMLA
+		and in-place conversions, can then use their guest Q registers. */
+	uint32_t dirty = batch.dsts & (e->q_dirty | e->f_dirty);
+	while (dirty) {
+		unsigned q = (unsigned)__builtin_ctz(dirty);
+		dirty &= dirty - 1u;
+		rv_v_flush_scalar_one(e, q);
+		rv_v_flush_one(e, q);
+	}
+	if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+		return;
+	e->fp_batch = batch;
+}
+
+static void widen_emit(rv_emitter *e, const c64_helper *h, unsigned result, unsigned mask) {
+	unsigned src = h->rn;
+	if (h->length == 16) {
+		rv_v_op(e, 15, VI, mask, src, 1); /* vslidedown.vi at e64,m1 */
+		src = mask;
+	} else if (src == result) {
+		/* A widening conversion needs disjoint source and destination. */
+		rv_v_op(e, 23, VV, mask, 0, src);
+		src = mask;
+	}
+	rv_v_set_word(e, rv_v_half_config(4), 0);
+	rv_v_op(e, 18, FVV, result, src, RV_VFWCVT_F_F);
+	rv_v_config(e, 8);
 }
 
 void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
-	bool batchable = rv_v_is_vec_fp_op(h);
+	bool widen = h->id == C64_H_VFP_PRECISION;
+	if (widen && !(h->word & rv_v_bit(12))) {
+		narrow_emit(e, h, i, reserved);
+		return;
+	}
 	bool elem = h->id == C64_H_VFMUL_ELEM || h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM;
 	bool is_sqrt = h->id == C64_H_VUCVTF;
 	bool is_acc = h->id == C64_H_VFMLA || h->id == C64_H_VFMLS ||
 					h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM;
-	bool needs_tiny = h->id == C64_H_VFMUL || h->id == C64_H_VFMLA || h->id == C64_H_VFMLS ||
-						h->id == C64_H_VFDIV || elem;
+	bool needs_tiny = product(h->id) || h->id == C64_H_VFDIV || elem;
 	unsigned op_fn;
 	switch (h->id) {
-	case C64_H_VFP_PRECISION: precision_emit(e, h, i, reserved); return;
+	case C64_H_VFP_PRECISION: op_fn = 18; break;
 	case C64_H_VFADD: op_fn = 0; break;
 	case C64_H_VFSUB: op_fn = 2; break;
 	case C64_H_VFMUL:
@@ -309,92 +434,64 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 	case C64_H_VUCVTF: op_fn = 19; break;
 	default: e->status = C64_ERR_FORMAT; return;
 	}
-	bool next_is_fp = false;
-	c64_helper nh = {0};
-	if (batchable && h->length == 16 && i + 1 < e->unit->instructions && !e->diamond_join[i + 1] &&
-		e->unit->origins[i + 1].opcode == C64_OP_SIMD) {
-		if (c64_helper_classify(e->unit->origins[i + 1].word, &nh) && rv_v_is_vec_fp_op(&nh) &&
-			nh.size == h->size && nh.length == h->length)
-			next_is_fp = true;
-	}
-	bool overwrites_mul =
-		e->fp_batch_active && (e->fp_batch_mul_dsts & rv_v_bit(h->rd)) != 0;
-	/* A clean in-place operand is recoverable from the guest context. */
-	bool safe_defer_dst =
-		batchable && !is_acc && !overwrites_mul &&
-		!(h->id == C64_H_VFMUL && next_is_fp && nh.rd == h->rd) &&
-		(e->fp_batch_active ? ((e->fp_batch_written & rv_v_bit(h->rd)) != 0)
-							: !(e->q_dirty & rv_v_bit(h->rd)));
-	bool defer_check = batchable && next_is_fp && safe_defer_dst;
-	if (defer_check && !e->fp_batch_active) {
-		if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
-			return;
-		e->fp_batch_active = true;
-		e->fp_batch_origin = i;
-		e->fp_batch_q_dirty = e->q_dirty;
-		e->fp_batch_f_dirty = e->f_dirty;
-		e->fp_batch_f_double = e->f_double;
-		e->fp_batch_written = 0;
-		e->fp_batch_has_mul = false;
-		e->fp_batch_mul_dsts = 0;
-	}
-	bool direct_dst = defer_check ||
-						(!e->fp_batch_active && !(e->q_dirty & rv_v_bit(h->rd)) && h->rd != h->rn &&
-						(is_sqrt || h->rd != h->rm) && !is_acc);
-	/* Evicting a speculative result would publish it to the replay context. */
-	if (e->fp_batch_active)
-		reserved |= e->fp_batch_written;
+	if (i >= e->fp_batch.end)
+		plan_batch(e, h, i);
+	const struct rv_fp_batch *batch = i < e->fp_batch.end ? &e->fp_batch : nullptr;
+	bool finish = !batch || i + 1 == batch->end;
+	bool nx = batch ? batch->sets_nx : !widen && h->id != C64_H_VFP_MINMAXNM && h->id != C64_H_VFP_MINMAX;
+	if (nx && (!batch || i == batch->origin))
+		rv_v_save_batch_nx(e, i);
+	if (batch)
+		reserved |= batch->dsts; /* Never evict a speculative result to context. */
+	bool direct = batch || (!(e->q_dirty & rv_v_bit(h->rd)) &&
+							(h->id != C64_H_VFP_MINMAX || (h->rd != h->rn && h->rd != h->rm)));
+	/* A load between products is a precise fault boundary. Keep the
+		per-product probe, but use the accumulator itself as the result and
+		reserve its old value for replay. Partial vectors need the high half. */
+	bool backup = is_acc && !direct && h->length == 16;
 	unsigned rhs = elem ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
-	unsigned result = direct_dst ? h->rd : rv_v_scratch(e, &reserved);
+	unsigned scratch = direct ? 0u : rv_v_scratch(e, &reserved);
+	unsigned result = direct || backup ? h->rd : scratch;
 	unsigned mask = rv_v_scratch(e, &reserved);
-	if (defer_check) {
-		rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
-		/* Signaling self-compare folds even quiet NaNs into sticky NV. */
-		rv_v_op(e, 27, FVV, mask, result, result);
-		e->fp_batch_written |= rv_v_bit(h->rd);
-		if (needs_tiny) {
-			e->fp_batch_has_mul = true;
-			e->fp_batch_mul_dsts |= rv_v_bit(result);
+	uint32_t tiny = batch ? batch->tiny : needs_tiny ? rv_v_bit(result) : 0u;
+	unsigned tmp = finish && tiny ? rv_v_scratch(e, &reserved) : 0u;
+	struct rv_vec_cold *vc = nullptr;
+	if (finish) {
+		/* Scratch spills and scalar input flushes have already committed.
+			Exclude every speculative Q write from the replay snapshot. */
+		vc = rv_v_fp_cold(e, batch ? batch->origin : i);
+		if (!vc)
+			return;
+		if (batch)
+			vc->q_dirty &= ~batch->dsts;
+		if (backup) {
+			vc->fp_acc = h->rd;
+			vc->fp_backup = (uint8_t)scratch;
 		}
-		return;
 	}
-	bool was_batch = e->fp_batch_active;
-	bool has_mul = needs_tiny || (was_batch && e->fp_batch_has_mul);
-	uint32_t mul_dsts = (was_batch ? e->fp_batch_mul_dsts : 0u) |
-						(needs_tiny ? rv_v_bit(result) : 0u);
-	unsigned tmp = 0;
-	if (has_mul) {
-		uint32_t tmp_res = reserved | mul_dsts | rv_v_bit(result) | rv_v_bit(mask);
-		tmp = rv_v_scratch(e, &tmp_res);
+	if (widen) {
+		widen_emit(e, h, result, mask);
+	} else {
+		if (h->length == 8)
+			rv_v_set_word(e, rv_v_two_s_config(), 0);
+		if (elem)
+			rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index); /* vrgather.vi */
+		if (is_acc && !direct)
+			rv_v_op(e, 23, VV, scratch, 0, h->rd);
+		rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
 	}
-	/* Scratch allocation may already have spilled old Q values. Only spill
-		registers still dirty here that were also dirty at the replay origin. */
-	struct rv_vec_cold *vc = rv_v_fp_cold(e, was_batch ? e->fp_batch_origin : i);
-	if (!vc)
-		return;
-	if (was_batch) {
-		vc->q_dirty &= e->fp_batch_q_dirty;
-		vc->f_dirty = e->fp_batch_f_dirty;
-		vc->f_double = e->fp_batch_f_double;
-	}
-	if (h->length == 8)
-		rv_v_set_word(e, rv_v_two_s_config(), 0);
-	if (elem)
-		rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index); /* vrgather.vi rhs, m, lane */
-	if (is_acc)
-		rv_v_op(e, 23, VV, result, 0, h->rd);
-	rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
 	if (h->id == C64_H_VFP_MINMAX) {
 		/* FMIN/FMAX can return the numeric operand for a quiet NaN. */
 		rv_v_op(e, 27, FVV, mask, h->rn, h->rn);
 		rv_v_op(e, 27, FVV, mask, h->rm, h->rm);
 	} else {
+		/* Signal on every NaN, even if a later op overwrites the payload. */
 		rv_v_op(e, 27, FVV, mask, result, result);
-		e->fp_batch_active = false;
 	}
-	bool sets_nx = h->id != C64_H_VFP_MINMAXNM && h->id != C64_H_VFP_MINMAX;
-	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_VECTOR, .size = h->size, .sets_nx = sets_nx,
-											.tiny_dsts = mul_dsts, .tmp = tmp, .mask = mask});
-	if (!direct_dst)
+	if (!finish)
+		return;
+	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_VECTOR, .size = widen ? 8u : h->size,
+											.sets_nx = nx, .tiny_dsts = tiny, .tmp = tmp, .mask = mask});
+	if (result != h->rd)
 		rv_v_op(e, 23, VV, h->rd, 0, result);
 }
