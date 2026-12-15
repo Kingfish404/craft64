@@ -22,14 +22,15 @@ bool rv_v_crypto_native(const c64_helper *h, unsigned flags) {
 }
 
 static void crypto_load_reads(rv_emitter *e, uint32_t reads) {
-	while (reads) {
-		unsigned rq = (unsigned)__builtin_ctz(reads);
+	uint64_t mask = reads;
+	while (mask) {
+		unsigned rq = (unsigned)__builtin_ctzll(mask);
 		if (e->f_dirty & rv_v_bit(rq)) {
 			rv_v_flush_scalar_one(e, rq);
 			e->q_loaded &= ~rv_v_bit(rq);
 		}
 		rv_v_load(e, rq);
-		reads &= reads - 1;
+		mask &= mask - 1u;
 	}
 }
 

@@ -732,15 +732,16 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		h->id == C64_H_SHLL;
 	if (!defer_vset)
 		rv_v_config(e, size);
-	uint32_t reads = h->effects.read_vec, reserved = reads | rv_v_bit(d);
+	uint64_t reads = h->effects.read_vec;
+	uint32_t reserved = h->effects.read_vec | rv_v_bit(d);
 	while (reads) {
-		unsigned rq = (unsigned)__builtin_ctz(reads);
+		unsigned rq = (unsigned)__builtin_ctzll(reads);
 		if (e->f_dirty & rv_v_bit(rq)) {
 			rv_v_flush_scalar_one(e, rq);
 			e->q_loaded &= ~rv_v_bit(rq);
 		}
 		rv_v_load(e, rq);
-		reads &= reads - 1;
+		reads &= reads - 1u;
 	}
 	int r = rv_v_alu_emit_perm_arith(e, h, i, d, n, m, size, reserved);
 	if (!r)

@@ -139,9 +139,10 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 		if (!has_simd && hoist_mask) {
 			builder.origin = 0;
 			unsigned emitted = 0;
-			while (hoist_mask && emitted < 6) {
-				unsigned g = (unsigned)__builtin_ctz(hoist_mask);
-				hoist_mask &= hoist_mask - 1;
+			uint64_t hm = hoist_mask;
+			while (hm && emitted < 6) {
+				unsigned g = (unsigned)__builtin_ctzll(hm);
+				hm &= hm - 1u;
 				(void)c64_lift_read(&builder, (c64_register){C64_REG_GPR, (uint8_t)g, 64});
 				++emitted;
 			}
@@ -210,12 +211,12 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 						}
 						if (pure && wmask && spc.value == term.target.value) {
 							c64_value old_v[31] = {0};
-							uint32_t m = wmask;
+							uint64_t m = wmask;
 							while (m) {
-								unsigned g = (unsigned)__builtin_ctz(m);
+								unsigned g = (unsigned)__builtin_ctzll(m);
 								old_v[g] = c64_lift_read(
 									&builder, (c64_register){C64_REG_GPR, (uint8_t)g, 64});
-								m &= m - 1;
+								m &= m - 1u;
 							}
 							c64_condition skip_cond = term.condition;
 							c64_guest_pc join_pc = term.target;
@@ -226,7 +227,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 							m = wmask;
 							uint64_t skip_credit = skip;
 							while (m) {
-								unsigned g = (unsigned)__builtin_ctz(m);
+								unsigned g = (unsigned)__builtin_ctzll(m);
 								c64_register reg = {C64_REG_GPR, (uint8_t)g, 64};
 								c64_value cur_v = c64_lift_read(&builder, reg);
 								c64_value sel = c64_ir_emit(
@@ -240,7 +241,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 												.mode = C64_SELECT});
 								skip_credit = 0;
 								c64_lift_write(&builder, reg, sel);
-								m &= m - 1;
+								m &= m - 1u;
 							}
 							i += skip;
 							pc = join_pc;
