@@ -14,7 +14,7 @@ The initial stack occupies eight 4 KiB pages below `0x1fffff000`, with 16-byte-a
 | 23 | `dup` | Share the open file description, offset and status flags in the lowest free slot. |
 | 24 | `dup3` | Replace the destination slot and optionally set close-on-exec. |
 | 25 | `fcntl` | Duplicate from a minimum slot, get or set descriptor flags, or get or set append and nonblocking status. |
-| 29 | `ioctl` | Report ENOTTY on a valid virtual descriptor and EBADF on a closed slot. |
+| 29 | `ioctl` | Report ENOTTY on a valid virtual descriptor and EBADF on a closed slot. Desktop mode additionally marshals DRM version and capability queries, dumb buffer creation/mapping/destruction, GEM close, and PRIME handle/descriptor conversion on DRM character devices. PRIME descriptors are translated through the desktop FD table. |
 | 35 | `unlinkat` | Remove a name created by this process in /tmp. Existing opens retain their data. |
 | 43 | `statfs` | Resolve a rooted path and emit the 120-byte AArch64 filesystem record. |
 | 44 | `fstatfs` | Emit filesystem geometry for a file, directory, pipe or synthetic standard stream. |

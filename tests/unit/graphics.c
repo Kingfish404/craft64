@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
 #include "bridge/graphics/internal.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 static int cfg[3], display, surface, gc, visual;
 static unsigned queries, reads, submissions;
@@ -158,7 +161,375 @@ static int put_shared(void *dpy, unsigned long xid, void *g, c64_host_ximage *im
 	return put_image(dpy, xid, g, im, sx, sy, dx, dy, w, h);
 }
 
+static int fence_host_fd = -1;
+static unsigned fence_installs;
+static bool fence_reject;
+
+static int export_fence(void *dpy, void *sync) {
+	C64_CHECK(dpy == &display && sync == &surface);
+	return fence_host_fd;
+}
+
+static int install_fence(int host_fd) {
+	++fence_installs;
+	C64_CHECK(host_fd == fence_host_fd && fcntl(host_fd, F_GETFD) >= 0);
+	if (fence_reject) {
+		C64_CHECK(close(host_fd) == 0);
+		errno = EMFILE;
+		return -1;
+	}
+	return host_fd + 1;
+}
+
+static void test_fence_export(void) {
+	c64_test_begin("EGL native fence export uses guest FD registration");
+	const c64_host_sym_desc *symbol = c64_graphics_find_egl_sym("eglDupNativeFenceFDANDROID");
+	C64_REQUIRE(symbol && symbol->custom);
+	static const c64_thunk_os_hooks hooks = {.install_host_fd = install_fence};
+	int (*export_fn)(void *, void *) = export_fence;
+	void *host_symbol;
+	memcpy(&host_symbol, &export_fn, sizeof(host_symbol));
+	c64_guest_context context = {.x = {(uintptr_t)&display, (uintptr_t)&surface}};
+	c64_native_frame frame = {.ctx = &context};
+	fence_host_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	C64_REQUIRE(fence_host_fd >= 0);
+	c64_host_thunk_set_os_hooks(&hooks);
+	C64_CHECK(symbol->custom(&frame, host_symbol) && context.x[0] == (uint64_t)fence_host_fd + 1);
+	C64_CHECK(fence_installs == 1 && fcntl(fence_host_fd, F_GETFD) >= 0);
+	fence_reject = true;
+	context.x[0] = (uintptr_t)&display;
+	C64_CHECK(symbol->custom(&frame, host_symbol) && (uint32_t)context.x[0] == UINT32_MAX);
+	C64_CHECK(fence_installs == 2 && fcntl(fence_host_fd, F_GETFD) == -1 && errno == EBADF);
+	fence_host_fd = -1;
+	context.x[0] = (uintptr_t)&display;
+	C64_CHECK(symbol->custom(&frame, host_symbol) && (uint32_t)context.x[0] == UINT32_MAX);
+	C64_CHECK(fence_installs == 2);
+	c64_host_thunk_set_os_hooks(nullptr);
+}
+
+static int mock_dup_calls;
+static int mock_close_calls;
+static int mock_closed_guest_fd = -1;
+static int mock_seen_host_fds[4];
+static size_t mock_seen_host_fd_count;
+static bool mock_sync_fail;
+
+static int mock_dup_guest_fd(int guest_fd) {
+	++mock_dup_calls;
+	if (guest_fd < 10 || guest_fd >= 20) {
+		errno = EBADF;
+		return -1;
+	}
+	return open("/dev/null", O_RDONLY | O_CLOEXEC);
+}
+
+static int mock_close_guest_fd(int guest_fd) {
+	++mock_close_calls;
+	mock_closed_guest_fd = guest_fd;
+	return 0;
+}
+
+static void *mock_create_image_ptr(void *dpy, void *ctx, uint32_t target, void *buf,
+								const intptr_t *attribs) {
+	C64_CHECK(dpy == &display && !ctx && target == 0x3270u && !buf && attribs);
+	mock_seen_host_fd_count = 0;
+	for (size_t i = 0; attribs[i] != C64_EGL_NONE; i += 2) {
+		if (attribs[i] == 0x3272 || attribs[i] == 0x3275 || attribs[i] == 0x3278 ||
+			attribs[i] == 0x3440) {
+			int fd = (int)attribs[i + 1];
+			C64_CHECK(fd >= 0 && fcntl(fd, F_GETFD) >= 0);
+			if (mock_seen_host_fd_count < 4)
+				mock_seen_host_fds[mock_seen_host_fd_count++] = fd;
+		}
+	}
+	return &surface;
+}
+
+static void *mock_create_image_khr(void *dpy, void *ctx, uint32_t target, void *buf,
+								const int32_t *attribs) {
+	C64_CHECK(dpy == &display && !ctx && target == 0x3270u && !buf && attribs);
+	mock_seen_host_fd_count = 0;
+	for (size_t i = 0; attribs[i] != C64_EGL_NONE; i += 2) {
+		if (attribs[i] == 0x3272 || attribs[i] == 0x3275) {
+			int fd = attribs[i + 1];
+			C64_CHECK(fd >= 0 && fcntl(fd, F_GETFD) >= 0);
+			if (mock_seen_host_fd_count < 4)
+				mock_seen_host_fds[mock_seen_host_fd_count++] = fd;
+		}
+	}
+	return &surface;
+}
+
+static int mock_sync_seen_fd;
+
+static void *mock_create_sync_ptr(void *dpy, uint32_t type, const intptr_t *attribs) {
+	C64_CHECK(dpy == &display && type == 0x3144u && attribs);
+	mock_sync_seen_fd = -99;
+	for (size_t i = 0; attribs[i] != C64_EGL_NONE; i += 2)
+		if (attribs[i] == 0x3145)
+			mock_sync_seen_fd = (int)attribs[i + 1];
+	return mock_sync_fail ? nullptr : &surface;
+}
+
+static void *mock_create_sync_khr(void *dpy, uint32_t type, const int32_t *attribs) {
+	C64_CHECK(dpy == &display && type == 0x3144u && attribs);
+	mock_sync_seen_fd = -99;
+	for (size_t i = 0; attribs[i] != C64_EGL_NONE; i += 2)
+		if (attribs[i] == 0x3145)
+			mock_sync_seen_fd = attribs[i + 1];
+	return mock_sync_fail ? nullptr : &surface;
+}
+
+static void test_dmabuf_and_fence_import(void) {
+	c64_test_begin("EGL DMA-BUF image and native fence sync FD translation");
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {4096}}, 3) == C64_OK);
+	static const c64_thunk_os_hooks hooks = {
+		.dup_guest_fd = mock_dup_guest_fd,
+		.close_guest_fd = mock_close_guest_fd,
+	};
+	c64_host_thunk_set_os_hooks(&hooks);
+
+	const c64_host_sym_desc *img = c64_graphics_find_egl_sym("eglCreateImage");
+	const c64_host_sym_desc *img_khr = c64_graphics_find_egl_sym("eglCreateImageKHR");
+	const c64_host_sym_desc *sync_fn = c64_graphics_find_egl_sym("eglCreateSync");
+	const c64_host_sym_desc *sync_khr = c64_graphics_find_egl_sym("eglCreateSyncKHR");
+	C64_REQUIRE(img && img->custom && img_khr && img_khr->custom);
+	C64_REQUIRE(sync_fn && sync_fn->custom && sync_khr && sync_khr->custom);
+
+	intptr_t ptr_attrs[] = {0x3272, 11, 0x3275, 12, 0x3278, 13, 0x3440, 14, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4096, ptr_attrs, sizeof(ptr_attrs), nullptr) == C64_OK);
+	c64_guest_context ctx = {.x = {(uintptr_t)&display, 0, 0x3270, 0, 4096}};
+	c64_native_frame frame = {.ctx = &ctx, .vm = vm};
+	void *(*img_cb)(void *, void *, uint32_t, void *, const intptr_t *) = mock_create_image_ptr;
+	void *hsym = nullptr;
+	memcpy(&hsym, &img_cb, sizeof(hsym));
+	mock_dup_calls = 0;
+	C64_CHECK(img->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&surface);
+	C64_CHECK(mock_dup_calls == 4 && mock_seen_host_fd_count == 4);
+	for (size_t i = 0; i < mock_seen_host_fd_count; ++i)
+		C64_CHECK(fcntl(mock_seen_host_fds[i], F_GETFD) == -1 && errno == EBADF);
+
+	int32_t int_attrs[] = {0x3272, 15, 0x3275, 16, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4096, int_attrs, sizeof(int_attrs), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&display, 0, 0x3270, 0, 4096}};
+	void *(*img_khr_cb)(void *, void *, uint32_t, void *, const int32_t *) = mock_create_image_khr;
+	memcpy(&hsym, &img_khr_cb, sizeof(hsym));
+	mock_dup_calls = 0;
+	C64_CHECK(img_khr->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&surface);
+	C64_CHECK(mock_dup_calls == 2 && mock_seen_host_fd_count == 2);
+	for (size_t i = 0; i < mock_seen_host_fd_count; ++i)
+		C64_CHECK(fcntl(mock_seen_host_fds[i], F_GETFD) == -1 && errno == EBADF);
+
+	/* Native fence import: success transfers ownership (keeps host FD open, closes guest FD). */
+	void *(*sync_cb)(void *, uint32_t, const intptr_t *) = mock_create_sync_ptr;
+	memcpy(&hsym, &sync_cb, sizeof(hsym));
+	intptr_t fence_ok[] = {0x3145, 17, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4096, fence_ok, sizeof(fence_ok), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&display, 0x3144, 4096}};
+	mock_sync_fail = false;
+	mock_close_calls = 0;
+	mock_closed_guest_fd = -1;
+	C64_CHECK(sync_fn->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&surface);
+	C64_CHECK(mock_sync_seen_fd >= 0 && fcntl(mock_sync_seen_fd, F_GETFD) >= 0);
+	C64_CHECK(mock_close_calls == 1 && mock_closed_guest_fd == 17);
+	C64_CHECK(close(mock_sync_seen_fd) == 0);
+
+	/* Failure closes duped host FD and preserves guest FD. */
+	mock_sync_fail = true;
+	ctx = (c64_guest_context){.x = {(uintptr_t)&display, 0x3144, 4096}};
+	C64_CHECK(sync_fn->custom(&frame, hsym) && ctx.x[0] == 0);
+	C64_CHECK(mock_sync_seen_fd >= 0 && fcntl(mock_sync_seen_fd, F_GETFD) == -1 && errno == EBADF);
+	C64_CHECK(mock_close_calls == 1);
+
+	/* Invalid guest FD passes -2 rather than -1 (EGL_NO_NATIVE_FENCE_FD_ANDROID). */
+	int32_t fence_bad[] = {0x3145, 99, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4096, fence_bad, sizeof(fence_bad), nullptr) == C64_OK);
+	void *(*sync_khr_cb)(void *, uint32_t, const int32_t *) = mock_create_sync_khr;
+	memcpy(&hsym, &sync_khr_cb, sizeof(hsym));
+	ctx = (c64_guest_context){.x = {(uintptr_t)&display, 0x3144, 4096}};
+	C64_CHECK(sync_khr->custom(&frame, hsym) && ctx.x[0] == 0 && mock_sync_seen_fd == -2);
+
+	/* Explicit -1 (EGL_NO_NATIVE_FENCE_FD_ANDROID) passes through untouched. */
+	int32_t fence_none[] = {0x3145, -1, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4096, fence_none, sizeof(fence_none), nullptr) == C64_OK);
+	mock_sync_fail = false;
+	mock_dup_calls = 0;
+	ctx = (c64_guest_context){.x = {(uintptr_t)&display, 0x3144, 4096}};
+	C64_CHECK(sync_khr->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&surface);
+	C64_CHECK(mock_dup_calls == 0 && mock_sync_seen_fd == -1 && mock_close_calls == 1);
+
+	c64_host_thunk_set_os_hooks(nullptr);
+	c64_vm_destroy(vm);
+}
+
+static const c64_host_sym_desc *find_gbm_sym(const char *name) {
+	size_t count = 0;
+	const c64_host_sym_desc *syms = c64_graphics_gbm_syms(&count);
+	for (size_t i = 0; i < count; ++i)
+		if (strcmp(syms[i].name, name) == 0)
+			return &syms[i];
+	return nullptr;
+}
+
+static int mock_gbm_dev_token;
+static int mock_gbm_bo_token;
+static int mock_gbm_dev_fd = -1;
+static unsigned mock_gbm_destroys;
+static bool mock_gbm_seen_null_mods;
+static uint64_t mock_gbm_seen_mod0;
+
+static void *mock_gbm_create_device(int fd) {
+	C64_CHECK(fd >= 0 && fcntl(fd, F_GETFD) >= 0);
+	mock_gbm_dev_fd = fd;
+	return &mock_gbm_dev_token;
+}
+
+static void mock_gbm_destroy_device(void *dev) {
+	C64_CHECK(dev == &mock_gbm_dev_token);
+	++mock_gbm_destroys;
+}
+
+static void *mock_gbm_create_mods2(void *dev, uint32_t w, uint32_t h, uint32_t fmt,
+								const uint64_t *mods, unsigned count, uint32_t flags) {
+	C64_CHECK(dev == &mock_gbm_dev_token && w == 64 && h == 32 && fmt == 0x34325241u && flags == 4u);
+	if (count == 0) {
+		mock_gbm_seen_null_mods = mods == nullptr;
+	} else {
+		C64_CHECK(count == 1 && mods != nullptr);
+		mock_gbm_seen_mod0 = mods[0];
+	}
+	return &mock_gbm_bo_token;
+}
+
+static void *mock_gbm_import(void *dev, uint32_t type, void *buf, uint32_t flags) {
+	C64_CHECK(dev == &mock_gbm_dev_token && flags == 4u);
+	mock_seen_host_fd_count = 0;
+	if (type == 0x5503u) {
+		const struct { int32_t fd; uint32_t w, h, stride, fmt; } *d = buf;
+		C64_CHECK(d->fd >= 0 && fcntl(d->fd, F_GETFD) >= 0 && d->w == 64 && d->h == 32);
+		mock_seen_host_fds[mock_seen_host_fd_count++] = d->fd;
+		return &mock_gbm_bo_token;
+	}
+	if (type == 0x5504u) {
+		const struct {
+			uint32_t w, h, fmt, num_fds;
+			int32_t fds[4], strides[4], offsets[4];
+			uint64_t modifier;
+		} *d = buf;
+		C64_CHECK(d->num_fds == 2 && d->modifier == UINT64_C(0x1234));
+		for (uint32_t i = 0; i < d->num_fds; ++i) {
+			C64_CHECK(d->fds[i] >= 0 && fcntl(d->fds[i], F_GETFD) >= 0);
+			mock_seen_host_fds[mock_seen_host_fd_count++] = d->fds[i];
+		}
+		return &mock_gbm_bo_token;
+	}
+	return nullptr;
+}
+
+static char *mock_gbm_format_name(uint32_t fmt, void *desc) {
+	char *out = desc;
+	out[0] = (char)(fmt & 0xffu);
+	out[1] = (char)((fmt >> 8) & 0xffu);
+	out[2] = (char)((fmt >> 16) & 0xffu);
+	out[3] = (char)((fmt >> 24) & 0xffu);
+	out[4] = '\0';
+	return out;
+}
+
+static void test_gbm_thunks(void) {
+	c64_test_begin("GBM device lifecycle, modifier allocation, DMA-BUF import and format naming");
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {4096}}, 3) == C64_OK);
+	static const c64_thunk_os_hooks hooks = {
+		.dup_guest_fd = mock_dup_guest_fd,
+		.install_host_fd = install_fence,
+	};
+	c64_host_thunk_set_os_hooks(&hooks);
+
+	const c64_host_sym_desc *s_create = find_gbm_sym("gbm_create_device");
+	const c64_host_sym_desc *s_get_fd = find_gbm_sym("gbm_device_get_fd");
+	const c64_host_sym_desc *s_destroy = find_gbm_sym("gbm_device_destroy");
+	const c64_host_sym_desc *s_mods2 = find_gbm_sym("gbm_bo_create_with_modifiers2");
+	const c64_host_sym_desc *s_import = find_gbm_sym("gbm_bo_import");
+	const c64_host_sym_desc *s_fname = find_gbm_sym("gbm_format_get_name");
+	C64_REQUIRE(s_create && s_get_fd && s_destroy && s_mods2 && s_import && s_fname);
+
+	void *hsym = nullptr;
+	c64_guest_context ctx = {.x = {12}};
+	c64_native_frame frame = {.ctx = &ctx, .vm = vm};
+	void *(*create_cb)(int) = mock_gbm_create_device;
+	memcpy(&hsym, &create_cb, sizeof(hsym));
+	C64_CHECK(s_create->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&mock_gbm_dev_token);
+	C64_CHECK(mock_gbm_dev_fd >= 0 && fcntl(mock_gbm_dev_fd, F_GETFD) >= 0);
+
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token}};
+	C64_CHECK(s_get_fd->custom(&frame, nullptr) && ctx.x[0] == 12);
+
+	/* Both count == 0 (implicit modifier) and count > 0 must succeed. */
+	void *(*mods2_cb)(void *, uint32_t, uint32_t, uint32_t, const uint64_t *, unsigned, uint32_t) =
+		mock_gbm_create_mods2;
+	memcpy(&hsym, &mods2_cb, sizeof(hsym));
+	mock_gbm_seen_null_mods = false;
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token, 64, 32, 0x34325241u, 0, 0, 4}};
+	C64_CHECK(s_mods2->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&mock_gbm_bo_token);
+	C64_CHECK(mock_gbm_seen_null_mods);
+
+	uint64_t mod_val = UINT64_C(0xdeadbeef);
+	C64_REQUIRE(c64_vm_write(vm, 4096, &mod_val, sizeof(mod_val), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token, 64, 32, 0x34325241u, 4096, 1, 4}};
+	C64_CHECK(s_mods2->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&mock_gbm_bo_token);
+	C64_CHECK(mock_gbm_seen_mod0 == mod_val);
+
+	/* GBM_BO_IMPORT_FD (0x5503) and GBM_BO_IMPORT_FD_MODIFIER (0x5504). */
+	void *(*imp_cb)(void *, uint32_t, void *, uint32_t) = mock_gbm_import;
+	memcpy(&hsym, &imp_cb, sizeof(hsym));
+	struct { int32_t fd; uint32_t w, h, stride, fmt; } fd_imp = {13, 64, 32, 256, 0x34325241u};
+	C64_REQUIRE(c64_vm_write(vm, 4096, &fd_imp, sizeof(fd_imp), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token, 0x5503, 4096, 4}};
+	C64_CHECK(s_import->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&mock_gbm_bo_token);
+	C64_CHECK(mock_seen_host_fd_count == 1 && fcntl(mock_seen_host_fds[0], F_GETFD) == -1 && errno == EBADF);
+
+	struct {
+		uint32_t w, h, fmt, num_fds;
+		int32_t fds[4], strides[4], offsets[4];
+		uint64_t modifier;
+	} mod_imp = {.w = 64, .h = 32, .fmt = 0x34325241u, .num_fds = 2, .fds = {14, 15}, .modifier = 0x1234};
+	C64_REQUIRE(c64_vm_write(vm, 4096, &mod_imp, sizeof(mod_imp), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token, 0x5504, 4096, 4}};
+	C64_CHECK(s_import->custom(&frame, hsym) && ctx.x[0] == (uintptr_t)&mock_gbm_bo_token);
+	C64_CHECK(mock_seen_host_fd_count == 2);
+	for (size_t i = 0; i < mock_seen_host_fd_count; ++i)
+		C64_CHECK(fcntl(mock_seen_host_fds[i], F_GETFD) == -1 && errno == EBADF);
+
+	/* gbm_format_get_name writes 5-byte FourCC into guest desc and returns guest desc pointer. */
+	char *(*fname_cb)(uint32_t, void *) = mock_gbm_format_name;
+	memcpy(&hsym, &fname_cb, sizeof(hsym));
+	ctx = (c64_guest_context){.x = {0x34325241u, 4200}};
+	C64_CHECK(s_fname->custom(&frame, hsym) && ctx.x[0] == 4200);
+	char name_out[5] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4200, name_out, sizeof(name_out), nullptr) == C64_OK);
+	C64_CHECK(strcmp(name_out, "AR24") == 0);
+
+	/* gbm_device_destroy releases host FD and removes device entry. */
+	void (*destroy_cb)(void *) = mock_gbm_destroy_device;
+	memcpy(&hsym, &destroy_cb, sizeof(hsym));
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token}};
+	C64_CHECK(s_destroy->custom(&frame, hsym) && mock_gbm_destroys == 1);
+	C64_CHECK(fcntl(mock_gbm_dev_fd, F_GETFD) == -1 && errno == EBADF);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_gbm_dev_token}};
+	C64_CHECK(s_get_fd->custom(&frame, nullptr) && (int32_t)ctx.x[0] == -1);
+
+	c64_host_thunk_set_os_hooks(nullptr);
+	c64_vm_destroy(vm);
+}
+
 void c64_test_graphics(void) {
+	test_fence_export();
+	test_dmabuf_and_fence_import();
+	test_gbm_thunks();
 	c64_test_begin("ARGB config matching, bridge damage, exposure, flip, alpha and resize polling");
 	c64_vm *vm;
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);

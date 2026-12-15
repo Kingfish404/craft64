@@ -356,4 +356,5 @@ uint64_t c64_thunk_gl_draw_elements_inst_bv(c64_native_frame *f, void *host_sym)
 const c64_host_sym_desc *c64_graphics_egl_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_gl_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_vk_syms(size_t *count);
+const c64_host_sym_desc *c64_graphics_gbm_syms(size_t *count);
 #endif

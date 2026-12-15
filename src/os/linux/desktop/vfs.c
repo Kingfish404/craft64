@@ -9,6 +9,7 @@
 #include <linux/random.h>
 #include <net/if.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -21,6 +22,179 @@
 #include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
+
+struct c64_drm_create_dumb {
+	uint32_t height, width, bpp, flags, handle, pitch;
+	uint64_t size;
+};
+
+struct c64_drm_map_dumb {
+	uint32_t handle, pad;
+	uint64_t offset;
+};
+
+struct c64_drm_get_cap {
+	uint64_t capability, value;
+};
+
+struct c64_drm_prime {
+	uint32_t handle, flags;
+	int32_t fd;
+};
+
+struct c64_drm_gem_close {
+	uint32_t handle, pad;
+};
+
+struct c64_drm_version {
+	int32_t major, minor, patchlevel;
+	struct {
+		uint64_t length, address;
+	} strings[3];
+};
+
+static_assert(sizeof(struct c64_drm_create_dumb) == 32);
+static_assert(sizeof(struct c64_drm_map_dumb) == 16);
+static_assert(sizeof(struct c64_drm_get_cap) == 16);
+static_assert(sizeof(struct c64_drm_prime) == 12);
+static_assert(sizeof(struct c64_drm_gem_close) == 8);
+static_assert(sizeof(struct c64_drm_version) == 64);
+
+#define C64_DRM_CREATE_DUMB _IOWR('d', 0xb2, struct c64_drm_create_dumb)
+#define C64_DRM_MAP_DUMB _IOWR('d', 0xb3, struct c64_drm_map_dumb)
+#define C64_DRM_DESTROY_DUMB _IOWR('d', 0xb4, uint32_t)
+#define C64_DRM_GET_CAP _IOWR('d', 0x0c, struct c64_drm_get_cap)
+#define C64_DRM_VERSION _IOWR('d', 0x00, struct c64_drm_version)
+#define C64_DRM_GEM_CLOSE _IOW('d', 0x09, struct c64_drm_gem_close)
+#define C64_DRM_PRIME_HANDLE_TO_FD _IOWR('d', 0x2d, struct c64_drm_prime)
+#define C64_DRM_PRIME_FD_TO_HANDLE _IOWR('d', 0x2e, struct c64_drm_prime)
+
+static int64_t drm_version_ioctl(c64_process *p, int fd, uint64_t addr) {
+	struct c64_drm_version guest, host = {0};
+	char strings[3][256];
+	if (!c64_desktop_read(p, addr, &guest, sizeof(guest)))
+		return -EFAULT;
+	for (size_t index = 0; index < 3; ++index) {
+		if (!guest.strings[index].address || !guest.strings[index].length)
+			continue;
+		host.strings[index].address = (uintptr_t)strings[index];
+		host.strings[index].length = guest.strings[index].length < sizeof(strings[index])
+			? guest.strings[index].length : sizeof(strings[index]);
+	}
+	if (ioctl(fd, C64_DRM_VERSION, &host) < 0)
+		return -errno;
+	for (size_t index = 0; index < 3; ++index) {
+		uint64_t length = host.strings[index].length < guest.strings[index].length
+			? host.strings[index].length : guest.strings[index].length;
+		if (guest.strings[index].address && length) {
+			if (length > sizeof(strings[index]))
+				return -EOVERFLOW;
+			if (c64_copyout(p, guest.strings[index].address, strings[index], (size_t)length))
+				return -EFAULT;
+		}
+		guest.strings[index].length = host.strings[index].length;
+	}
+	guest.major = host.major;
+	guest.minor = host.minor;
+	guest.patchlevel = host.patchlevel;
+	return c64_copyout(p, addr, &guest, sizeof(guest)) ? -EFAULT : 0;
+}
+
+static bool drm_trace_enabled(void) {
+	static int cached = -1;
+	int value = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	if (value < 0) {
+		const char *env = getenv("CRAFT64_GFX_TRACE");
+		value = env && (!strcmp(env, "1") || !strcmp(env, "2") ||
+						!strcmp(env, "true") || !strcmp(env, "all"))
+			? 1 : 0;
+		__atomic_store_n(&cached, value, __ATOMIC_RELAXED);
+	}
+	return value != 0;
+}
+
+static int64_t drm_prime_ioctl(c64_desktop_call *c, int fd, unsigned long request, uint64_t addr) {
+	struct c64_drm_prime data;
+	if (!c64_desktop_read(c->p, addr, &data, sizeof(data)))
+		return -EFAULT;
+	if (request == C64_DRM_PRIME_FD_TO_HANDLE) {
+		int32_t guest_fd = data.fd;
+		int host_fd = c64_desktop_fd(c, (uint64_t)(uint32_t)guest_fd);
+		if (host_fd < 0)
+			return -EBADF;
+		data.fd = host_fd;
+		if (ioctl(fd, request, &data) < 0)
+			return -errno;
+		data.fd = guest_fd;
+		return c64_copyout(c->p, addr, &data, sizeof(data));
+	}
+	uint32_t guest_flags = data.flags;
+	data.flags |= O_CLOEXEC;
+	bool trace = drm_trace_enabled();
+	if (ioctl(fd, request, &data) < 0) {
+		int error = errno;
+		if (trace)
+			fprintf(stderr, "[c64-drm] PRIME export handle=%u flags=%#x errno=%d\n",
+				data.handle, guest_flags, error);
+		return -error;
+	}
+	c64_process *p = c->p;
+	pthread_mutex_lock(&p->fd_lock);
+	int guest_fd = c64_desktop_install_locked(p, data.fd, (guest_flags & O_CLOEXEC) != 0, 0);
+	c64_file *exported = guest_fd < 0 ? nullptr : c64_fd_get(p, (unsigned)guest_fd);
+	if (exported)
+		__atomic_add_fetch(&exported->refs, 1, __ATOMIC_RELAXED);
+	pthread_mutex_unlock(&p->fd_lock);
+	if (guest_fd < 0)
+		return guest_fd;
+	data.fd = guest_fd;
+	data.flags = guest_flags;
+	int64_t result = c64_copyout(p, addr, &data, sizeof(data));
+	if (trace)
+		fprintf(stderr, "[c64-drm] PRIME export handle=%u flags=%#x guest=%d copyout=%ld\n",
+			data.handle, guest_flags, guest_fd, (long)result);
+	if (result < 0) {
+		pthread_mutex_lock(&p->fd_lock);
+		if (c64_fd_get(p, (unsigned)guest_fd) == exported)
+			(void)c64_fd_close(p, (unsigned)guest_fd);
+		pthread_mutex_unlock(&p->fd_lock);
+	}
+	c64_file_release(p, exported);
+	return result;
+}
+
+static int64_t drm_buffer_ioctl(c64_desktop_call *c, int fd, unsigned long request, uint64_t addr) {
+	c64_process *p = c->p;
+	struct stat dev;
+	if (fstat(fd, &dev) < 0)
+		return -errno;
+	if (!S_ISCHR(dev.st_mode) || major(dev.st_rdev) != 226)
+		return -ENOTTY;
+	if (request == C64_DRM_VERSION)
+		return drm_version_ioctl(p, fd, addr);
+	if (request == C64_DRM_PRIME_HANDLE_TO_FD || request == C64_DRM_PRIME_FD_TO_HANDLE)
+		return drm_prime_ioctl(c, fd, request, addr);
+	union {
+		struct c64_drm_create_dumb create;
+		struct c64_drm_map_dumb map;
+		struct c64_drm_get_cap cap;
+		struct c64_drm_gem_close close_gem;
+		uint32_t destroy;
+	} data = {0};
+	size_t size = _IOC_SIZE(request);
+	if (!c64_desktop_read(p, addr, &data, size))
+		return -EFAULT;
+	int result = ioctl(fd, request, &data);
+	if (result < 0)
+		return -errno;
+	if (!(_IOC_DIR(request) & _IOC_READ))
+		return result;
+	if (!c64_copyout(p, addr, &data, size))
+		return result;
+	if (request == C64_DRM_CREATE_DUMB)
+		(void)ioctl(fd, C64_DRM_DESTROY_DUMB, &data.create.handle);
+	return -EFAULT;
+}
 
 static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) {
 	c64_process *p = c->p;
@@ -618,6 +792,10 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 29: {
 		/* Linux sys_ioctl takes unsigned int cmd; musl sign-extends bit-31 _IOR/_IOWR opcodes. */
 		unsigned long op = (uint32_t)a[1];
+		if (op == C64_DRM_VERSION || op == C64_DRM_CREATE_DUMB || op == C64_DRM_MAP_DUMB ||
+			op == C64_DRM_DESTROY_DUMB || op == C64_DRM_GET_CAP || op == C64_DRM_GEM_CLOSE ||
+			op == C64_DRM_PRIME_HANDLE_TO_FD || op == C64_DRM_PRIME_FD_TO_HANDLE)
+			return drm_buffer_ioctl(c, fd, op, a[2]);
 		if (op == SIOCGIFCONF) {
 			struct ifconf ifc;
 			static_assert(sizeof(ifc) == 16);
