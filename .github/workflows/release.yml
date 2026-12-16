@@ -78,7 +78,7 @@ jobs:
       CC: clang-18
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross
       - run: make -j4 all && make -j4 release LTO=1 LDFLAGS=-fuse-ld=lld
       - run: make -j4 check && make -j4 sanitize
       - run: |

@@ -103,7 +103,7 @@ CRaft64 is a compatibility runtime, not a security sandbox - untrusted guests mu
   author       = {Jin, Yu},
   title        = {{CRaft64}: An {AArch64} {Linux} Userspace Compatibility Runtime for {RV64} {Linux}},
   year         = {2026},
-  version      = {0.4.0},
+  version      = {0.5.0},
   publisher    = {GitHub},
   url          = {https://github.com/Kingfish404/craft64}
 }
