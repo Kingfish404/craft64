@@ -1,366 +1,368 @@
-# CRaft64：面向 RISC-V Linux 的 AArch64 用户态动态二进制翻译架构、多生态运行时、形式化验证与软硬件协同分析
+# CRaft64 在 RISC-V Linux 上的 AArch64 用户态二进制翻译、验证与性能评估
 
-**CRaft64: AArch64-to-RV64 Linux Userspace Dynamic Binary Translation - Multi-Ecosystem Runtime, Empirical Ablation, Formal/Hardware Verification, and Hardware-Software Co-Design**
+**CRaft64 on RISC-V Linux: AArch64 User-Space Binary Translation, Validation and Performance**
 
 > [!NOTE]
-> **动态演进技术报告（Living Technical Report）**：本文基于 CRaft64 提交 `51b2eed`（`v0.4.0+`，严格 7 域分层 DAG，Native ABI v10，Artifact Schema v3）全面更新。文中区分两类实机评测基线：五引擎跨翻译器实机基线与同编译器双板 A/B 消融对照集。
-
----
+> 实现说明以 `5afb9a5` 为准，项目版本为 `0.5.0`，原生代码 ABI 为 11，编译产物格式版本为 3。第 4 节区分历史五引擎基准、独立的双板回归和分阶段优化对照。各组数据适用于对应构建和测试条件。
 
 ## Abstract
 
-随着 RVA22/RVA23、RVV 1.0 向量扩展及 RISC-V Vector Crypto 硬件逐步进入量产阶段，RISC-V Linux 桌面、容器与边缘计算的核心瓶颈已转向既有商业与跨平台二进制软件的高效兼容。与主流 `x86-64 -> RV64` 动态二进制翻译方案（Box64、felix86）不同，**CRaft64** 采用 **`AArch64 -> RV64` (`arm2rv`)** 翻译路径：源与目标架构同属定长 32 位编码的 64 位弱内存序 RISC 指令集，既规避了 x86-64 强内存序（TSO）模拟与 32 位遗留 ABI 负担，又可将 128 位 NEON 与 ARMv8 Crypto 直接降级至 RVV 1.0 与 `Zvkned`/`Zvknha`/`Zvbc`/`Zvbb` 硬件单元，并在运行纯 x86-64 Steam 游戏时支持经由 `--x86-64-runner --replace-fex` 直接单层委托给宿主机原生 RV64 Box64 或 felix86（同时兼容嵌套 `FEX-Emu`）。
+CRaft64 在小端 RV64 Linux 上运行 AArch64 用户态程序。系统把指令解码、语义执行、代码生成和操作系统适配分开，在同一翻译框架上支持 Linux 桌面与容器工作负载，并为部分 Android 和 Darwin 程序提供兼容接口。本文讨论三个影响实际运行成本的设计选择，即如何减少循环内的指令与访存，如何在多个线程或进程之间复用翻译结果，以及如何在压缩、链接和回收代码后维持客体可见状态。
 
-CRaft64 采用零外部运行时依赖的严格 C23 实现（283 个文件、约 79.4K LOC），组织为自动化校验的 **7 域严格无环 DAG**（`core <- isa <- compile <- runtime <- bridge <- os <- cli`，0 循环依赖、独立编译进程零非法依赖）。系统整合了：覆盖 73 标量类 / 366 Helper / 2,978 项 EL0 编码（33 项扩展，含 PAC 与 SVE/SVE2）的归一化前端与类型化 SSA IR（256 槽 2 路 CSE 与局部内存前递）；14 整型全局胶囊、动态全量 32 寄存器标量 FP 钉扎、自循环 LICM、RVV CSR 去重、硬件 Vector Crypto 直降与发布期单遍零 `c.nop` 16-bit RVC 压缩；进程级共享 W^X RX 代码池、紧凑元数据（16 B 2 路组相联间接跳转表、64 B 链单元、112 B 块表）、32 GiB Direct-VA + 4,096 项 `hi_tlb` 与信号安全 `SIGSEGV` 精确恢复；`MEMBARRIER_CMD_PRIVATE_EXPEDITED` 非对称执行闸、非 STW 纯数据 `mprotect`、Probation-CLOCK + `MADV_REMOVE` 缓存回收、无锁 `/dev/shm` + 单文件 `mmap` `.c64b` 持久化 AOT 捆绑包；ABI 安全宿主库 Thunk（含流式 `libz` 与 POD OpenSSL）与“宿主 EGL/GLES3/Vulkan + Wayland DMA-BUF/GBM + Mesa `virpipe`”双路硬件 GPU 卸载；以及覆盖 **Linux 桌面/CLI、零模拟器 ARM64 OCI 容器（Podman/Docker/Distrobox）、Android 13 Bionic/ATL APK 与 Apple Silicon macOS/iOS Mach-O** 的统一运行时与声明式 CLI 子命令。
-
-在 SpacemiT K3（8x X100 @ 2.4 GHz，RVA23 + RVV 1.0 + Vector Crypto）与 K1（8x X60 @ 1.6 GHz，RVA22 + Zicond + RVV 1.0）上的五引擎实证评估表明，CRaft64 达到原生 RV64 性能的 **75.0% / 63.9%**（CoreMark）、**65.5% / 55.5%**（Embench-IoT）、**90.6% / 97.4%**（8 线程计算）与 **100.3% / 93.9%**（`sysperf`），持续领先 QEMU（`2.1x-34.9x`）与 felix86（`1.16x-3.22x`），并在强竞争原子负载领先 Box64 最高 **2.17x**。后续多轮深度消融在 K3/K1 实机上进一步取得：原始 AES-128 **97.5x**（实机 `openssl enc -aes-128-ctr` **40.0x**、`openssl dgst -sha256` **17.0x**）、Python `hashlib.sha256` **73.3x** 与 `zlib` **12.6x**、共享 W^X RX 代码池降低多进程桌面总 PSS **-19% 至 -34%**、零 `c.nop` RVC 再降 RX PSS **-11% 至 -14%**、单文件 `.c64b` AOT 捆绑包将 Obsidian 纯冷启动提速 **2.13x**、全量 32 寄存器 FP 钉扎提速 **2.53x**、非 STW `mprotect` 降耗 **-48% 至 -54%**，Android NDK GLES3 峰值达 **1,384.4 FPS**。正确性方面，系统通过 **62 条 Z3+cvc5 双求解器 SMT 定理**、**19,039 项 C 桥接检查**与 **超过 18.2 亿次**物理 RV64 差分 Fuzzing（0 未解失配），修复 30 项深层缺陷并干净缓解真实芯片 `Zifencei` 与浮点 `fflags` 边角行为。本文系统总结上述实现、实证数据、未解研究问题、谬误/陷阱与面向未来 RISC-V 芯片的软硬件协同迭代建议。
-
----
+在 SpacemiT K3 和 K1 的五引擎基准中，CRaft64 的 CoreMark 吞吐分别达到同机原生 RV64 的 **75.0% 和 63.9%**，8 线程计算分别达到 **90.6% 和 97.4%**。同一组测试中，创建子进程并执行新程序的吞吐分别为原生的 **5.9% 和 5.4%**。分阶段对照进一步显示，代码压缩对长循环和短进程的影响可以相反。本文同时给出验证范围、测试条件与尚待检验的假设。
 
 ## 1. Introduction
 
-新兴指令集在建立通用计算、桌面与容器生态时，普遍受制于存量二进制软件的高昂迁移成本。面向 RISC-V（RV64）Linux 平台，现有用户态动态二进制翻译器（DBT）多聚焦于 `x86-64 -> RV64`（Box64、felix86、QEMU），不得不承担三项结构性成本：
+用户态动态二进制翻译器（DBT）需要把客体的指令、地址和系统接口映射到宿主环境。即使程序能够完成计算，进程创建、共享库装载、窗口呈现或线程同步中的一项额外开销，也可能决定用户实际等待的时间。
 
-1. **内存一致性模型错配**：x86-64 遵循总存储顺序（TSO），而在缺乏硬件 `Ztso` 的弱序 RV64 处理器上维持严格 TSO 需要高频插入内存屏障，启发式放宽又会带来并发正确性隐患。
-2. **CISC 语义与寄存器压力**：变长编码、隐式条件码、x87/SSE/AVX 混合状态与 16 个通用寄存器上的频繁溢出推高了前端与寄存器分配开销。
-3. **32 位遗留 ABI 负担**：既有 PC 桌面客户端与游戏大量依赖 `i386` 32 位地址空间与混合执行环境。
+选择 AArch64 作为客体有两个工程上的好处。首先，固定宽度的指令便于建立客体程序计数器（PC）到中间表示和宿主代码的映射。其次，Linux ARM64、Android 原生程序和部分 Darwin 工具可以共用指令语义。不同平台仍需各自的二进制装载、调用约定、线程和系统服务支持。
 
-相比之下，**AArch64** 已覆盖现代 Linux 商业桌面（Steam ARM64、Obsidian、Sublime Text、REAPER、WPS Office、EasyEDA Pro、飞书、钉钉、QQ、微信）、完整 Debian/Ubuntu/Alpine `arm64` 容器镜像仓库、Android 移动生态与 Apple Silicon macOS 工具链。AArch64 与 RV64 均为 64 位弱内存序 RISC 架构（ARMv8 与 RVWMO 天然对齐），128 位 NEON 与 ARMv8 Crypto 可直接映射到 RVV 1.0 与 RISC-V Vector Crypto；而对于纯 x86-64 游戏，CRaft64 既兼容客体内嵌套 `FEX-Emu`，更支持经由 `--x86-64-runner --replace-fex` 直接单层委托给宿主机原生 RV64 Box64 或 felix86 执行。
+需要显式处理的差异包括以下几类。
 
-将 `arm2rv` 工程化为可同时承载重型多进程商业桌面、零模拟器 OCI 容器、Android APK 与 Darwin Mach-O 的生产级运行时，仍需攻克五项核心系统挑战：
+- **整数与标志。** AArch64 写 `W` 寄存器会清零高 32 位。[RV64 的字宽运算](https://docs.riscv.org/reference/isa/unpriv/rv64.html)通常将 32 位结果符号扩展至 64 位。只有在后续使用不依赖高位时，后端才能省去修正指令。延迟计算的 `NZCV` 也要在可观察的位置恢复。
+- **内存顺序。** AArch64 和 [RVWMO](https://docs.riscv.org/reference/isa/unpriv/rvwmo.html) 都允许部分重排，具体约束有所不同。翻译原子操作时要逐项处理访问宽度、获取与释放语义、独占访问和屏障。
+- **向量与浮点。** NEON 的向量宽度固定。用 RVV 执行时要设置元素宽度与有效长度，处理别名、尾元素、舍入和异常状态。
+- **虚拟内存。** 客体可以使用稀疏的高地址空间。为低地址建立快速映射后，仍须为窗口外访问、权限变更和代码失效保留一致的处理路径。
 
-- **语义差异引发的动态指令膨胀与多类负载瓶颈**：AArch64 `W` 写隐式零扩展、前后自增访存、条件码、高寄存器标量浮点、混宽 NEON 以及静态链接 BoringSSL 密码路径，在缺乏后端直降时会造成显著吞吐落差（例如未优化前 K3 上实机 OpenSSL AES-CTR 慢于原生 `204.6x`）。
-- **虚拟地址宽度错配与高并发无停顿同步**：多数 RV64 平台仍启用 `Sv39`（256 GiB 用户 VA），难以直接容纳 Chromium V8 >1 TiB 沙箱；同时 Electron/V8 多线程高频 `mprotect` 与稀疏缺页在全局 STW 闸门下产生严重尾延迟抖动。
-- **多进程代码缓存内存放大与 I-Cache/iTLB 压力**：8-12 进程、200+ 线程的 Electron 商业应用若为每线程保留私有 RX 代码池，会导致数 GiB 代码内存冗余与高达原生 20x 的 L1I 缺失；而细粒度目录式磁盘缓存又会拖垮低 IOPS eMMC 存储。
-- **多生态 OS 语义与现代图形管线**：同时兼容 Linux 多进程桌面、容器零模拟器静态 `binfmt_misc` (`POCF`)、Android Bionic/ATL APK、Darwin 16 KiB 页 Mach-O，以及跨架构 Wayland DMA-BUF / EGL / GLES3 / Vulkan / `virpipe` 硬件加速。
-- **大规模优化引入的正确性验证挑战**：RVC 16-bit 压缩、共享 RX 池、块内内存前递、硬件向量密码与异步信号精确恢复组合后，传统手工单元测试难以覆盖跨指令/跨并发/跨硬件勘误的极端状态空间。
-
-针对上述挑战，本文阐述零依赖 C23 兼容运行时 **CRaft64**（`51b2eed`，`v0.4.0+`）的完整架构演进、跨平台实证与验证成果，主要贡献如下：
-
-- **严格 7 域分层、可验证的 `arm2rv` 编译与运行时架构（第 3 节）**：以 `core <- isa <- compile <- runtime <- bridge <- os <- cli` 严格 DAG 解耦语义规格、编译后端、运行时、图形/库 Thunk 与多 OS 适配；集成 14 整型胶囊 + 32 寄存器标量 FP 钉扎 + LICM + RVV CSR 去重 + 硬件 Vector Crypto + 发布期零 `c.nop` RVC 压缩、进程级共享 W^X RX 池、`membarrier` + 非 STW `mprotect`、`/dev/shm` + 单文件 `.c64b` AOT 捆绑包、Wayland DMA-BUF/GBM 与四生态运行支持。
-- **双代物理硬件五引擎评估、深度消融与 PMU/smaps 剖析（第 4.1-4.5 节）**：在 SpacemiT K3 与 K1 上给出五引擎实机基线、PMU 微架构与 `smaps` 内存剖析，以及 Vector Crypto、流式 Thunk、共享 RX 池、RVC 压缩、`.c64b` AOT 捆绑包、32 寄存器 FP/LICM 与非 STW `mprotect` 的同编译器 A/B 实测消融。
-- **形式化证明与超过 18.2 亿次实机硬件差分 Fuzzing（第 4.6 节）**：给出 62 条 Z3+cvc5 双求解器 SMT 定理、19,039 项 C 桥接检查与物理 K3/K1 集群十亿级差分压测框架、30 项缺陷修复记录及真实芯片边角问题缓解方案。
-- **更新后的开放问题、实证谬误/陷阱与硬件协同建议（第 5-7 节）**：区分已解决与仍开放的研究问题，补充 THP 与局部影句柄 Thunk 等新实证教训，并给出经实机数据校验的未来 RISC-V CPU 演进路线。
-
----
+第 2 节介绍相关工作与比较方法，第 3 节说明实现，第 4 节列出性能与验证数据。第 5 至 7 节讨论后续实验、工程经验和软硬件协同方向。
 
 ## 2. Background and Related Work
 
 ### 2.1 动态二进制翻译与代码缓存管理
 
-CRaft64 的编译管线、分支优化与缓存回收策略借鉴并发展了以下代表性研究：
+超块研究 [9] 讨论通过单入口、多出口结构扩大局部优化范围。Dynamo [1] 研究了如何动态选择和链接热点轨迹。CRaft64 的相关取舍是，扩大翻译区域后能否减少调度，以及增加的编译时间和恢复元数据能否被重复执行摊薄。
 
-- **超块形成与热路径链接**：Hwu 等人 [9] 提出单入口多出口的 Superblock 结构以消除控制流合并点并扩大局部优化范围；Dynamo [1] 在透明动态优化系统中验证了热跟踪构建与直接块链接对降低调度开销的有效性。
-- **可移植翻译与编译开销权衡**：QEMU [2] 依托 TCG 实现跨架构可移植性，但保守的寄存器同步策略与有限的目标机扩展特化制约了单核效率；Instrew [6] 借助 LLVM 提供深度后端优化，但在短生命周期进程中面临较高的编译延迟。
-- **多核翻译、寄存器映射与硬件辅助访存**：HQEMU [8] 结合轻量前端翻译与后台多线程重优化，揭示了多核 DBT 中代码缓存同步与编译扩展性的权衡；rv8 [3] 展示了 RISC-V 与 x86 间静态寄存器映射对标量吞吐的收益；Captive [10] 提出借助宿主机 MMU 与缺页异常替代软件地址检查以加速跨架构访存。
-- **间接分支预测与分代代码回收**：d'Antras 等人 [5] 系统评估了硬件返回地址栈（RAS）配对、多态内联缓存（PIC）与哈希跳转表对 DBT 间接分支预测率的作用；Hazelwood 与 Smith [7] 指出动态翻译代码块呈现显著的分代生命周期特征；Corbató [4] 在 Multics 中提出的 CLOCK 近似 LRU 算法为低开销页面/代码池淘汰提供了理论基础。
+QEMU [2]、rv8 [3]、Instrew [6] 和 HQEMU [8] 分别提供了可移植翻译、特定架构间的寄存器映射、基于 LLVM 的动态插桩和多线程翻译的研究案例。本文用 QEMU 用户态模式运行相同的 AArch64 程序，其他论文用于讨论设计选择。
 
-### 2.2 RISC-V 用户态二进制翻译器架构对比
+间接分支优化 [5]、分代代码缓存 [7] 和 Multics 的页面替换实验 [4] 为跳转表和代码回收提供了参照。Spink 等人 [10] 讨论跨架构全系统虚拟化中的地址转换。CRaft64 的实现范围限于用户态，进程地址空间和信号由宿主 Linux 管理。
 
-**表 1：主流 RISC-V 用户态动态二进制翻译器架构对比**
+### 2.2 评测对象与比较边界
 
-| 维度 | QEMU User-Mode | Box64 (`v0.4.5`) | felix86 (`26.12`) | **CRaft64 (`v0.4.0+`)** |
-| :--- | :--- | :--- | :--- | :--- |
-| **源指令集与生态** | 多架构（Linux ELF） | x86-64（Linux） | x86-64（Linux） | **AArch64（Linux / OCI 容器 / Android APK / Darwin Mach-O）+ 异构单层委托 Box64/felix86** |
-| **内存模型映射** | 通用屏障模拟 | 弱/强模型折中（可选 TSO） | TSO 模拟/放宽 | **弱序原生匹配（RVWMO <-> ARMv8）** |
-| **IR 与代码生成** | TCG 通用 IR | 单遍 Dynarec 直出 RV64 | C++ IR + 寄存器分配 | **类型化 SSA IR（CSE/内存前递）+ 14 整型胶囊 + 32 FP 钉扎 + LICM + 零 `c.nop` RVC** |
-| **向量与密码加速** | 标量拆解或基础映射 | SSE/AVX -> RVV | SSE/AVX -> RVV | **NEON -> RVV 1.0（CSR 去重）+ ARMv8 Crypto -> `Zvkned`/`Zvknha`/`Zvbc`/`Zvbb`/`Zbc`** |
-| **访存与同步** | 偏移/软检查 | 1:1 宿主地址空间 | 宿主地址空间 | **32 GiB Direct-VA + 4K `hi_tlb` + 2 路链跳表 + `membarrier` 闸 + 非 STW `mprotect` + 精确 `SIGSEGV`** |
-| **代码缓存与持久化** | 全量刷新 | 块级回收 | 缓存重置/管理 | **进程级共享 W^X RX 池 + Probation-CLOCK/`MADV_REMOVE` + `/dev/shm` + 单文件 `mmap` `.c64b` AOT** |
-| **宿主库与图形卸载** | 无 Thunk / 软件渲染 | 广泛库封装 + GL 封装 | 选择性 Thunk + 图形封装 | **ABI 安全 Thunk（含流式 `libz`/POD Crypto）+ Route 1 EGL/GLES3/Vulkan + Wayland DMA-BUF + Route 2 `virpipe`** |
-| **架构与验证体系** | 依赖 GLib 等外部库 | C 运行时 | C++ 运行时 | **零依赖 C23 严格 7 域 DAG + 62 条 Z3/cvc5 SMT 证明 + >18.2 亿次实机差分 Fuzzing** |
+**表 1  五种执行路径**
 
----
+| 执行路径 | 输入 | 可回答的问题 |
+| --- | --- | --- |
+| CRaft64 | AArch64 ELF | 本文研究的翻译、装载和执行开销 |
+| QEMU 用户态 | 与 CRaft64 相同的 AArch64 ELF | 在相同客体二进制下比较两个运行时 |
+| Box64 | 从对应源码构建的 x86-64 ELF | 在同一主机上比较另一条客体执行路径 |
+| felix86 | 与 Box64 相同的 x86-64 ELF | 在相同 x86-64 二进制下比较两个运行时 |
+| 原生 RV64 / RVV | RV64 ELF 或对应的 RVV 实现 | 同机完成相同任务的性能参照 |
+
+跨客体比较同时受到编译器、客体指令序列、库实现和运行时的影响。从单个吞吐比无法推断某种内存模型或某条指令的独立贡献。
 
 ## 3. System Architecture and Method
 
-CRaft64 将约 79.4K 行（283 个文件）零依赖 C23 代码组织为受自动化架构门禁（`tools/check/layers.py` 与 `tools/check/symbols.py`）强制守护的 **7 域严格无环 DAG**：
+`src/` 和 `include/` 共 317 个受版本控制的文件，合计 88,309 行，包含 C 源文件、头文件和定义表。核心翻译器采用 C23，不依赖 LLVM 或 GLib。可选的图形、视频和数学库桥接需要对应的宿主组件。代码按以下七个域组织，箭头指向允许依赖的方向。
 
 ```text
-core  <-  isa  <-  compile  <-  runtime  <-  bridge  <-  os  <-  cli
+core <- isa <- compile <- runtime <- bridge <- os <- cli
 ```
 
-在 Host 与 RV64 两个目标上，代码库维持 **0 物理/逻辑/域循环依赖（SCC=0）**与 **0 跨模块私有头文件越界**；`compile/` 与 `isa/aarch64/decode/` 彻底独立于 `core/vm/vm.h`、`runtime/`、`bridge/` 与 `os/`，使独立编译进程 `craft64-compiler-worker` 仅链接 56/192 个目标文件（0 非法依赖），并原生支持 `ENABLE_GRAPHICS=0` 与 `ENABLE_DARWIN=0` 裁剪构建。系统总体架构如图 1 所示：
+[依赖检查](../../tools/check/layers.py)和[符号检查](../../tools/check/symbols.py)在 Host 和 RV64 构建中均未发现物理、逻辑或域依赖环，跨模块私有头文件违规为 0。默认构建中，`craft64-compiler-worker` 的链接闭包包含 219 个受检对象中的 61 个，禁入对象为 0。编译进程接收冻结的编译请求，无需访问执行进程的虚拟内存对象。构建支持通过 `ENABLE_GRAPHICS=0` 和 `ENABLE_DARWIN=0` 分别裁剪可选功能。
+
+**图 1  代码块的查找、生成和执行**
 
 ```mermaid
 flowchart TD
-    IN["AArch64 ELF64 / OCI Container / Android Bionic / Darwin Mach-O"] --> LOADER["Format Loaders & Unified CLI (app / shell / binfmt)"]
-    LOADER --> FRONTEND["AArch64 Decoder (73 IDs, 366 Helpers, 2978 EL0 Encodings)"]
-    FRONTEND --> IR["Typed SSA IR + Verifier + 256-Slot CSE + Local Mem-Forwarding"]
-    IR --> INTERP["Portable Interpreter (Executable Spec)"]
-    IR --> COMP["RV64/RVA23/RVV 1.0/Vector Crypto/RVC JIT (Local / Worker)"]
-    COMP --> MEMO["Lock-Free /dev/shm Memo + Single-File mmap .c64b AOT"]
-    MEMO --> PUB["Shared & Private W^X RX Arenas + Zero-c.nop RVC + 16B 2-Way Chain Table"]
-    PUB --> EXEC["Native RV64 Execution (14 Int Capsule, 32 FP Pinning, LICM, RAS)"]
-    EXEC -->|"Direct-VA / 4K hi_tlb"| MEM["Guest VM (32 GiB Aperture + Sparse High-VA + Non-STW mprotect)"]
-    MEM -->|"SIGSEGV / SIGBUS"| REC["Signal-Safe Precise Fault Recovery (32-bit & 16-bit RVC Decode)"]
-    EXEC -->|"SVC / Fast Syscall"| OS["Multi-OS Layer (Linux Desktop, OCI, Android Bionic/ATL, Darwin, x86-64 Runner)"]
-    EXEC -->|"PLT / GOT / IFUNC"| THUNK["ABI-Safe Host Thunks (libc, libm, vDSO, streaming libz, POD crypto, pixman)"]
-    EXEC -->|"EGL/GLES3/Vulkan + DMA-BUF or virpipe"| GPU["Dual-Route GPU Acceleration (GBM/EGL Wayland + virgl)"]
+	LOAD["装载 AArch64 程序"] --> LOOKUP["按客体 PC 查找代码块"]
+	LOOKUP -->|命中| RUN["执行已发布的 RV64 代码"]
+	LOOKUP -->|未命中| REQ["冻结请求并查找编译产物"]
+	REQ -->|命中| PUB["校验、重定位、布局与发布"]
+	REQ -->|需要编译| IR["解码、构建并验证 IR"]
+	IR --> GEN["本地或独立进程生成 RV64 代码"]
+	GEN --> PUB
+	IR --> INT["解释执行路径"]
+	PUB --> RUN
+	RUN --> EXIT["处理退出和客体状态"]
+	INT --> EXIT
+	EXIT --> OS["处理系统调用或库桥接"]
+	EXIT -->|继续执行| LOOKUP
+	OS --> LOOKUP
 ```
 
-### 3.1 前端归一化、类型化 SSA IR 与局部优化
+### 3.1 解码、紧凑 IR 与局部优化
 
-- **全量 EL0 前端覆盖**：标量解码器将整数指令归约至 **73** 个规范语义类别，显式区分 `SP`/`ZR` 并归一化 32 位 `W` 写隐式零扩展；分类器通过查找表识别 **366** 种 Helper 形态，覆盖浮点、NEON、LSE 原子、系统寄存器及 ARMv8.2-9.0 扩展（`LRCPC`、`JSCVT`、`DotProd`、`FlagM`/`FlagM2`、`CRC32`、`SB`、Crypto、**PAC**、**SVE/SVE2**）。自动化覆盖守卫持续核验全部 33 项对外通告扩展的 **2,978/2,978** 条 EL0 编码零缺失。
-- **类型化 SSA IR 与优化 Pass**：IR 静态隔离 `I32`、`I64` 与 `GuestAddress64`，验证器在优化前检查支配性、效应链全序与访存对齐；优化管线包含常量折叠、高位零/符号扩展传播、Direct-VA 指针不越界证明、**256 槽 2 路 O(1) CSE**（128-op 活跃窗口与嵌套 `OFFSET` 合并）以及**基本块内局部内存前递**（带 `MAP_SHARED` 4 KiB 别名免疫判定与块内菱形汇聚点支配清空）。
+标量解码器把指令归入 73 个语义类别。辅助操作分类表有 366 项，涵盖浮点、NEON、原子操作和系统寄存器等形态。覆盖检查针对项目声明的 33 项扩展，检查清单中的 2,978 个 EL0 编码。识别一种编码、正确实现其语义和生成专用宿主指令是三个不同的检查点。
 
-### 3.2 RV64 / RVA23 / RVV 1.0 / Vector Crypto / RVC 代码生成
+[中间表示](../../src/compile/ir/ir.h)采用静态单赋值风格，值类型为 `C64_I32`、`C64_I64` 和 `C64_ADDRESS`。当前 LP64 构建中，`c64_ir_op` 从 64 字节缩至 32 字节。立即数仍为 64 位，部分索引缩至 16 位，互斥的字段共用存储。单个请求最多包含 192 条客体指令和 3,072 个 IR 操作。缩小操作结构体只影响编译时的一部分存储。
 
-- **14 整型胶囊 + 全量 32 寄存器标量 FP 钉扎 + 自循环 LICM**：保持 14 个高频整型客体寄存器常驻 RV64 物理寄存器并延迟合成 `NZCV` 标志位（融合为比较分支或 RVA23 `Zicond`）；`rv_plan_scalar_fp()` 将 `f_loaded`/`f_dirty`/`f_double` 扩宽至 32 位，动态把块内高频 `v0..v31` 映射到最多 20 个 RV64 浮点寄存器（优先 RVC 可压缩的 `fs0..fs1`/`fa0..fa5`，支持 `ldp d_a, d_b` 与 `VLDR_LITERAL` 直入缓存，并修复 `0.0` 在 `exp == 1` 守卫下的百万次误回退）；`rv_plan_loop_consts()` 在自循环预头提升多指令 64 位常量，循环体内零指令复用。
-- **RVV 1.0 向量降级与 CSR 去重**：统一覆盖 `VLEN=128` 与 `VLEN=256`，在向量循环内钉扎活跃 `Q` 寄存器；跨 ALU、洗牌、FP 与原子发射器对 `vsetivli`/`vxrm` 配置实施去重，并延迟 `vxsat -> FPSR.QC` 刷新，减少控制寄存器序列化停顿；针对 `32..256 B` 单页 Direct-VA `memcpy`/`memmove`/`memset`/`memcmp` 新增内联 RVV `e8,m4` 快路径。
-- **硬件 Vector Crypto (`Zvkned`/`Zvknha`/`Zvbc`/`Zvbb`) 与热点 Helper 内联**：经 `RISCV_HWPROBE` 探测硬件密码与位操作扩展，新增 `src/compile/backend/rv64/rvv/crypto.c` 将相邻 `AESE+AESMC`/`AESD+AESIMC` 原地融合为 `vaesem`/`vaesdm`，将 SHA-256 映射至 `vsha2ch`/`vsha2cl`/`vsha2ms`，将 `PMULL_64` 映射至 `Zvbc` `vclmul`/`vclmulh`（K1 回退至标量 `Zbc` `clmul`），以单条 `Zvbb` 指令替代 `CNT`/`VRBIT`/`VCLZ`/`REV` 序列，并内联 `READ_CNTVCT`（`rdtime`）、`FJCVTZS`、`LDAPR`/`LDAPUR`/`STLUR`、`VLDR_LITERAL`、`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN` 及 1B/2B LSE 原子。
-- **发布期单遍零 `c.nop` 16-bit RVC 压缩**：新增 `src/compile/target/rv64/rvc.c` 在发布阶段将私有与共享 RX 块单遍压缩为 16-bit RVC，无需变更可重定位 `c64_artifact` 线格式（保持 `C64_ART_SCHEMA = 3`）；遇 4 字节对齐边界时将前一条 16-bit 指令回升为 32-bit，实现 **0 额外执行 `c.nop`**，同时在 `fault_signal.c` 中补齐 16-bit 访存指令的异步信号安全解码。
+[常量折叠与公共子表达式消除](../../src/compile/ir/fold.c)使用 256 个槽位、两路查找和 128 个操作的复用距离限制。[局部内存前递](../../src/compile/ir/region.c)检查基址、偏移、宽度、对齐和潜在别名。遇到控制流汇合、侧出口或可能改变内存顺序的辅助操作时，优化器会清除不再可靠的候选值。
 
-### 3.3 混合内存虚拟化、紧凑元数据与精确异常恢复
+### 3.2 RV64 代码生成与发布期压缩
 
-- **Direct-VA + 4,096 项内联 `hi_tlb` + 单源权限派生**：低 35 位 `[0, 32 GiB)` 客体空间映射至连续 Direct-VA 孔径（支持 `exact` 零偏移与 `biased` 模式），高 VA 访存走每线程 4K `hi_tlb`；宿主机页保护与软件权限位图由同一纯函数单源派生，杜绝只写映射在原生 Thunk 中的权限分裂。
-- **紧凑 JIT 元数据（Native ABI v10）**：为压低 L1D/TLB 压力，将间接跳转表升级为同容量（`2 MiB`）**32,768 组 x 2 路组相联**表（每组精确占 1 条 64 B 缓存行，way-1 探测外置冷路径保证 way-0 命中零额外指令），并将 `c64_chain_entry` 压缩至 **16 B**（元数据拆分为 `c64_chain_meta`）、`c64_bound_link` 压缩至 **64 B**、`c64_jit_block` 压缩至 **112 B**，同时在跨页 Trace（`<= 2` 页）中登记第二页精确失效索引（`page2_delta`）。
-- **异步信号安全精确恢复**：`SIGSEGV`/`SIGBUS` 处理器在无锁有序故障表中二分定位故障 PC，解码 32-bit RV64 或 16-bit RVC 标量/RVV/原子指令，将常驻整型/浮点/向量寄存器与延迟标志位完整投影回客体上下文。
+**寄存器分配。** [整数寄存器映射](../../src/compile/backend/rv64/capsule.c)以 14 个固定位置为基础。在不破坏可见状态的前提下，后端可以复用暂时空闲的寄存器并延迟计算 `NZCV`。[浮点分配器](../../src/compile/backend/rv64/regalloc.c)根据块内使用情况，从客体的 32 个向量寄存器 `v0..v31` 中选择需要缓存的标量值。主寄存器池用满后，还可借用部分宿主浮点寄存器。需要暂存整数值或保存临时结果的位置不能同时分配给客体浮点值。
 
-### 3.4 多线程并发、共享 W^X RX 代码池与双层缓存持久化
+**循环。** 后端可以把自循环中重复构造的 64 位常量移到循环入口。对于带 `SXTW` 或 `UXTW` 的变址加载，[地址分析](../../src/compile/backend/rv64/select_guards.c)检查索引的更新位置、步长、边界与回绕。证明条件不成立时保留受检路径。
 
-- **进程级共享 W^X RX 代码池（`src/runtime/jit/shared_rx.c`）**：多线程模式（`vm->threaded`）下静态代码页统一发布至进程级 2.3 MiB 双映射 `memfd` 只读 RX 池（切 arena/prefork 立即 `munmap` `rw` 别名，保持严格 W^X），无锁二分 `fault_map` 保证异步信号安全，`fork()` 子进程通过引用计数实现 Zygote 零拷贝继承，彻底消除活跃 Electron 线程间的代码副本冗余。
-- **`membarrier` 非对称执行闸与非 STW 纯数据 `mprotect`**：依托 `MEMBARRIER_CMD_PRIVATE_EXPEDITED` 削减热线程屏障开销，配合无锁 FD 引用计数（`c64_fast_pin_fd`）及门后延迟回收；纯数据页 `mprotect`（`NONE <-> RW` 与单调 `RW -> RX`）以及顺序稀疏缺页（自适应 `256 KiB -> 2 MiB` 预提交）直接在 `vm->lock` 写锁下原地完成，完全跳过 `SIGURG` 全局线程停顿（STW），仅在降级已翻译可执行页时升级独占闸。
-- **Probation-CLOCK GC + `MADV_REMOVE` 原地回池**：依据 Linux `/proc/meminfo` `MemAvailable`（2 秒单调时钟缓存）动态调节缓存预算；闲置回池 `memfd` 保留上限 `C64_ARENA_POOL_CAP = 32`，通过 `MADV_REMOVE` 原地释放物理页而不频繁 `munmap` 虚拟地址，在回收内存的同时规避高并发 VA 复用引发的平台 TLB 风险。
-- **双层无锁持久化缓存（`/dev/shm` + 单文件 `.c64b` AOT 捆绑包）**：热运行期通过持 `flock(LOCK_SH|LOCK_NB)` 的 `/dev/shm/craft64-memo-*.shm` 跨进程共享不可变代码翻译（自动清理旧指纹孤儿文件，零磁盘写放大）；跨重启冷启动则通过单文件只读 `PROT_READ MAP_PRIVATE` `.c64b` 持久化 AOT 捆绑包（`CRAFT64_AOT_BUNDLE` / `CRAFT64_AOT_SAVE`）经单次 `mmap` 加载。
+**向量和浮点。** 后端支持 RVV 1.0 的 VLEN 128 和 256 两种测试配置。只有所需向量状态仍然有效时才省去重复配置。标量与向量浮点批处理允许跨越[满足重放条件的加载](../../src/compile/backend/rv64/rvv/mem.c)，存储和带写回的访存不能作为这类加载并入批次。延迟传递状态位与跨指令批处理是两种机制。读 `FPSR`、退出或发生异常时，必须恢复相应指令边界上的状态。
 
-### 3.5 ABI 安全宿主库 Thunk 与双路硬件 GPU / Wayland DMA-BUF 卸载
+**密码操作。** [密码指令选择](../../src/compile/backend/rv64/rvv/crypto.c)依据宿主能力和操作形态决定是否使用 [RISC-V 向量密码扩展](https://docs.riscv.org/reference/isa/unpriv/vector-crypto.html)。例如，某些相邻的 `AESE` 与 `AESMC` 可以合并，部分 SHA-256 运算可以使用向量专用指令。`PMULL` 还可采用标量 `Zbc` 路径。其他情形保留通用实现。
 
-- **预编译签名与 ABI 安全边界**：在 `alloc_host_slot()` 预编译调用签名方案，覆盖 `libc`、`libm`、`vDSO`、`libz`（`cpu_zlib.c` 宿主影流表完整闭环接管 `deflate*`/`inflate*`）、`libzstd`、`liblz4`、`libbrotli`、`liblzma`、`libbz2`、`libwebp`、`libxxhash`、`libcrypto`（`cpu_crypto.c` 接管 POD/无状态 `SHA*`/`MD5`/`AES_*`/`EVP_Q_digest`/`PKCS5_PBKDF2_HMAC_SHA1`/`EVP_EncodeBlock`）、`libpixman` 与 `libfreetype` 纯数学接口。对暴露公开结构体字段且符号庞大的库（如 `sqlite3`、`FT_Face`、`hb_font_t`）明确坚持客体原生翻译，避免局部影句柄引发解引用崩溃。
-- **双路硬件 GPU 与 Wayland DMA-BUF**：
-  - **Route 1（直通宿主 EGL / GLES3 / Vulkan + Wayland DMA-BUF）**：桥接 512 项图形符号（`libEGL` 67、`libGLESv2/v3` 321、`libvulkan` 124），规范化 PowerVR `GL_BGRA8_EXT` 与多重采样渲染缓冲，并新增 **Wayland DMA-BUF 经宿主 GBM 与 EGL 的零拷贝桥接**，实现原生 Wayland 合成零拷贝呈现。
-  - **Route 2（进程外 Mesa `virpipe`）**：经原生 RV64 `virgl_test_server` 通过 Unix 域套接字卸载 OpenGL 3.3 / GLES 3.2 命令流。
+**代码发布。** 编译产物保留可重定位的 32 位指令字。[发布器](../../src/runtime/jit/publish.c)先标记需要固定宽度或对齐的位置，再用 [RVC 布局与发射逻辑](../../src/compile/target/rv64/rvc.c)选择可用的 16 位编码。分支、补丁位置和故障记录都要使用压缩后的偏移。比较体积时需区分产物字数、发布后的字节数和实际驻留内存。
 
-### 3.6 多生态 OS 适配、异构 x86-64 单层委托与统一 CLI
+### 3.3 地址转换、代码链接与异常恢复
 
-- **Linux 桌面与零模拟器 ARM64 OCI 容器**：Linux 默认启用完整桌面兼容模式（`--sandbox` 进入 58-syscall 隔离确定性模式）；静态链接的 `craft64-static` 经 `binfmt_misc` (`POCF`) 注册后，Rootless Podman (`--arch arm64`)、Docker/Buildx (`--platform linux/arm64`)、Distrobox 与 `systemd-nspawn` 可直接运行与构建原版 Alpine/Ubuntu/Debian ARM64 镜像（镜像内零模拟器文件）。
-- **Android 13 Bionic 与原版 APK**：支持 Android Bionic `linker64`/pthread/TLS（覆盖 `llama.cpp`、Termux、Toybox、NDK GLES3），并结合 Android Translation Layer (ATL) + 独立 ART + GTK4 直接将原版 `.apk` 以原生 X11 窗口运行（无需 root 或 Waydroid）。
-- **Apple Silicon macOS/iOS Mach-O**：自动识别 64 位 `arm64`/`arm64e`/Fat Universal Mach-O，实现 16 KiB 页、`MAP_JIT` W^X、commpage、PAC 剥离、`svc #0x80` BSD/Mach 分发与 265 项 `libSystem`/`libncurses` 绑定，可直接拉取运行原版 `arm64_sequoia` Homebrew 软件包。
-- **异构 x86-64/i386 单层委托与统一 CLI**：新增 `--x86-64-runner --replace-fex` 在 ARM64 Steam 启动 x86-64 游戏时直接委托给宿主机原生 RV64 Box64 或 felix86 单层执行；CLI 提供 `app` / `shell` / `binfmt` 统一子命令（`craft64-app`、`craft64-shell`、`craft64-binfmt`）、声明式 `app/schema.json`、懒加载 `binfmt-profiles.ini`、`.deb`/`.apk`/`.AppImage` 生命周期管理、`cgroup v2` 作用域与多 Shell 补全。
+[内存模型](../specs/memory-faults.md)为低地址快速访问定义了 32 GiB 的 Direct-VA 窗口。根据运行环境可使用同址映射、带偏移映射或可移植的受检路径。窗口大小是运行时的布局选择。高地址访问可以利用按需分配的 4,096 项 `hi_tlb`，权限和映射发生变化时要使相关记录失效。
 
-### 3.7 形式化验证与持续硬件差分 Fuzzing 体系
+[间接跳转表](../../src/core/abi/native_frame.h)有 32,768 组，每组 4 项。每项热数据为 16 字节，每组占 64 字节。整张表有 131,072 项，热数据为 2 MiB，另有 256 KiB 元数据。该容量是布局预算，实际驻留量取决于访问过的页。LP64 下，[链接单元和块记录](../../src/runtime/jit/jit.h)分别占 64 字节和 112 字节。共享跳板负责后续探测和部分回填，调用与返回路径还维护软件返回地址栈。
 
-- **双求解器形式化验证（`formal` 目标）**：62 条 `QF_BV` SMT 定理同时经 **Z3** 与 **cvc5** 独立验证，配合 **19,039 项 C23 桥接检查**覆盖 RV64/RVC/RVV 编码双射、静态 `vtype` 不变量、解码器/Helper 互斥性与 30 组多块 CFG 跨档位往返。
-- **差异化 Oracle 与多模 Fuzzing**：1,358 项 QEMU AArch64 逐状态 Oracle 观察（D1 1,202 + D2 156）、5 个 Clang libFuzzer ASan+UBSan 测试集，以及面向物理 RV64 集群的 `tests/fuzz/rv64_diff_fuzz.c`（支持 `mixed`/`cfg`/`exc`/`irq`/`mt`/`sve` 六种模式与异步信号安全崩溃记录）。
+发生受支持的访存故障时，运行时依据宿主 PC 和故障记录定位客体指令，再按恢复信息重建客体状态。`C64_REPLAY_EXIT` 和 `C64_GUARD_EXIT` 都可以重试当前指令，后者还会影响该 PC 后续采用的访存策略。跨页代码块要同时跟踪两页的失效。
 
----
+### 3.4 共享代码、并发与缓存
+
+[共享 RX 池](../../src/runtime/jit/shared_rx.c)面向同一进程内的多个线程。只有满足条件的静态代码才能进入共享池，检查还包括执行模式和链接形态。其余代码可以走私有发布路径。双映射分离写入和执行视图。发布、修补、失效和 `fork` 前的处理必须协调完成。
+
+运行时通过 `exec_gate` 协调客体执行与内存映射变更。系统支持时，可使用 `membarrier` 降低常见执行路径的同步成本。部分数据页权限变更可在 VM 锁内完成。影响已翻译代码的更新仍需协调执行线程并使旧入口失效。运行时会参考 `MemAvailable` 估算内存预算，再按代码块的使用情况安排回收。
+
+| 层次 | 复用对象 | 代价与约束 |
+| --- | --- | --- |
+| 私有和进程内共享 RX 池 | 已发布的可执行代码 | 受映射、链接、执行模式和失效约束 |
+| 进程内备忘与 `/dev/shm` 缓存 | 已编译的产物 | 命中后仍需检查、解码和安装。共享文件的建立和管理涉及同步 |
+| [`.c64b` 快照](../../src/compile/cache/shm.c) | 预先保存的共享缓存内容 | 由 `CRAFT64_AOT_SAVE` 和 `CRAFT64_AOT_BUNDLE` 控制，读取走只读私有映射，须匹配版本和指纹 |
+| [预翻译索引](../../src/compile/cache/bundle.c) | `C64AOT01` 索引及对应产物 | 与共享缓存快照的格式、构建方式和使用路径不同 |
+
+### 3.5 宿主库、图形与视频接口
+
+[宿主库桥接](../../src/bridge/thunk/)把选定的客体函数调用转换为宿主调用。可用范围取决于库、符号、数据布局和资源生命周期。已覆盖的接口包括 `libc`、`libm`、压缩流、部分 OpenSSL 接口、BLAS、LAPACK、FFTW、向量数学和部分音视频处理函数。流式接口需要跟踪初始化、更新和销毁，带回调的接口还要处理跨架构重入。
+
+[图形桥接](../../src/bridge/graphics/)有两条常用路径。第一条把部分 EGL、GLES 和 Vulkan 调用转给宿主库，支持通过 GBM 和 EGL 交换 DMA-BUF 文件描述符。第二条由客体 Mesa 的 `virpipe` 向宿主 `virgl_test_server` 发送命令。两条路径依赖的图形栈不同。缓冲区可以共享，并不保证整条呈现链路都省去拷贝。VA-API 和 V4L2 另有接口适配，实际编解码能力取决于设备、驱动和格式。
+
+### 3.6 装载与平台兼容
+
+- **Linux 和容器。** 默认使用桌面模式，`--sandbox` 选择单任务模式。宿主可以通过 [`binfmt_misc`](../binfmt.md) 注册静态解释器，借助 `F` 标志跨挂载命名空间使用它。ARM64 镜像中可以不包含翻译器文件。
+- **Android。** Bionic 加载器、线程和 TLS 支持用于原生程序。已验证的部分 APK 还依赖 ATL、ART 和 GTK 等组件。
+- **Darwin。** 加载器识别部分 64 位 Mach-O 和通用二进制，在所支持的路径中处理 16 KiB 客体页、系统调用和库符号绑定。已验证的工具范围见[应用目录](../../app/README.md)。
+- **其他架构的子进程。** `--x86-64-runner box64` 或 `--x86-64-runner felix86` 指定宿主运行器。`--replace-fex` 可重定向匹配的 FEX 启动请求。32 位程序另用 `--i386-runner`。这些委托路径与 AArch64 指令翻译分开。
+
+`app`、`shell` 和 `binfmt` 子命令分别提供应用管理、客体环境和解释器注册入口。使用条件见 [CLI 手册](../cli.md)。
+
+### 3.7 验证方法
+
+验证分为三个层次。第一层在明确假设下验证位向量命题和编码不变量。第二层用 AArch64 参考执行与冻结的观察摘要核对解释器和 JIT 的结果。第三层通过随机生成的指令序列、异常、中断和多线程执行扩大测试范围。各层的统计单位和局限见第 4.6 节。
 
 ## 4. Empirical Evaluation
 
 ### 4.1 实验平台与评估方法
 
-所有核心测试均在物理 RV64 Linux 平台上执行，全部启用结果校验和验证（3 次有效试次中位数）：
-- **SpacemiT K3 (`X100`)**：8x X100 乱序核 @ 2.4 GHz，RVA23 + RVV 1.0 `VLEN=256` + `Zvbb`/`Zvkned`/`Zvknha`/`Zvbc`/`Zbc`，32 GiB RAM，PowerVR BXM-4-64 GPU，Linux 6.18.3。
-- **SpacemiT K1 (`X60`)**：8x X60 能效核 @ 1.6 GHz，RVA22 + Zicond + RVV 1.0 `VLEN=256` + `Zbc`，16 GiB RAM，Linux 6.6。
-- **五引擎对比基线**（4.2 节）：原生发布构建对比 `qemu-aarch64`（`10.2.1`/`11.1.1`，同一 AArch64 ELF）、`Box64 v0.4.5` 与 `felix86 26.12`（同源码同 `-O2` 编译的 x86-64 ELF，glibc 2.39）及 Native RV64/RVV。
-- **深度优化消融基线**（4.5 节）：统一采用同编译器发布构建（GCC 14，K3 RVA23 / K1 RVA22）进行严格 A/B 交替消融。
+[五引擎基准](../testing/benchmarks.md#native-rv64-performance)使用[同一套启动脚本](../../tests/bench/rv64-suite.sh)和[统计程序](../../tests/bench/rv64-suite.py)。以下两个平台均有 8 个核心，RVV 向量寄存器长度为 256 位。表中的摘要是受测 `craft64` 可执行文件 SHA-256 的前 16 位十六进制字符。
 
-### 4.2 跨平台五引擎核心基准结果
+| 平台 | 记录频率 | Linux | QEMU | CRaft64 摘要 |
+| --- | ---: | --- | --- | --- |
+| SpacemiT K3 | 2.4 GHz | 6.18.3 | 10.2.1 | `f1950d61242f65c3` |
+| SpacemiT K1 | 1.6 GHz | 6.6 | 11.1.1 | `3601eb721c17a7f5` |
 
-**表 2：SpacemiT K3 与 K1 跨平台五引擎核心基准结果**
+两个平台都使用 Box64 v0.4.5 和 felix86 26.12。单核组绑定 CPU 6，使用一个编译工作线程。多线程、进程间通信和 `sysperf` 组可用 CPU 0-7。每项安排三次试验，按有效样本的中位数汇总。各项有自己的结果检查方式，例如 CoreMark 检查 CRC，NEON 比对输出字节。三次采样不足以据小幅差异判定稳定的性能优势。
 
-| 测试集 / 负载 | 平台 | 指标 | `craft64` | QEMU | Box64 | felix86 | Native RV64 | vs QEMU | vs Box64 | vs felix86 | % Native |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CoreMark (2K, 1T) | K3 | iter/s ^ | **10,304.45** | 2,472.62 | 10,140.27 | 7,556.68 | 13,731.02 | **4.17x** | **1.02x** | **1.36x** | **75.0%** |
-| CoreMark (2K, 1T) | K1 | iter/s ^ | **3,577.70** | 846.06 | 3,091.51 | 2,367.89 | 5,596.67 | **4.23x** | **1.16x** | **1.51x** | **63.9%** |
-| Embench `GSF=100` (19 项几何均值) | K3 | ms v | **95.85** | 457.55 | 102.22 | 160.67 | 62.76 | **4.77x** | **1.07x** | **1.68x** | **65.5%** |
-| Embench `GSF=100` (19 项几何均值) | K1 | ms v | **302.84** | 1,286.26 | 309.41 | 458.85 | 167.93 | **4.25x** | **1.02x** | **1.52x** | **55.5%** |
-| NEON `guest-long` / `steady` | K3 | ms v | **13.07 / 150.18** | 86.06 / 1,526.81 | - | - | 6.20 / 83.01 | **6.58x / 10.17x** | - | - | **47.4% / 55.3%** |
-| NEON `guest-long` / `steady` | K1 | ms v | **32.35 / 295.07** | 224.56 / 3,926.45 | - | - | 15.81 / 191.13 | **6.94x / 13.31x** | - | - | **48.9% / 64.8%** |
-| 8 线程并行计算 | K3 | Mop/s ^ | **3,555.55** | 1,665.07 | 3,076.00 | 2,689.68 | 3,924.69 | **2.14x** | **1.16x** | **1.32x** | **90.6%** |
-| 8 线程并行计算 | K1 | Mop/s ^ | **491.27** | 282.08 | 444.70 | 422.68 | 504.14 | **1.74x** | **1.10x** | **1.16x** | **97.4%** |
-| 4 线程强竞争原子 (`fetch_add`+CAS) | K3 | Mop/s ^ | **13.16** | 5.68 | 6.07 | 10.41 | 15.68 | **2.32x** | **2.17x** | **1.26x** | **83.9%** |
-| 8 线程强竞争原子 (`fetch_add`+CAS) | K3 | Mop/s ^ | **7.95** | 5.23 | 5.43 | 6.80 | 13.13 | **1.52x** | **1.46x** | **1.17x** | **60.5%** |
-| `pipe2` + `fork` (8 MiB) | K3 | MiB/s ^ | **341.92** | 145.43 | 338.28 | 313.99 | 432.15 | **2.35x** | **1.01x** | **1.09x** | **79.1%** |
-| `pipe2` + `fork` (8 MiB) | K1 | MiB/s ^ | **133.57** | 40.29 | 82.55 | 84.30 | 181.82 | **3.32x** | **1.62x** | **1.58x** | **73.5%** |
-| `fork` + `dup3` + `execve` (10x) | K3 | op/s ^ | **51.87** | 12.97 | 49.37 | 16.09 | 885.61 | **4.00x** | **1.05x** | **3.22x** | 5.9% |
-| `sysperf` (15 项系统调用总耗时) | K3 | ms v | **1,051.98** | 36,736.62 | 1,043.93 | 1,689.59 | 1,055.17 | **34.92x** | 0.99x | **1.61x** | **100.3%** |
-| `sysperf` (15 项系统调用总耗时) | K1 | ms v | **5,896.19** | 120,067.13 | 5,904.31 | 8,372.22 | 5,535.91 | **20.36x** | **1.00x** | **1.42x** | **93.9%** |
+- **CoreMark 2K** 采用程序内部计时，按每秒迭代次数报告。
+- **Embench-IoT** 使用 `GSF=100`，取 19 个程序各自耗时中位数的几何均值。Fresh 包含新进程的启动和装载，CRaft64 使用 `--artifact-cache off`。Reused 通过 `--loader-repeat 2 --loader-timing` 记录同一进程第二次执行的 `run_ns`。表 2 只用 Fresh 做跨引擎比较。
+- **NEON** 用 AArch64 汇编和对应的原生 RVV 实现计算相同输出。此处没有对应的 x86-64 测项。
+- **并发与系统接口** 分别测量计算、原子加与比较交换、`pipe2 + fork` 传输 8 MiB 和十次 `fork + dup3 + execve`。`sysperf` 合计 15 项耗时中位数，包含系统调用、vDSO 和库函数。
 
-在语言运行时与单机游戏上，K3 单核 Lua 稳态达 `719.59 ms`（**8.53x** QEMU）、XXH64 稳态达原生 **84.4%**、DOOM E1M6 达 **376.36 FPS**（**2.96x** QEMU，38.4M 像素逐比特一致），并行编译子系统在 8 核 K3 上达 **63,485 artifacts/s**（**5.15x** 扩展）。
+### 4.2 跨平台五引擎基准结果
 
-### 4.3 硬件 PMU 微架构与动态语言 / `smaps` 剖析
+**表 2  五种执行路径的实测值和相对性能**
 
-**表 3：SpacemiT K3 单核硬件 PMU 微架构指标（微基准与动态解释器对照）**
+耗时以毫秒计，越低越好。吞吐量越高越好，Mop/s 表示每秒百万次操作。相对性能按 CRaft64 吞吐量除以对照吞吐量计算。对固定工作量的耗时，使用对照时间除以 CRaft64 时间。比值大于 1 表示 CRaft64 在该项较快。比值按原始精度计算，横线表示缺少可比数据。
 
-| 负载 (K3 单核硬件 PMU) | Cycles | Retired Insns | IPC | Branch Miss | L1I MPKI / Miss | iTLB / L1D 特征 | 核心归因 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| CoreMark `craft64` (早期基线, 110k iters) | `30.47B` | `72.77B` | **2.39** | **0.36%** | **0.06** MPKI | L1D `0.10` MPKI | 相对原生 `1.84x` 动态指令膨胀（优化后压至 `~1.5x`，达原生 `75.0%`） |
-| CoreMark Native RV64 (180k iters) | `31.42B` | `64.63B` | 2.06 | 0.44% | 0.001 MPKI | L1D `0.03` MPKI | 原生参考（`359.0k` vs `661.5k` insns/iter） |
-| Lua steady `craft64` (1.5M calls) | `2.13B` | `3.09B` | **1.45** | **1.49%** | 0.98 MPKI | L1D `1.47` MPKI | ~90% JIT RX，~9.8% 冷编译 |
-| Python 3.12 JSON+Regex (优化前 25 轮) | `4.561B` | `4.900B` | **1.07** | 0.84% | **`22.39M` (20.4x 原生)** | **iTLB `55.65M` (4.55x 原生)** | 大代码足迹暴露前端 L1I/iTLB 与间接跳转瓶颈（催生 RVC 与 2 路链跳表） |
-| Python 3.12 JSON+Regex (Native RV64) | `1.125B` | `1.352B` | 1.20 | 0.21% | `1.10M` | iTLB `12.24M` | 原生参考（CRaft64 优化前 `4.05x` 慢，叠加 SHA-256 时高达 `9.10x`） |
+| 负载 | 板型 | 单位 | CRaft64 | QEMU | Box64 | felix86 | 原生 RV64 | 相对 QEMU | 相对 Box64 | 相对 felix86 | 相对原生 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CoreMark 2K | K3 | iter/s | 10,304.45 | 2,472.62 | 10,140.27 | 7,556.68 | 13,731.02 | 4.17x | 1.02x | 1.36x | 75.0% |
+| CoreMark 2K | K1 | iter/s | 3,577.70 | 846.06 | 3,091.51 | 2,367.89 | 5,596.67 | 4.23x | 1.16x | 1.51x | 63.9% |
+| Embench Fresh | K3 | ms | 153.17 | 457.55 | 102.22 | 160.67 | 62.76 | 2.99x | 0.67x | 1.05x | 41.0% |
+| Embench Fresh | K1 | ms | 448.42 | 1,286.26 | 309.41 | 458.85 | 167.93 | 2.87x | 0.69x | 1.02x | 37.4% |
+| NEON `guest-long` | K3 | ms | 13.07 | 86.06 | - | - | 6.20 | 6.58x | - | - | 47.4% |
+| NEON `guest-long` | K1 | ms | 32.35 | 224.56 | - | - | 15.81 | 6.94x | - | - | 48.9% |
+| NEON `guest-steady` | K3 | ms | 150.18 | 1,526.81 | - | - | 83.01 | 10.17x | - | - | 55.3% |
+| NEON `guest-steady` | K1 | ms | 295.07 | 3,926.45 | - | - | 191.13 | 13.31x | - | - | 64.8% |
+| 8 线程计算 | K3 | Mop/s | 3,555.55 | 1,665.07 | 3,076.00 | 2,689.68 | 3,924.69 | 2.14x | 1.16x | 1.32x | 90.6% |
+| 8 线程计算 | K1 | Mop/s | 491.27 | 282.08 | 444.70 | 422.68 | 504.14 | 1.74x | 1.10x | 1.16x | 97.4% |
+| 4 线程原子操作 | K3 | Mop/s | 13.16 | 5.68 | 6.07 | 10.41 | 15.68 | 2.32x | 2.17x | 1.26x | 83.9% |
+| 4 线程原子操作 | K1 | Mop/s | 2.67 | 2.89 | 5.05 | 5.72 | 4.37 | 0.92x | 0.53x | 0.47x | 61.1% |
+| 8 线程原子操作 | K3 | Mop/s | 7.95 | 5.23 | 5.43 | 6.80 | 13.13 | 1.52x | 1.46x | 1.17x | 60.5% |
+| 8 线程原子操作 | K1 | Mop/s | 2.09 | 2.76 | 2.28 | 2.29 | 3.23 | 0.76x | 0.92x | 0.91x | 64.7% |
+| 管道传输 | K3 | MiB/s | 341.92 | 145.43 | 338.28 | 313.99 | 432.15 | 2.35x | 1.01x | 1.09x | 79.1% |
+| 管道传输 | K1 | MiB/s | 133.57 | 40.29 | 82.55 | 84.30 | 181.82 | 3.32x | 1.62x | 1.58x | 73.5% |
+| 派生与执行 | K3 | op/s | 51.87 | 12.97 | 49.37 | 16.09 | 885.61 | 4.00x | 1.05x | 3.22x | 5.9% |
+| 派生与执行 | K1 | op/s | 18.51 | 6.25 | 18.63 | 7.01 | 345.41 | 2.96x | 0.99x | 2.64x | 5.4% |
+| `sysperf` | K3 | ms | 1,051.98 | 36,736.62 | 1,043.93 | 1,689.59 | 1,055.17 | 34.92x | 0.99x | 1.61x | 100.3% |
+| `sysperf` | K1 | ms | 5,896.19 | 120,067.13 | 5,904.31 | 8,372.22 | 5,535.91 | 20.36x | 1.00x | 1.42x | 93.9% |
 
-同步对优化前 9 进程登录态飞书进行 `/proc/<pid>/smaps` 解剖发现，即使不含 V8 的原生多线程 `backend` 进程（49 线程）亦因每线程私有 RX 副本产生 `909 MiB` `craft64-rx` PSS（整套 9 进程总 `craft64-rx` PSS 达 `~5.5 GiB`、`5,500+` VMAs）。上述 PMU 与 `smaps` 实证直接驱动了第 4.5 节的共享 RX 池、零 `c.nop` RVC、2 路链跳表、Vector Crypto 与流式 Thunk 优化。
+**计时范围。** Embench Reused 的几何均值在 K3 上为 95.85 ms，在 K1 上为 302.84 ms。两者均低于各自的 Fresh 时间。这里同时改变了进程复用状态和计时起点，无法据此单独估计编译耗时。K3 上的[持续运行测试](../testing/benchmarks.md#sustained-steady-state-applications)也保留两组计时，Lua 的 Fresh 和 Reused 分别为 849.01 ms 和 719.59 ms，XXH64 分别为 185.71 ms 和 126.28 ms。
 
-### 4.4 多生态应用与双路硬件 GPU 卸载评估
+**负载差异。** 8 线程计算在两块板上都超过原生吞吐的 90%。4 线程原子操作相对于 Box64 的吞吐比则分别为 2.17x 和 0.53x。即使 `sysperf` 合计耗时接近原生，派生并执行新程序的吞吐也只有原生的约 5% 至 6%。系统接口的成本需要按调用类型和进程生命周期分别分析。
 
-**表 4：四大生态代表性应用与双路硬件 GPU 卸载实测结果**
+**独立回归。** 另一轮使用相同的 CRaft64 可执行文件（摘要 `0878d05f34ac3bbc`）在两块板上各测三次。单核绑定 CPU 0，多线程可用 CPU 0-3。下表给出 CRaft64 和该轮原生参照的结果。与表 2 相比，构建、绑核和部分线程数都变了，两轮结果不能用来估算某项优化的收益。
 
-| 生态与代表应用 | 平台与运行路径 | 关键实测结果 |
-| :--- | :--- | :--- |
-| **Linux 桌面：Steam Client (ARM64) + Stardew Valley** | K3 ARM64 Steam + `--x86-64-runner --replace-fex`（单层委托 Box64/felix86，亦兼容嵌套 `FEX-Emu`） | 商店/游戏库 **60 FPS**、CDP RTT `4.0-9.0 ms`；10 进程总 PSS 降至 **3.46 GiB**（**-66.9%**）；单层委托消除双层转译 |
-| **Linux 桌面：Obsidian / Sublime Text / REAPER / WPS / EasyEDA Pro** | K3 Route 1 EGL/GLES3（含 Wayland DMA-BUF）与 Route 2 `virpipe` | Obsidian `.c64b` 冷启首窗 **6.82 s**；Sublime 热启 **5.68 s**（PSS `~624 MiB`）；WPS 首窗 **8.96 s**；EasyEDA WebGL RSS **-37.6%**、TLS **17.8x** |
-| **Linux 桌面：飞书 / 钉钉 / QQ / 微信** | K3 & K1 多进程 Electron / Qt5 桌面端 | 共享 RX + RVC 后飞书 8 进程总 PSS 降至 **3.23 GiB**（热启，`-34.2%`），WebGL2 帧耗时 **-45.9% 至 -55.5%**；K1 16 GiB 实机稳定零崩溃 |
-| **ARM64 OCI 容器：Podman / Docker / Distrobox / `systemd-nspawn`** | K3 & K1 静态 `craft64-static` + `binfmt_misc` (`POCF`) | 镜像内零模拟器透明运行并构建原版 Alpine/Ubuntu/Debian ARM64 镜像 |
-| **Android 13 Bionic & APK：RAR / Vector Pinball / `llama.cpp` / Termux / NDK GLES3** | K3 无 root / 无 Waydroid（ATL + 独立 ART + GTK4 / Route 1 PowerVR） | 原版 `.apk` 直出原生 X11 窗口；`llama.cpp` SmolLM2 量化推理通过；NDK GLES3 离屏峰值 **1,384.4 FPS**（120 FPS VSync，0 GL 错误） |
-| **Apple Silicon Darwin Mach-O：Homebrew `arm64_sequoia` / `arm64e` 图形** | K3 16 KiB 页 + PAC 剥离 + 265 项 `libSystem`/`libncurses` | 4/4 Darwin 套件通过，直接拉取运行原版 `quickjs`/`figlet`/`tree`/`vitetris`/`cmatrix` 软件包 |
-| **GPU 微基准：Route 1 / Route 2A (`virpipe`)** | K3 PowerVR BXM-4-64 (`800x600 x 200` 三角形) | Route 1 **111.0 FPS**（**405x** `llvmpipe`）；Route 2A ARM64 `virpipe` **79.8 FPS**（原生 `virpipe` **94.9%**） |
+| 负载 | K3 CRaft64 | K3 原生 | 相对原生 | K1 CRaft64 | K1 原生 | 相对原生 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CoreMark（iter/s） | 9,486.85 | 12,547.93 | 75.6% | 3,574.56 | 5,537.44 | 64.6% |
+| 4 线程计算（Mop/s） | 1,515.81 | 1,608.29 | 94.2% | 273.03 | 273.39 | 99.9% |
+| 4 线程原子操作（Mop/s） | 7.65 | 15.23 | 50.2% | 4.08 | 3.71 | 110.0% |
 
-### 4.5 真实工作负载深度优化消融结果（同编译器 A/B）
+**编译吞吐。** [编译器基准](../testing/benchmarks.md#compilation)预热本地编译池后，每轮提交 64 个不同的请求，每个请求含 64 条客体指令。五轮轮换编译池顺序，计时包括提交、等待和摘要计算。K3 使用 CPU 0-7 时，从 1 个工作线程增加到 8 个，吞吐从每秒 12,333.9 个产物提高到 63,485.0 个，约为原来的 5.15 倍。这一结果只衡量批量编译阶段。
 
-**表 5：SpacemiT K3 与 K1 多轮深度优化同编译器 A/B 实测消融**
+### 4.3 性能计数器与进程内存
 
-| 优化项 | 关键代码落点 | SpacemiT K3 (`X100`) 实测收益 | SpacemiT K1 (`X60`) 实测收益 |
-| :--- | :--- | :--- | :--- |
-| **RVV Vector Crypto (`Zvkned`/`Zvknha`/`Zvbc`/`Zvbb`)** | `compile/backend/rv64/rvv/crypto.c` | AES-128 **`2.9 -> 283.4 MiB/s` (97.5x)**；`openssl enc -aes-128-ctr` 64 MiB **`25.3 s -> 632 ms` (40.0x)**；`openssl dgst -sha256` **`3.28 s -> 193 ms` (17.0x)**；PMULL64 **12.95x** | 无 `Zvkned`，依托内联与标量 `Zbc`：PMULL64 **13.33x**、AES-128 **3.40x**、SHA-256 **1.26x** |
-| **流式 `libz` & POD 加密 Thunk** | `bridge/thunk/{cpu_zlib,cpu_crypto}.c` | Python 3.12 `zlib` 22 MiB **`759.5 -> 60.2 ms` (12.6x)**；`hashlib.sha256` 32 MiB **`1,604.6 -> 21.9 ms` (73.3x, 83% Native)**；`PBKDF2` **`1,452 -> 326 ms` (4.45x)**；Base64 **2.33x** | `sysperf` 与 `libz`/`crypto` 热路径同步收益 |
-| **进程级共享 W^X RX 代码池** | `runtime/jit/shared_rx.c` | 飞书 8 进程总 PSS 冷/热 **`-31.0% / -34.2%`**（`4.91 -> 3.23 GiB`）；Obsidian **`-19.1%`**；Sublime **`-29.3%`**；MT 计算 **`-24.8%`** | MT 计算 **`-26.1%`** |
-| **发布期零 `c.nop` 16-bit RVC 压缩** | `compile/target/rv64/rvc.c` | 桌面 `craft64-rx` PSS 叠加再降 **`-11.8% 至 -13.9%`**；CoreMark **`+2.87%`**；Python JSON/Regex **`-8.5% / -8.9%`**；`mt_futex_pingpong` **`-19.7%`** | CoreMark **`+3.27%`**；Embench `nsichneu` **`-14.5%`**；`ipc.epoll_ms` **`-6.3%`** |
-| **单文件 `mmap` `.c64b` 持久化 AOT** | `compile/cache/shm.c` | 清空 `/dev/shm` 纯冷启：Obsidian 首窗 **`14.54 -> 6.82 s` (2.13x)**、CDP **`28.22 -> 15.50 s` (1.82x)**；飞书首窗 **`3.56 -> 2.02 s` (1.76x)** | 消除 eMMC 随机小文件写放大 |
-| **2 路组相联间接跳转表 + RVV 小 `memcpy`** | `runtime/jit/chain.c`, `backend/rv64/emit.c` | Python `PY_JSON` **`-14.0%`**、`PY_REGEX` **`-8.6%`**、`PY_SMALLMEM` **`-8.9%`** | `mt_memcpy_bounded` **`-7.3%`**、`mt_futex_sig_contend` **`-30.9%`** |
-| **动态全量 32 寄存器标量 FP 钉扎 + 自循环 LICM** | `backend/rv64/{select_plan,rvv/fp}.c` | `fp_high_regs` **`1,993 -> 789 ms` (2.53x)**；`licm_const64` **`131.7 -> 68.7 ms` (1.92x)**；MT **`-8.8%`** | `fp_high_regs` **`3,137 -> 1,490 ms` (2.11x)**；`licm_const64` **`376.7 -> 173.2 ms` (2.17x)** |
-| **非 STW 纯数据 `mprotect` + 自适应稀疏缺页** | `core/vm/mapping.c`, `os/linux/desktop/` | 多线程 10K `mprotect` **`118.9 -> 61.8 ms` (`1.92x`, `-48.0%`)** | 多线程 10K `mprotect` **`375.3 -> 172.7 ms` (`2.17x`, `-54.0%`)** |
+**表 3  K3 早期单核采样**
 
-### 4.6 形式化验证与持续硬件差分 Fuzzing 统计
+周期数和退休指令数以十亿为单位。IPC 表示每周期退休的指令数。不同负载的总工作量不同。CoreMark 的[计数器记录](../testing/benchmarks.md#hardware-counter-and-hotspot-profile)与表 2 的构建和测量轮次分开。
 
-**表 6：形式化证明与物理 RV64 集群持续差分 Fuzzing 汇总**
+| 负载 | 执行路径 | 工作量 | 周期数 | 退休指令数 | IPC | 分支预测失误率 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CoreMark | CRaft64 | 11 万次迭代 | 30.47 | 72.77 | 2.39 | 0.36% |
+| CoreMark | 原生 RV64 | 18 万次迭代 | 31.42 | 64.63 | 2.06 | 0.44% |
+| Lua | CRaft64 | 150 万次调用 | 2.13 | 3.09 | 1.45 | 1.49% |
+| Python 3.12 JSON 与正则表达式 | CRaft64 | 25 轮 | 4.561 | 4.900 | 1.07 | 0.84% |
+| Python 3.12 JSON 与正则表达式 | 原生 RV64 | 25 轮 | 1.125 | 1.352 | 1.20 | 0.21% |
 
-| 验证维度 | 累计规模 / 覆盖率 | 结果与发现 |
-| :--- | :--- | :--- |
-| **双求解器形式化证明 (`formal` 目标)** | **62 条 `QF_BV` SMT 定理**（Z3 + cvc5 独立证明）+ **19,039 项 C23 桥接检查** + 30 组多块 CFG | 100% 通过；严格守卫 RV64/RVC/RVV 编码双射、静态 `vtype` 不变量与解码互斥性 |
-| **物理 RV64 差分 Fuzzing（K3 + K1 集群）** | **>1,829,100,000 次执行**（约 `7.3 x 10^10` 条 AArch64 指令；K1 连续 50h+ 无故障运行） | **0 未解可复现失配**；覆盖 73/73 标量类、364/366 确定性 Helper、5/5 退出类型 |
-| **异常、异步抢占与并发共享 JIT 压测** | 同步异常恢复 **>4.47 亿次**、异步 `SIGUSR1` 抢占 **>3.77 亿次**、多线程共享 JIT **>4,817 万次**、ELF/产物 Fuzz **>2,538 万次** | 叠加 5 个 Clang libFuzzer ASan+UBSan 测试集，累计定位修复 **30 项** JIT/编译器/运行时缺陷 |
-| **实机硬件与内核边角问题缓解** | 物理 X100 / K3 集群实证复现并隔离 | 干净缓解 X100 `Zifencei` 同核取指（`fence.i; fence.i`）、标量/RVV 浮点 `fflags` 交界（显式 `frflags zero`）与 K3 `memfd` VA 复用（`ARENA_POOL_CAP=32` + `MADV_REMOVE`） |
+按迭代次数归一化后，CoreMark 每次迭代约执行 66.2 万条和 35.9 万条宿主指令，前者为后者的 1.84 倍。尽管翻译代码的 IPC 较高，每次迭代仍需约 27.7 万个周期，原生约需 17.5 万个周期。Python 的两组采样还记录了约 2,239 万次和 110 万次一级指令缓存未命中。要确定代码布局的影响，需要在固定输入和编译配置下单独改变布局。
 
----
+内存分析使用 `/proc/<pid>/smaps` 中的 PSS（Proportional Set Size），按映射分摊共享页所占的常驻内存。早期飞书登录后的 9 个进程中，`craft64-rx` 映射合计约 5.5 GiB PSS。第 4.5 节给出的应用总 PSS 覆盖其他映射，进程数量也不同。两组数值不能直接相减。
+
+### 4.4 应用兼容性与图形测试
+
+**表 4  已测试的应用场景**
+
+| 场景 | 样例 | 验证范围 |
+| --- | --- | --- |
+| Linux 桌面 | WPS、EasyEDA Pro、Obsidian、Sublime Text、REAPER、飞书、钉钉、QQ、微信 | 按应用分别记录启动、窗口呈现或指定交互。可见首窗不代表后台服务已就绪 |
+| Steam 与游戏 | ARM64 Steam、Stardew Valley | 区分客户端、委托给宿主运行器的子进程和经 FEX 嵌套翻译的进程。游戏结果取决于所选路径 |
+| Linux 容器 | Podman、Docker、Distrobox、`systemd-nspawn` | 通过宿主注册的静态解释器在 ARM64 用户空间执行程序 |
+| Android | Termux、`llama.cpp`、NDK 示例、RAR、Vector Pinball | 区分 Bionic 原生程序与依赖 ATL 和 ART 的 APK |
+| Darwin | Homebrew 的 `tree`、`figlet`、`quickjs` | 验证选定 Mach-O 工具的装载、符号绑定和命令行输出 |
+
+[应用手册](../../app/README.md)列出具体依赖和验证步骤。对于有确定输入的程序，还可核对输出。例如 K3 上的 [DOOM E1M6 测试](../testing/benchmarks.md#single-player-games)运行 600 帧，CRaft64 与原生 RV64 的像素输出摘要一致。单计渲染为 376.36 FPS，计入 SHA-256 校验后为 154.62 FPS。
+
+[图形微基准](../testing/benchmarks.md#hardware-gpu-acceleration)在 K3 的 X11 环境下运行，分辨率为 800x600，每帧绘制 200 个三角形并检查读回结果。
+
+- **宿主 EGL/GLES 桥接。** ARM64 程序绘制 60 帧用时 540.5 ms，约 111.0 FPS。作为软件渲染参照，ARM64 `llvmpipe` 绘制 5 帧用时 18,224.5 ms。按各自帧数和总耗时折算，吞吐相差约 405 倍。
+- **Mesa `virpipe`。** ARM64 的 GLX 路径绘制 30 帧用时 375.9 ms，约 79.8 FPS，达到同机原生 RV64 `virpipe` 的 94.9%（84.1 FPS）。同一客体使用 EGL/GLES 时测得 51.1 FPS。
+
+这些数字对应指定的接口和渲染器。评估 [Wayland 呈现](../desktop-gpu.md)或 DMA-BUF 共享时，还应单独测量提交、拷贝、同步与合成开销。
+
+### 4.5 分阶段优化对照
+
+**表 5  各阶段的基线和观测结果**
+
+下表保留各轮实验自己的基线。成组改动只能说明该组的整体效果。吞吐量、耗时和 PSS 衡量不同对象，各行的变化率不能叠加。
+
+| 对照条件 | 实测结果 | 解释范围 |
+| --- | --- | --- |
+| 向量密码指令生成 | K3 上 OpenSSL 处理 64 MiB 数据，AES-128-CTR 从 25,270 ms 降至 632 ms，SHA-256 从 3,282 ms 降至 193 ms | 两条命令的耗时比分别约为 40.0x 和 17.0x |
+| 压缩与密码库桥接 | K3 上 Python 的 22 MiB `zlib` 压缩和解压从 759.5 ms 降至 60.2 ms，32 MiB `hashlib.sha256` 从 1,604.6 ms 降至 21.9 ms | 测量特定库调用，包括桥接开销 |
+| 引入进程内共享 RX 池的一轮改动 | K3 上飞书 8 个进程的总 PSS 在冷、热启动后分别下降 31.0%、34.2%。Obsidian 和 Sublime Text 冷启动后的总 PSS 分别下降 19.1%、29.3% | 使用各应用的进程集合汇总，含代码之外的内存 |
+| 发布期压缩等改动 | K3 上飞书 6 个进程与 Obsidian 冷启动后的 `craft64-rx` PSS 分别下降 11.8%、13.9% | 只统计代码映射。进程集合与上一轮不同 |
+| 同一构建单独开启 RVC | CoreMark 在 K3 上从 9,235.94 增至 9,515.57 iter/s，在 K1 上从 3,567.18 增至 3,692.08 iter/s | 吞吐分别提高约 3.0% 和 3.5% |
+| 同一构建单独开启 RVC | Embench 在 K3 上从 173.67 增至 178.36 ms，在 K1 上从 455.12 增至 463.14 ms | 关闭产物缓存，耗时几何均值分别增加约 2.7% 和 1.8% |
+| 装载预生成的 `.c64b` 快照 | K3 上 Obsidian 首窗从 14.54 s 提前到 6.82 s，调试接口就绪从 28.22 s 提前到 15.50 s | 两组启动前内存共享缓存均为空，快照生成时间另计 |
+| 标量浮点寄存器分配与循环常量外提 | K3 和 K1 上 `fp_high_regs` 的基线耗时与改动后耗时之比分别为 2.53x 和 2.11x，`licm_const64` 分别为 1.92x 和 2.17x | 两个专用微基准 |
+| 数据页权限变更 | 10,000 次 `mprotect` 在 K3 上从 118.9 ms 降至 61.8 ms，在 K1 上从 375.3 ms 降至 172.7 ms | 多线程数据页测试，涉及可执行代码时仍须处理失效 |
+
+RVC 的两项单独对照说明了摊销问题。对反复执行的代码，缩短指令可能减少取指成本。短任务还要支付扫描和重排时间。下一步可以对每个代码块分别记录发布时间、压缩前后字节数和执行次数，用来检验两种成本如何变化。
+
+### 4.6 验证范围与结果
+
+**表 6  当前检查与历史累计数据**
+
+| 方法 | 规模与结果 | 能说明什么 |
+| --- | --- | --- |
+| `formal` 目标的[位向量检查](../../tests/formal/prove.py) | Z3 和 cvc5 各检查 62 条命题，反例查询均返回 `unsat` | 在给定模型和前提下没有反例 |
+| [C 实现检查](../../tests/formal/check_impl.c) | 枚举 4,096 个 B 型、1,048,576 个 J 型和 4,096 个 I/S 型立即数取值及 65,536 个 RVC 输入，另抽样 16,384 个指令字，检查 30 组指令序列与编译配置的组合 | 区分穷举范围和抽样范围，控制流用例还检查产物校验与序列化往返 |
+| [AArch64 参考语料](../../tests/oracle/corpus.tsv) | D0 解码 75 例，D1 执行 1,202 例，D2 序列 156 例。RV64 解释器与 JIT 比较了 1,358 个执行观察结果、1,573 个指令边界 | D0 只检查分类。一次执行可跨多个指令边界 |
+| RV64 回归 | 在 QEMU 中，RV64GC、RVA22、RVA23 三组标量配置各通过 1,750 项测试，RVV 的 VLEN 128 和 256 两组各通过 1,957 项 | 各配置共享大量用例，不能相加作为独立覆盖数 |
+| 内存与并发检查 | `sanitize` 运行 ASan 与 UBSan，`tsan` 覆盖宿主桌面和共享 RX 等场景 | 只覆盖实际执行的路径和线程交错 |
+| [随机差分测试](../../tests/fuzz/) | 历轮 RV64 测试累计超过 31.8 亿次执行。专项记录包括超过 7.15 亿次同步异常恢复、4.16 亿次异步中断和 9,090 万次多线程执行 | 累计数跨构建，各类计数可能重叠 |
+
+上述形式化检查、参考语料与 RV64 回归对应本文开头的实现版本。历史随机测试的累计次数不能用作当前版本的单次验证结果。项目还提供五个 libFuzzer 入口，以及独立的 CBMC 和 GenMC 检查程序。工具的覆盖范围取决于实际运行的目标和参数。
 
 ## 5. Technical Bottlenecks and Open Research Problems
 
-相比早期基线，原有四项核心研究问题已取得阶段性突破：单文件 `.c64b` AOT 捆绑包解决了 eMMC 细粒度磁盘缓存退化（原 RQ2）；进程级共享 W^X RX 池与零 `c.nop` RVC 将进程内多核代码内存降低 40%+（原 RQ4）；Wayland DMA-BUF 经 GBM/EGL 零拷贝桥接已落地（原 RQ6）；ARMv8 AES/SHA-256/PMULL 已直降至 `Zvkned`/`Zvknha`/`Zvbc`/`Zvbb`（原 RQ7）。结合当前实现，仍存在七项开放研究问题：
+下列问题来自第 4 节的观测。右栏是后续实验设计，尚无结论。
 
-### 5.1 标量动态指令膨胀与跨块寄存器分配（RQ1）
-经 14 整型胶囊、32 寄存器 FP 钉扎、LICM 与 RVC 后，稳态标量指令比仍约 `1.4x-1.5x`（受限于 AArch64 变址访存、`UBFX`/`BFI` 及 `W` 写隐式零扩展）。**研究问题**：如何在不牺牲精确异常边界与低编译延迟的前提下推进跨基本块/跨循环分配，将指令比压低至 `< 1.25x`？
-
-### 5.2 跨进程共享只读 RX 池与 ASLR 无关预编译镜像（RQ2）
-现有共享 RX 池消除了单进程内 20-50 线程的代码副本，但 8-12 个独立 Electron 子进程仍各自持有部分共享库 RX 映射；`.c64b` 捆绑包仍绑定本机指纹。**研究问题**：如何构建跨进程只读共享 RX 代码段与可随发行版预分发的 ASLR 无关 AOT 镜像？
-
-### 5.3 嵌套客体 JIT 与 `Sv39` 高虚拟地址沙箱（RQ3）
-V8 在 >1 TiB 高 VA 区域高频生成与改写机器码，在 `Sv39`（256 GiB 用户 VA）硬件上无法纳入 32 GiB Direct-VA 孔径。**研究问题**：如何结合分层翻译（极速模板层 + 热块优化层）与 `Sv48` 多 TiB 1:1 Direct-VA 显著压缩双层 JIT 首屏延迟？
-
-### 5.4 原生 SVE / SVE2 谓词向量直降 RVV 1.0（RQ4）
-ARMv8 AES/SHA/PMULL 已完成硬件向量密码直降，但 SVE/SVE2 谓词循环目前仍主要走辅助函数路径。**研究问题**：如何将可变长度 SVE/SVE2 谓词寄存器 `P0..P15` 与首故障加载高效映射至 RVV 1.0 `v0` 掩码与 `vleff` 硬件指令？
-
-### 5.5 短进程 `fork+execve` 与容器冷启动长尾（RQ5）
-尽管 K3 `fork+execve` 已超过 Box64（`51.87 op/s`），仍仅为原生（`885.61 op/s`）的 `5.9%`，85%-90% 耗时耗费在宿主 `fork()`、`ld.so` 重定位与首次翻译，在频繁拉起子进程的容器构建场景中仍较突出。**研究问题**：如何结合预热执行模板与主程序 ELF 预翻译缓存将容器 `fork+execve` 压低至 `< 8 ms`？
-
-### 5.6 VirtIO-GPU Venus Vulkan 虚拟化与着色器预热（RQ6）
-Route 1 已覆盖宿主 EGL/GLES3/Vulkan 与 Wayland DMA-BUF，Route 2 覆盖 Mesa `virpipe`（OpenGL 3.3 / GLES 3.2）。**研究问题**：如何在跨架构桌面与容器间建立统一的 VirtIO-GPU Venus Vulkan 零拷贝虚拟化管线并消除首次着色器编译卡顿？
-
-### 5.7 跨 OS 运行时深度兼容（Android NativeBridge 与 Darwin `dyld`）（RQ7）
-当前已打通 Android ATL APK、Bionic CLI 与 Darwin `arm64_sequoia` Homebrew CLI，但面向更复杂的商业 Android 应用与完整 macOS 动态库生态，仍需系统化研究 Android NativeBridge Host-VA 集成与 Darwin `dyld` / Mach IPC 服务桥接。
-
----
+| 研究问题 | 建议的对照实验 |
+| --- | --- |
+| RQ1 跨块寄存器分配能否减少循环中的指令数 | 在相同热点上比较块内和跨块分配。统计每次迭代的退休指令、寄存器溢出、写回和侧出口恢复成本 |
+| RQ2 跨进程共享已发布的代码是否值得 | 在相同进程树和启动状态下，依次比较私有代码、进程内共享和跨进程只读代码。记录重定位次数、总 PSS 和首窗时间，验证不同装载地址下的链接与失效 |
+| RQ3 如何降低客体 JIT 和高地址访问的成本 | 分别统计新生成代码的翻译次数、失效范围、高地址转换命中率与受检路径耗时。固定客体 JIT 的配置再比较映射策略 |
+| RQ4 哪些 SVE/SVE2 操作适合直接生成 RVV | 按谓词、元素宽度和实际向量长度分组，对照辅助函数与直接生成的代码。逐项检查未激活元素、浮点状态和异常边界 |
+| RQ5 短进程的等待时间主要花在哪里 | 固定容器镜像与命令序列，拆分 `fork`、`execve`、动态链接、产物安装和首次执行。增加样本量后同时报告中位数与高分位耗时 |
+| RQ6 Vulkan 应用能否从命令转发和着色器预热中获益 | 用相同场景评估宿主桥接与 VirtIO-GPU Venus，分别测量第一次提交、着色器编译、帧时间和画面一致性 |
+| RQ7 Android 和 Darwin 的兼容性如何逐项扩展 | 按应用收集 Android NativeBridge 与 Darwin `dyld` 所需的符号和调用序列。为装载、线程初始化、回调与卸载各建立最小测试 |
 
 ## 6. Fallacies and Pitfalls
 
-### 6.1 Fallacies
+### 6.1 解释性能数据时容易混淆的指标
 
-- **Fallacy 1：Linux `sysinfo()` 的 `freeram + bufferram` 可作为内存感知调度的可用内存指标。**
-  `sysinfo` 不包含 Page Cache 与可回收 Slab，曾在 16 GiB K1 上将 `9.26 GiB` 真实 `MemAvailable` 误判为 `1.76 GiB`，把 worker 代码池压至 6 MiB 引发近 `4x` 退化。应始终读取 `/proc/meminfo` 的 `MemAvailable`（配 2 秒单调时钟缓存）。
-- **Fallacy 2：在二进制翻译器内禁用客体 V8 JIT 可消除双层 JIT 开销并加速加载。**
-  K1 A/B 实测表明，关闭 V8 JIT 后 64 MiB Webpack 包解析从 `123-189 s` 恶化至 `228 s`，React 挂载从 `2-4 s` 恶化至 `13-75 s`。应保留客体 JIT 并配合非 STW `mprotect` 与精准页范围失效。
-- **Fallacy 3：启用细粒度磁盘翻译缓存必然加速桌面冷启动。**
-  加载 ~650 MiB Electron 共享库会在 eMMC 上写入 14 万+ 小文件，令冷启动从 1 分钟恶化至 >6 分钟。正确方案是运行期走零磁盘 I/O `/dev/shm` 缓存，持久化严格采用单文件只读 `mmap` `.c64b` AOT 捆绑包（已实证将 Obsidian 纯冷启提速 `2.13x`）。
-- **Fallacy 4：高于原生的 IPC 与更低的分支误预测率意味着翻译效率接近极限。**
-  早期 CoreMark PMU 显示 IPC `2.39`（高于原生 `2.06`）、分支误预测 `0.36%`（低于原生 `0.44%`），却掩盖了 `1.84x` 的动态指令膨胀。评估 DBT 必须同时考察指令膨胀比、L1I/iTLB 缺失与 IPC。
-- **Fallacy 5：对 JIT 元数据（`chain_table`/`blocks`）强制开启 2 MiB THP 或缩小热区一定能减少 TLB 缺失。**
-  K3 实测在内核 `shmem_enabled = [never]` 条件下，强行对 JIT 元数据加匿名 THP 并缩小 `hot_off` 反而使 Python `PY_JSON`/`PY_REGEX` 退化 `+11.2%` / `+9.7%`；消融回退并仅对 `>= 2 MiB` 高地址匿名客体堆与 RX arena 施加内核感知 `MADV_HUGEPAGE` 后，Python 正则提速 `-12.6%`。
+1. **吞吐量和耗时。** 同一任务从 2 秒缩短到 1 秒，耗时减少 50%，吞吐量提高 100%。报告倍率时应指明分子和分母。
+2. **IPC 和完成任务所需的周期数。** 对迭代次数不同的采样，先按工作量归一化，再分析 IPC、分支和访存。
+3. **首次启动和同进程复用。** 分别记录外部计时与装载器内部计时。跨引擎比较要采用相同的起止点。
+4. **结构体大小和实际内存。** 每个 IR 操作缩小一半，其他表、缓冲区和分配器开销仍在。评价内存优化要明确统计对象。
+5. **专项测试和完整应用。** 一次库调用加快多少，只有结合该调用占任务总时间的比例，才能估算应用收益。
 
-### 6.2 Pitfalls
+### 6.2 实现和回归测试中的注意事项
 
-- **Pitfall 1：只写内存映射导致硬件页表与软件权限镜像语义分裂。**
-  `MAP_SHARED | PROT_WRITE` 在 Direct-VA 映射为宿主 `PROT_NONE` 时，若软件位图仍留 `PROT_WRITE`，原生 `libc` Thunk 直写将触发不可恢复的 `SEGV_ACCERR`。两套权限必须由单一纯函数同步派生。
-- **Pitfall 2：Direct-VA 降级迁移引发多线程 `futex` 等待键孤立。**
-  关闭 Direct-VA 迁移客体页前，必须通过独占执行闸与预唤醒排空所有阻塞于原别名地址的 `SYS_futex` 线程，防止永久丢失唤醒。
-- **Pitfall 3：缺乏 `Svadu` 时 `fork()` 触发首次读缺页放大与无 `rseq` 下的 `sched_getcpu()` 隐性陷入。**
-  缺乏 `Svadu` 曾令单次 `fork+execve` 产生 4,143 次读缺页（经动态块表与惰性重绑定削减 54%）；K1 Linux 6.6 无 `rseq` 时 `sched_getcpu()` 退化为 `2.2 us` `SYS_getcpu` 陷入（经分摊查询消除）。
-- **Pitfall 4：长尾内核接口缺失与 Electron 硬编码看门狗在慢速核心上的级联失效。**
-  商业客户端缺失 `SIOCGIFCONF` 会触发静默风控踢出；禁用沙箱关闭 zygote 预热会触发 15-20 s 硬编码看门狗或 Mojo IPC 超时（静默 `_exit(0)`）。
-- **Pitfall 5：局部影句柄 Thunk 越界与块内局部内存前递的支配性缺陷。**
-  对 `sqlite3`/`FT_Face` 等暴露公开结构体字段的库若只接管部分 API 并返回宿主影句柄，客体代码直接解引用字段必然崩溃——CPU 宿主 Thunk 必须严格限定于闭环流（`z_stream`）、纯 POD 或无句柄单次接口。此外，块内局部内存前递若未在菱形汇聚点原点清空槽位，会导致跨跳过分支的错误前递（在飞书 V8 渲染进程中暴露并已通过支配清空修复）。
-- **Pitfall 6：高频 JIT 代码发布与混合浮点路径触及真实芯片微架构边角。**
-  十亿级物理 RV64 差分压测表明，跨核/同核代码修改与标量/RVV 浮点交界极易触及芯片级实现差异：在 X100 上采用背靠背 `fence.i; fence.i`、标量/RVV 浮点边界显式 `frflags zero`，以及在 K3 上保持 `C64_ARENA_POOL_CAP=32` 配合 `MADV_REMOVE` 原地释放物理页而非高频 `munmap` VA，是保障长时间零 `SIGILL` 稳定运行的关键工程守卫。
+- **控制流汇合。** 为只在一条路径上发生存储的情况保留回归用例，检查合流后的加载是否复用了不适用的值。
+- **故障恢复。** 压缩和链接完成后，逐项核对宿主代码偏移与客体 PC 的对应关系。浮点批处理还要验证异常发生前已经提交的状态。
+- **权限与生命周期。** 直接访存和宿主库桥接要使用相同的访问条件。跨页操作需检查涉及的所有映射。回调和流对象需覆盖异常返回与销毁路径。
+- **缓存回收。** 同时记录可用内存、回收字节数、重新编译次数和停顿时间，检查收紧预算是否导致同一段代码反复编译。
+- **桌面应用。** 分别验证进程启动、可见首窗、后台就绪和用户操作。一次首窗测试只覆盖其中一个阶段。
 
----
+## 7. Hardware-Software Co-Design Recommendations
 
-## 7. Hardware-Software Co-Design Recommendations for Future RISC-V CPUs
+建议以实际生成的代码作为处理器和编译器联合评测的输入，保留语义相同的对照序列，并用应用指标复核微基准中的变化。
 
-**表 7：面向跨架构动态二进制翻译的未来 RISC-V 处理器迭代建议（结合 K3/K1 实测更新）**
+**表 7  可复核的联合评测方案**
 
-| 优先级 | 层次 | 建议特性 / 扩展 | 对应实测瓶颈 / 已验证依据 | 预期或已验证收益（`arm2rv` / 桌面 DBT） |
-| :--- | :--- | :--- | :--- | :--- |
-| **P0** | 标准 ISA | **`Zacas`（含 128-bit `amocas.q`）+ `Zabha`** | ARMv8.1 LSE `CAS`/`CASP` 与 8/16-bit 原子被迫展开为 `LR/SC` 重试循环与掩码移位 | 将 LSE 原子归约为单条不可打断 AMO，显著降低高竞争同步与活锁开销 |
-| **P0** | 标准 ISA | **`Zfa` + `Zfh` + 全速非对齐标量/RVV 访存** | `FRINT*`/`FMINNM`/`FJCVTZS` 等浮点边界指令需多指令序列；严格对齐核限制向量化 | 消除浮点与 JS 截断开销；放开全速非对齐标量与向量访存 |
-| **P0** | 标准 ISA | **`Zvkned`/`Zvknha`/`Zvknhb`/`Zvbc` + `Zvbb`** | 商业应用静态链接 BoringSSL / SQLCipher 加密曾慢于原生 `76x-204x` | **已在 K3 实证**：原始 AES-128 **97.5x**、实机 `openssl aes-128-ctr` **40.0x**、`sha256` **17.0x**、PMULL64 **12.95x-13.33x** |
-| **P0** | 微架构 | **5 类 DBT 高频相邻指令对的 2-to-1 宏融合** | 标量动态指令膨胀（`~1.4x-1.5x`）仍占 CoreMark 差距主导 | 不修改 ISA 即可等效提升 20%-35% 前端有效宽度与 ROB 利用率 |
-| **P0** | MMU / 存储 | **`Sv48` + `Svadu`（硬件 A/D 位）+ 大容量 L2 STLB (`Svnapot`)** | `Sv39` 256 GiB VA 上限迫使 Direct-VA 收缩至 32 GiB；无 `Svadu` 引发 `fork` 读缺页放大 | `Sv48`（128 TiB 用户 VA）支持多 TiB 1:1 Direct-VA；`Svadu` 与 `Svnapot`/大页消除 `fork` 读缺页并抵消 4 级页表遍历开销 |
-| **P1** | 微架构 | **`vsetivli` 零停顿重命名 + 全带宽 128-bit `vrgather`/`vslide`** | 混宽 `vsetivli` 与跨通道洗牌制约短向量吞吐 | 缩短 128-bit 短向量混宽延迟，推动 NEON 稳态向原生 `80%+` 演进 |
-| **P1** | 系统一致性 | **硬件 I/D Cache 一致性（及稳健的 `Zifencei` 实现）** | 代码发布、链跳修补与 V8 自修改代码频繁触发跨核 `icache` IPI，且部分芯片需额外同步守卫 | 大幅降低多线程双层 JIT 场景下的跨核 IPI 与缓存失效延迟 |
-| **P1** | 微架构 | **扩容 L1I / BTB 与高容量间接分支预测器（ITTAGE）** | Python3 稳态 PMU 实测 L1I 缺失达原生 `20.4x`、iTLB 缺失 `4.55x` | 配合 RVC 压缩与 2 路链跳表进一步降低大型 C++/JS/Python 应用前端停顿 |
-| **P2** | 安全 / 运行时 | **Pointer Masking（`Smnpm`/`Ssnpm`/`Sspm`）+ 完整内核 `rseq`/`vDSO`** | AArch64 TBI 标签指针与无 `rseq` 系统调用退化 | 零指令开销兼容 TBI，消除快路径系统调用隐性陷入 |
-| **P2** | 长期 ISA 协同 | **32 位零扩展算术族（`sub.uw` 等）+ 轻量带进位/溢出指令** | AArch64 `Wn` 写隐式清零高 32 位与 RV64 `*w` 符号扩展冲突 | 从语义源头将 `arm2rv` 标量指令膨胀进一步压至 `~1.15x-1.25x` |
+| 方向 | 控制条件 | 观测指标 |
+| --- | --- | --- |
+| 指令选择与宏融合 | 固定数据依赖和代码对齐，比较常量构造、地址计算与分支的等价序列 | 每次迭代的周期、指令数和生成代码字节数 |
+| 短向量与密码运算 | 固定有效数据量和算法，分别改变向量配置复用、数据重排和专用指令选择 | 每个数据块的周期、配置指令数和完整任务耗时 |
+| 虚拟地址空间与代码缓存 | 固定客体映射布局和访问轨迹，改变运行时窗口、页粒度和代码布局 | 转换命中率、页表占用、首次访问延迟和总 PSS |
 
-### 7.1 微架构前端宏融合
+### 7.1 指令选择与宏融合
 
-在不引入私有指令、完全遵循 RVA23 规范的前提下，解码与派发阶段对 DBT 译出代码中高度规则的五类指令对实施 2-to-1 宏融合具有最高收益：（1）变址访存 `sh1/2/3add + ld/lw/sd/sw`；（2）大立即数与 PC 相对寻址 `lui/auipc + addi/ld/sd`；（3）Direct-VA 边界卫兵 `srli + bnez/bltu`；（4）条件选择 `slt/sltu/sub + czero.eqz/czero.nez`；（5）相邻 8 字节偏移的 `ld+ld` 与 `sd+sd`（对应高频 `LDP`/`STP` 栈帧操作）。
+先从热点块中提取常见的指令对，按动态执行频率排序。评估宏融合时需要能区分融合与其他调度效果的计数器或模型。只有耗时数据时，结论应限于被测指令序列。
 
-### 7.2 短向量友好的 RVV 1.0 与 Vector Crypto 执行通路
+### 7.2 短向量与密码运算
 
-桌面与媒体生态（NEON / SSE）以 128-bit 固定宽度、多元素宽度交替操作为主：对保持 128-bit 等效字节长度切换 `e8/e16/e32/e64` 的 `vsetivli` 实现控制状态零拍重命名，并为 `vrgather`/`vslide`/`vcompress` 提供非微码化全带宽数据通路；同时将 K3 已验证带来 40x-97x 实测收益的 `Zvkned`/`Zvknha`/`Zvbc`/`Zvbb` 纳入桌面/服务器芯片标配。
+以 128 位 NEON 循环为例，在相同输入上分别统计有效运算、向量配置、洗牌和数据搬运。对密码例程同时检查输出与处理字节数，分开报告直接翻译和宿主库调用的成绩。
 
-### 7.3 `Sv48` 虚拟地址空间与页表协同
+### 7.3 虚拟地址空间与页表
 
-`Sv39`（256 GiB 用户 VA）迫使 Direct-VA 受限于 32 GiB，使 Chromium V8 >1 TiB 沙箱、PartitionAlloc GigaCage 与高地址映射退回 `hi_tlb` 与弹性拷贝缓冲。全面启用 **`Sv48`（128 TiB 用户 VA，RVA23 必选支持）**并配套大容量 L2 STLB、`Svnapot` 64 KiB 连续页聚合、2 MiB 大页与 `Svadu` 硬件 A/D 位，可释放多 TiB 1:1 Direct-VA 的全部潜力。
-
----
+在支持相应地址空间配置的系统或模型中，重放同一份客体映射轨迹。先检查地址、权限和故障语义，再比较直接映射、带偏移映射与软件地址转换。预留虚拟空间、页表内存和实际驻留数据应分别报告。
 
 ## 8. Conclusion
 
-本文系统阐述了零依赖 C23 `AArch64 -> RV64` 用户态兼容运行时 CRaft64（`51b2eed`，严格 7 域分层 DAG）的体系结构、跨生态适配、实机性能剖析与大规模验证实践。在 SpacemiT K3 与 K1 两代物理硬件上，CRaft64 不仅在五引擎基线中达到原生 RV64 吞吐的 75.0%/63.9%（CoreMark）、90.6%/97.4%（8 核并行计算）与 100.3%/93.9%（`sysperf`），更通过硬件 Vector Crypto（40x-97x AES/17x SHA-256）、流式 `zlib`/POD 加密 Thunk（12.6x-73.3x）、进程级共享 W^X RX 池（桌面 PSS -19% 至 -34%）、零 `c.nop` RVC 压缩（RX PSS 再降 -11% 至 -14%）、单文件 `.c64b` AOT 捆绑包（冷启 Obsidian 2.13x）、全量 32 寄存器 FP 钉扎（2.53x）、非 STW `mprotect`（-48% 至 -54%）及 Wayland DMA-BUF/GBM 桥接，将真实商业桌面、零模拟器 ARM64 OCI 容器、Android 13 APK 与 Apple Silicon Mach-O 推向实用阶段，并以 62 条 Z3/cvc5 SMT 定理与超过 18.2 亿次实机差分 Fuzzing 守住正确性边界。
+五引擎基准中，CRaft64 在两块板上的 8 线程计算吞吐都达到原生的九成以上，反复创建进程并执行新程序时则约为原生的 5% 至 6%。两者需要不同的优化手段。长循环应优先检查每次迭代执行的指令和访存，短任务应拆开测量装载、编译和缓存安装。对桌面应用，还要同时跟踪进程树、共享内存和交互就绪时间。
 
-跨平台剖析与消融表明，随着软件侧在共享代码池、压缩发射、硬件向量密码与持久化 AOT 上持续逼近上限，未来 RISC-V 处理器若能系统标配 `Zacas`/`Zabha`/`Zfa`/Vector Crypto、`Sv48`/`Svadu`、关键前端宏融合、短向量低延迟 RVV 通道与硬件 I/D 一致性，`arm2rv` 生态兼容效率将进一步逼近原生水平。
-
----
+[CRaft64 源码](https://github.com/Kingfish404/craft64)按 MIT 许可证发布。[工程博客](engineering-blog.md)介绍这些取舍在实际应用中的表现。
 
 ## Acknowledgements
 
-感谢 [**THU Hardware Architecture & Security Lab (THU-HAS Lab)**](https://www.thu-haslab.org/) 提供服务器与计算基础设施支持；感谢 **进迭时空（SpacemiT）** 与 **RISC-V 生态应用创新中心**（[gdriscv.com](https://gdriscv.com/#/)）提供 SpacemiT K1 云计算实例用于跨平台对比评测；感谢 **QEMU**、**Box64**、**felix86**、**FEX-Emu**、**Android Translation Layer (ATL)** 以及 **Mesa (`virpipe`) / `virglrenderer`** 等开源社区提供参考实现、测试基线与生态基础设施。
+感谢 [THU Hardware Architecture & Security Lab](https://www.thu-haslab.org/) 提供计算基础设施，感谢进迭时空（SpacemiT）和 [RISC-V 生态应用创新中心](https://gdriscv.com/#/) 提供 K1 云计算实例。感谢 QEMU、Box64、felix86、FEX-Emu、ATL、Mesa 和 virglrenderer 社区。
 
 ## Generative AI and LLM Usage Disclosure
 
-CRaft64 的系统架构设计、技术路线决策、性能剖析引导、形式化/Fuzzing 方案与系统调试均由人类作者主导完成；大量 C23 运行时代码、优化 Pass、测试套件与基准脚本在人类审查与迭代指导下借助 LLM 编程智能体开发，所有代码均经严格编译检查（`-Wall -Wextra -Werror -Wpedantic`）、7 域架构门禁、62 条 Z3/cvc5 SMT 证明、1,358 项 QEMU AArch64 Oracle 比对、ASan/UBSan/TSan 检测及超过 18.2 亿次物理 RV64 差分回归验证。文稿起草、结构整理与语言润色使用了 LLM 辅助。全部基准测试分数、硬件 PMU 数据、消融结果与多生态应用实测指标均在 SpacemiT K3/K1 物理硬件上实测采集并经校验和核验，参考文献均核对原始已发表出处。LLM 工具不列为作者，人类作者对所有代码、实验数据与文本内容承担全部责任。
-
----
+人类作者主导系统架构设计、技术决策、性能分析、验证方案和系统调试。大语言模型编程智能体参与了大量运行时代码、优化过程、测试套件和基准脚本的开发，也协助整理和润色本报告。人类作者负责审查实现、实验结果和文稿。
 
 ## References
 
-[1] Bala, V., Duesterwald, E., & Banerjia, S. (2000). Dynamo: A transparent dynamic optimization system. In *Proceedings of the ACM SIGPLAN 2000 Conference on Programming Language Design and Implementation (PLDI '00)* (pp. 1-12). Association for Computing Machinery. https://doi.org/10.1145/349299.349303
+[1] Bala, V., Duesterwald, E., & Banerjia, S. [Dynamo: A Transparent Dynamic Optimization System](https://doi.org/10.1145/349299.349303). PLDI.
 
-[2] Bellard, F. (2005). QEMU, a fast and portable dynamic translator. In *Proceedings of the FREENIX Track: 2005 USENIX Annual Technical Conference (USENIX ATC '05)* (pp. 41-46). USENIX Association. https://www.usenix.org/conference/2005-usenix-annual-technical-conference/qemu-fast-and-portable-dynamic-translator
+[2] Bellard, F. [QEMU, a Fast and Portable Dynamic Translator](https://www.usenix.org/conference/2005-usenix-annual-technical-conference/qemu-fast-and-portable-dynamic-translator). USENIX Annual Technical Conference, FREENIX Track.
 
-[3] Clark, M., & Hoult, B. (2017). rv8: A high performance RISC-V to x86 binary translator. In *Proceedings of the First Workshop on Computer Architecture Research with RISC-V (CARRV 2017)*. https://carrv.github.io/2017/papers/clark-rv8-carrv2017.pdf
+[3] Clark, M., & Hoult, B. [rv8: A High Performance RISC-V to x86 Binary Translator](https://carrv.github.io/2017/papers/clark-rv8-carrv2017.pdf). CARRV.
 
-[4] Corbató, F. J. (1969). A paging experiment with the Multics system. In H. Feshbach & K. U. Ingard (Eds.), *In honor of Philip M. Morse* (pp. 217-228). MIT Press.
+[4] Corbató, F. J. A Paging Experiment with the Multics System. In *In Honor of Philip M. Morse*, MIT Press. [Multics Bibliography](https://multicians.org/biblio.html).
 
-[5] d'Antras, A., Gorgovan, C., Garside, J., & Luján, M. (2016). Optimizing indirect branches in dynamic binary translators. *ACM Transactions on Architecture and Code Optimization*, *13*(1), Article 7, 1-25. https://doi.org/10.1145/2866573
+[5] d'Antras, A., Gorgovan, C., Garside, J., & Luján, M. [Optimizing Indirect Branches in Dynamic Binary Translators](https://doi.org/10.1145/2866573). ACM Transactions on Architecture and Code Optimization.
 
-[6] Engelke, A., & Schulz, M. (2020). Instrew: Leveraging LLVM for high performance dynamic binary instrumentation. In *Proceedings of the 16th ACM SIGPLAN/SIGOPS International Conference on Virtual Execution Environments (VEE '20)* (pp. 172-184). Association for Computing Machinery. https://doi.org/10.1145/3381052.3381319
+[6] Engelke, A., & Schulz, M. [Instrew: Leveraging LLVM for High Performance Dynamic Binary Instrumentation](https://doi.org/10.1145/3381052.3381319). VEE.
 
-[7] Hazelwood, K. M., & Smith, M. D. (2003). Generational cache management of code traces in dynamic optimization systems. In *Proceedings of the 36th Annual IEEE/ACM International Symposium on Microarchitecture (MICRO-36)* (pp. 169-179). IEEE Computer Society. https://doi.org/10.1109/MICRO.2003.1253193
+[7] Hazelwood, K., & Smith, M. D. [Generational Cache Management of Code Traces in Dynamic Optimization Systems](https://www.cecs.uci.edu/~papers/micro03/pdf/hazelwood-GenerationalCache.pdf). MICRO.
 
-[8] Hong, D.-Y., Hsu, C.-C., Yew, P.-C., Wu, J.-J., Hsu, W.-C., Liu, P., Wang, C.-M., & Chung, Y.-C. (2012). HQEMU: A multi-threaded and retargetable dynamic binary translator on multicores. In *Proceedings of the Tenth International Symposium on Code Generation and Optimization (CGO '12)* (pp. 104-113). Association for Computing Machinery. https://doi.org/10.1145/2259016.2259030
+[8] Hong, D.-Y., et al. [HQEMU: A Multi-Threaded and Retargetable Dynamic Binary Translator on Multicores](https://doi.org/10.1145/2259016.2259030). CGO.
 
-[9] Hwu, W.-M. W., Mahlke, S. A., Chen, W. Y., Chang, P. P., Warter, N. J., Bringmann, R. A., Ouellette, R. G., Hank, R. E., Kiyohara, T., Haab, G. E., Holm, J. G., & Lavery, D. M. (1993). The superblock: An effective technique for VLIW and superscalar compilation. *The Journal of Supercomputing*, *7*(1-2), 229-248. https://doi.org/10.1007/BF01205185
+[9] Hwu, W.-M. W., et al. [The Superblock: An Effective Technique for VLIW and Superscalar Compilation](https://doi.org/10.1007/BF01205185). The Journal of Supercomputing.
 
-[10] Spink, T., Wagstaff, H., & Franke, B. (2016). Hardware-accelerated cross-architecture full-system virtualization. *ACM Transactions on Architecture and Code Optimization*, *13*(4), Article 36, 1-25. https://doi.org/10.1145/2996798
+[10] Spink, T., Wagstaff, H., & Franke, B. [Hardware-Accelerated Cross-Architecture Full-System Virtualization](https://doi.org/10.1145/2996798). ACM Transactions on Architecture and Code Optimization.

@@ -132,6 +132,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: craft64-release-${{ needs.prepare.outputs.tag }}
@@ -156,28 +158,11 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          cat > release-notes.md <<EOF
-          ## craft64 ${VERSION}
-
-          Production RV64 Linux release packages for executing little-endian AArch64 Linux user programs with transparent \`binfmt_misc\` support.
-
-          ### Artifacts
-          - \`craft64_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RV64GC universal baseline systems (e.g. XuanTie C920, StarFive JH7110; JIT still probes Zba/Zbb/Zbs/Zicond and RVV 1.0 dynamically)
-          - \`craft64-rva22_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA22 silicon with runtime RVV 1.0 (e.g. SpacemiT K1, SiFive P550)
-          - \`craft64-rva23_${VERSION}_riscv64.deb\` — Debian/Ubuntu package for RVA23 silicon with runtime RVV 1.0 (e.g. SpacemiT K3)
-          - \`craft64-${VERSION}-rv64gc.tar.gz\` — Self-contained RV64GC runtime release archive with \`make install\` / \`make install-binfmt\`
-          - \`craft64-${VERSION}-rva22.tar.gz\` — Self-contained RVA22 runtime release archive
-          - \`craft64-${VERSION}-rva23.tar.gz\` — Self-contained RVA23 runtime release archive
-          - \`craft64-${VERSION}-src.tar.gz\` — Reproducible source archive
-          - \`SHA256SUMS\` — Consolidated SHA-256 checksums
-
-          ### Quick install (Debian / Ubuntu on RV64 Linux)
-          \`\`\`sh
-          sha256sum --strict -c SHA256SUMS --ignore-missing
-          sudo apt install ./craft64_${VERSION}_riscv64.deb
-          craft64-binfmt status
-          \`\`\`
-          EOF
+          python3 -B tools/cross/release-notes.py \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --output release-notes.md
           extra_flags=""
           if [ "$PRERELEASE" = "true" ]; then
             extra_flags="--prerelease"
@@ -185,5 +170,4 @@ jobs:
           gh release create "$TAG" release-assets/* \
             --title "craft64 ${VERSION}" \
             --notes-file release-notes.md \
-            --generate-notes \
             $extra_flags
