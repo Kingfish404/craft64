@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 
-void *c64_desktop_direct_io_span(c64_process *p, uint64_t addr, size_t len, bool write_guest) {
+/* Each path holds either the execution gate or the VM read lock. */
+void *c64_desktop_direct_io_span(c64_process *p, uint64_t addr, size_t len, bool write_guest)
+		C64_NO_THREAD_SAFETY_ANALYSIS {
 	c64_vm *vm = p->vm;
 	if (!len || vm->remote || addr >= C64_APERTURE || len > C64_APERTURE - addr)
 		return nullptr;

@@ -8,6 +8,10 @@
 
 /* Categorized desktop syscall handlers dispatched by c64_desktop_syscall(). */
 c64_desktop_handler c64_desktop_mount_sys, c64_desktop_sys_misc, c64_desktop_socket;
+bool c64_desktop_is_v4l2_ioctl(unsigned long op);
+int64_t c64_desktop_v4l2_ioctl(c64_desktop_call *c, int fd, unsigned long op, uint64_t arg);
+int c64_linux_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...));
+int64_t c64_linux_v4l2_ioctl(int fd, unsigned long op, uint64_t arg, int (*invoke)(int, unsigned long, ...));
 
 /* Thread lifecycle & Direct-VA futex waiter tracking (thread.c). */
 bool c64_desktop_trace_crash(void);

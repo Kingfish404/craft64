@@ -582,7 +582,7 @@ static void guard_training(bool fp) {
 			C64_CHECK(b && b->rx.base && !b->guard_fails && !b->unguarded && (b->key.flags & C64_GUARD));
 		}
 	} else {
-		c64_test_begin("guard demotion survives eviction at one PC and expires on remap");
+		c64_test_begin("guard demotion survives eviction and data unmap, and expires on rebind");
 		c64_guest_pc bad = {healthy.value - 12};
 		b = c64_jit_find(e, bad, nullptr);
 		C64_REQUIRE(b && b->unguarded);
@@ -594,6 +594,10 @@ static void guard_training(bool fp) {
 		C64_REQUIRE(c64_jit_lookup(e, healthy, false, &b) == C64_OK && b->rx.base);
 		C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
 		C64_REQUIRE(c64_vm_unmap(e->vm, page) == C64_OK);
+		C64_REQUIRE(c64_jit_lookup(e, bad, false, &b) == C64_OK && b->rx.base);
+		C64_CHECK(b->unguarded && !(b->key.flags & guards));
+		c64_jit_rebind(e, j);
+		c64_chain_discard_slab(j, b);
 		C64_REQUIRE(c64_jit_lookup(e, bad, false, &b) == C64_OK && b->rx.base);
 		C64_CHECK(!b->unguarded && (b->key.flags & guards) == enabled);
 	}
@@ -790,6 +794,114 @@ static void shared_rx_direct_jal_patching(void) {
 	C64_CHECK(invoke(peer, 0x40044, 0, 0, 55));
 	dispose_pair(peer, e);
 }
+static void shared_rx_unguard_and_surgical_inval(void) {
+	c64_test_begin("shared_rx unguard preserves peers, reuses blocks, and tracks superseded pages");
+	/* 0x40000: ldr x0, [x1]; add x0, x0, #1; svc #0. 0x40010: mov x0, #42; svc #0. */
+	const uint32_t prog[] = {0xf9400020, 0x91000400, 0xd4000001, 0xd503201f, 0xd2800540, 0xd4000001};
+	const uint64_t dyn_pc = 0x50000, low = 0x20000, high = C64_APERTURE + 0x10000;
+	c64_engine *e = PROGRAM(prog), *peer1, *peer2;
+	c64_guest_range code_range = {{0x40000}, {4096}};
+	C64_REQUIRE(e && c64_vm_protect(e->vm, code_range, 5) == C64_OK);
+	e->vm->pages[0]->static_code = true;
+	C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{dyn_pc}, {4096}}, 7) == C64_OK &&
+				write_word(e, dyn_pc, 0xd28000e0) && write_word(e, dyn_pc + 4, 0xd4000001));
+	uint8_t val_lo[8], val_hi[8];
+	c64_store_le64(val_lo, 100);
+	c64_store_le64(val_hi, 200);
+	C64_REQUIRE(data_page(e) && c64_vm_map(e->vm, (c64_guest_range){{high}, {4096}}, 3) == C64_OK &&
+				c64_vm_write(e->vm, low, val_lo, 8, nullptr) == C64_OK &&
+				c64_vm_write(e->vm, high, val_hi, 8, nullptr) == C64_OK);
+	C64_REQUIRE(native(e, false, C64_VA_BIASED) && c64_engine_attach_thread(e, &peer1) == C64_OK &&
+				c64_engine_attach_thread(e, &peer2) == C64_OK);
+	C64_REQUIRE((e->jit->flags & C64_GUARD) && e->jit->shared &&
+				e->jit->shared == peer1->jit->shared && e->jit->shared == peer2->jit->shared);
+	c64_engine *all[3] = {e, peer1, peer2};
+	for (unsigned k = 0; k < 3; ++k) {
+		all[k]->context.pc.value = 0x40000;
+		all[k]->context.x[1] = low;
+		C64_CHECK(run(all[k], 0).kind == C64_EXIT_SYSCALL && all[k]->context.x[0] == 101);
+		all[k]->context.pc.value = 0x40010;
+		C64_CHECK(run(all[k], 0).kind == C64_EXIT_SYSCALL && all[k]->context.x[0] == 42);
+		all[k]->context.pc.value = dyn_pc;
+		C64_CHECK(run(all[k], 0).kind == C64_EXIT_SYSCALL && all[k]->context.x[0] == 7);
+	}
+	c64_jit_block *b0 = c64_jit_find(e, (c64_guest_pc){0x40000}, nullptr);
+	C64_REQUIRE(b0 && b0->shared && !b0->unguarded && (b0->key.flags & C64_GUARD));
+	uint64_t inval0 = c64_shared_rx_inval_epoch(e->jit->shared);
+	const c64_chain_entry *p1_keep = rv_chain_find(peer1->jit->table, 0x40010);
+	const c64_chain_entry *p2_old = rv_chain_find(peer2->jit->table, 0x40000);
+	C64_REQUIRE(p1_keep && p1_keep->entry && p2_old && p2_old->entry);
+	void *p1_keep_entry = p1_keep->entry, *p2_old_entry = p2_old->entry;
+	/* Unguard 0x40000 on e with stale code_epoch + mapping_epoch: must still compile
+		an unguarded block, retain guard history across mmap/code_epoch, and NOT bump
+		inval_epoch or wipe peer tables. */
+	C64_REQUIRE(c64_vm_map(e->vm, (c64_guest_range){{0x60000}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(write_word(e, dyn_pc, 0xd2800100)); /* mov x0, #8 (bumps code_epoch) */
+	C64_REQUIRE(e->jit->code_epoch != __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE));
+	for (unsigned pass = 0; pass < 2; ++pass) {
+		e->context.pc.value = 0x40000;
+		e->context.x[1] = high;
+		C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL && e->context.x[0] == 201);
+		if (pass == 0)
+			C64_REQUIRE(write_word(e, dyn_pc, 0xd28000e0)); /* stale code_epoch again */
+	}
+	c64_jit_block *eu = c64_jit_find(e, (c64_guest_pc){0x40000}, nullptr);
+	C64_REQUIRE(eu && eu->shared && eu->unguarded && !(eu->key.flags & C64_GUARD));
+	/* Guard replay must not compile throwaway suffix blocks at pc+4. */
+	C64_CHECK(!c64_jit_find(e, (c64_guest_pc){0x40004}, nullptr));
+	C64_REQUIRE(c64_vm_unmap(e->vm, (c64_guest_range){{0x60000}, {4096}}) == C64_OK);
+	C64_CHECK(!(c64_jit_pc_flags(e, 0x40000) & (C64_GUARD | C64_INDEX_GUARD)));
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) == inval0);
+	p1_keep = rv_chain_find(peer1->jit->table, 0x40010);
+	p2_old = rv_chain_find(peer2->jit->table, 0x40000);
+	C64_CHECK(p1_keep && p1_keep->entry == p1_keep_entry && p2_old && p2_old->entry == p2_old_entry);
+	/* peer1 hitting high-VA reuses e's unguarded shared block with zero recompile or inval_epoch bump. */
+	uint64_t comp_before = peer1->jit->stats.compile_requests;
+	for (unsigned pass = 0; pass < 2; ++pass) {
+		peer1->context.pc.value = 0x40000;
+		peer1->context.x[1] = high;
+		C64_CHECK(run(peer1, 0).kind == C64_EXIT_SYSCALL && peer1->context.x[0] == 201);
+	}
+	c64_jit_block *p1u = c64_jit_find(peer1, (c64_guest_pc){0x40000}, nullptr);
+	C64_CHECK(p1u && p1u->shared && p1u->unguarded && p1u->rx.base == eu->rx.base);
+	C64_CHECK(peer1->jit->stats.compile_requests == comp_before);
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) == inval0);
+	/* Surgical dynamic code_epoch invalidation preserves shared_rx inval_epoch and peer1's table. */
+	C64_REQUIRE(write_word(e, dyn_pc, 0xd2800120)); /* mov x0, #9 */
+	peer1->context.pc.value = dyn_pc;
+	C64_CHECK(run(peer1, 0).kind == C64_EXIT_SYSCALL && peer1->context.x[0] == 9);
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) == inval0);
+	p1_keep = rv_chain_find(peer1->jit->table, 0x40010);
+	C64_CHECK(p1_keep && p1_keep->entry == p1_keep_entry);
+	/* Wrapping the code_inval ring with dynamic bumps must NOT kill live static shared_rx blocks. */
+	for (unsigned w = 0; w < C64_CODE_INVAL_SLOTS + 16u; ++w)
+		c64_vm_bump_code_epoch(e->vm, dyn_pc / C64_PAGE_SIZE, dyn_pc / C64_PAGE_SIZE);
+	c64_shared_rx_sync(e->jit->shared, e->vm);
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) == inval0);
+	c64_jit_block wrap_blk = {0};
+	uint64_t g0 = c64_vm_page_generation(e->vm, 0x40000);
+	C64_CHECK(c64_shared_rx_lookup(e, (c64_guest_pc){0x40000}, g0,
+									e->jit->flags & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD),
+									&wrap_blk) &&
+				wrap_blk.unguarded && wrap_blk.rx.base == eu->rx.base);
+	/* Architectural code rewrite on 0x40000/0x40010 still invalidates superseded guarded entries,
+		even when a superseded block (0x40010) has no live unguarded replacement in shared_rx. */
+	c64_shared_rx_invalidate_pc(e->jit->shared, 0x40010);
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) == inval0);
+	C64_REQUIRE(c64_vm_protect(e->vm, code_range, 7) == C64_OK &&
+				write_word(e, 0x40004, 0x91001400) && /* add x0, x0, #5 */
+				write_word(e, 0x40010, 0xd2800c60) && /* mov x0, #99 */
+				c64_vm_protect(e->vm, code_range, 5) == C64_OK);
+	e->vm->pages[0]->static_code = true;
+	peer2->context.pc.value = 0x40000;
+	peer2->context.x[1] = low;
+	C64_CHECK(run(peer2, 0).kind == C64_EXIT_SYSCALL && peer2->context.x[0] == 105);
+	peer2->context.pc.value = 0x40010;
+	C64_CHECK(run(peer2, 0).kind == C64_EXIT_SYSCALL && peer2->context.x[0] == 99);
+	C64_CHECK(c64_shared_rx_inval_epoch(e->jit->shared) > inval0);
+	c64_engine_destroy(peer2);
+	dispose_pair(peer1, e);
+}
 static void non_arena_links_never_dangle(void) {
 	c64_test_begin("non-arena callers never retain direct links or PIC entries past target retirement");
 	/* 0x40000: cbnz x2, 0x40010; svc #0; 0x40008: br x1; nop; 0x40010: mov x0, #7; svc #0 */
@@ -910,6 +1022,7 @@ void c64_test_chain(void) {
 	thunk_and_callback_paths();
 	rebind_exec_attribution_and_memory_stats();
 	shared_rx_direct_jal_patching();
+	shared_rx_unguard_and_surgical_inval();
 	non_arena_links_never_dangle();
 	loop_const_deferred_compare_branch();
 }

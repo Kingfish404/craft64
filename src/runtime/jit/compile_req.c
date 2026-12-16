@@ -565,23 +565,48 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 	return st == C64_OK ? root_status : st;
 }
 
-void c64_jit_unguard(c64_engine *e, uint64_t pc) {
+bool c64_jit_unguard(c64_engine *e, uint64_t pc) {
+	c64_chain_sync(e);
 	c64_jit_block *b = find(e, (c64_guest_pc){pc});
+	bool use_shared = e->jit->shared && !e->jit->exact &&
+					__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+	if (!b && use_shared) {
+		uint64_t gen = c64_vm_page_generation(e->vm, pc);
+		unsigned flags = c64_jit_pc_flags(e, pc);
+		c64_jit_block shared_blk = {0};
+		if (gen && c64_shared_rx_lookup(e, (c64_guest_pc){pc}, gen, flags, &shared_blk))
+			b = c64_jit_install_slot(e, &shared_blk);
+	}
 	if (!b || b->negative || b->unguarded || !(b->key.flags & C64_GUARD))
-		return;
+		return false;
+	if (use_shared) {
+		uint64_t gen = c64_vm_page_generation(e->vm, pc);
+		unsigned flags = e->jit->flags & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD);
+		c64_jit_block shared_blk = {0};
+		if (gen && c64_shared_rx_lookup(e, (c64_guest_pc){pc}, gen, flags, &shared_blk) &&
+			shared_blk.unguarded) {
+			c64_jit_remember_unguarded(e, pc);
+			c64_jit_install_slot(e, &shared_blk);
+			return true;
+		}
+	}
 	if (++b->guard_fails < 2)
-		return;
+		return false;
 	c64_jit_remember_unguarded(e, pc);
 	if (e->jit->shared)
 		c64_shared_rx_invalidate_pc(e->jit->shared, pc);
 	c64_frozen r;
-	c64_status st = c64_jit_freeze(e, (c64_guest_pc){pc}, &r);
+	unsigned unguarded_flags = e->jit->flags & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD);
+	c64_status st = c64_jit_freeze_flags(e, (c64_guest_pc){pc}, unguarded_flags, &r);
 	c64_jit_block fresh = {0};
 	uint64_t before = e->jit->stats.compile_requests;
 	st = compile_frozen(e, &r, st, false, &fresh, nullptr, nullptr);
 	record_recompile_reason(e->jit, C64_MISS_EPOCH, e->jit->stats.compile_requests - before);
-	if (st == C64_OK)
+	if (st == C64_OK) {
 		c64_jit_install_slot(e, &fresh);
+		return fresh.unguarded && fresh.rx.base != nullptr;
+	}
+	return false;
 }
 
 c64_status c64_jit_seed(c64_engine *e) {

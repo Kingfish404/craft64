@@ -12,7 +12,7 @@ enum {
 	C64_CACHE_INIT_SETS = 512,
 	C64_CACHE_SETS = 16384,
 	C64_CACHE_WAYS = 8,
-	C64_UNGUARD_SET_BITS = 6,
+	C64_UNGUARD_SET_BITS = 9,
 	C64_UNGUARD_WAYS = 8,
 	C64_THREAD_CACHE_SETS = 1024,
 	C64_THREAD_CACHE_WAYS = 8,
@@ -170,7 +170,7 @@ typedef struct c64_jit {
 	uint64_t shared_icache_epoch;
 	uint64_t shared_inval_epoch;
 	c64_jit_block shared_scratch;
-	uint64_t unguard_mapping_epoch, unguard_code_epoch;
+	uint64_t unguard_rebind_epoch;
 	uint64_t unguarded_pcs[1u << C64_UNGUARD_SET_BITS][C64_UNGUARD_WAYS];
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
@@ -369,7 +369,7 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_block **out);
 unsigned c64_jit_pc_flags(const c64_engine *e, uint64_t pc);
 void c64_jit_remember_unguarded(c64_engine *e, uint64_t pc);
-void c64_jit_unguard(c64_engine *e, uint64_t pc);
+bool c64_jit_unguard(c64_engine *e, uint64_t pc);
 c64_status c64_jit_seed(c64_engine *e);
 c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget);
 void c64_jit_project(c64_guest_context *ctx, const c64_fault_map *map, const c64_fault_state *point,

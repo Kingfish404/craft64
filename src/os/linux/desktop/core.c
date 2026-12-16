@@ -106,6 +106,18 @@ int c64_desktop_install(c64_process *p, int fd, bool cloexec, unsigned minimum) 
 	return slot;
 }
 
+static void release_call(c64_desktop_call *call) {
+	c64_thread *t = c64_current_thread;
+	if (call->count) {
+		if (t && t->process == call->p)
+			__atomic_store_n(&t->active_call, nullptr, __ATOMIC_RELEASE);
+		while (call->count)
+			c64_file_release(call->p, call->files[--call->count]);
+	}
+	if (call->scratch_fd >= 0)
+		close(call->scratch_fd);
+}
+
 int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6], bool *handled) {
 	c64_desktop_call call;
 	call.p = p;
@@ -116,7 +128,6 @@ int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6]
 		c64_desktop_sys_misc, c64_desktop_ipc, c64_desktop_socket, c64_desktop_shm,
 		c64_desktop_exec};
 
-	c64_thread *t = c64_current_thread;
 	int64_t result = 0;
 	for (unsigned i = 0; i < sizeof(handlers) / sizeof(*handlers); ++i) {
 		*handled = true;
@@ -124,14 +135,7 @@ int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6]
 		if (*handled)
 			break;
 	}
-	if (call.count) {
-		if (t && t->process == p)
-			__atomic_store_n(&t->active_call, nullptr, __ATOMIC_RELEASE);
-		while (call.count)
-			c64_file_release(p, call.files[--call.count]);
-	}
-	if (call.scratch_fd >= 0)
-		close(call.scratch_fd);
+	release_call(&call);
 	if (!c64_vm_gate_held &&
 		__atomic_load_n(&p->retired_file_count, __ATOMIC_RELAXED) >= 512u) {
 		c64_gate_exclusive(p);
@@ -192,7 +196,7 @@ static int linux_thunk_dup_guest_fd(int guest_fd) {
 	return host_fd;
 }
 
-static int linux_thunk_install_host_fd(int host_fd) {
+static int linux_thunk_install_host_fd(int host_fd, bool cloexec) {
 	c64_thread *thread = c64_current_thread;
 	if (!thread || !thread->process || !thread->process->desktop) {
 		close(host_fd);
@@ -205,7 +209,7 @@ static int linux_thunk_install_host_fd(int host_fd) {
 		errno = error;
 		return -1;
 	}
-	int guest_fd = c64_desktop_install(thread->process, host_fd, true, 0);
+	int guest_fd = c64_desktop_install(thread->process, host_fd, cloexec, 0);
 	if (guest_fd >= 0)
 		return guest_fd;
 	errno = -guest_fd;
@@ -229,14 +233,34 @@ static int linux_thunk_close_guest_fd(int guest_fd) {
 	return 0;
 }
 
+/* Apply the same rootfs and descriptor translations as guest openat.
+	The codec takes ownership of the host fd, outside the guest fd table. */
+static int linux_thunk_open_guest_file(uint64_t address, bool write) {
+	c64_thread *t = c64_current_thread;
+	if (!t || !t->process || !t->process->desktop)
+		return -1;
+	c64_desktop_call call = {.p = t->process, .scratch_fd = -1};
+	char path[C64_PATH_LIMIT];
+	int fd = -1;
+	if (!c64_desktop_path(&call, C64_AT_FDCWD, address, true, path)) {
+		int flags = write ? O_RDWR | O_CREAT | O_TRUNC : O_RDONLY;
+		fd = open(path, flags | O_CLOEXEC, 0666);
+	}
+	release_call(&call);
+	return fd;
+}
+
 static const c64_thunk_os_hooks linux_thunk_os_hooks = {
 	.gate_upgrade_enter = linux_thunk_gate_upgrade_enter,
 	.gate_upgrade_leave = linux_thunk_gate_upgrade_leave,
 	.current_engine = linux_thunk_current_engine,
 	.handle_syscall = linux_thunk_handle_syscall,
 	.dup_guest_fd = linux_thunk_dup_guest_fd,
-	.install_host_fd = linux_thunk_install_host_fd,
+	.install_host_fd_flags = linux_thunk_install_host_fd,
 	.close_guest_fd = linux_thunk_close_guest_fd,
+	.open_guest_file = linux_thunk_open_guest_file,
+	.v4l2_open = c64_linux_v4l2_open,
+	.v4l2_ioctl = c64_linux_v4l2_ioctl,
 };
 
 void c64_linux_register_thunk_hooks(void) {

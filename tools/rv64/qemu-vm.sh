@@ -219,13 +219,13 @@ cmd_start() {
 		-bios default
 		-kernel "$UBOOT_BIN"
 		-drive "file=$OVERLAY_IMG,if=none,id=hd0,format=qcow2,cache=writeback"
-		-device virtio-blk-device,drive=hd0
+		-device "virtio-blk-device,drive=hd0"
 		-drive "file=$SEED_ISO,if=none,id=cd0,format=raw,readonly=on"
-		-device virtio-blk-device,drive=cd0
+		-device "virtio-blk-device,drive=cd0"
 		-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${VNC_PORT}-:5901"
-		-device virtio-net-device,netdev=net0
+		-device "virtio-net-device,netdev=net0"
 		-fsdev "local,id=fs0,path=$REPO_ROOT,security_model=none"
-		-device virtio-9p-device,fsdev=fs0,mount_tag=craft64
+		-device "virtio-9p-device,fsdev=fs0,mount_tag=craft64"
 		-device virtio-rng-pci
 		"${gpu_args[@]}"
 		-nographic
@@ -289,7 +289,7 @@ cmd_provision_desktop() {
 		gp="${gp/localhost/10.0.2.2}"
 		proxy_args="export http_proxy='$gp' https_proxy='$gp' HTTP_PROXY='$gp' HTTPS_PROXY='$gp';"
 	fi
-	# shellcheck disable=SC2046
+	# shellcheck disable=SC2046,SC2087
 	ssh $(ssh_opts) ubuntu@127.0.0.1 bash -s <<REMOTE
 set -euo pipefail
 ${proxy_args}

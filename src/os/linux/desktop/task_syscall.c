@@ -17,7 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
-static int64_t futex_call(c64_process *p, const uint64_t a[6]) {
+/* Futex paths conditionally drop and regain either the gate or the VM lock. */
+static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAFETY_ANALYSIS {
 	int cmd = (int)a[1] & FUTEX_CMD_MASK;
 	if (a[0] % 4)
 		return -EINVAL;
@@ -141,7 +142,8 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) {
 	}
 }
 
-int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], bool *handled) {
+int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], bool *handled)
+		C64_NO_THREAD_SAFETY_ANALYSIS {
 	c64_process *p = c->p;
 	c64_thread *t = c64_current_thread;
 	switch (nr) {

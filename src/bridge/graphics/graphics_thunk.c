@@ -337,4 +337,6 @@ static const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count) {
 
 void c64_graphics_register_thunks(void) {
 	c64_host_thunk_register_provider(c64_graphics_lib_descs, true);
+	c64_host_thunk_register_custom_provider(c64_vaapi_lib_descs, c64_video_thunks_enabled, c64_vaapi_vm_cleanup);
+	c64_host_thunk_register_custom_provider(c64_v4l2_lib_descs, c64_video_thunks_enabled, c64_v4l2_vm_cleanup);
 }

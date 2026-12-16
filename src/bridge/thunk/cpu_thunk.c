@@ -1,6 +1,7 @@
 #include "bridge/thunk/host_thunk.h"
 #include "bridge/thunk/thunk_cpu_internal.h"
 #include "runtime/state/session.h"
+#include <pthread.h>
 #include <string.h>
 
 /* --- Tier 3: Stateless Compression, Image & Math Wrappers --- */
@@ -530,6 +531,40 @@ static const c64_host_sym_desc libzstd_syms[] = {
 	{"ZSTD_defaultCLevel", "i:", nullptr, false},
 	{"ZSTD_compress", nullptr, thunk_zstd_comp, false},
 	{"ZSTD_decompress", nullptr, thunk_zstd_decomp, false},
+	{"ZSTD_createCCtx", nullptr, c64_thunk_zstd_create_c, false},
+	{"ZSTD_freeCCtx", nullptr, c64_thunk_zstd_free_c, false},
+	{"ZSTD_createDCtx", nullptr, c64_thunk_zstd_create_d, false},
+	{"ZSTD_freeDCtx", nullptr, c64_thunk_zstd_free_d, false},
+	{"ZSTD_createCStream", nullptr, c64_thunk_zstd_create_c, false},
+	{"ZSTD_freeCStream", nullptr, c64_thunk_zstd_free_c, false},
+	{"ZSTD_createDStream", nullptr, c64_thunk_zstd_create_d, false},
+	{"ZSTD_freeDStream", nullptr, c64_thunk_zstd_free_d, false},
+	{"ZSTD_initCStream", nullptr, c64_thunk_zstd_init_c, false},
+	{"ZSTD_initDStream", nullptr, c64_thunk_zstd_init_d, false},
+	{"ZSTD_resetCStream", nullptr, c64_thunk_zstd_pledge, false},
+	{"ZSTD_resetDStream", nullptr, c64_thunk_zstd_init_d, false},
+	{"ZSTD_CCtx_reset", nullptr, c64_thunk_zstd_reset_c, false},
+	{"ZSTD_DCtx_reset", nullptr, c64_thunk_zstd_reset_d, false},
+	{"ZSTD_CCtx_setParameter", nullptr, c64_thunk_zstd_set_c, false},
+	{"ZSTD_CCtx_getParameter", nullptr, c64_thunk_zstd_get_c, false},
+	{"ZSTD_CCtx_setPledgedSrcSize", nullptr, c64_thunk_zstd_pledge, false},
+	{"ZSTD_DCtx_setParameter", nullptr, c64_thunk_zstd_set_d, false},
+	{"ZSTD_DCtx_getParameter", nullptr, c64_thunk_zstd_get_d, false},
+	{"ZSTD_CCtx_loadDictionary", nullptr, c64_thunk_zstd_dict_c, false},
+	{"ZSTD_DCtx_loadDictionary", nullptr, c64_thunk_zstd_dict_d, false},
+	{"ZSTD_compressCCtx", nullptr, c64_thunk_zstd_compress, false},
+	{"ZSTD_decompressDCtx", nullptr, c64_thunk_zstd_decompress, false},
+	{"ZSTD_compressStream", nullptr, c64_thunk_zstd_stream_c, false},
+	{"ZSTD_compressStream2", nullptr, c64_thunk_zstd_stream2, false},
+	{"ZSTD_flushStream", nullptr, c64_thunk_zstd_drain, false},
+	{"ZSTD_endStream", nullptr, c64_thunk_zstd_drain, false},
+	{"ZSTD_decompressStream", nullptr, c64_thunk_zstd_stream_d, false},
+	{"ZSTD_CStreamInSize", "l:", nullptr, false},
+	{"ZSTD_CStreamOutSize", "l:", nullptr, false},
+	{"ZSTD_DStreamInSize", "l:", nullptr, false},
+	{"ZSTD_DStreamOutSize", "l:", nullptr, false},
+	{"ZSTD_sizeof_CCtx", nullptr, c64_thunk_zstd_sizeof_c, false},
+	{"ZSTD_sizeof_DCtx", nullptr, c64_thunk_zstd_sizeof_d, false},
 };
 
 static const char *const libcrypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
@@ -687,6 +722,18 @@ static const c64_host_sym_desc liblzma_syms[] = {
 	{"lzma_stream_buffer_bound", "l:l", nullptr, false},
 	{"lzma_easy_buffer_encode", nullptr, thunk_lzma_easy_buf_enc, false},
 	{"lzma_stream_buffer_decode", nullptr, thunk_lzma_stream_buf_dec, false},
+	{"lzma_easy_encoder", nullptr, c64_thunk_lzma_easy_encoder, false},
+	{"lzma_alone_encoder", nullptr, c64_thunk_lzma_alone_encoder, false},
+	{"lzma_auto_decoder", nullptr, c64_thunk_lzma_decoder, false},
+	{"lzma_stream_decoder", nullptr, c64_thunk_lzma_decoder, false},
+	{"lzma_alone_decoder", nullptr, c64_thunk_lzma_alone_decoder, false},
+	{"lzma_code", nullptr, c64_thunk_lzma_code, false},
+	{"lzma_end", nullptr, c64_thunk_lzma_end, false},
+	{"lzma_get_progress", nullptr, c64_thunk_lzma_progress, false},
+	{"lzma_memusage", nullptr, c64_thunk_lzma_mem_query, false},
+	{"lzma_memlimit_get", nullptr, c64_thunk_lzma_mem_query, false},
+	{"lzma_memlimit_set", nullptr, c64_thunk_lzma_memlimit_set, false},
+	{"lzma_get_check", nullptr, c64_thunk_lzma_get_check, false},
 };
 
 static const char *const libbz2_names[] = {"libbz2.so.1.0", "libbz2.so.1", "libbz2.so", nullptr};
@@ -694,6 +741,12 @@ static const c64_host_sym_desc libbz2_syms[] = {
 	{"BZ2_bzlibVersion", "s:", nullptr, false},
 	{"BZ2_bzBuffToBuffCompress", nullptr, thunk_bz2_comp, false},
 	{"BZ2_bzBuffToBuffDecompress", nullptr, thunk_bz2_decomp, false},
+	{"BZ2_bzCompressInit", nullptr, c64_thunk_bz2_compress_init, false},
+	{"BZ2_bzCompress", nullptr, c64_thunk_bz2_compress, false},
+	{"BZ2_bzCompressEnd", nullptr, c64_thunk_bz2_compress_end, false},
+	{"BZ2_bzDecompressInit", nullptr, c64_thunk_bz2_decompress_init, false},
+	{"BZ2_bzDecompress", nullptr, c64_thunk_bz2_decompress, false},
+	{"BZ2_bzDecompressEnd", nullptr, c64_thunk_bz2_decompress_end, false},
 };
 
 static const char *const libwebp_names[] = {"libwebp.so.7", "libwebp.so.6", "libwebp.so", nullptr};
@@ -716,7 +769,7 @@ static const c64_host_sym_desc libxxhash_syms[] = {
 	{"XXH3_64bits_withSeed", nullptr, thunk_xxh64, false},
 };
 
-static const c64_host_lib_desc cpu_libs[] = {
+static const c64_host_lib_desc base_libs[] = {
 	{"libz.so", libz_names, libz_syms, sizeof(libz_syms) / sizeof(*libz_syms)},
 	{"libzstd.so", libzstd_names, libzstd_syms, sizeof(libzstd_syms) / sizeof(*libzstd_syms)},
 	{"libcrypto.so", libcrypto_names, libcrypto_syms,
@@ -740,8 +793,19 @@ static const c64_host_lib_desc cpu_libs[] = {
 	sizeof(libxxhash_syms) / sizeof(*libxxhash_syms)},
 };
 
+#define LIB_COUNT(a) (sizeof(a) / sizeof(*(a)))
+static c64_host_lib_desc cpu_libs[LIB_COUNT(base_libs) + LIB_COUNT(c64_blas_libs) + LIB_COUNT(c64_fftw_libs)];
+
+static void init_cpu_libs(void) {
+	memcpy(cpu_libs, base_libs, sizeof(base_libs));
+	memcpy(cpu_libs + LIB_COUNT(base_libs), c64_blas_libs, sizeof(c64_blas_libs));
+	memcpy(cpu_libs + LIB_COUNT(base_libs) + LIB_COUNT(c64_blas_libs), c64_fftw_libs, sizeof(c64_fftw_libs));
+}
+
 const c64_host_lib_desc *c64_cpu_lib_descs(size_t *count) {
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, init_cpu_libs);
 	if (count)
-		*count = sizeof(cpu_libs) / sizeof(*cpu_libs);
+		*count = LIB_COUNT(cpu_libs);
 	return cpu_libs;
 }

@@ -160,13 +160,22 @@ c64_report_view c64_interp_step(c64_engine *e) {
 		bool is_ifunc = false;
 		const c64_thunk_hooks *th = __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
 		uint16_t tk = c64_thunk_lookup(th, e->vm, pc.value, &is_ifunc);
-		if (tk >= C64_THUNK_HOST_BASE && !is_ifunc) {
+		bool host = tk >= C64_THUNK_HOST_BASE;
+		bool math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
+					(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
+		if (!is_ifunc && (host || (math && th && th->native_libc))) {
 			c64_native_frame nf = {
 				.ctx = &e->context,
 				.vm = e->vm,
 				.bias = e->vm->direct.bias,
+				.reservation = &e->reservation,
 			};
-			if (c64_thunk_dispatch_host(th, &nf, tk)) {
+			const uint64_t *x = e->context.x;
+			uint64_t hit = host ? c64_thunk_dispatch_host(th, &nf, tk)
+								: th->native_libc(&nf, x[0], x[1], x[2], tk);
+			if (hit) {
+				if (host || tk < C64_LIBM_FIRST)
+					c64_vm_mutated(e->vm);
 				e->context.pc.value = e->context.x[30];
 				return c64_boundary(e, C64_EXIT_BRANCH, 1u);
 			}

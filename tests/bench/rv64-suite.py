@@ -9,16 +9,11 @@ Linux host (e.g., SpacemiT K1/K3, SiFive P550, XuanTie C920).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import math
 import os
 from pathlib import Path
-import re
 import shlex
-import statistics
 import subprocess
-import sys
 import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

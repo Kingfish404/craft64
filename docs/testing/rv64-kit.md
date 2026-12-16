@@ -37,7 +37,7 @@ The host `package-test` target verifies the end-user `.tar.gz` and `.deb` checks
 
 ## User installation and concurrency benchmarks
 
-The `rv64-install` target deploys a cross-compiled or board-built release to any remote RV64 Linux host (`RV64_HOST=<user@rv64-host>`) over SSH. By default (`RV64_PROFILE=auto`, `RV64_VERIFY=0`), the installer probes `/proc/cpuinfo` on the target board via [detect-isa.sh](../../tools/rv64/detect-isa.sh), selects `rv64gc`, `rva22`, or `rva23`, builds with GCC and LTO, and atomically installs only the runtime launcher and compiler worker under `~/.local/bin` without syncing `tests/`. Developers who also want to build and execute the native unit suite on the board can pass `RV64_VERIFY=1`. Set `RV64_HOST`, `RV64_PROFILE`, `RV64_CFLAGS`, `RV64_REMOTE_DIR`, `RV64_PREFIX`, `RV64_VERIFY`, or `RV64_EXPECT_VLEN` to override those settings. [Installer](../../tools/rv64/install.sh)
+The `rv64-install` target deploys a cross-compiled or board-built release to any remote RV64 Linux host (`RV64_HOST=<user@rv64-host>`) over SSH. By default (`RV64_PROFILE=auto`, `RV64_VERIFY=0`), the installer probes `/proc/cpuinfo` on the target board via [detect-isa.sh](../../tools/rv64/detect-isa.sh), selects `rv64gc`, `rva22`, or `rva23`, builds an optimized release, and atomically installs only the runtime launcher and compiler worker under `~/.local/bin` without syncing `tests/`. Developers who also want to build and execute the native unit suite on the board can pass `RV64_VERIFY=1`. Set `RV64_HOST`, `RV64_PROFILE`, `RV64_CFLAGS`, `RV64_REMOTE_DIR`, `RV64_PREFIX`, `RV64_VERIFY`, or `RV64_EXPECT_VLEN` to override those settings. [Installer](../../tools/rv64/install.sh)
 
 The `concurrency-test` target runs the fast pthread and IPC comparisons on the development host. The IPC self-exec smoke tests use the host's AArch64 and RV64 QEMU binfmt handlers. For full measurements, build the default targets in [tests/mt](../../tests/mt/Makefile) and [tests/ipc](../../tests/ipc/Makefile) on the development host. Copy the `*-aarch64` and `*-rv64` binaries to the corresponding `build/bench/mt/` and `build/bench/ipc/` directories in the synced RV64 tree.
 
@@ -47,7 +47,7 @@ From that tree, run `python3 tests/concurrency/bench.py --rv64-native --craft64 
 
 Hardware qualification uses a SpacemiT K3 Pico ITX running Linux 6.18.3-generic (`PREEMPT_DYNAMIC`, LP64D, 4 KiB pages). Linux enumerates eight X100 cores on CPUs 0-7 at 614.4-2,400 MHz and eight A100 cores on CPUs 8-15 at 614.4-2,000 MHz. Single-core measurements pin to CPU 6 on the X100 cluster under the performance governor; multi-core suites run across CPUs 0-7. Each core provides 64 KiB each of L1I and L1D, backed by four unified L2 caches totaling 10 MiB and 31 GiB RAM.
 
-Native execution detects `Zba`, `Zbb`, `Zbs`, `Zicond`, and RVV 1.0 with `VLEN=256`. Release binaries are built with `-O3 -DNDEBUG -flto=auto -march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d` (`1,405/1,405` native unit tests, `294/294` helpers, `73/73` RVV arrangements, `1,096` interpreter/JIT observations). [Build settings](../build.md) / [Verified workloads](parity.md)
+Native execution detects `Zba`, `Zbb`, `Zbs`, `Zicond`, and RVV 1.0 with `VLEN=256`. Release binaries target RVA23 (`-march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d`) and pass `1,405/1,405` native unit tests, `294/294` helpers, `73/73` RVV arrangements, and `1,096` interpreter/JIT observations. [Build settings](../build.md) / [Verified workloads](parity.md)
 
 The board-installed QEMU AArch64 `10.2.1` provides the reference for every guest except SQLite, where it exits 1 with a SQL logic error on RV64; an additional QEMU AArch64 `8.2.2` build verified the identical SQLite rows. [Application results](../ecosystem.md) / [Full benchmark tables](benchmarks.md)
 
@@ -55,7 +55,7 @@ The board-installed QEMU AArch64 `10.2.1` provides the reference for every guest
 
 CPU 6 supplies cycles, retired instructions, branches, branch misses, L1I load misses, and L1D load misses. User CPU-clock sampling (`perf record -e cpu-clock:u -F 199`) combined with `CRAFT64_JIT_PERF_MAP=1` resolves generated JIT blocks directly to AArch64 guest PCs. Counters and recordings run separately from timing trials. [JIT map writer](../../src/runtime/jit/arena.c) / [Timing method](benchmarks.md)
 
-## Profile-guided runtime optimizations
+## Key runtime optimizations
 
 Key runtime and compiler optimizations validated by RV64 hardware profiling:
 

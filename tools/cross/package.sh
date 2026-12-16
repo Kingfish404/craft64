@@ -70,10 +70,10 @@ if [[ $kind == devkit ]]; then
 		done < tests/embench/workloads.txt
 	done
 	for suite in coremark embench; do
-		dir=$(MAKEFLAGS= make -s -C "tests/$suite" OUT="$build/bench/$suite" source-path)
+		dir=$(MAKEFLAGS='' make -s -C "tests/$suite" OUT="$build/bench/$suite" source-path)
 		dst="$common/source/$suite"
 		mkdir -p "$dst"
-		MAKEFLAGS= make -s -C "tests/$suite" OUT="$build/bench/$suite" source-manifest >> "$common/SOURCES.tsv"
+		MAKEFLAGS='' make -s -C "tests/$suite" OUT="$build/bench/$suite" source-manifest >> "$common/SOURCES.tsv"
 		case "$suite" in
 			coremark)
 				cp -R "$dir"/{LICENSE.md,README.md,Makefile,linux,posix,core*.c,coremark.h,coremark.md5} "$dst"

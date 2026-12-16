@@ -30,7 +30,7 @@ bool c64_shared_rx_source(c64_shared_rx *srx, uint64_t pc, unsigned flags, c64_j
 
 /* Synchronize VM code_epoch invalidations and handle unguard/flush/fork/stats. */
 uint64_t c64_shared_rx_inval_epoch(const c64_shared_rx *srx);
-void c64_shared_rx_sync(c64_shared_rx *srx, const c64_vm *vm);
+void c64_shared_rx_sync(c64_shared_rx *srx, c64_vm *vm);
 void c64_shared_rx_invalidate_pc(c64_shared_rx *srx, uint64_t pc);
 void c64_shared_rx_flush_global(c64_shared_rx *srx);
 bool c64_shared_rx_has_pending(const c64_shared_rx *srx);

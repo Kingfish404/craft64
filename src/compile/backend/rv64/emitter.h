@@ -4,7 +4,7 @@
 #include "core/abi/rv64_abi.h"
 
 /* Private state for lowering one already lifted unit. */
-enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128 };
+enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128, RV_SPARSE_FAULT_OPS = 32 };
 enum { RV_SF_ADD = 1, RV_SF_SUB = 2, RV_SF_OR = 3, RV_SF_XOR = 4 };
 enum { RV_FP_TINY_LIMIT = 8 };
 typedef struct {
@@ -66,12 +66,15 @@ typedef struct {
 	c64_value a0_val;
 	c64_condition pred_cond;
 	unsigned tramp_count;
+	uint16_t fault_zext_count, dead_const_count;
+	bool has_deferred_flags;
 	/* Per guest origin, zero means no indexed address proof. Otherwise
 		the value is the permitted RVV element width in bytes. */
 	uint8_t vec_indexed[C64_BLOCK_INSNS];
 	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
 		and cold records are initialized by their producers. */
 	uint8_t instrumentation[C64_CODE_WORDS];
+	uint16_t fault_zext_ops[RV_SPARSE_FAULT_OPS], dead_const_ops[RV_SPARSE_FAULT_OPS];
 	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
 	struct rv_side_exit {
 		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;

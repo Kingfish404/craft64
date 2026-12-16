@@ -2,7 +2,7 @@
 # Compatibility wrapper delegating legacy craft64-appctl calls to craft64-app.
 set -eu
 
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 APP_BIN=""
 for cand in \
 	"${CRAFT64_APP_BIN:-}" \

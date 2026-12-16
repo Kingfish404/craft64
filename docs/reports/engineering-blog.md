@@ -1,11 +1,11 @@
 # 在 RISC-V 上运行 ARM64 桌面、容器、Android APK 与 macOS 工具链：纯 C23 开发 ARM64->RV64 兼容运行时的工程实践
 
 > [!NOTE]
-> **动态演进版（Living Engineering Retrospective）**：本文基于 CRaft64 提交 `51b2eed`（`v0.4.0+`，严格 7 域分层 DAG 架构，Native ABI v10）更新。下文区分两套真机实验基线：五引擎跨翻译器基线采自 SpacemiT K3/K1 原生 PGO+LTO 评测集，各项深度优化消融采自同编译器（GCC 14 `-O3 -flto=auto`）双板 A/B 对照集。
+> **动态演进版（Living Engineering Retrospective）**：本文基于 CRaft64 提交 `51b2eed`（`v0.4.0+`，严格 7 域分层 DAG 架构，Native ABI v10）更新。下文区分两套实机实验基线：五引擎跨翻译器基线与同编译器双板 A/B 消融对照集。
 
 **概要**：面向 RISC-V（RV64）Linux 生态，CRaft64 没有沿袭主流的 `x86-64 -> RV64` 路径，而是采用约 7.9 万行零依赖严格 C23（283 个源码/头文件、严格 7 域无环 DAG）构建了一套 **`AArch64 -> RV64/RVV 1.0/Vector Crypto` 用户态兼容运行时**。一套运行时同时打通四大 AArch64 生态：Linux ARM64 桌面与应用（Steam、Obsidian、Sublime Text、REAPER、立创 EDA 专业版、WPS、飞书、钉钉、QQ、微信、DOOM）、零模拟器 ARM64 OCI 容器（Rootless Podman / Docker / Distrobox）、Android 13 Bionic 与原版 APK（RAR、弹球、`llama.cpp`、Termux、NDK GLES3，无需 root 或 Waydroid）以及 Apple Silicon macOS/iOS Mach-O（原版 `arm64_sequoia` Homebrew 软件包），并支持将 ARM64 Steam 内的 x86-64 游戏单层委托给原生 RV64 Box64 / felix86 运行。
 
-在 SpacemiT K3（RVA23 + RVV 1.0 + Vector Crypto）与 K1（RVA22 + Zicond + RVV 1.0）双代物理硬件上，CRaft64 达到 CoreMark 原生 **75.0%**、8 核并行计算 **90.6%-97.4%**、系统调用综合基准 **100.3%**、NEON 向量快于 QEMU **10-13x**；最新一轮深度优化进一步带来实机 OpenSSL AES-CTR **40.0x**（原始 AES **97.5x**）、Python `hashlib.sha256` **73.3x**、`zlib` **12.6x**、共享 W^X RX 代码池削减多进程桌面内存 **-19% 至 -34%**、零 `c.nop` RVC 16-bit 压缩再降 RX 内存 **-11% 至 -14%**、单文件 `.c64b` AOT 捆绑包将 Obsidian 纯冷启动提速 **2.13x**，并完成 Wayland DMA-BUF 零拷贝桥接与 **超过 18.2 亿次**物理 RV64 差分 Fuzzing 及 62 条 Z3/cvc5 形式化证明验证。
+在 SpacemiT K3（RVA23 + RVV 1.0 + Vector Crypto）与 K1（RVA22 + Zicond + RVV 1.0）双代物理硬件上，CRaft64 达到 CoreMark 原生 **75.0%**、8 核并行计算 **90.6%-97.4%**、系统调用综合基准 **100.3%**、NEON 向量快于 QEMU **10-13x**；近期优化进一步带来实机 OpenSSL AES-CTR **40.0x**（原始 AES **97.5x**）、Python `hashlib.sha256` **73.3x**、`zlib` **12.6x**、共享 RX 代码池削减多进程桌面内存 **-19% 至 -34%**、16-bit RVC 压缩再降 RX 内存 **-11% 至 -14%**、单文件 `.c64b` AOT 捆绑包将 Obsidian 纯冷启动提速 **2.13x**，并完成 Wayland DMA-BUF 零拷贝桥接、**超过 18.2 亿次**物理 RV64 差分 Fuzzing 以及 62 条 Z3/cvc5 形式化证明验证。
 
 本文从架构动机与 7 域系统设计出发，复盘真实 RISC-V 硬件上定位并解决的典型系统与微架构问题、违背直觉的性能实测结论、十亿级硬件差分 Fuzzing 实践，以及面向下一代 RISC-V 处理器的 5 项硬件演进建议。
 
@@ -88,7 +88,7 @@ flowchart LR
 
 ## 三、SpacemiT K3 与 K1 实机基准与深度优化消融评估
 
-### 3.1 五引擎跨翻译器基线（原生 PGO+LTO）
+### 3.1 五引擎跨翻译器基线
 
 我们在两代量产 RISC-V 平台上对 **CRaft64**、**Native RV64**、**QEMU-user（ARM64->RV64）**、**Box64（x86-64->RV64）** 与 **felix86（x86-64->RV64）** 执行了统一校验和评测（3 次有效试次中位数）：
 - **SpacemiT K3**：8 核 X100 @ 2.4 GHz（RVA23 + RVV 1.0 `VLEN=256` + Vector Crypto，PowerVR BXM-4-64 GPU，32 GiB RAM，Linux 6.18.3）
@@ -108,7 +108,7 @@ flowchart LR
 | **15 项系统调用 `sysperf`** (ms v) | K3 | **1,052** | 1,055 | 36,737 | 1,044 | 1,690 | 原生 **100.3%**，**34.92x** QEMU |
 | **`fork+execve` 吞吐** (op/s ^) | K3 | **51.87** | 885.61 | 12.97 | 49.37 | 16.09 | 较早期提升 **5.76x**，**1.05x** Box64 |
 
-### 3.2 真实应用与密码/内存/启动深度优化消融（GCC 14 `-O3 -flto=auto` 同编译器 A/B）
+### 3.2 真实应用与密码/内存/启动深度优化消融（双板 A/B）
 
 在 7 域重构之后，我们针对真实桌面、脚本语言、TLS 加密与容器场景落地了多轮深度优化，在 K3 与 K1 实机上的同编译器 A/B 实测收益如下：
 

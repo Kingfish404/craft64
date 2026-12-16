@@ -216,6 +216,8 @@ static bool libc_thunk_writes_mem(uint16_t kind) {
 	case C64_LIBC_WMEMSET:
 	case C64_LIBC_SINCOS:
 	case C64_LIBC_SINCOSF:
+	case C64_LIBC_LGAMMA_R:
+	case C64_LIBC_LGAMMAF_R:
 	case C64_LIBC_CLOCK_GETTIME:
 	case C64_LIBC_GETTIMEOFDAY:
 	case C64_LIBC_CLOCK_GETRES:
@@ -232,7 +234,10 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
 					(kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF);
 	bool three_fp = kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF;
-	bool int_arg = kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
+	/* AAPCS64 and LP64D allocate integer and FP arguments independently. */
+	bool int_arg = kind == C64_LIBM_JN || kind == C64_LIBM_YN ||
+					kind == C64_LIBM_JNF || kind == C64_LIBM_YNF ||
+					kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
 					kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF;
 	uint32_t miss[4];
 	unsigned nmiss = 0;

@@ -220,8 +220,7 @@ static void materialization(void) {
 	for (unsigned i = 0; i < 1024; ++i) {
 		seed = seed * UINT64_C(6364136223846793005) + 1;
 		uint64_t v = i < C64_COUNT(edges) ? edges[i] : seed;
-		c64_artifact a;
-		a.word_count = 0;
+		c64_artifact a = {0};
 		rv_emitter e = {.art = &a};
 		rv_li(&e, 5, v);
 		rv_model model = {0};
@@ -326,7 +325,7 @@ static void inventory(void) {
 }
 static void predicates(void) {
 	c64_test_begin("RV64 predicate truth table for all 16 conditions and NZCV masks");
-	c64_artifact a;
+	c64_artifact a = {0};
 	c64_engine e = {0};
 	c64_vm vm = {0};
 	e.vm = &vm;
@@ -362,7 +361,7 @@ static void flag_edges(void) {
 					{sign, sign, false, 7},    {0, 1, true, 8},      {sign, 1, true, 3},
 					{sign - 1, mask, true, 9}, {mask, mask, true, 6}};
 		for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
-			c64_artifact a;
+			c64_artifact a = {0};
 			a.word_count = 0;
 			rv_emitter emit = {.art = &a};
 			c64_ir_op op = {.tag = C64_IR_FLAGS,
@@ -484,7 +483,7 @@ static void integer_pressure(void) {
 	uint32_t *w = r.key.source;
 	r.key.count = ntt_trace(w);
 	C64_REQUIRE(r.key.count == 156);
-	c64_artifact a;
+	c64_artifact a = {0};
 	c64_guest_pc next[2];
 	unsigned count;
 	C64_REQUIRE(c64_jit_compile(&r, &a, next, &count) == C64_OK && c64_artifact_validate(&a) == C64_OK);
@@ -638,7 +637,7 @@ static void selected_idioms(void) {
 									.count = cases[i].length,
 									.flags = C64_CHAIN | (tier ? C64_SCALAR_ISA : 0)}};
 			memcpy(r.key.source, source + cases[i].start, cases[i].length * 4);
-			c64_artifact a;
+			c64_artifact a = {0};
 			c64_guest_pc next[2];
 			unsigned count;
 			C64_REQUIRE(c64_jit_compile(&r, &a, next, &count) == C64_OK &&
@@ -734,7 +733,7 @@ static void helper_flag_before_edge_flags(void) {
 								.flags = C64_CHAIN | C64_ZBA | C64_ZBB | C64_ZBS | C64_ZICOND |
 										C64_ASYNC_IRQ | C64_FAST_STORES}};
 		memcpy(r.key.source, prog, 12);
-		c64_artifact a;
+		c64_artifact a = {0};
 		c64_guest_pc next[2];
 		unsigned count;
 		C64_REQUIRE(c64_jit_compile(&r, &a, next, &count) == C64_OK &&
@@ -1222,7 +1221,7 @@ static void scalar_fp_pressure(void) {
 		unsigned n = 3 * live;
 		for (unsigned i = 0; i < n; ++i)
 			words[i] = 0x1e602800u + (i % live) * 0x10021u; /* fadd dq, dq, dq */
-		c64_artifact a;
+		c64_artifact a = {0};
 		C64_REQUIRE(fp_compile(&a, words, n));
 		unsigned loads = 0, stores = 0, regs = 0;
 		for (unsigned i = 0; i < a.cold_offset / 4; ++i) {
@@ -1269,7 +1268,7 @@ static void indexed_dot_product(void) {
 	c64_test_begin("Marian F32 dot product bounds, wrapped indices and precise load faults");
 	uint32_t words[] = {0xbd400021, 0xbc60db62, 0x11000400, 0x91001021,
 						0x1f010040, 0x6b05001f, 0x54ffff41, 0xd4000001};
-	c64_artifact a;
+	c64_artifact a = {0};
 	for (unsigned form = 0; form < 2; ++form) {
 		words[1] = form ? 0xbc605b62 : 0xbc60db62; /* UXTW / SXTW #2 */
 		C64_REQUIRE(fp_compile(&a, words, 7));

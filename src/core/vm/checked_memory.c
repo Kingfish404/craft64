@@ -99,10 +99,55 @@ uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access a
 	return ptr;
 }
 
+static void guest_copy_from(void *dst, const void *src, size_t n, bool threaded) {
+	if (threaded && (n == 1 || n == 2 || n == 4 || n == 8) && (((uintptr_t)src & (n - 1u)) == 0)) {
+		if (n == 1) {
+			uint8_t v = __atomic_load_n((const uint8_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 1);
+		} else if (n == 2) {
+			uint16_t v = __atomic_load_n((const uint16_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 2);
+		} else if (n == 4) {
+			uint32_t v = __atomic_load_n((const uint32_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 4);
+		} else {
+			uint64_t v = __atomic_load_n((const uint64_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 8);
+		}
+		return;
+	}
+	memcpy(dst, src, n);
+}
+
+static void guest_copy_to(void *dst, const void *src, size_t n, bool threaded) {
+	if (threaded && (n == 1 || n == 2 || n == 4 || n == 8) && (((uintptr_t)dst & (n - 1u)) == 0)) {
+		if (n == 1) {
+			uint8_t v;
+			memcpy(&v, src, 1);
+			__atomic_store_n((uint8_t *)dst, v, __ATOMIC_RELAXED);
+		} else if (n == 2) {
+			uint16_t v;
+			memcpy(&v, src, 2);
+			__atomic_store_n((uint16_t *)dst, v, __ATOMIC_RELAXED);
+		} else if (n == 4) {
+			uint32_t v;
+			memcpy(&v, src, 4);
+			__atomic_store_n((uint32_t *)dst, v, __ATOMIC_RELAXED);
+		} else {
+			uint64_t v;
+			memcpy(&v, src, 8);
+			__atomic_store_n((uint64_t *)dst, v, __ATOMIC_RELAXED);
+		}
+		return;
+	}
+	memcpy(dst, src, n);
+}
+
 static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t size, c64_access access,
 							unsigned alignment, c64_fault *fault) {
 	if (!vm || (size && !out))
 		return C64_ERR_ARGUMENT;
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	c64_vm_rdlock(vm);
 	if (!vm->remote && vm->direct.mapping && vm->direct.permissions && size &&
 		(unsigned)access <= C64_ACCESS_READ && c64_is_power_of_two(alignment) &&
@@ -119,7 +164,7 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 			}
 		}
 		if (ok) {
-			memcpy(out, (const void *)(vm->direct.bias + address), size);
+			guest_copy_from(out, (const void *)(vm->direct.bias + address), size, threaded);
 			c64_vm_rdunlock(vm);
 			return C64_OK;
 		}
@@ -134,7 +179,7 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 	for (size_t i = 0; i < span.count; ++i) {
 		size_t n = chunk(address, size);
 		c64_page *p = span.pages[i];
-		memcpy(dst, c64_page_data(vm, p) + address % C64_PAGE_SIZE, n);
+		guest_copy_from(dst, c64_page_data(vm, p) + address % C64_PAGE_SIZE, n, threaded);
 		dst += n;
 		address += n;
 		size -= n;
@@ -150,6 +195,7 @@ c64_status c64_vm_read(c64_vm *vm, uint64_t address, void *out, size_t size, c64
 c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault) {
 	if (!vm || (size && !data))
 		return C64_ERR_ARGUMENT;
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	/* A data write does not change the page array. Concurrent writers to the
 		same bytes are a guest data race. Versions are published atomically. */
 	c64_vm_rdlock(vm);
@@ -181,7 +227,7 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 			}
 			c64_vm_mutated(vm);
 			uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
-			memcpy((void *)(vm->direct.bias + address), data, size);
+			guest_copy_to((void *)(vm->direct.bias + address), data, size, threaded);
 			if (vm->direct.generations) {
 				for (uint64_t pg = first; pg <= last; ++pg)
 					__atomic_store_n(&vm->direct.generations[pg], mut, __ATOMIC_RELEASE);
@@ -213,7 +259,7 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 	for (size_t i = 0; i < span.count; ++i) {
 		c64_page *p = span.pages[i];
 		size_t n = chunk(address, size);
-		memcpy(c64_page_data(vm, p) + address % C64_PAGE_SIZE, src, n);
+		guest_copy_to(c64_page_data(vm, p) + address % C64_PAGE_SIZE, src, n, threaded);
 		c64_vm_publish_write(vm, p, mut);
 		src += n;
 		address += n;

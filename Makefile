@@ -5,6 +5,8 @@ BUILD_DIR ?= $(if $(PGO),$(BUILD_ROOT)/pgo/$(notdir $(firstword $(CC)))/$(PGO),$
 CROSS_COMPILE ?= riscv64-linux-gnu-
 c23_probe_source = static thread_local int c23_tls; struct c23_probe { alignas(16) int value; }; static_assert(alignof(struct c23_probe) == 16); [[nodiscard]] static bool c23_probe(void) { int one = 1; typeof(one) copy = one; void *pointer = nullptr; return pointer == nullptr && copy == 1 && c23_tls == 0; } int main(void) { return c23_probe() ? 0 : 1; }
 c23_probe = $(shell printf '%s\n' '$(c23_probe_source)' | $(1) $(2) -Wall -Wextra -Werror -Wpedantic -x c -c -o /dev/null - >/dev/null 2>&1 && echo yes)
+auto_init_flag := -ftrivial-auto-var-init=pattern
+probe_auto_init = $(if $(call c23_probe,$(1),$(2) $(auto_init_flag)),$(auto_init_flag))
 c23_compiler = $(shell for standard in c23 c2x; do \
 	for tool in $(1); do \
 		if command -v $$tool >/dev/null 2>&1 && \
@@ -98,6 +100,9 @@ endif
 ENABLE_GRAPHICS ?= 1
 ENABLE_DARWIN ?= 1
 COMMON := -D_POSIX_C_SOURCE=200809L -DC64_ENABLE_GRAPHICS=$(ENABLE_GRAPHICS) -DC64_ENABLE_DARWIN=$(ENABLE_DARWIN) $(CPPFLAGS) -Iinclude -Isrc $(CFLAGS) $(CRAFT64_CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(STRICT)
+ifeq ($(filter -O3 -DNDEBUG,$(COMMON)),)
+COMMON += $(call probe_auto_init,$(CC),$(C23_STD) $(ARCH_FLAGS))
+endif
 LINK = $(CC) $(CFLAGS) $(ARCH_FLAGS) $(LTO_FLAG) $(pgo_flags) $(if $(PGO),-Werror) $(LDFLAGS)
 
 include mk/modules.mk
@@ -181,17 +186,26 @@ check: run-tests ## Run host unit, CLI, transport, corpus and name checks
 	@./tools/check/names.sh
 
 sanitize: ## Run host test suite under ASan + UBSan
-	@ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+	@ASAN_OPTIONS=detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2:halt_on_error=1 \
+		UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/sanitize CC="$(SANITIZE_CC)" \
 		CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all" run-tests
 
-tsan: ## Run host test suite under ThreadSanitizer
-	@TSAN_OPTIONS=halt_on_error=1 $(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/tsan \
-		CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" run-tests
+tsan: ## Run host, desktop and shared_rx tests under ThreadSanitizer
+	@TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1:history_size=7 \
+		$(MAKE) --no-print-directory --keep-going BUILD_DIR=$(BUILD_ROOT)/tsan \
+		CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread" run-tests desktop-test shared_rx-smoke
 
-.PHONY: desktop-test rv64-desktop-test
+.PHONY: desktop-test shared_rx-smoke rv64-desktop-test
 desktop-test: $(CLI) ## Verify --desktop runtime on the host
 	@AARCH64_CC="$(AARCH64_FIXTURE_CC)" sh tests/integration/desktop.sh "$(CLI)"
+
+# Keep host sanitizer flags out of the AArch64 guest and native reference builds.
+shared_rx-smoke: $(CLI) rootfs ## Run the threaded shared_rx guest on the host
+	@$(MAKE) --no-print-directory -C tests/shared_rx OUT="$(BENCH_DIR)/shared_rx" \
+		CC="$(CC)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" CFLAGS= smoke-binaries
+	@timeout 120 "$(CLI)" --desktop --artifact-cache off --rootfs "$(abspath $(AARCH64_ROOTFS))" \
+		-- "$(BENCH_DIR)/shared_rx/shared_rx-aarch64" 2 256 2 16 4000
 
 rv64-test: export CRAFT64_STALE_WORKER := $(abspath $(WORKER))
 rv64-test: cross-build $(TEST) $(WORKER) ## Execute RV64GC, RVA22, RVA23 and RVV 1.0 unit/CLI suites
@@ -315,8 +329,11 @@ coremark-test embench-test: cross-build fixtures ## Validate pinned CoreMark and
 include mk/neon-test.mk
 include mk/compiler-throughput.mk
 include mk/formal-fuzz.mk
+# The RV64 harness compiles outside COMMON. Its cross-build probes CC separately.
+rv64-fuzz-bin: private override RV64_CFLAGS += $(call probe_auto_init,$(RV64_CC),-std=c23)
 
 include mk/distribution.mk
+-include $(sort $(wildcard mk/qa-*.mk))
 
 ##@ Maintenance
 .PHONY: help

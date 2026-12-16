@@ -112,6 +112,8 @@ typedef enum {
 	C64_LIBC_STRNCASECMP,
 	C64_LIBC_SINCOS,
 	C64_LIBC_SINCOSF,
+	C64_LIBC_LGAMMA_R,
+	C64_LIBC_LGAMMAF_R,
 	/* Fast-path vDSO / wall-clock thunks (return in x0 via thunk_ret). */
 	C64_LIBC_CLOCK_GETTIME,
 	C64_LIBC_GETTIMEOFDAY,
@@ -132,6 +134,7 @@ typedef enum {
 	C64_LIBM_ATANH,
 	C64_LIBM_EXP,
 	C64_LIBM_EXP2,
+	C64_LIBM_EXP10,
 	C64_LIBM_EXPM1,
 	C64_LIBM_LOG,
 	C64_LIBM_LOG2,
@@ -141,6 +144,12 @@ typedef enum {
 	C64_LIBM_ERF,
 	C64_LIBM_ERFC,
 	C64_LIBM_TGAMMA,
+	C64_LIBM_J0,
+	C64_LIBM_J1,
+	C64_LIBM_Y0,
+	C64_LIBM_Y1,
+	C64_LIBM_JN,
+	C64_LIBM_YN,
 	C64_LIBM_FLOOR,
 	C64_LIBM_CEIL,
 	C64_LIBM_TRUNC,
@@ -170,6 +179,7 @@ typedef enum {
 	C64_LIBM_ATANHF,
 	C64_LIBM_EXPF,
 	C64_LIBM_EXP2F,
+	C64_LIBM_EXP10F,
 	C64_LIBM_EXPM1F,
 	C64_LIBM_LOGF,
 	C64_LIBM_LOG2F,
@@ -179,6 +189,12 @@ typedef enum {
 	C64_LIBM_ERFF,
 	C64_LIBM_ERFCF,
 	C64_LIBM_TGAMMAF,
+	C64_LIBM_J0F,
+	C64_LIBM_J1F,
+	C64_LIBM_Y0F,
+	C64_LIBM_Y1F,
+	C64_LIBM_JNF,
+	C64_LIBM_YNF,
 	C64_LIBM_FLOORF,
 	C64_LIBM_CEILF,
 	C64_LIBM_TRUNCF,
@@ -195,11 +211,20 @@ typedef enum {
 	C64_LIBM_LDEXPF,
 	C64_LIBM_SCALBNF,
 	C64_LIBM_LAST = C64_LIBM_SCALBNF,
+	/* Vector calls use the C dispatcher, outside the scalar trampoline range. */
+#define C64_MV_UNARY(id, fn) C64_LIBMVEC_##id, C64_LIBMVEC_##id##F,
+#define C64_MV_BINARY(id, fn) C64_MV_UNARY(id, fn)
+#include "core/vm/libmvec.def"
+#undef C64_MV_UNARY
+#undef C64_MV_BINARY
+	C64_LIBMVEC_FIRST = C64_LIBMVEC_SIN,
+	C64_LIBMVEC_LAST = C64_LIBMVEC_HYPOTF,
 	/* General host-library thunks (full AAPCS64 context sync + reverse callbacks). */
-	C64_THUNK_HOST_BASE = 256,
+	C64_THUNK_HOST_BASE = 512,
 	/* Flag bit on kind >= C64_THUNK_HOST_BASE for leaf host thunks (no guest
 		callbacks or VM remaps): only spills x0..x6,sp and reloads x0 on hit. */
 	C64_THUNK_HOST_LEAF = 0x8000u
 } c64_libc_kind;
+static_assert(C64_LIBMVEC_LAST < C64_THUNK_HOST_BASE);
 
 #endif

@@ -12,8 +12,8 @@ import tempfile
 repo = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(repo / "tests/apps"))
 sys.path.insert(0, str(repo / "tests/bench"))
-from workloads import cases, stage_inputs, stdout_digests
-from measure import coremark_fields
+from workloads import cases, stage_inputs, stdout_digests  # noqa: E402
+from measure import coremark_fields  # noqa: E402
 
 cli, inputs, apps, work = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
 kit = (inputs / "BUILD-INFO").is_file()

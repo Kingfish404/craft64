@@ -884,8 +884,6 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 					int gpfd = c64_desktop_install(p, pfd, true, 0);
 					if (gpfd >= 0)
 						(void)store_tid(p, cl->pidfd, gpfd, false);
-					else
-						close(pfd);
 				}
 			}
 #endif

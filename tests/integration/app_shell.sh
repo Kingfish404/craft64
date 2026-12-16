@@ -3,7 +3,7 @@
 # craft64-shell, craft64-appctl, and pure-shell Bash Tab completions.
 set -euo pipefail
 
-BASE="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+BASE="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
 APP_TOOL="$BASE/tools/app/craft64-app"
 SHELL_TOOL="$BASE/tools/shell/craft64-shell"
 BINFMT_TOOL="$BASE/tools/binfmt/craft64-binfmt"

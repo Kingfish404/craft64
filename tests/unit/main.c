@@ -47,12 +47,16 @@ int main(int argc, char **argv) {
 		c64_test_decode();
 		c64_test_ir();
 		c64_test_vm();
+		c64_test_thunk_sci();
+		c64_test_thunk_compress();
+		c64_test_thunk_media();
 		c64_test_cpu();
 		c64_test_rv64();
 		c64_test_chain();
 		c64_test_artifact();
 		c64_test_fault();
 		c64_test_elf();
+		c64_test_video();
 #if !defined(C64_ENABLE_GRAPHICS) || C64_ENABLE_GRAPHICS
 		c64_test_graphics();
 #endif

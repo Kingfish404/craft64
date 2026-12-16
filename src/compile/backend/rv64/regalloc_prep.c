@@ -386,6 +386,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			}
 			if (killed && !saw_effect) {
 				e->flag_mode[found] = 2;
+				e->has_deferred_flags = true;
 				e->dead_flags[found] = true;
 			} else if (!killed && !saw_effect && !e->fused &&
 						rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) && !e->art->key.exact &&
@@ -502,6 +503,8 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 					if (fb_taken)
 						++side_total;
 					e->flag_mode[k] = (killed && !saw_effect) ? 2 : 1;
+					if (e->flag_mode[k] == 2)
+						e->has_deferred_flags = true;
 					e->dead_flags[k] = true;
 					e->side_flag[exit_op] = (int32_t)(k + 1);
 					e->ccmp_flag[exit_op] = e->side_flag[k];

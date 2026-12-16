@@ -99,8 +99,14 @@ static int guest_maps(c64_process *p) {
 	int fd = memfd_create("maps", MFD_CLOEXEC);
 	if (fd < 0)
 		return -errno;
-	FILE *f = fdopen(dup(fd), "w");
+	int dup_fd = dup(fd);
+	if (dup_fd < 0) {
+		close(fd);
+		return -errno;
+	}
+	FILE *f = fdopen(dup_fd, "w");
 	if (!f) {
+		close(dup_fd);
 		close(fd);
 		return -ENOMEM;
 	}

@@ -91,6 +91,9 @@ void rv_dead_writes(rv_emitter *e, const c64_ir *u) {
 						u->ops[u->definitions[p->a - 1]].tag == C64_IR_CONST) {
 				e->dead_write[i] = true;
 				e->dead_const_end[i] = (uint16_t)overwrite_op[p->reg];
+				if (e->dead_const_count < RV_SPARSE_FAULT_OPS)
+					e->dead_const_ops[e->dead_const_count] = (uint16_t)i;
+				++e->dead_const_count;
 			}
 			overwritten |= bit;
 			overwritten_mem |= bit;
@@ -259,9 +262,9 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		}
 	}
 	uint16_t fault_cand[RV_VALUES];
-	memset(fault_cand, 0, u->count * sizeof(*fault_cand));
 	bool any_fault_cand = false;
 	if (e->chain && !u->vector_prefix) {
+		memset(fault_cand, 0, u->count * sizeof(*fault_cand));
 		uint16_t next_w[32] = {0};
 		uint32_t bad_imp = 0;
 		for (uint32_t w = u->count; w--;) {
@@ -344,7 +347,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				continue;
 			}
 			if (p->tag == C64_IR_WRITE &&
-				((cand_zext & (UINT32_C(1) << p->reg)) || fault_cand[i] || e->word_store[i]))
+				((cand_zext & (UINT32_C(1) << p->reg)) || (any_fault_cand && fault_cand[i]) ||
+				e->word_store[i]))
 				continue;
 			bool word = p->type == C64_I32;
 			bool mask = p->tag == C64_IR_AND &&
@@ -399,13 +403,13 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 		uint16_t active_fw[32] = {0};
 		for (uint32_t i = 0; i < u->count; ++i) {
 			const c64_ir_op *p = &u->ops[i];
-			if (fault_cand[i]) {
+			if (any_fault_cand && fault_cand[i]) {
 				active_fw[p->reg] = (uint16_t)(i + 1);
 			} else if (p->tag == C64_IR_IMPORT && !e->omit[p->dst - 1] && !e->low_only[p->dst - 1]) {
 				if (cand_zext & (UINT32_C(1) << p->reg))
 					drop |= UINT32_C(1) << p->reg;
 				uint16_t fw1 = active_fw[p->reg];
-				if (fw1 && fault_cand[fw1 - 1] > i) {
+				if (any_fault_cand && fw1 && fault_cand[fw1 - 1] > i) {
 					fault_cand[fw1 - 1] = 0;
 					active_fw[p->reg] = 0;
 					dropped_fault = true;
@@ -498,8 +502,15 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			already zero-extended in its destination register. */
 		if (any_fault_cand) {
 			for (uint32_t w = 0; w < u->count; ++w) {
-				if (e->fault_zext_end[w] && is_zext_ok(e, u, u->ops[w].a))
+				if (!e->fault_zext_end[w])
+					continue;
+				if (is_zext_ok(e, u, u->ops[w].a))
 					e->fault_zext_end[w] = 0;
+				else {
+					if (e->fault_zext_count < RV_SPARSE_FAULT_OPS)
+						e->fault_zext_ops[e->fault_zext_count] = (uint16_t)w;
+					++e->fault_zext_count;
+				}
 			}
 		}
 		if (e->deferred_zext) {

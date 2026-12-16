@@ -367,15 +367,29 @@ bool rv_v_needs_defer_flag(const rv_emitter *e, unsigned i) {
 			i > e->unit->ops[e->flag_op].origin;
 }
 static void flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) {
+	if (!e->deferred_zext && !e->fault_zext_count)
+		return;
 	uint64_t zext = e->deferred_zext;
-	uint32_t op_limit = 0;
-	while (op_limit < e->unit->count &&
-			(inclusive ? e->unit->ops[op_limit].origin <= origin
-						: e->unit->ops[op_limit].origin < origin))
-		++op_limit;
-	for (uint32_t w = 0; w < op_limit; ++w)
-		if (e->fault_zext_end[w] > op_limit)
-			zext |= UINT64_C(1) << e->unit->ops[w].reg;
+	if (e->fault_zext_count) {
+		uint32_t op_limit = 0;
+		while (op_limit < e->unit->count &&
+				(inclusive ? e->unit->ops[op_limit].origin <= origin
+							: e->unit->ops[op_limit].origin < origin))
+			++op_limit;
+		if (e->fault_zext_count <= RV_SPARSE_FAULT_OPS) {
+			for (uint32_t k = 0; k < e->fault_zext_count; ++k) {
+				uint32_t w = e->fault_zext_ops[k];
+				if (w >= op_limit)
+					break;
+				if (e->fault_zext_end[w] > op_limit)
+					zext |= UINT64_C(1) << e->unit->ops[w].reg;
+			}
+		} else {
+			for (uint32_t w = 0; w < op_limit; ++w)
+				if (e->fault_zext_end[w] > op_limit)
+					zext |= UINT64_C(1) << e->unit->ops[w].reg;
+		}
+	}
 	while (zext) {
 		unsigned g = (unsigned)__builtin_ctzll(zext);
 		unsigned r = e->art->host[g];

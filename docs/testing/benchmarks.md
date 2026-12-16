@@ -27,7 +27,7 @@ The generic `ab.sh` entry accepts a guest and optional arguments. `BASELINE_BIN`
 
 The `compiler-throughput` target warms local pools with 1, 2 and 8 workers. For each pool it submits 64 distinct frozen requests of 64 guest instructions, waits for each artifact and hashes the result digests in request order. Five rounds rotate the order of the pools. Each reported median and artifacts/s value refers to the timed submit/wait/digest interval. A mismatched digest fails the gate. [Compiler benchmark](../../tests/compiler/throughput.c)
 
-On the reference SpacemiT K3 testbed (RVA23 LTO build, all digests matched `3b6d58ca2bd3...`):
+On the reference SpacemiT K3 testbed (RVA23 release build, all digests matched `3b6d58ca2bd3...`):
 
 - **Pinned single X100 core (CPU 6, 2.4 GHz):** `10,220.4` (1w) / `10,238.9` (2w) / `10,158.8` (8w) artifacts/s.
 - **Full 8x X100 cluster (CPUs 0-7, 2.4 GHz):** **12,333.9** (1w) -> **23,980.7** (2w, `1.94x`) -> **63,485.0** artifacts/s (8w, **5.15x** scaling; `1.01 ms` per 64-block wave).
@@ -36,14 +36,14 @@ On the reference SpacemiT K3 testbed (RVA23 LTO build, all digests matched `3b6d
 
 Measured across two RV64 Linux boards with the identical 5-engine harness (`./tests/bench/rv64-suite.sh`):
 
-- **SpacemiT K3 (`X100`)**: 8x X100 cores at 2.4 GHz (CPUs 0-7), RVA23 + RVV 1.0 `VLEN=256`, native GCC 15 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.18.3`.
-- **SpacemiT K1 (`X60`)**: 8x X60 cores at 1.6 GHz (CPUs 0-7), RVA22 + Zicond + RVV 1.0 `VLEN=256`, native GCC 13 PGO+LTO build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.6`.
+- **SpacemiT K3 (`X100`)**: 8x X100 cores at 2.4 GHz (CPUs 0-7), RVA23 + RVV 1.0 `VLEN=256`, native GCC 15 release build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.18.3`.
+- **SpacemiT K1 (`X60`)**: 8x X60 cores at 1.6 GHz (CPUs 0-7), RVA22 + Zicond + RVV 1.0 `VLEN=256`, native GCC 13 release build (`-march=rv64gc_zba_zbb_zbs_zicond`), Linux `6.6`.
 
 Single-core timings pin the launcher and all children to CPU 6 (`--single-cpu 6`) with one compiler worker (`--compiler-workers 1`) and report the median of three validated trials. Multi-core, IPC, and syscall suites run across CPUs 0-7.
 
 Cross-translator comparison targets on each RV64 testbed:
 
-- **`craft64`**: native PGO+LTO build (`--artifact-cache off` for `Fresh`, `--loader-repeat 2 --loader-timing` second run for `Reused`), executing AArch64 ELFs.
+- **`craft64`**: native release build (`--artifact-cache off` for `Fresh`, `--loader-repeat 2 --loader-timing` second run for `Reused`), executing AArch64 ELFs.
 - **QEMU**: board `qemu-aarch64` (`10.2.1` / `11.1.1`), executing the identical AArch64 ELFs.
 - **box64**: `Box64 riscv64 v0.4.5` with RV64 Dynarec (`BOX64_NOBANNER=1`), executing x86-64 ELFs compiled from the identical upstream sources and `-O2` flags against Ubuntu 24.04 glibc 2.39.
 - **felix86**: `felix86 26.12` (release), executing the identical x86-64 ELFs against the same Ubuntu 24.04 x86-64 rootfs.
@@ -51,7 +51,7 @@ Cross-translator comparison targets on each RV64 testbed:
 
 Re-run the cross-translator suite on any RV64 board after an optimization pass with `./tests/bench/rv64-suite.sh --host <user@rv64-host> --suites coremark,neon,mt,ipc,sysperf` (add `,embench` for the 19-workload Embench sweep; pass `--single-cpu` / `--multi-cpus` to override automatic CPU pinning). [Hardware details and qualification](rv64-kit.md) / [Application inputs and hashes](../ecosystem.md)
 
-### Multi-board summary (SpacemiT K3 & K1, PGO+LTO)
+### Multi-board summary (SpacemiT K3 & K1)
 
 | Suite / Workload | Board | Unit | `craft64` | QEMU | box64 v0.4.5 | felix86 26.12 | Native RV64 / RVV | vs QEMU | vs box64 | vs felix86 | % Native |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -281,7 +281,7 @@ On CoreMark, `craft64` achieves higher IPC (**2.39** vs `2.06` native) and lower
 
 ## Bottleneck analysis and optimization targets
 
-Across both SpacemiT K3 (`X100`) and SpacemiT K1 (`X60`), native PGO+LTO `craft64` surpasses QEMU, `box64 v0.4.5`, and `felix86 26.12` on CoreMark (**10,304.45** on K3 / **3,577.70** on K1), Embench-IoT `GSF=100` reused (**95.85 ms** on K3 / **302.84 ms** on K1), 1T-8T multithreaded compute (**3,555.55 Mop/s** = **90.6%** native on K3; **491.27 Mop/s** = **97.4%** native on K1), `pipe2` + `fork` (**341.92 MiB/s** on K3 / **133.57 MiB/s** on K1), K3 `fork` + `execve` (**51.87 op/s**), and K1 `sysperf` total (**5,896.19 ms** = **93.9%** native; **1,051.98 ms** = **100.3%** native on K3). Remaining targets for further improvement:
+Across both SpacemiT K3 (`X100`) and SpacemiT K1 (`X60`), `craft64` surpasses QEMU, `box64 v0.4.5`, and `felix86 26.12` on CoreMark (**10,304.45** on K3 / **3,577.70** on K1), Embench-IoT `GSF=100` reused (**95.85 ms** on K3 / **302.84 ms** on K1), 1T-8T multithreaded compute (**3,555.55 Mop/s** = **90.6%** native on K3; **491.27 Mop/s** = **97.4%** native on K1), `pipe2` + `fork` (**341.92 MiB/s** on K3 / **133.57 MiB/s** on K1), K3 `fork` + `execve` (**51.87 op/s**), and K1 `sysperf` total (**5,896.19 ms** = **93.9%** native; **1,051.98 ms** = **100.3%** native on K3). Remaining targets for further improvement:
 
 1. **Short-process launch and dynamic-linker warmup (`Embench GSF=1`).** Dynamic `512`-set growing block caches, O(1) lazy per-slab rebind, 64-byte `table_pages` filtering, and Direct-VA aperture transfer across `execve` lifted K3 `fork`+`execve` **5.76x** (`9.01 -> 51.87 op/s`, surpassing `box64`), while cold single-process `Embench GSF=1` still pays first-run `ld-linux-aarch64.so.1` translation when `--artifact-cache` is off. A zero-copy `mmap`-backed AOT bundle index for system libraries can bring cold short-CLI startup closer to reused latency.
 2. **Contended futex barrier & `epoll` round-trip (`mt_futex_sig_contend`, `ipc epoll`, `mt` ping-pong).** Inline host `rseq` CPU reads, lock-free `FUTEX_WAIT` registration, and zero-copy LP64 `epoll_pwait` lifted `ipc epoll` to `42.40 kop/s` (`86.3%` native) and `fork_shm_epoll_ipc` to `67.52 ms` (`78.8%` native). Reducing per-thread cold compilation overlap in `c64_memo` when 4+ worker threads start simultaneously and tightening contended mutex/condvar wakeup latency remain the top remaining MT/IPC targets.

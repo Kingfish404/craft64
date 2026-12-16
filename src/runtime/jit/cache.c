@@ -90,7 +90,7 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 	j->keep_async_irq = false;
 	j->rebind_epoch = 0;
 	j->incoming_epoch = 0;
-	j->unguard_mapping_epoch = 0;
+	j->unguard_rebind_epoch = 0;
 	j->negative_count = 0;
 	j->neg_overflow = false;
 	j->profiled_slabs = nullptr;
@@ -379,8 +379,7 @@ static size_t unguarded_set(uint64_t pc) {
 
 static bool guard_history_current(const c64_engine *e) {
 	const c64_jit *j = e->jit;
-	return j->unguard_mapping_epoch == e->vm->mapping_epoch &&
-			j->unguard_code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
+	return j->unguard_rebind_epoch == j->rebind_epoch + 1u;
 }
 
 unsigned c64_jit_pc_flags(const c64_engine *e, uint64_t pc) {
@@ -396,11 +395,12 @@ unsigned c64_jit_pc_flags(const c64_engine *e, uint64_t pc) {
 
 void c64_jit_remember_unguarded(c64_engine *e, uint64_t pc) {
 	c64_jit *j = e->jit;
-	/* Invalidate lazily so ordinary VM changes never have to clear the table. */
+	/* Unguarded code is always architecturally sound; retain demotions across
+		data-page mmap/brk and peer code_epoch changes and reset lazily only
+		after rebind (new guest image / execve). */
 	if (!guard_history_current(e)) {
 		memset(j->unguarded_pcs, 0, sizeof(j->unguarded_pcs));
-		j->unguard_mapping_epoch = e->vm->mapping_epoch;
-		j->unguard_code_epoch = j->code_epoch;
+		j->unguard_rebind_epoch = j->rebind_epoch + 1u;
 	}
 	uint64_t *set = j->unguarded_pcs[unguarded_set(pc)];
 	uint64_t tag = pc | UINT64_C(1);
@@ -553,7 +553,7 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	if (e->vm->mapping_epoch <= j->rebind_epoch)
 		e->vm->mapping_epoch = j->rebind_epoch + 1;
 	j->rebind_epoch = e->vm->mapping_epoch;
-	j->unguard_mapping_epoch = 0;
+	j->unguard_rebind_epoch = 0;
 	++j->incoming_epoch;
 	if (j->incoming)
 		memset(j->incoming, 0, (size_t)j->set_count * C64_INCOMING_SCALE * sizeof(*j->incoming));
@@ -587,7 +587,8 @@ static void rebind(c64_engine *e, c64_jit *j) {
 		j->open_budget = !j->async_irq;
 	}
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
-	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+	bool hi_va = !j->exact && ((j->desktop && threaded) ||
+								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |

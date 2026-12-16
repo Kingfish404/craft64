@@ -176,10 +176,35 @@ static const sym_kind_map libm_syms[] = {
 	{"copysignf", C64_LIBM_COPYSIGNF}, {"fmaf", C64_LIBM_FMAF},
 	{"ldexpf", C64_LIBM_LDEXPF},       {"scalbnf", C64_LIBM_SCALBNF},
 	{"sincos", C64_LIBC_SINCOS},       {"sincosf", C64_LIBC_SINCOSF},
+	/* Plain lgamma updates the guest's signgam and must run there. */
+	{"lgamma_r", C64_LIBC_LGAMMA_R},   {"lgammaf_r", C64_LIBC_LGAMMAF_R},
+	{"exp10", C64_LIBM_EXP10},         {"exp10f", C64_LIBM_EXP10F},
+	{"pow10", C64_LIBM_EXP10},         {"pow10f", C64_LIBM_EXP10F},
+	{"j0", C64_LIBM_J0},               {"j0f", C64_LIBM_J0F},
+	{"j1", C64_LIBM_J1},               {"j1f", C64_LIBM_J1F},
+	{"y0", C64_LIBM_Y0},               {"y0f", C64_LIBM_Y0F},
+	{"y1", C64_LIBM_Y1},               {"y1f", C64_LIBM_Y1F},
+	{"jn", C64_LIBM_JN},               {"jnf", C64_LIBM_JNF},
+	{"yn", C64_LIBM_YN},               {"ynf", C64_LIBM_YNF},
+#define C64_MV_UNARY(id, fn) \
+	{"_ZGVnN2v_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4v_" #fn "f", C64_LIBMVEC_##id##F},
+#define C64_MV_BINARY(id, fn) \
+	{"_ZGVnN2vv_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4vv_" #fn "f", C64_LIBMVEC_##id##F},
+#include "core/vm/libmvec.def"
+#undef C64_MV_UNARY
+#undef C64_MV_BINARY
 };
 
+static bool math_soname(const char *name) {
+	return !strncmp(name, "libm.so", 7) || !strncmp(name, "libm-", 5) || !strncmp(name, "libmvec.so", 10);
+}
+
+enum { SYM_CAP = 512 };
+static_assert(sizeof(libm_syms) / sizeof(*libm_syms) <= SYM_CAP / 2);
+static_assert(sizeof(libc_syms) / sizeof(*libc_syms) <= SYM_CAP / 2);
+
 typedef struct {
-	const sym_kind_map *slots[256];
+	const sym_kind_map *slots[SYM_CAP];
 	uint64_t first_char_mask[4];
 } sym_hash_table;
 
@@ -196,9 +221,9 @@ static void sym_hash_build(sym_hash_table *ht, const sym_kind_map *tbl, size_t n
 	for (size_t i = 0; i < n; ++i) {
 		unsigned char c = (unsigned char)tbl[i].name[0];
 		ht->first_char_mask[c >> 6] |= UINT64_C(1) << (c & 63u);
-		uint32_t idx = sym_name_hash(tbl[i].name) & 255u;
+		uint32_t idx = sym_name_hash(tbl[i].name) & (SYM_CAP - 1u);
 		while (ht->slots[idx])
-			idx = (idx + 1u) & 255u;
+			idx = (idx + 1u) & (SYM_CAP - 1u);
 		ht->slots[idx] = &tbl[i];
 	}
 }
@@ -215,11 +240,11 @@ static uint16_t lookup_sym_hash(const sym_hash_table *ht, const char *name) {
 	unsigned char c = (unsigned char)name[0];
 	if (!(ht->first_char_mask[c >> 6] & (UINT64_C(1) << (c & 63u))))
 		return C64_LIBC_NONE;
-	uint32_t idx = sym_name_hash(name) & 255u;
+	uint32_t idx = sym_name_hash(name) & (SYM_CAP - 1u);
 	while (ht->slots[idx]) {
 		if (!strcmp(ht->slots[idx]->name, name))
 			return ht->slots[idx]->kind;
-		idx = (idx + 1u) & 255u;
+		idx = (idx + 1u) & (SYM_CAP - 1u);
 	}
 	return C64_LIBC_NONE;
 }
@@ -325,7 +350,7 @@ typedef struct {
 		uint64_t st_value;
 		uint16_t kind;
 		bool is_ifunc;
-	} syms[256];
+	} syms[SYM_CAP];
 } libc_elf_cache_entry;
 
 static libc_elf_cache_entry libc_elf_cache[4];
@@ -442,7 +467,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 																: sizeof(soname) - 1;
 				if (pread_full(fd, soname, want, str_off + val)) {
 					is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
-					is_libm = !strncmp(soname, "libm.so", 7) || !strncmp(soname, "libm-", 5);
+					is_libm = math_soname(soname);
 					if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
 						is_libc = true;
 						is_libm = true;
@@ -500,7 +525,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 				if (pc >= map_addr && pc < map_addr + map_size) {
 					register_slot(vm, pc, kind, type == 10u);
 					if (cache_ok) {
-						if (cached.count < 256u) {
+						if (cached.count < SYM_CAP) {
 							cached.syms[cached.count].st_value = st_value;
 							cached.syms[cached.count].kind = kind;
 							cached.syms[cached.count].is_ifunc = type == 10u;
@@ -594,7 +619,7 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 			memcpy(soname, strbuf + val, maxn);
 			soname[maxn] = '\0';
 			is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
-			is_libm = !strncmp(soname, "libm.so", 7) || !strncmp(soname, "libm-", 5);
+			is_libm = math_soname(soname);
 			if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
 				is_libc = true;
 				is_libm = true;

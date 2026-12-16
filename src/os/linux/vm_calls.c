@@ -7,6 +7,7 @@
 #include "core/host/linux/host.h"
 #include <errno.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum {
@@ -251,6 +252,13 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 									c64_page_position(p->vm, addr / C64_PAGE_SIZE) : 0;
 	bool sparse_shared = p->desktop && shared_ro &&
 						(size >= (UINT64_C(1) << 26) || size / C64_PAGE_SIZE > C64_VM_LIMIT_PAGES);
+	/* Device offsets are driver cookies. V4L2 needs the entire buffer mapped
+		in one call, including when st_size is zero or the buffer exceeds 64 MiB. */
+	if (sparse_shared) {
+		struct stat sb;
+		if (fstat(file->host, &sb) == 0 && S_ISCHR(sb.st_mode))
+			sparse_shared = false;
+	}
 	if (!reserve && p->desktop && anon && size >= (UINT64_C(1) << 22) &&
 		(addr >= C64_APERTURE || !c64_backing_fits(p->vm, size, replaced)))
 		reserve = true;

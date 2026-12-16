@@ -34,20 +34,32 @@ jobs:
       CC: clang-18
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-14 pkg-config
+      - name: Install host and AArch64 verification tools
+        id: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-14 pkg-config \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross z3 cvc5
       - run: make -j4 all && make -j4 release LTO=1 LDFLAGS=-fuse-ld=lld
       - run: make -j4 check
+      - name: Verify SMT proofs and C implementations
+        run: make -j4 formal
+      - name: Run libFuzzer smoke tests under ASan and UBSan
+        run: make -j4 fuzz-smoke
       - name: Verify optional compile-time trim build (ENABLE_GRAPHICS=0 ENABLE_DARWIN=0)
         run: |
           make -j4 ENABLE_GRAPHICS=0 ENABLE_DARWIN=0 BUILD_DIR=build/trimmed all unit
           build/trimmed/unit-tests
           python3 -B tools/check/layers.py --build-dir build/trimmed --label host --check-physical-zero
           rm -rf build/trimmed
-      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer (Clang 18 and GCC 14)
-        run: |
-          make -j4 sanitize SANITIZE_CC=clang-18
-          make -j4 sanitize BUILD_ROOT=build/gcc14 SANITIZE_CC=gcc-14
-      - name: Run the separate thread sanitizer suite
+      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer with Clang 18
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: make -j4 sanitize SANITIZE_CC=clang-18
+      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer with GCC 14
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: make -j4 sanitize BUILD_ROOT=build/gcc14 SANITIZE_CC=gcc-14
+      - name: Run host, desktop and shared_rx tests under ThreadSanitizer
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           sudo sysctl -w vm.mmap_rnd_bits=28
           make -j4 tsan
@@ -80,6 +92,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y clang-18 gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 cross-test
+      - name: Run RV64 and RVV differential fuzzer smoke tests
+        run: make -j4 rv64-fuzz-smoke
       - name: Verify desktop parallel runtime on host, RV64GC and RVA23+RVV
         run: |
           make -j4 desktop-test

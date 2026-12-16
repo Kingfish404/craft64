@@ -2,7 +2,7 @@
 # Unified ARM64 compatibility environment shell launcher (linux|android|darwin|container).
 set -euo pipefail
 
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 
 usage() {
 	cat <<'EOF'

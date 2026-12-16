@@ -60,6 +60,13 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 		case C64_LIBM_ATANH: r = atanh(a); break;
 		case C64_LIBM_EXP: r = exp(a); break;
 		case C64_LIBM_EXP2: r = exp2(a); break;
+		case C64_LIBM_EXP10: r = exp10(a); break;
+		case C64_LIBM_J0: r = j0(a); break;
+		case C64_LIBM_J1: r = j1(a); break;
+		case C64_LIBM_Y0: r = y0(a); break;
+		case C64_LIBM_Y1: r = y1(a); break;
+		case C64_LIBM_JN: r = jn((int32_t)x0, a); break;
+		case C64_LIBM_YN: r = yn((int32_t)x0, a); break;
 		case C64_LIBM_EXPM1: r = expm1(a); break;
 		case C64_LIBM_LOG: r = log(a); break;
 		case C64_LIBM_LOG2: r = log2(a); break;
@@ -119,6 +126,13 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 	case C64_LIBM_ATANHF: r = atanhf(a); break;
 	case C64_LIBM_EXPF: r = expf(a); break;
 	case C64_LIBM_EXP2F: r = exp2f(a); break;
+	case C64_LIBM_EXP10F: r = exp10f(a); break;
+	case C64_LIBM_J0F: r = j0f(a); break;
+	case C64_LIBM_J1F: r = j1f(a); break;
+	case C64_LIBM_Y0F: r = y0f(a); break;
+	case C64_LIBM_Y1F: r = y1f(a); break;
+	case C64_LIBM_JNF: r = jnf((int32_t)x0, a); break;
+	case C64_LIBM_YNF: r = ynf((int32_t)x0, a); break;
 	case C64_LIBM_EXPM1F: r = expm1f(a); break;
 	case C64_LIBM_LOGF: r = logf(a); break;
 	case C64_LIBM_LOG2F: r = log2f(a); break;
@@ -167,6 +181,13 @@ const c64_libm_fn *c64_native_libm_table(void) {
 		[C64_LIBM_ATANH - C64_LIBM_FIRST] = (c64_libm_fn)atanh,
 		[C64_LIBM_EXP - C64_LIBM_FIRST] = (c64_libm_fn)exp,
 		[C64_LIBM_EXP2 - C64_LIBM_FIRST] = (c64_libm_fn)exp2,
+		[C64_LIBM_EXP10 - C64_LIBM_FIRST] = (c64_libm_fn)exp10,
+		[C64_LIBM_J0 - C64_LIBM_FIRST] = (c64_libm_fn)j0,
+		[C64_LIBM_J1 - C64_LIBM_FIRST] = (c64_libm_fn)j1,
+		[C64_LIBM_Y0 - C64_LIBM_FIRST] = (c64_libm_fn)y0,
+		[C64_LIBM_Y1 - C64_LIBM_FIRST] = (c64_libm_fn)y1,
+		[C64_LIBM_JN - C64_LIBM_FIRST] = (c64_libm_fn)jn,
+		[C64_LIBM_YN - C64_LIBM_FIRST] = (c64_libm_fn)yn,
 		[C64_LIBM_EXPM1 - C64_LIBM_FIRST] = (c64_libm_fn)expm1,
 		[C64_LIBM_LOG - C64_LIBM_FIRST] = (c64_libm_fn)log,
 		[C64_LIBM_LOG2 - C64_LIBM_FIRST] = (c64_libm_fn)log2,
@@ -205,6 +226,13 @@ const c64_libm_fn *c64_native_libm_table(void) {
 		[C64_LIBM_ATANHF - C64_LIBM_FIRST] = (c64_libm_fn)atanhf,
 		[C64_LIBM_EXPF - C64_LIBM_FIRST] = (c64_libm_fn)expf,
 		[C64_LIBM_EXP2F - C64_LIBM_FIRST] = (c64_libm_fn)exp2f,
+		[C64_LIBM_EXP10F - C64_LIBM_FIRST] = (c64_libm_fn)exp10f,
+		[C64_LIBM_J0F - C64_LIBM_FIRST] = (c64_libm_fn)j0f,
+		[C64_LIBM_J1F - C64_LIBM_FIRST] = (c64_libm_fn)j1f,
+		[C64_LIBM_Y0F - C64_LIBM_FIRST] = (c64_libm_fn)y0f,
+		[C64_LIBM_Y1F - C64_LIBM_FIRST] = (c64_libm_fn)y1f,
+		[C64_LIBM_JNF - C64_LIBM_FIRST] = (c64_libm_fn)jnf,
+		[C64_LIBM_YNF - C64_LIBM_FIRST] = (c64_libm_fn)ynf,
 		[C64_LIBM_EXPM1F - C64_LIBM_FIRST] = (c64_libm_fn)expm1f,
 		[C64_LIBM_LOGF - C64_LIBM_FIRST] = (c64_libm_fn)logf,
 		[C64_LIBM_LOG2F - C64_LIBM_FIRST] = (c64_libm_fn)log2f,
@@ -232,6 +260,56 @@ const c64_libm_fn *c64_native_libm_table(void) {
 	};
 	static_assert(sizeof(table) / sizeof(*table) == C64_LIBM_LAST - C64_LIBM_FIRST + 1);
 	return table;
+}
+
+/* Stage every lane before committing v0 so fallback sees the original arguments. */
+static bool vector_double(c64_guest_context *ctx, double (*unary)(double),
+						double (*binary)(double, double)) {
+	double a[2], b[2];
+	memcpy(a, &ctx->v[0], sizeof(a));
+	memcpy(b, &ctx->v[1], sizeof(b));
+	for (unsigned i = 0; i < 2; ++i)
+		if (!isfinite(a[i]) || (binary && !isfinite(b[i])))
+			return false;
+	for (unsigned i = 0; i < 2; ++i) {
+		a[i] = binary ? binary(a[i], b[i]) : unary(a[i]);
+		if (!isfinite(a[i]))
+			return false;
+	}
+	memcpy(&ctx->v[0], a, sizeof(a));
+	return true;
+}
+
+static bool vector_float(c64_guest_context *ctx, float (*unary)(float),
+						float (*binary)(float, float)) {
+	float a[4], b[4];
+	memcpy(a, &ctx->v[0], sizeof(a));
+	memcpy(b, &ctx->v[1], sizeof(b));
+	for (unsigned i = 0; i < 4; ++i)
+		if (!isfinite(a[i]) || (binary && !isfinite(b[i])))
+			return false;
+	for (unsigned i = 0; i < 4; ++i) {
+		a[i] = binary ? binary(a[i], b[i]) : unary(a[i]);
+		if (!isfinite(a[i]))
+			return false;
+	}
+	memcpy(&ctx->v[0], a, sizeof(a));
+	return true;
+}
+
+bool c64_thunk_dispatch_libmvec(c64_guest_context *ctx, c64_libc_kind kind) {
+	switch (kind) {
+#define C64_MV_UNARY(id, fn) \
+	case C64_LIBMVEC_##id: return vector_double(ctx, fn, nullptr); \
+	case C64_LIBMVEC_##id##F: return vector_float(ctx, fn##f, nullptr);
+#define C64_MV_BINARY(id, fn) \
+	case C64_LIBMVEC_##id: return vector_double(ctx, nullptr, fn); \
+	case C64_LIBMVEC_##id##F: return vector_float(ctx, nullptr, fn##f);
+#include "core/vm/libmvec.def"
+#undef C64_MV_UNARY
+#undef C64_MV_BINARY
+	default: return false;
+	}
 }
 
 uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
@@ -305,19 +383,47 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 		f->thunk_ret = 0;
 		return 1;
 	}
+	case C64_LIBC_LGAMMA_R:
+	case C64_LIBC_LGAMMAF_R: {
+		int sign;
+		void *dst = c64_thunk_g2h(f, x0, sizeof(sign), true);
+		if (!dst)
+			return 0;
+		if (kind == C64_LIBC_LGAMMA_R) {
+			double a = read_dreg(f->ctx, 0);
+			if (!isfinite(a))
+				return 0;
+			double r = lgamma_r(a, &sign);
+			if (!isfinite(r))
+				return 0;
+			write_dreg(f->ctx, 0, r);
+		} else {
+			float a = read_sreg(f->ctx, 0);
+			if (!isfinite(a))
+				return 0;
+			float r = lgammaf_r(a, &sign);
+			if (!isfinite(r))
+				return 0;
+			write_sreg(f->ctx, 0, r);
+		}
+		memcpy(dst, &sign, sizeof(sign));
+		c64_reservation_clear(f->reservation);
+		f->thunk_ret = x0;
+		return 1;
+	}
 	case C64_LIBC_SINCOS: {
 		double a = read_dreg(f->ctx, 0);
 		if (!isfinite(a) || !x0 || !x1)
 			return 0;
-		c64_thunk_range rs, rc;
-		if (!c64_thunk_validate_range(vm, perm, bias, x0, sizeof(double), true, &rs) || !rs.host ||
-			!c64_thunk_validate_range(vm, perm, bias, x1, sizeof(double), true, &rc) || !rc.host)
+		void *rs = c64_thunk_g2h(f, x0, sizeof(double), true);
+		void *rc = c64_thunk_g2h(f, x1, sizeof(double), true);
+		if (!rs || !rc)
 			return 0;
 		double sv = sin(a), cv = cos(a);
 		if (!isfinite(sv) || !isfinite(cv))
 			return 0;
-		memcpy(rs.host, &sv, sizeof(sv));
-		memcpy(rc.host, &cv, sizeof(cv));
+		memcpy(rs, &sv, sizeof(sv));
+		memcpy(rc, &cv, sizeof(cv));
 		if (f->reservation)
 			c64_reservation_clear((c64_reservation *)f->reservation);
 		f->thunk_ret = x0;
@@ -327,15 +433,15 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 		float a = read_sreg(f->ctx, 0);
 		if (!isfinite(a) || !x0 || !x1)
 			return 0;
-		c64_thunk_range rs, rc;
-		if (!c64_thunk_validate_range(vm, perm, bias, x0, sizeof(float), true, &rs) || !rs.host ||
-			!c64_thunk_validate_range(vm, perm, bias, x1, sizeof(float), true, &rc) || !rc.host)
+		void *rs = c64_thunk_g2h(f, x0, sizeof(float), true);
+		void *rc = c64_thunk_g2h(f, x1, sizeof(float), true);
+		if (!rs || !rc)
 			return 0;
 		float sv = sinf(a), cv = cosf(a);
 		if (!isfinite(sv) || !isfinite(cv))
 			return 0;
-		memcpy(rs.host, &sv, sizeof(sv));
-		memcpy(rc.host, &cv, sizeof(cv));
+		memcpy(rs, &sv, sizeof(sv));
+		memcpy(rc, &cv, sizeof(cv));
 		if (f->reservation)
 			c64_reservation_clear((c64_reservation *)f->reservation);
 		f->thunk_ret = x0;

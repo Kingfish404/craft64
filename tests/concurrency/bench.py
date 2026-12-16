@@ -3,25 +3,26 @@
 import argparse
 import math
 import os
-from pathlib import Path
 import platform
 import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # Each row has a throughput field and a verified, deterministic result.
 PHASES = {
 	"mt": (("compute_mops", "checksum"), ("atomic_mops", "total"), ("pingpong_kops", "counter")),
 	"ipc": (("pipe_mbs", "checksum"), ("epoll_kops", "checksum"), ("exec_ops", "count")),
+	"shared_rx": (("unguard_kops", "checksum"), ("epoch_kops", "checksum"), ("steady_mops", "checksum")),
 }
 UNITS = {"mops": "Mop/s", "kops": "kop/s", "mbs": "MiB/s", "ops": "op/s"}
 
 
 def run(label, prefix, binary, counts, suite, env, timeout):
 	cmd = [*prefix, str(binary), *map(str, counts)]
-	result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+	result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout, env=env)
 	if result.returncode:
 		raise ValueError(f"{label} exited {result.returncode}: {shlex.join(cmd)}\n"
 						f"{result.stdout}{result.stderr}")
@@ -31,7 +32,7 @@ def run(label, prefix, binary, counts, suite, env, timeout):
 				if suite == "mt" else {"count": counts[2]})
 	if len(lines) != len(PHASES[suite]):
 		raise ValueError(f"{label}: unexpected output\n{result.stdout}{result.stderr}")
-	for line, (rate_key, check_key) in zip(lines, PHASES[suite]):
+	for line, (rate_key, check_key) in zip(lines, PHASES[suite], strict=True):
 		phase, _ = rate_key.split("_")
 		fields = dict(item.split("=", 1) for item in line.split())
 		elapsed = float(fields[f"{phase}_ms"])
@@ -59,13 +60,16 @@ def compare(label, reference, actual):
 def workloads(suite, full):
 	if suite == "ipc":
 		return [(8, 4000, 10) if full else (1, 200, 3)]
+	if suite == "shared_rx":
+		return ([(threads, 4096, 8, 120, 400000) for threads in (1, 2, 4, 8)]
+				if full else [(2, 256, 2, 16, 4000)])
 	work = (2000000, 200000, 5000) if full else (200000, 20000, 500)
 	return [(threads, *work) for threads in ((1, 2, 4, 8) if full else (1, 2, 4))]
 
 
 def main():
 	p = argparse.ArgumentParser(description=__doc__)
-	p.add_argument("suite", choices=["mt", "ipc", "all"], default="all", nargs="?")
+	p.add_argument("suite", choices=["mt", "ipc", "shared_rx", "all"], default="all", nargs="?")
 	p.add_argument("--bench", "--rv64-native", "--k3-native", action="store_true",
 					help="run full workloads locally and print Markdown throughput and scaling")
 	p.add_argument("--build-root", type=Path, default=ROOT / "build")
@@ -93,7 +97,7 @@ def main():
 			native = cross
 		base_native, base_local = {}, {}
 		for counts in workloads(suite, args.bench):
-			def measure(label, prefix, binary, **overrides):
+			def measure(label, prefix, binary, counts=counts, suite=suite, **overrides):
 				return run(label, prefix, binary, counts, suite, os.environ | overrides, args.timeout)
 
 			ref_rate, reference = measure("native", [], native)
@@ -104,7 +108,7 @@ def main():
 				_, actual = measure("QEMU AArch64", qemu, guest, QEMU_LD_PREFIX=rootfs)
 				compare("QEMU AArch64", reference, actual)
 				tiers = ["native", "host craft64", "QEMU AArch64"]
-				if suite == "ipc" or counts[0] <= 2:
+				if suite != "mt" or counts[0] <= 2:
 					_, actual = measure("RV64 JIT", rv64, guest, QEMU_LD_PREFIX=args.rv64_prefix)
 					compare("RV64 JIT", reference, actual)
 					tiers.append("RV64 JIT")
@@ -114,7 +118,7 @@ def main():
 
 			for key, _ in PHASES[suite]:
 				phase, unit = key.split("_")
-				scaling = phase in ("compute", "atomic")
+				scaling = phase in ("compute", "atomic", "unguard", "epoch", "steady")
 				if phase == "pingpong" and counts[0] != 1:
 					continue  # Always two threads, independent of the requested shard count.
 				threads = counts[0] if scaling else (2 if phase == "pingpong" else "—")

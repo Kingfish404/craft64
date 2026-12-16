@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "bridge/thunk/host_thunk.h"
 #include "bridge/thunk/thunk_cpu_internal.h"
+#include "bridge/thunk/thunk_media.h"
 #include "core/base/endian.h"
 #include "runtime/state/session.h"
 #include <errno.h>
@@ -11,10 +12,11 @@
 #include <unistd.h>
 
 enum {
-	HOST_SLOT_MAX = 4096,
+	HOST_SLOT_MAX = 8192,
 	CB_SLOT_MAX = 64,
 	STR_CACHE_MAX = 512
 };
+static_assert(C64_THUNK_HOST_BASE + HOST_SLOT_MAX <= C64_THUNK_HOST_LEAF);
 
 enum {
 	SIG_RET_INVALID = 0,
@@ -88,7 +90,8 @@ static thread_local c64_engine *active_thunk_engine;
 enum { C64_HOST_PROVIDER_MAX = 8 };
 typedef struct {
 	c64_host_lib_provider_fn fn;
-	bool graphics_gated;
+	bool (*enabled)(void);
+	void (*cleanup)(c64_vm *);
 } host_lib_provider;
 
 static pthread_mutex_t provider_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -96,7 +99,8 @@ static host_lib_provider extra_providers[C64_HOST_PROVIDER_MAX];
 static unsigned extra_provider_count;
 static const c64_thunk_os_hooks *thunk_os_hooks;
 
-void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool graphics_gated) {
+void c64_host_thunk_register_custom_provider(c64_host_lib_provider_fn provider,
+											bool (*enabled)(void), void (*cleanup)(c64_vm *)) {
 	if (!provider)
 		return;
 	pthread_mutex_lock(&provider_lock);
@@ -107,7 +111,7 @@ void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool gr
 		}
 	}
 	if (extra_provider_count < C64_HOST_PROVIDER_MAX) {
-		extra_providers[extra_provider_count] = (host_lib_provider){provider, graphics_gated};
+		extra_providers[extra_provider_count] = (host_lib_provider){provider, enabled, cleanup};
 		__atomic_store_n(&extra_provider_count, extra_provider_count + 1u, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&provider_lock);
@@ -126,9 +130,15 @@ int c64_thunk_dup_guest_fd(int guest_fd) {
 }
 
 int c64_thunk_install_host_fd(int host_fd) {
+	return c64_thunk_install_host_fd_flags(host_fd, true);
+}
+
+int c64_thunk_install_host_fd_flags(int host_fd, bool cloexec) {
 	if (host_fd < 0)
 		return -1;
 	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (os && os->install_host_fd_flags)
+		return os->install_host_fd_flags(host_fd, cloexec);
 	if (os && os->install_host_fd)
 		return os->install_host_fd(host_fd);
 	close(host_fd);
@@ -146,6 +156,19 @@ int c64_thunk_close_guest_fd(int guest_fd) {
 		return os->close_guest_fd(guest_fd);
 	errno = ENOSYS;
 	return -1;
+}
+
+int c64_thunk_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...)) {
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (os && os->v4l2_open)
+		return os->v4l2_open(path, flags, invoke);
+	errno = ENOSYS;
+	return -1;
+}
+
+int64_t c64_thunk_v4l2_ioctl(int fd, unsigned long op, uint64_t arg, int (*invoke)(int, unsigned long, ...)) {
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	return os && os->v4l2_ioctl ? os->v4l2_ioctl(fd, op, arg, invoke) : -ENOSYS;
 }
 
 static bool host_thunks_enabled(const c64_vm *vm) {
@@ -174,6 +197,18 @@ static bool graphics_thunks_enabled(void) {
 	if (gal && (!strcmp(gal, "virpipe") || !strcmp(gal, "llvmpipe") || !strcmp(gal, "softpipe")))
 		return false;
 	return true;
+}
+
+bool c64_video_thunks_enabled(void) {
+	const char *env = getenv("CRAFT64_VIDEO_THUNKS");
+	if (env && (!strcmp(env, "1") || !strcmp(env, "0")))
+		return *env == '1';
+	return graphics_thunks_enabled();
+}
+
+void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool graphics_gated) {
+	c64_host_thunk_register_custom_provider(provider, graphics_gated ? graphics_thunks_enabled : nullptr,
+											nullptr);
 }
 
 static bool ensure_thunk_regions(c64_vm *vm) {
@@ -314,11 +349,11 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 }
 
 static bool desc_is_leaf_host(const c64_host_sym_desc *desc, bool from_cpu_lib) {
-	if (!desc)
+	if (!desc || (desc->flags & C64_HOST_FULL) || (desc->sig && strchr(desc->sig, 'c')))
 		return false;
 	if (from_cpu_lib)
 		return true;
-	return !desc->custom && desc->sig && desc->sig[0] != 's' && !strchr(desc->sig, 'c');
+	return !desc->custom && desc->sig && desc->sig[0] != 's';
 }
 
 static sig_plan compile_sig_plan(const char *sig) {
@@ -589,6 +624,20 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 	}
 	pthread_mutex_unlock(&arena_lock);
 	c64_zlib_stream_cleanup(vm);
+	c64_zstd_stream_cleanup(vm);
+	c64_lzma_stream_cleanup(vm);
+	c64_bz2_stream_cleanup(vm);
+	c64_fftw_plan_cleanup(vm);
+	c64_sws_cleanup(vm);
+	c64_swr_cleanup(vm);
+	c64_opus_cleanup(vm);
+	c64_lame_cleanup(vm);
+	c64_flac_cleanup(vm);
+	c64_dav1d_cleanup(vm);
+	unsigned n = __atomic_load_n(&extra_provider_count, __ATOMIC_ACQUIRE);
+	for (unsigned i = 0; i < n; ++i)
+		if (extra_providers[i].cleanup)
+			extra_providers[i].cleanup(vm);
 }
 
 /* --- Generic Signature-Driven ABI Marshaller --- */
@@ -838,7 +887,7 @@ typedef struct {
 	bool tried;
 } lib_handle_cache;
 
-static lib_handle_cache lib_handles[32];
+static lib_handle_cache lib_handles[128];
 static unsigned lib_handle_count;
 
 static bool host_vulkan_has_icd(void *handle) {
@@ -871,6 +920,11 @@ static bool host_vulkan_has_icd(void *handle) {
 	return ok;
 }
 
+static bool blas_soname(const char *name) {
+	return !strncmp(name, "libopenblas", 11) || !strncmp(name, "libblas", 7) ||
+			!strncmp(name, "libcblas", 8) || !strncmp(name, "liblapack", 9);
+}
+
 static void *open_host_lib(const c64_host_lib_desc *desc) {
 	pthread_mutex_lock(&host_lock);
 	for (unsigned i = 0; i < lib_handle_count; ++i) {
@@ -881,8 +935,18 @@ static void *open_host_lib(const c64_host_lib_desc *desc) {
 		}
 	}
 	void *h = nullptr;
-	for (size_t i = 0; desc->host_names[i] && !h; ++i)
+	for (size_t i = 0; desc->host_names[i] && !h; ++i) {
 		h = c64_dlopen(desc->host_names[i]);
+		/* A generic libblas.so or liblapack.so may itself be an OpenBLAS symlink. */
+		if (h && blas_soname(desc->soname_prefix) && !c64_openblas_lp64(h)) {
+			c64_dlclose(h);
+			h = nullptr;
+		}
+	}
+	if (h && !c64_media_abi_matches(desc, h)) {
+		c64_dlclose(h);
+		h = nullptr;
+	}
 	if (h && !strncmp(desc->soname_prefix, "libvulkan.so", 12) && !host_vulkan_has_icd(h)) {
 		c64_dlclose(h);
 		h = nullptr;
@@ -893,9 +957,26 @@ static void *open_host_lib(const c64_host_lib_desc *desc) {
 	return h;
 }
 
+void *c64_media_symbol(const c64_host_lib_desc *lib, const char *name) {
+	void *h = open_host_lib(lib);
+	return h ? c64_dlsym(h, name) : nullptr;
+}
+
+bool c64_media_open_file(uint64_t path, bool write, int *fd) {
+	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
+	if (!os || !os->open_guest_file)
+		return false;
+	*fd = os->open_guest_file(path, write);
+	return true;
+}
+
 static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cpu_out) {
 	if (from_cpu_out)
 		*from_cpu_out = false;
+	/* OpenBLAS builds can put the integer width after the architecture suffix. */
+	if (blas_soname(soname) && (strstr(soname, "64_") || strstr(soname, "openblas64") ||
+		strstr(soname, "_64.") || strcasestr(soname, "ilp64")))
+		return nullptr;
 	size_t ccount = 0;
 	const c64_host_lib_desc *clibs = c64_cpu_lib_descs(&ccount);
 	for (size_t i = 0; i < ccount; ++i)
@@ -904,17 +985,19 @@ static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cp
 				*from_cpu_out = true;
 			return &clibs[i];
 		}
+	const c64_host_lib_desc *media = c64_media_lib(soname, from_cpu_out);
+	if (media)
+		return media;
 	unsigned n = __atomic_load_n(&extra_provider_count, __ATOMIC_ACQUIRE);
-	bool gfx_ok = graphics_thunks_enabled();
 	for (unsigned p = 0; p < n; ++p) {
-		if (extra_providers[p].graphics_gated && !gfx_ok)
+		if (extra_providers[p].enabled && !extra_providers[p].enabled())
 			continue;
 		size_t pcount = 0;
 		const c64_host_lib_desc *plibs = extra_providers[p].fn(&pcount);
 		for (size_t i = 0; i < pcount; ++i)
 			if (!strncmp(soname, plibs[i].soname_prefix, strlen(plibs[i].soname_prefix))) {
 				if (from_cpu_out)
-					*from_cpu_out = !extra_providers[p].graphics_gated;
+					*from_cpu_out = !extra_providers[p].enabled;
 				return &plibs[i];
 			}
 	}
@@ -923,6 +1006,19 @@ static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cp
 
 bool c64_host_thunk_matches_soname(const char *soname) {
 	return soname && *soname && match_lib_desc(soname, nullptr) != nullptr;
+}
+
+void *c64_host_thunk_cpu_handle(const char *soname) {
+	bool cpu = false;
+	const c64_host_lib_desc *lib = soname ? match_lib_desc(soname, &cpu) : nullptr;
+	return lib && cpu ? open_host_lib(lib) : nullptr;
+}
+
+/* Resolve companion functions (e.g. stream destructors) from the same cached library. */
+void *c64_thunk_host_symbol(const char *soname, const char *name) {
+	const c64_host_lib_desc *lib = match_lib_desc(soname, nullptr);
+	void *handle = lib ? open_host_lib(lib) : nullptr;
+	return handle ? c64_dlsym(handle, name) : nullptr;
 }
 
 static uint16_t rd16_ht(const uint8_t *p) {
@@ -1075,9 +1171,10 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 	if (slot->desc->custom)
 		ok = slot->desc->custom(f, slot->host_sym);
 	else
-		ok = c64_thunk_call_plan(f, slot->host_sym, &slot->plan, slot->desc->require_exact_va);
+		ok = c64_thunk_call_plan(f, slot->host_sym, &slot->plan,
+								(slot->desc->flags & C64_HOST_EXACT_VA) != 0);
 	if (!ok && slot->desc->name) {
-		static int trace_fb = -1;
+		static thread_local int trace_fb = -1;
 		if (trace_fb < 0) {
 			const char *e = getenv("CRAFT64_GFX_TRACE");
 			trace_fb = (e && !strcmp(e, "1")) ? 1 : 0;

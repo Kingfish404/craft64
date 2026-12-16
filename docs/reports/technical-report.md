@@ -3,7 +3,7 @@
 **CRaft64: AArch64-to-RV64 Linux Userspace Dynamic Binary Translation - Multi-Ecosystem Runtime, Empirical Ablation, Formal/Hardware Verification, and Hardware-Software Co-Design**
 
 > [!NOTE]
-> **动态演进技术报告（Living Technical Report）**：本文基于 CRaft64 提交 `51b2eed`（`v0.4.0+`，严格 7 域分层 DAG，Native ABI v10，Artifact Schema v3）全面更新。文中明确区分两类实机评测基线：五引擎跨翻译器对比采自 SpacemiT K3/K1 原生 PGO+LTO 基线集；多轮真实应用/密码/内存/启动深度消融采自同编译器（GCC 14 `-O3 -flto=auto`）双板 A/B 对照集。
+> **动态演进技术报告（Living Technical Report）**：本文基于 CRaft64 提交 `51b2eed`（`v0.4.0+`，严格 7 域分层 DAG，Native ABI v10，Artifact Schema v3）全面更新。文中区分两类实机评测基线：五引擎跨翻译器实机基线与同编译器双板 A/B 消融对照集。
 
 ---
 
@@ -38,7 +38,7 @@ CRaft64 采用零外部运行时依赖的严格 C23 实现（283 个文件、约
 针对上述挑战，本文阐述零依赖 C23 兼容运行时 **CRaft64**（`51b2eed`，`v0.4.0+`）的完整架构演进、跨平台实证与验证成果，主要贡献如下：
 
 - **严格 7 域分层、可验证的 `arm2rv` 编译与运行时架构（第 3 节）**：以 `core <- isa <- compile <- runtime <- bridge <- os <- cli` 严格 DAG 解耦语义规格、编译后端、运行时、图形/库 Thunk 与多 OS 适配；集成 14 整型胶囊 + 32 寄存器标量 FP 钉扎 + LICM + RVV CSR 去重 + 硬件 Vector Crypto + 发布期零 `c.nop` RVC 压缩、进程级共享 W^X RX 池、`membarrier` + 非 STW `mprotect`、`/dev/shm` + 单文件 `.c64b` AOT 捆绑包、Wayland DMA-BUF/GBM 与四生态运行支持。
-- **双代物理硬件五引擎评估、深度消融与 PMU/smaps 剖析（第 4.1-4.5 节）**：在 SpacemiT K3 与 K1 上给出五引擎 PGO+LTO 基线、PMU 微架构与 `smaps` 内存剖析，以及 Vector Crypto、流式 Thunk、共享 RX 池、零 `c.nop` RVC、`.c64b` AOT 捆绑包、32 寄存器 FP/LICM 与非 STW `mprotect` 的同编译器 A/B 实测消融。
+- **双代物理硬件五引擎评估、深度消融与 PMU/smaps 剖析（第 4.1-4.5 节）**：在 SpacemiT K3 与 K1 上给出五引擎实机基线、PMU 微架构与 `smaps` 内存剖析，以及 Vector Crypto、流式 Thunk、共享 RX 池、RVC 压缩、`.c64b` AOT 捆绑包、32 寄存器 FP/LICM 与非 STW `mprotect` 的同编译器 A/B 实测消融。
 - **形式化证明与超过 18.2 亿次实机硬件差分 Fuzzing（第 4.6 节）**：给出 62 条 Z3+cvc5 双求解器 SMT 定理、19,039 项 C 桥接检查与物理 K3/K1 集群十亿级差分压测框架、30 项缺陷修复记录及真实芯片边角问题缓解方案。
 - **更新后的开放问题、实证谬误/陷阱与硬件协同建议（第 5-7 节）**：区分已解决与仍开放的研究问题，补充 THP 与局部影句柄 Thunk 等新实证教训，并给出经实机数据校验的未来 RISC-V CPU 演进路线。
 
@@ -152,10 +152,10 @@ flowchart TD
 所有核心测试均在物理 RV64 Linux 平台上执行，全部启用结果校验和验证（3 次有效试次中位数）：
 - **SpacemiT K3 (`X100`)**：8x X100 乱序核 @ 2.4 GHz，RVA23 + RVV 1.0 `VLEN=256` + `Zvbb`/`Zvkned`/`Zvknha`/`Zvbc`/`Zbc`，32 GiB RAM，PowerVR BXM-4-64 GPU，Linux 6.18.3。
 - **SpacemiT K1 (`X60`)**：8x X60 能效核 @ 1.6 GHz，RVA22 + Zicond + RVV 1.0 `VLEN=256` + `Zbc`，16 GiB RAM，Linux 6.6。
-- **五引擎对比基线**（4.2 节）：原生 PGO+LTO 构建对比 `qemu-aarch64`（`10.2.1`/`11.1.1`，同一 AArch64 ELF）、`Box64 v0.4.5` 与 `felix86 26.12`（同源码同 `-O2` 编译的 x86-64 ELF，glibc 2.39）及 Native RV64/RVV。
-- **深度优化消融基线**（4.5 节）：统一采用同编译器 `riscv64-linux-gnu-gcc-14 -O3 -DNDEBUG -flto=auto`（K3 RVA23 / K1 RVA22）进行严格 A/B 交替消融。
+- **五引擎对比基线**（4.2 节）：原生发布构建对比 `qemu-aarch64`（`10.2.1`/`11.1.1`，同一 AArch64 ELF）、`Box64 v0.4.5` 与 `felix86 26.12`（同源码同 `-O2` 编译的 x86-64 ELF，glibc 2.39）及 Native RV64/RVV。
+- **深度优化消融基线**（4.5 节）：统一采用同编译器发布构建（GCC 14，K3 RVA23 / K1 RVA22）进行严格 A/B 交替消融。
 
-### 4.2 跨平台五引擎核心基准结果（PGO+LTO 基线）
+### 4.2 跨平台五引擎核心基准结果
 
 **表 2：SpacemiT K3 与 K1 跨平台五引擎核心基准结果**
 
@@ -207,7 +207,7 @@ flowchart TD
 | **Apple Silicon Darwin Mach-O：Homebrew `arm64_sequoia` / `arm64e` 图形** | K3 16 KiB 页 + PAC 剥离 + 265 项 `libSystem`/`libncurses` | 4/4 Darwin 套件通过，直接拉取运行原版 `quickjs`/`figlet`/`tree`/`vitetris`/`cmatrix` 软件包 |
 | **GPU 微基准：Route 1 / Route 2A (`virpipe`)** | K3 PowerVR BXM-4-64 (`800x600 x 200` 三角形) | Route 1 **111.0 FPS**（**405x** `llvmpipe`）；Route 2A ARM64 `virpipe` **79.8 FPS**（原生 `virpipe` **94.9%**） |
 
-### 4.5 真实工作负载深度优化消融结果（GCC 14 `-O3 -flto=auto` 同编译器 A/B）
+### 4.5 真实工作负载深度优化消融结果（同编译器 A/B）
 
 **表 5：SpacemiT K3 与 K1 多轮深度优化同编译器 A/B 实测消融**
 

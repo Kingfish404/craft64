@@ -346,7 +346,7 @@ EOF
 	echo "Installed Steam compatibility tool: $tool_name -> $runner_path ($compat_dir)"
 }
 
-cmd="${1:-help}"
+subcmd="${1:-help}"
 if [[ "$#" -gt 0 ]]; then
 	shift
 fi
@@ -359,7 +359,7 @@ proton_script=""
 steam_home="${STEAM_HOME:-$HOME/.local/share/Steam}"
 dry_run="0"
 
-case "$cmd" in
+case "$subcmd" in
 install)
 	while [[ "$#" -gt 0 ]]; do
 		case "$1" in
@@ -504,7 +504,7 @@ uninstall)
 	done
 	compat_root="$steam_home/compatibilitytools.d"
 	if [[ -n "$tool_name" ]]; then
-		rm -rf "$compat_root/$tool_name"
+		rm -rf "${compat_root:?}/${tool_name:?}"
 		echo "Removed $compat_root/$tool_name"
 	else
 		removed=0
@@ -578,7 +578,7 @@ run)
 	usage
 	;;
 *)
-	echo "craft64-steam-compat: unknown command: $cmd" >&2
+	echo "craft64-steam-compat: unknown command: $subcmd" >&2
 	usage >&2
 	exit 2
 	;;

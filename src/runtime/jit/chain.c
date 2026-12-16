@@ -490,7 +490,8 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 		uint64_t before = __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE);
 		uint64_t first = __atomic_load_n(&s->first, __ATOMIC_RELAXED);
 		uint64_t last = __atomic_load_n(&s->last, __ATOMIC_RELAXED);
-		uint64_t after = __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint64_t after = __atomic_load_n(&s->epoch, __ATOMIC_RELAXED);
 		if (before != ep || after != ep || last == UINT64_MAX || first > last)
 			return false;
 		ranges[i] = (code_range){first, last};
@@ -544,7 +545,8 @@ void c64_chain_sync(c64_engine *e) {
 	c64_jit *j = e->jit;
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
-	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+	bool hi_va = !j->exact && ((j->desktop && threaded) ||
+								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
 	bool mode_match =
 		((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
@@ -615,7 +617,7 @@ void c64_chain_sync(c64_engine *e) {
 				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
 				(hi_va ? C64_HI_VA : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
-	j->code_epoch = e->vm->code_epoch;
+	j->code_epoch = vm_code;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
 	j->shared_inval_epoch = srx_inval;
 	/* A block contains no host page, TLB or bias pointer. Renew an installed

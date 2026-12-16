@@ -2,7 +2,9 @@
 #include "core/base/endian.h"
 #include "core/vm/vm.h"
 
-static void warm_atomic_page(c64_exec_state *e, uint64_t addr, unsigned size, bool threaded) {
+/* Clang cannot match the two conditional lock operations on threaded. */
+static void warm_atomic_page(c64_exec_state *e, uint64_t addr, unsigned size, bool threaded)
+		C64_NO_THREAD_SAFETY_ANALYSIS {
 	if (!e->on_hi_tlb_fill || addr < C64_APERTURE ||
 		(addr & (C64_PAGE_SIZE - 1)) + size > C64_PAGE_SIZE)
 		return;

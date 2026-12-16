@@ -85,9 +85,11 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 			p->launcher_path = strdup(config->launcher_path);
 		} else {
 			char path[C64_PATH_LIMIT];
-			ssize_t n = readlink("/proc/self/exe", path, sizeof(path));
-			if (n > 0 && (size_t)n < sizeof(path))
-				p->launcher_path = strndup(path, (size_t)n);
+			ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1u);
+			if (n > 0) {
+				path[n] = '\0';
+				p->launcher_path = strdup(path);
+			}
 		}
 		int self_fd = p->launcher_path ? open(p->launcher_path, O_RDONLY | O_CLOEXEC) : -1;
 		if (self_fd < 0)

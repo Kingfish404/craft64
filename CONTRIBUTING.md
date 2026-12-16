@@ -138,7 +138,7 @@ Every pull request and push runs two GitHub Actions workflows:
    - Blocks accidental `build/` or local scratch (`docs.agent/`) files from entering the tree.
 2. **[`C23 verification`](.github/workflows/ci.yml)** (pushes & pull requests):
    - `hygiene`: Fast static gate (`tools/check/hygiene.sh`) checking naming audit, oracle corpus integrity, shell/Python syntax, `detect-isa.sh` tier resolution, YAML validity, `CITATION.cff` version parity, static doc links, and `contracts.tsv` freshness.
-   - `host`: Clang-18 debug + LTO release build, `check`, Clang-18 & GCC-14 ASan+UBSan (`sanitize`), Clang TSan (`tsan`), staged `install`/`uninstall`/`pkg-config`/`binfmt.d`, `compiler-throughput`, and `names.sh`.
+   - `host`: Clang-18 debug + release build, `check`, Clang-18 & GCC-14 ASan+UBSan (`sanitize`), Clang TSan (`tsan`), staged `install`/`uninstall`/`pkg-config`/`binfmt.d`, `compiler-throughput`, and `names.sh`.
    - `rv64-simulated`: `oracle`, `cross-build`, `rv64-test` (RV64GC, RVA22, RVA23 scalar, RVA23 RVV `VLEN=128/256`), `cross-test`, `desktop-test`, `rv64-desktop-test`, and `concurrency-test` across RV64GC, RVA22+RVV, and RVA23+RVV.
    - `cross-workloads`: `app-test`, `game-test`, `coremark-test`, `embench-test`, and `neon-test`.
    - `release-package-smoke`: `bench` (CoreMark, Embench, NEON, startup/AOT), `release-bundle` (3 ISA tiers + source tarball + `SHA256SUMS`), `package-test` (all `.tar.gz` kits and `.deb` packages), `doc-check`, and `names.sh`.

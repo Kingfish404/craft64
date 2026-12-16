@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """V2 helper module for craft64-app: craft64rc, .deb/.apk/.AppImage install/upgrade,
 binfmt-profiles.ini generation, and systemd-run --user --scope cgroup v2 helpers."""
-import configparser, json, os, re, shlex, shutil, struct, subprocess, tempfile, zipfile
+import configparser
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
 
 ALLOWED_GPUS = frozenset({"virgl", "thunk", "sw"})

@@ -104,7 +104,7 @@ is_dynamic_elf() {
 }
 
 resolve_default_interpreter() {
-	self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+	self_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 	if [ "$STATIC" -eq 1 ]; then
 		for cand in \
 			"$self_dir/craft64-static" \

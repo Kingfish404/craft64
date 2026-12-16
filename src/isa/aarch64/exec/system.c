@@ -31,7 +31,8 @@ static inline uint64_t pac_strip_inst(uint64_t ptr) {
 										: (ptr & UINT64_C(0x0000ffffffffffff));
 }
 
-static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n) {
+static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n)
+		C64_REQUIRES_SHARED(vm->lock) {
 	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= C64_APERTURE ||
 		n > C64_APERTURE - addr)
 		return false;

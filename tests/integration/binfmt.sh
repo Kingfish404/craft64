@@ -3,8 +3,8 @@
 set -eu
 cli=$1
 shift
-tool=$(CDPATH= cd -- "$(dirname -- "$0")/../../tools/binfmt" && pwd)/craft64-binfmt
-pkgdir=$(CDPATH= cd -- "$(dirname -- "$0")/../../packaging/binfmt" && pwd)
+tool=$(CDPATH='' cd -- "$(dirname -- "$0")/../../tools/binfmt" && pwd)/craft64-binfmt
+pkgdir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../packaging/binfmt" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 

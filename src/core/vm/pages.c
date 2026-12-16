@@ -28,12 +28,17 @@ void c64_page_unlink(c64_vm *vm, c64_page *p) {
 }
 
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page) {
-	uint64_t next = __atomic_add_fetch(&vm->code_epoch, 1, __ATOMIC_ACQ_REL);
+	while (__atomic_exchange_n(&vm->code_inval_lock, 1u, __ATOMIC_ACQUIRE))
+		;
+	uint64_t next = __atomic_load_n(&vm->code_epoch, __ATOMIC_RELAXED) + 1u;
 	c64_code_inval *s = &vm->code_inval[next & (C64_CODE_INVAL_SLOTS - 1u)];
-	__atomic_store_n(&s->epoch, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->epoch, 0, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
 	__atomic_store_n(&s->first, first_page, __ATOMIC_RELAXED);
 	__atomic_store_n(&s->last, last_page, __ATOMIC_RELAXED);
 	__atomic_store_n(&s->epoch, next, __ATOMIC_RELEASE);
+	__atomic_store_n(&vm->code_epoch, next, __ATOMIC_RELEASE);
+	__atomic_store_n(&vm->code_inval_lock, 0u, __ATOMIC_RELEASE);
 }
 
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {

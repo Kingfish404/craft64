@@ -11,7 +11,19 @@ void rv_bind_diamonds(rv_emitter *e) {
 }
 
 static uint32_t side_zext_mask(const rv_emitter *e, const struct rv_side_exit *se) {
+	if (!e->fault_zext_count)
+		return 0;
 	uint32_t zext = 0;
+	if (e->fault_zext_count <= RV_SPARSE_FAULT_OPS) {
+		for (uint32_t k = 0; k < e->fault_zext_count; ++k) {
+			uint32_t w = e->fault_zext_ops[k];
+			if (w >= se->op)
+				break;
+			if (e->fault_zext_end[w] > se->op)
+				zext |= UINT32_C(1) << e->unit->ops[w].reg;
+		}
+		return zext;
+	}
 	for (uint32_t w = 0; w < se->op; ++w)
 		if (e->fault_zext_end[w] > se->op)
 			zext |= UINT32_C(1) << e->unit->ops[w].reg;
@@ -433,6 +445,8 @@ void rv_loop_flag_reconstruct(rv_emitter *e, uint32_t fop) {
 }
 
 void rv_fault_defer_flags_origin(rv_emitter *e, uint32_t orig) {
+	if (!e->has_deferred_flags && !e->fused && !e->loop_flag_sreg)
+		return;
 	const c64_ir *u = e->unit;
 	uint32_t fop = 0;
 	while (fop < u->count && u->ops[fop].origin < orig)
@@ -462,6 +476,8 @@ void rv_fault_defer_flags_origin(rv_emitter *e, uint32_t orig) {
 }
 
 void rv_fault_defer_flags(rv_emitter *e, uint32_t fop) {
+	if (!e->has_deferred_flags && !e->fused && !e->loop_flag_sreg)
+		return;
 	const c64_ir *u = e->unit;
 	uint32_t f_orig = fop < u->count ? u->ops[fop].origin : u->instructions;
 	for (uint32_t k = fop; k--;) {
@@ -489,6 +505,8 @@ void rv_fault_defer_flags(rv_emitter *e, uint32_t fop) {
 }
 
 void rv_fault_zext(rv_emitter *e, uint32_t fop) {
+	if (!e->deferred_zext && !e->fault_zext_count)
+		return;
 	const c64_ir *u = e->unit;
 	uint64_t zext = e->deferred_zext & ~e->deferred_zext_iter1;
 	uint64_t zext_iter1 = 0;
@@ -508,9 +526,21 @@ void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 		else
 			zext_iter1 |= UINT64_C(1) << g;
 	}
-	for (uint32_t w = 0; w < fop; ++w)
-		if (e->fault_zext_end[w] > fop)
-			zext |= UINT64_C(1) << u->ops[w].reg;
+	if (e->fault_zext_count) {
+		if (e->fault_zext_count <= RV_SPARSE_FAULT_OPS) {
+			for (uint32_t k = 0; k < e->fault_zext_count; ++k) {
+				uint32_t w = e->fault_zext_ops[k];
+				if (w >= fop)
+					break;
+				if (e->fault_zext_end[w] > fop)
+					zext |= UINT64_C(1) << u->ops[w].reg;
+			}
+		} else {
+			for (uint32_t w = 0; w < fop; ++w)
+				if (e->fault_zext_end[w] > fop)
+					zext |= UINT64_C(1) << u->ops[w].reg;
+		}
+	}
 	while (zext) {
 		unsigned g = (unsigned)__builtin_ctzll(zext);
 		unsigned r = e->art->host[g];
@@ -540,23 +570,37 @@ void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 	}
 }
 
-void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
+static void emit_fault_const_write(rv_emitter *e, uint32_t w) {
 	const c64_ir *u = e->unit;
-	for (uint32_t w = 0; w < fop; ++w) {
-		if (e->dead_const_end[w] <= fop)
-			continue;
-		const c64_ir_op *pw = &u->ops[w];
-		uint64_t val = u->ops[u->definitions[pw->a - 1]].imm;
-		if (pw->type == C64_I32)
-			val &= UINT32_MAX;
-		unsigned r = e->art->host[pw->reg];
-		if (r) {
-			rv_li(e, r, val);
-		} else {
-			rv_li(e, R_T0, val);
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, (int)pw->reg * 8));
-		}
+	const c64_ir_op *pw = &u->ops[w];
+	uint64_t val = u->ops[u->definitions[pw->a - 1]].imm;
+	if (pw->type == C64_I32)
+		val &= UINT32_MAX;
+	unsigned r = e->art->host[pw->reg];
+	if (r) {
+		rv_li(e, r, val);
+	} else {
+		rv_li(e, R_T0, val);
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, (int)pw->reg * 8));
 	}
+}
+
+void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
+	if (!e->dead_const_count)
+		return;
+	if (e->dead_const_count <= RV_SPARSE_FAULT_OPS) {
+		for (uint32_t k = e->dead_const_count; k--;) {
+			uint32_t w = e->dead_const_ops[k];
+			if (w >= fop)
+				break;
+			if (e->dead_const_end[w] > fop)
+				emit_fault_const_write(e, w);
+		}
+		return;
+	}
+	for (uint32_t w = 0; w < fop; ++w)
+		if (e->dead_const_end[w] > fop)
+			emit_fault_const_write(e, w);
 }
 
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,

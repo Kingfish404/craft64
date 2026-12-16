@@ -49,6 +49,7 @@ for soname in ld-linux-aarch64.so.1 libc.so.6 libm.so.6 libgcc_s.so.1 libstdc++.
 		*) target="$dest/lib/aarch64-linux-gnu/$soname" ;;
 	esac
 	# Keep both guest lookup paths available without storing each ELF twice.
+	# shellcheck disable=SC3013
 	if [ ! "$resolved" -ef "$target" ] || [ -L "$target" ]; then
 		mkdir -p "$(dirname "$target")"
 		temp=$(mktemp -d "$(dirname "$target")/.stage.XXXXXXXX")

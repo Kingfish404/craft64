@@ -792,6 +792,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 29: {
 		/* Linux sys_ioctl takes unsigned int cmd; musl sign-extends bit-31 _IOR/_IOWR opcodes. */
 		unsigned long op = (uint32_t)a[1];
+		if (c64_desktop_is_v4l2_ioctl(op))
+			return c64_desktop_v4l2_ioctl(c, fd, op, a[2]);
 		if (op == C64_DRM_VERSION || op == C64_DRM_CREATE_DUMB || op == C64_DRM_MAP_DUMB ||
 			op == C64_DRM_DESTROY_DUMB || op == C64_DRM_GET_CAP || op == C64_DRM_GEM_CLOSE ||
 			op == C64_DRM_PRIME_HANDLE_TO_FD || op == C64_DRM_PRIME_FD_TO_HANDLE)
@@ -869,10 +871,6 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			if (peer < 0)
 				return -errno;
 			int guest_fd = c64_desktop_install(p, peer, (a[2] & C64_O_CLOEXEC) != 0, 0);
-			if (guest_fd < 0) {
-				close(peer);
-				return guest_fd;
-			}
 			return guest_fd;
 		}
 #endif

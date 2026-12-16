@@ -138,8 +138,16 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 	}
 	if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST)
 		return c64_thunk_dispatch_libm(f->ctx, x0, (c64_libc_kind)kind);
+	if (kind >= C64_LIBMVEC_FIRST && kind <= C64_LIBMVEC_LAST) {
+		if (!c64_thunk_dispatch_libmvec(f->ctx, (c64_libc_kind)kind))
+			return 0;
+		f->thunk_ret = x0;
+		return 1;
+	}
 	c64_vm *vm = f->vm;
 	const uint8_t *perm = vm->direct.permissions;
+	if (kind >= C64_LIBC_SINCOS && kind <= C64_LIBC_LGAMMAF_R)
+		return c64_thunk_dispatch_sincos_time(f, vm, perm, f->bias, x0, x1, x2, (c64_libc_kind)kind);
 	if (!perm)
 		return 0;
 	uintptr_t bias = f->bias;
@@ -349,8 +357,6 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 	case C64_LIBC_CLOCK_GETTIME:
 	case C64_LIBC_CLOCK_GETRES:
 	case C64_LIBC_GETTIMEOFDAY:
-	case C64_LIBC_SINCOS:
-	case C64_LIBC_SINCOSF:
 		return c64_thunk_dispatch_sincos_time(f, vm, perm, bias, x0, x1, x2, (c64_libc_kind)kind);
 	default:
 		return c64_thunk_dispatch_string(f, vm, perm, bias, x0, x1, x2, (c64_libc_kind)kind);

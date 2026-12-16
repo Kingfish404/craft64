@@ -454,10 +454,8 @@ int64_t c64_desktop_socket(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &host_pfd, &hlen) < 0)
 				return -errno;
 			int guest_pfd = c64_desktop_install(p, host_pfd, true, 0);
-			if (guest_pfd < 0) {
-				close(host_pfd);
+			if (guest_pfd < 0)
 				return guest_pfd;
-			}
 			if (c64_copyout(p, a[3], &guest_pfd, sizeof(guest_pfd)) ||
 				c64_copyout(p, a[4], &hlen, sizeof(hlen))) {
 				pthread_mutex_lock(&p->fd_lock);

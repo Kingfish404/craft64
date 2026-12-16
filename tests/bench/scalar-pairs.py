@@ -79,7 +79,7 @@ def main():
 						(args.output / f"coremark-{pair + 1}-{label}.out").write_bytes(stdout)
 					samples[label].append(ticks if core else elapsed)
 			base, current = samples.values()
-			ratio = statistics.median(a / b for a, b in zip(base, current))
+			ratio = statistics.median(a / b for a, b in zip(base, current, strict=True))
 			suites.setdefault(scale, []).append(ratio)
 			medians = [statistics.median(s) for s in (base, current)]
 			values = [50000000 / n if core else n / 1e6 for n in medians]

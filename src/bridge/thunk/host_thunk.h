@@ -20,11 +20,16 @@
 
 typedef uint64_t (*c64_host_thunk_fn)(c64_native_frame *f, void *host_sym);
 
+enum {
+	C64_HOST_EXACT_VA = 1u, /* Nested guest pointers require bias == 0. */
+	C64_HOST_FULL = 2u      /* Sync the full context for callbacks or VM remaps. */
+};
+
 typedef struct {
 	const char *name;
 	const char *sig;          /* Compact signature ("ret:args") when custom == nullptr. */
 	c64_host_thunk_fn custom; /* Optional specialized marshaller. */
-	bool require_exact_va;    /* True when nested pointers inside structs require bias == 0. */
+	unsigned flags;           /* Existing false/true initializers select 0/EXACT_VA. */
 } c64_host_sym_desc;
 
 typedef struct {
@@ -70,6 +75,9 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm);
 typedef const c64_host_lib_desc *(*c64_host_lib_provider_fn)(size_t *count);
 const c64_host_lib_desc *c64_cpu_lib_descs(size_t *count);
 void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool graphics_gated);
+void c64_host_thunk_register_custom_provider(c64_host_lib_provider_fn provider,
+											bool (*enabled)(void), void (*cleanup)(c64_vm *));
+bool c64_video_thunks_enabled(void);
 
 /* Optional OS personality hooks (execution gate upgrade for host mappings and
 	re-entrant syscall handling inside reverse callbacks). */
@@ -81,11 +89,18 @@ typedef struct c64_thunk_os_hooks {
 	int (*dup_guest_fd)(int guest_fd);
 	int (*install_host_fd)(int host_fd);
 	int (*close_guest_fd)(int guest_fd);
+	int (*install_host_fd_flags)(int host_fd, bool cloexec);
+	int (*open_guest_file)(uint64_t path, bool write);
+	int (*v4l2_open)(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...));
+	int64_t (*v4l2_ioctl)(int, unsigned long, uint64_t, int (*)(int, unsigned long, ...));
 } c64_thunk_os_hooks;
 void c64_host_thunk_set_os_hooks(const c64_thunk_os_hooks *hooks);
 int c64_thunk_dup_guest_fd(int guest_fd);
 int c64_thunk_install_host_fd(int host_fd);
 int c64_thunk_close_guest_fd(int guest_fd);
+int c64_thunk_install_host_fd_flags(int host_fd, bool cloexec);
+int c64_thunk_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...));
+int64_t c64_thunk_v4l2_ioctl(int fd, unsigned long op, uint64_t arg, int (*invoke)(int, unsigned long, ...));
 
 /* Host dynamic loader wrapper (dl.c for dynamic builds, dl_static.c for -static). */
 void *c64_dlopen(const char *path);

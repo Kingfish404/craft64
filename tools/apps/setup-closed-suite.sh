@@ -54,7 +54,8 @@ fetch_file() {
 }
 
 prepare_reaper() {
-	local archive="$CACHE/$(basename "$REAPER_URL")"
+	local archive
+	archive="$CACHE/$(basename "$REAPER_URL")"
 	fetch_file "$REAPER_URL" "$archive"
 	if [[ ! -x "$CACHE/extracted/reaper/reaper_linux_aarch64/REAPER/reaper" ]]; then
 		rm -rf "$CACHE/extracted/reaper"
@@ -64,7 +65,8 @@ prepare_reaper() {
 }
 
 prepare_sublime() {
-	local deb="$CACHE/$(basename "$SUBLIME_URL")"
+	local deb
+	deb="$CACHE/$(basename "$SUBLIME_URL")"
 	fetch_file "$SUBLIME_URL" "$deb"
 	if [[ ! -x "$CACHE/extracted/sublime/opt/sublime_text/sublime_text" ]]; then
 		rm -rf "$CACHE/extracted/sublime"
@@ -74,7 +76,8 @@ prepare_sublime() {
 }
 
 prepare_geekbench() {
-	local archive="$CACHE/$(basename "$GEEKBENCH_URL")"
+	local archive
+	archive="$CACHE/$(basename "$GEEKBENCH_URL")"
 	fetch_file "$GEEKBENCH_URL" "$archive"
 	if [[ ! -d "$CACHE/extracted/geekbench" ]] || [[ -z "$(find "$CACHE/extracted/geekbench" -maxdepth 2 -name geekbench_aarch64 -print -quit)" ]]; then
 		rm -rf "$CACHE/extracted/geekbench"

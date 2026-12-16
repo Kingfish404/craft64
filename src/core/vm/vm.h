@@ -1,9 +1,9 @@
 #ifndef C64_VM_H
 #define C64_VM_H
 #include "core/abi/thunk_hooks.h"
+#include "core/base/lock_annot.h"
 #include "core/vm/fast_va.h"
 #include "core/vm/layout.h"
-#include <pthread.h>
 
 typedef struct {
 	uint64_t pc;
@@ -42,7 +42,7 @@ struct c64_vm {
 	uint64_t exec_map_epoch;
 	size_t capacity;
 	struct c64_remote *remote;
-	pthread_rwlock_t lock;
+	c64_rwlock lock;
 	bool threaded;
 	bool jit_multi;
 	bool wall_clock;
@@ -52,15 +52,16 @@ struct c64_vm {
 	unsigned pending_ifuncs;
 	uint64_t thunk_bloom[8];
 	uint64_t ifunc_bloom[4];
-	bool has_aliased;
+	bool has_aliased C64_MEMBER_GUARDED_BY(lock);
 	bool has_high_va;
 	bool async_signals;
-	uint32_t shared_ino_counts[2048];
+	uint32_t shared_ino_counts[2048] C64_MEMBER_GUARDED_BY(lock);
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
 	void *before_direct_unmap_ctx;
 	c64_vm_ro_file ro_files[C64_VM_RO_FILES];
 	unsigned ro_file_count;
+	unsigned code_inval_lock;
 	c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
 	const c64_thunk_hooks *thunk_hooks;
 	const c64_mem_ops *mem_ops;
@@ -155,7 +156,7 @@ c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access ac
 						unsigned alignment, c64_fault *fault);
 /* As c64_vm_probe, for a caller that holds the VM lock or the execution gate. */
 c64_status c64_vm_probe_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access,
-								unsigned alignment, c64_fault *fault);
+								unsigned alignment, c64_fault *fault) C64_REQUIRES_SHARED(vm->lock);
 c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset, bool replace);
 c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
@@ -164,14 +165,15 @@ c64_status c64_vm_map_host_buffer(c64_vm *vm, void *host_ptr, size_t size, unsig
 									uint64_t *guest_va_out, size_t *mapped_size_out);
 uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access access);
 /* The caller holds the VM lock while using this pointer or retaining its page. */
-uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access);
+uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access)
+		C64_REQUIRES_SHARED(vm->lock);
 static inline unsigned c64_shared_ino_slot(uint64_t device, uint64_t inode) {
 	uint64_t h = inode * UINT64_C(0x9e3779b97f4a7c15) ^ device * UINT64_C(0xbf58476d1ce4e5b9);
 	return (unsigned)((h ^ (h >> 32)) & 2047u);
 }
 void c64_page_free(c64_page *p);
 void c64_pages_free(c64_page *const *pages, size_t count);
-void c64_page_unlink(c64_vm *vm, c64_page *p);
+void c64_page_unlink(c64_vm *vm, c64_page *p) C64_REQUIRES(vm->lock);
 bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
@@ -199,23 +201,30 @@ static inline bool c64_vm_maybe_pending_ifunc(const c64_vm *vm, uint64_t pc) {
 	read lock. A thread executing guest code holds the execution gate shared,
 	which already excludes structural changes, and sets c64_vm_gate_held so
 	its accesses skip the lock and its shared cache line entirely. */
-extern thread_local bool c64_vm_gate_held;
+typedef bool c64_exec_gate C64_CAPABILITY("exec_gate");
+extern thread_local c64_exec_gate c64_vm_gate_held;
 static inline bool c64_vm_locking(const c64_vm *vm) {
 	return __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) && !c64_vm_gate_held;
 }
-static inline void c64_vm_rdlock(c64_vm *vm) {
+/* Model logical access even when the execution gate or single-threaded
+	ownership lets us elide the physical pthread operation. */
+static inline void c64_vm_rdlock(c64_vm *vm)
+		C64_ACQUIRE_SHARED(vm->lock) C64_NO_THREAD_SAFETY_ANALYSIS {
 	if (c64_vm_locking(vm))
 		pthread_rwlock_rdlock(&vm->lock);
 }
-static inline void c64_vm_rdunlock(c64_vm *vm) {
+static inline void c64_vm_rdunlock(c64_vm *vm)
+		C64_RELEASE_SHARED(vm->lock) C64_NO_THREAD_SAFETY_ANALYSIS {
 	if (c64_vm_locking(vm))
 		pthread_rwlock_unlock(&vm->lock);
 }
-static inline void c64_vm_wrlock(c64_vm *vm) {
+static inline void c64_vm_wrlock(c64_vm *vm)
+		C64_EXCLUDES(c64_vm_gate_held) C64_ACQUIRE(vm->lock) C64_NO_THREAD_SAFETY_ANALYSIS {
 	if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
 		pthread_rwlock_wrlock(&vm->lock);
 }
-static inline void c64_vm_unlock(c64_vm *vm) {
+static inline void c64_vm_unlock(c64_vm *vm)
+		C64_RELEASE(vm->lock) C64_NO_THREAD_SAFETY_ANALYSIS {
 	if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
 		pthread_rwlock_unlock(&vm->lock);
 }

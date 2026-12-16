@@ -357,4 +357,8 @@ const c64_host_sym_desc *c64_graphics_egl_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_gl_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_vk_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_gbm_syms(size_t *count);
+const c64_host_lib_desc *c64_vaapi_lib_descs(size_t *count);
+const c64_host_lib_desc *c64_v4l2_lib_descs(size_t *count);
+void c64_vaapi_vm_cleanup(c64_vm *vm);
+void c64_v4l2_vm_cleanup(c64_vm *vm);
 #endif

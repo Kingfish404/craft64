@@ -472,7 +472,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		c64_jit_block *b = nullptr;
 		void *entry = nullptr;
 		bool fast_stores = !exact && (open_budget || threaded);
-		bool hi_va = !exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+		bool hi_va = !exact && ((j->desktop && threaded) ||
+								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
 		if (!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
@@ -652,14 +653,35 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			stats->ras_underflows += f.ras_underflows;
 		}
 		if (replay) {
-			if (!exact && result == C64_GUARD_EXIT)
-				c64_jit_unguard(e, f.source_pc);
+			if (!exact && result == C64_GUARD_EXIT) {
+				if (c64_jit_unguard(e, f.source_pc) && e->context.pc.value == f.source_pc)
+					continue;
+			}
 			c64_report_view v = fallback(j, c64_interp_step(e), false);
 			total_retired += v.instructions;
 			if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||
 				(!open_budget && total_retired >= limit)) {
 				v.instructions = total_retired;
 				return v;
+			}
+			/* When a hoisted block-entry guard exits before unguarding (guard_fails == 1),
+				finish the current straight-line basic block in the interpreter instead of
+				compiling O(L) throwaway suffix blocks at pc+4, pc+8, pc+12... that immediately
+				re-trigger the same hoisted guard. */
+			if (!exact && result == C64_GUARD_EXIT) {
+				for (unsigned steps = 1;
+					steps < C64_BLOCK_INSNS && v.kind == C64_EXIT_BLOCK &&
+					(open_budget || total_retired < limit) && !c64_interrupt_pending();
+					++steps) {
+					v = fallback(j, c64_interp_step(e), false);
+					total_retired += v.instructions;
+				}
+				if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+					v.instructions = total_retired;
+					return v;
+				}
+				if (!open_budget && total_retired >= limit)
+					return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
 			}
 			continue;
 		}

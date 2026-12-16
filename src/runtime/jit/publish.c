@@ -133,9 +133,11 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 	}
 	if (a->cold_offset && a->cold_offset < wc * 4u && !(a->cold_offset & 3u))
 		rvc_bit_set(align4_bits, a->cold_offset / 4u, wc);
+	bool link_inline[C64_LINKS];
 	for (uint32_t i = 0; i < a->link_count; ++i) {
 		c64_direct_link l = a->links[i];
 		if (l.target.value == UINT64_MAX) {
+			link_inline[i] = false;
 			uint32_t w = l.address / 4u;
 			rvc_bit_set(pin32_bits, w, wc);
 			rvc_bit_set(pin32_bits, w + 1u, wc);
@@ -143,6 +145,7 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 		}
 		bool compact = l.address == l.jump;
 		bool in_place = rv_link_inline(a, l);
+		link_inline[i] = in_place;
 		uint32_t anchor_w = (in_place ? l.address : l.check) / 4u;
 		rvc_bit_set(pin32_bits, anchor_w, wc);
 		rvc_bit_set(pin32_bits, anchor_w + 1u, wc);
@@ -170,7 +173,7 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 			continue;
 		}
 		bool compact = l.address == l.jump;
-		bool in_place = rv_link_inline(a, l);
+		bool in_place = link_inline[i];
 		uint32_t anchor_w = (in_place ? l.address : l.check) / 4u;
 		rvc_bit_clear(align4_bits, anchor_w + 1u, wc);
 		if (compact && !in_place)

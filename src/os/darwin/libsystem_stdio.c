@@ -224,8 +224,11 @@ void c64_darwin_libsystem_stdio_call(c64_darwin_process *p, uint16_t sym_id) {
 	case DSYM_FDOPEN: {
 		int hfd = c64_darwin_get_host_fd(p, c->x[0]);
 		char *mode = c64_darwin_read_cstr(p->vm, c->x[1], 32u);
-		FILE *fp = (hfd >= 0 && mode) ? fdopen(dup(hfd), mode) : nullptr;
+		int dfd = (hfd >= 0 && mode) ? dup(hfd) : -1;
+		FILE *fp = dfd >= 0 ? fdopen(dfd, mode) : nullptr;
 		int saved = errno;
+		if (!fp && dfd >= 0)
+			close(dfd);
 		free(mode);
 		if (!fp) {
 			c64_darwin_set_errno(p, c64_darwin_errno(saved));

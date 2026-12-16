@@ -1,0 +1,25 @@
+# Start empty so style, readability and magic-number checks stay off.
+# X-macros, bounded lane offsets, dlsym pointer copies and guest addresses
+# otherwise drown out path diagnostics. The build checks conversions itself.
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-macro-parentheses,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-narrowing-conversions,
+  -bugprone-reserved-identifier,
+  -bugprone-signed-bitwise,
+  -bugprone-switch-missing-default-case,
+  -bugprone-unsafe-functions,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -performance-enum-size,
+  -performance-no-int-to-ptr
+HeaderFilterRegex: '(^|/)(include|src)/'
+CheckOptions:
+  bugprone-signal-handler.AsyncSafeFunctionSet: POSIX
+  bugprone-suspicious-string-compare.WarnOnImplicitComparison: false
