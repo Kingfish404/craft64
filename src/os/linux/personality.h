@@ -180,6 +180,40 @@ enum {
 	C64_STAT_LINK = 0x10000000 /* Internal metadata lookup. */
 };
 int c64_root_file(int root, const char *path, unsigned flags);
+typedef bool (*c64_path_predicate)(const char *path);
+bool c64_path_is_guest_overlay(const char *path, bool respect_container_ldso);
+bool c64_path_is_guest_system(const char *path);
+
+typedef enum {
+	C64_HOST_WALK_HOST_FD = 0,
+	C64_HOST_WALK_GUEST_REDIRECT,
+	C64_HOST_WALK_ERROR
+} c64_host_walk_kind;
+
+typedef struct {
+	c64_host_walk_kind kind;
+	int fd; /* For c64_host_walk_abs(): caller owns fd >= 0 iff kind == HOST_FD;
+			for c64_host_probe_interp(): always -1 (read-only probe). */
+	int err;
+	unsigned links_used;
+	char resolved_path[C64_PATH_LIMIT];
+} c64_host_walk_result;
+
+typedef struct {
+	int fd;
+	bool from_host;
+	bool guest_redirected;
+	unsigned links_used;
+	char resolved_path[C64_PATH_LIMIT];
+} c64_interp_open_result;
+
+void c64_host_walk_abs(int host_root_fd, const char *path, int host_leaf_flags,
+						c64_path_predicate prefer_guest, bool follow_last,
+						c64_host_walk_result *out);
+void c64_host_probe_interp(const char *path, c64_host_walk_result *out);
+int c64_root_open_interp(int root, const char *interp_path, bool allow_host,
+						bool verify_aarch64_dyn, c64_interp_open_result *out);
+bool c64_root_has_aarch64_dyn(int root, const char *guest_path, bool allow_dotdot);
 int c64_guest_errno(int host_errno);
 int c64_guest_path(c64_vm *vm, uint64_t address, char out[C64_PATH_LIMIT]);
 c64_fd_slot *c64_fd_slots(c64_process *p);

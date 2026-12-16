@@ -158,78 +158,18 @@ XDG_APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$XDG_ICONS" "$XDG_APPS"
 
 TERMUX_USR="/data/data/com.termux/files/usr"
-
-write_wrap() {
-	local name="$1"
-	local guest_bin="$2"
-	cat >"$APP_DIR/run-android-$name.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-ROOTFS="\${CRAFT64_ANDROID_ROOTFS:-$ROOTFS}"
-export CRAFT64_HOST_THUNKS=0
-export LD_LIBRARY_PATH="$TERMUX_USR/lib:/system/lib64:/apex/com.android.runtime/lib64/bionic"
-export TERMINFO="$TERMUX_USR/share/terminfo"
-exec "\$CRAFT64" --desktop --rootfs "\$ROOTFS" -- "\$ROOTFS$TERMUX_USR/bin/$guest_bin" "\$@"
-EOF
-	chmod 755 "$APP_DIR/run-android-$name.sh"
-	ln -sfn "$APP_DIR/run-android-$name.sh" "$BIN_DIR/craft64-android-$name"
-}
-
-write_wrap "jq" "jq"
-write_wrap "lua" "lua5.4"
-write_wrap "sqlite3" "sqlite3"
-write_wrap "cmatrix" "cmatrix"
-
-# Interactive Termux showcase shell (callable directly or from desktop shortcut).
-cat >"$APP_DIR/demo-android-termux.sh" <<'EOF'
-#!/usr/bin/env bash
-set -u
-export PATH="$HOME/.local/bin:$PATH"
-SHIM_DIR="$HOME/Applications/android/termux-shims"
-mkdir -p "$SHIM_DIR"
-ln -sfn "$HOME/.local/bin/craft64-android-jq" "$SHIM_DIR/jq"
-ln -sfn "$HOME/.local/bin/craft64-android-lua" "$SHIM_DIR/lua"
-ln -sfn "$HOME/.local/bin/craft64-android-sqlite3" "$SHIM_DIR/sqlite3"
-ln -sfn "$HOME/.local/bin/craft64-android-cmatrix" "$SHIM_DIR/cmatrix"
-if [[ -x "$HOME/.local/bin/craft64-android-toybox" ]]; then
-	ln -sfn "$HOME/.local/bin/craft64-android-toybox" "$SHIM_DIR/toybox"
+if [[ -x "$ROOTFS$TERMUX_USR/bin/lua5.4" && ! -e "$ROOTFS$TERMUX_USR/bin/lua" ]]; then
+	ln -sfn lua5.4 "$ROOTFS$TERMUX_USR/bin/lua"
 fi
-export PATH="$SHIM_DIR:$PATH"
 
-printf '\033[1;32m============================================================\033[0m\n'
-printf '\033[1;32m  CRaft64 Android Termux (Unmodified aarch64 Packages)\033[0m\n'
-printf '\033[1;32m============================================================\033[0m\n\n'
-printf '\033[1;36m[1/3] Termux jq 1.8.2 (aarch64):\033[0m\n'
-printf '{"runtime":"CRaft64","guest":"Termux-aarch64","nums":[1,2,3,4]}\n' | \
-	jq -C '{runtime, guest, sum: (.nums | add)}'
-printf '\n\033[1;36m[2/3] Termux Lua 5.4.9 (aarch64):\033[0m\n'
-lua -e 'print("Hello from " .. _VERSION .. " running on CRaft64! 6*7=" .. (6*7))'
-printf '\n\033[1;36m[3/3] Termux SQLite 3.55.0 (aarch64):\033[0m\n'
-sqlite3 -box :memory: "CREATE TABLE apps(name TEXT, abi TEXT); INSERT INTO apps VALUES('jq','android-aarch64'),('lua5.4','android-aarch64'),('sqlite3','android-aarch64'),('cmatrix','android-aarch64'); SELECT * FROM apps;"
-printf '\n\033[1;33mTry commands:\033[0m jq, lua, sqlite3, cmatrix -b -u 4, toybox (or exit to close)\n\n'
-cat >"$SHIM_DIR/bashrc" <<'RC'
-export PS1='\[\e[1;32m\]termux-aarch64\[\e[0m\]:\w\$ '
-RC
-exec bash --noprofile --rcfile "$SHIM_DIR/bashrc" -i
-EOF
-
-cat >"$APP_DIR/launch-android-termux-desktop.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-DEMO="$HOME/Applications/android/demo-android-termux.sh"
-if [[ -t 0 && -t 1 ]]; then
-	exec "$DEMO"
-fi
-for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
-	if command -v "$term" >/dev/null 2>&1; then
-		exec "$term" -e "$DEMO"
-	fi
-done
-exec "$DEMO"
-EOF
-chmod 755 "$APP_DIR/demo-android-termux.sh" "$APP_DIR/launch-android-termux-desktop.sh"
-ln -sfn "$APP_DIR/launch-android-termux-desktop.sh" "$BIN_DIR/craft64-android-termux"
+# Remove legacy wrappers and launcher scripts; enter directly via `craft64 shell android`.
+rm -f "$BIN_DIR/craft64-android-jq" "$BIN_DIR/craft64-android-lua" \
+	"$BIN_DIR/craft64-android-sqlite3" "$BIN_DIR/craft64-android-cmatrix" \
+	"$BIN_DIR/craft64-android-termux" \
+	"$APP_DIR/run-android-jq.sh" "$APP_DIR/run-android-lua.sh" \
+	"$APP_DIR/run-android-sqlite3.sh" "$APP_DIR/run-android-cmatrix.sh" \
+	"$APP_DIR/demo-android-termux.sh" "$APP_DIR/launch-android-termux-desktop.sh"
+rm -rf "$APP_DIR/termux-shims"
 
 # Generate 128x128 Termux icon (dark terminal square with bright green ">_" glyph).
 python3 - "$ICON_DIR/craft64-android-termux.png" <<'PY'
@@ -274,7 +214,7 @@ cat >"$XDG_APPS/craft64-android-termux.desktop" <<EOF
 Type=Application
 Name=Termux
 Comment=Android terminal environment (jq, Lua, SQLite, cmatrix)
-Exec=$APP_DIR/launch-android-termux-desktop.sh
+Exec=$BIN_DIR/craft64 shell android --terminal
 Icon=$XDG_ICONS/craft64-android-termux.png
 Terminal=false
 Categories=System;TerminalEmulator;
@@ -282,14 +222,7 @@ EOF
 chmod 755 "$XDG_APPS/craft64-android-termux.desktop"
 if [[ -d "$HOME/Desktop" ]]; then
 	install -m 755 "$XDG_APPS/craft64-android-termux.desktop" "$HOME/Desktop/Android-Termux.desktop"
-	if command -v gio >/dev/null 2>&1; then
-		bus="${DBUS_SESSION_BUS_ADDRESS:-}"
-		[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Android-Termux.desktop" metadata::trust true 2>/dev/null || true
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Android-Termux.desktop" metadata::trusted true 2>/dev/null || true
-	fi
-	sleep 0.1
-	touch -c "$HOME/Desktop/Android-Termux.desktop"
+	command -v craft64-trust-desktop >/dev/null 2>&1 && craft64-trust-desktop "$HOME/Desktop/Android-Termux.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_APPS" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
@@ -307,9 +240,10 @@ if [[ -n "$RV64_HOST" ]]; then
 	if [[ "$RUN_TEST" -eq 1 ]]; then
 		ssh "$RV64_HOST" 'bash -s' <<'EOF'
 set -euo pipefail
-printf '{"runtime":"CRaft64","guest":"Android-Termux","nums":[1,2,3,4]}\n' | "$HOME/.local/bin/craft64-android-jq" -c '{runtime, guest, sum: (.nums | add)}'
-"$HOME/.local/bin/craft64-android-lua" -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
-"$HOME/.local/bin/craft64-android-sqlite3" :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
+export PATH="$HOME/.local/bin:$PATH"
+printf '{"runtime":"CRaft64","guest":"Android-Termux","nums":[1,2,3,4]}\n' | craft64 shell android -- jq -c '{runtime, guest, sum: (.nums | add)}'
+craft64 shell android -- lua -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
+craft64 shell android -- sqlite3 :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
 EOF
 	fi
 else
@@ -322,9 +256,9 @@ else
 	if [[ "$RUN_TEST" -eq 1 ]]; then
 		C64="${CRAFT64_BIN:-$ROOT/build/host/craft64}"
 		printf '{"runtime":"CRaft64","guest":"Android-Termux","nums":[1,2,3,4]}\n' | \
-			CRAFT64_BIN="$C64" "$BIN_DIR/craft64-android-jq" -c '{runtime, guest, sum: (.nums | add)}'
-		CRAFT64_BIN="$C64" "$BIN_DIR/craft64-android-lua" -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
-		CRAFT64_BIN="$C64" "$BIN_DIR/craft64-android-sqlite3" :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
+			CRAFT64_BIN="$C64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$ROOTFS" -- jq -c '{runtime, guest, sum: (.nums | add)}'
+		CRAFT64_BIN="$C64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$ROOTFS" -- lua -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
+		CRAFT64_BIN="$C64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$ROOTFS" -- sqlite3 :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
 	fi
 fi
 echo "[android-termux] done"

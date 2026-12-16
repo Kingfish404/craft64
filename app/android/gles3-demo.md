@@ -20,21 +20,16 @@ RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
 - Active X11 display (`DISPLAY=:0` on `Xwayland`/`Xorg`, or TigerVNC/Xvfb display) for windowed presentation, or `CRAFT64_EGL_SURFACELESS=1` for offscreen rendering.
 - Guest Android rootfs at `$HOME/Applications/android-rootfs` containing `libEGL.so`, `libGLESv3.so`, `liblog.so`, and Bionic runtime libraries.
 
-## 3. Launcher Script
+## 3. Running via `craft64 shell android`
 
-Installed at `$HOME/Applications/android/run-android-gles3.sh` and symlinked to `$HOME/.local/bin/craft64-android-gles3`:
+Installed at `$HOME/Applications/android-rootfs/system/bin/gles3` with zero wrapper scripts:
 
 ```sh
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="${CRAFT64_BIN:-$HOME/.local/bin/craft64}"
-ROOTFS="${CRAFT64_ANDROID_ROOTFS:-$HOME/Applications/android-rootfs}"
-export DISPLAY="${DISPLAY:-:0}"
-export CRAFT64_GRAPHICS_THUNKS="${CRAFT64_GRAPHICS_THUNKS:-1}"
-export CRAFT64_WINDOW_SIZE="${CRAFT64_WINDOW_SIZE:-640x480}"
-export CRAFT64_WINDOW_TITLE="${CRAFT64_WINDOW_TITLE:-CRaft64 Android GLES3}"
-exec "$CRAFT64" --desktop --rootfs "$ROOTFS" \
-	"$ROOTFS/system/bin/craft64-android-gles3-bin" "$@"
+# Standard windowed run (auto-selects hardware ES 3.2):
+CRAFT64_GFX_TRACE=1 craft64 shell android --gui -- gles3 --frames 60
+
+# Optional: dump final rendered frame as PPM for pixel inspection:
+craft64 shell android --gui -- gles3 --frames 30 --ppm /tmp/android-gles3.ppm
 ```
 
 ## 4. Desktop Registration
@@ -57,14 +52,6 @@ touch "$HOME/Desktop/craft64-android-gles3.desktop"
 ```
 
 ## 5. Verification
-
-```sh
-# Standard windowed run (auto-selects hardware ES 3.2):
-DISPLAY="${DISPLAY:-:0}" CRAFT64_GFX_TRACE=1 craft64-android-gles3 --frames 60
-
-# Optional: dump final rendered frame as PPM for pixel inspection:
-DISPLAY="${DISPLAY:-:0}" craft64-android-gles3 --frames 30 --ppm /tmp/android-gles3.ppm
-```
 
 Verify output contains:
 

@@ -102,4 +102,73 @@ test ! -s "$scratch/out"
 run 126 env XDG_RUNTIME_DIR="$scratch" CRAFT64_ARTIFACT_CACHE="$scratch/from-env" \
 	"$@" "$cli" --artifact-cache off guest --engine bad
 test ! -e "$scratch/craft64-cache" && test ! -e "$scratch/from-env"
+# Dynamic ELF with standalone host AArch64 PT_INTERP: verify CRAFT64_ROOTFS unset vs off vs "" and sandbox.
+perl -e '
+	use strict;
+	use warnings;
+	my @code = (0xd2800560, 0xd2800bc8, 0xd4000001); # mov x0,#43; mov x8,#94; svc #0
+	my $size = 120 + 4 * @code;
+	print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 3, 183, 1, 120, 64, 0, 0, 64, 56, 1, 0, 0, 0);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0, 0, $size, $size, 4096);
+	print pack("V*", @code);
+' >"$scratch/host-ld.so"
+chmod 700 "$scratch/host-ld.so"
+perl -e '
+	use strict;
+	use warnings;
+	my $interp = $ARGV[0] . "\0";
+	my $ilen = length($interp);
+	my $off = 176;
+	my $size = $off + $ilen;
+	print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4000b0, 64, 0, 0, 64, 56, 2, 0, 0, 0);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x400000, 0x400000, $size, $size, 4096);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 3, 4, $off, 0x400000 + $off, 0x400000 + $off, $ilen, $ilen, 1);
+	print $interp;
+' "$scratch/host-ld.so" >"$scratch/dyn-host-ld"
+chmod 700 "$scratch/dyn-host-ld"
+mkdir -p "$scratch/empty-home" "$scratch/empty-xdg"
+run 43 env HOME="$scratch/empty-home" XDG_DATA_HOME="$scratch/empty-xdg" CRAFT64_ROOTFS=off \
+	"$@" "$cli" --desktop --engine interp --artifact-cache off "$scratch/dyn-host-ld"
+run 43 env HOME="$scratch/empty-home" XDG_DATA_HOME="$scratch/empty-xdg" CRAFT64_ROOTFS="" \
+	"$@" "$cli" --desktop --engine interp --artifact-cache off "$scratch/dyn-host-ld"
+run 126 env HOME="$scratch/empty-home" XDG_DATA_HOME="$scratch/empty-xdg" CRAFT64_ROOTFS=off \
+	"$@" "$cli" --sandbox --engine interp --artifact-cache off "$scratch/dyn-host-ld"
+# Homebrew-style host symlink PT_INTERP -> /lib/ld-linux-aarch64.so.1 auto-discovers HOME/Applications/desktop-rootfs.
+mkdir -p "$scratch/brew-home/Applications/desktop-rootfs/lib" "$scratch/brew-home/.brew/lib"
+perl -e '
+	use strict;
+	use warnings;
+	my @code = (0xd2800580, 0xd2800bc8, 0xd4000001); # mov x0,#44; mov x8,#94; svc #0
+	my $size = 120 + 4 * @code;
+	print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 3, 183, 1, 120, 64, 0, 0, 64, 56, 1, 0, 0, 0);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0, 0, $size, $size, 4096);
+	print pack("V*", @code);
+' >"$scratch/brew-home/Applications/desktop-rootfs/lib/ld-linux-aarch64.so.1"
+chmod 700 "$scratch/brew-home/Applications/desktop-rootfs/lib/ld-linux-aarch64.so.1"
+ln -s /lib/ld-linux-aarch64.so.1 "$scratch/brew-home/.brew/lib/ld.so"
+perl -e '
+	use strict;
+	use warnings;
+	my $interp = $ARGV[0] . "\0";
+	my $ilen = length($interp);
+	my $off = 176;
+	my $size = $off + $ilen;
+	print pack("a16vvVQ<Q<Q<Vvvvvvv", "\177ELF\2\1\1", 2, 183, 1, 0x4000b0, 64, 0, 0, 64, 56, 2, 0, 0, 0);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 1, 5, 0, 0x400000, 0x400000, $size, $size, 4096);
+	print pack("VVQ<Q<Q<Q<Q<Q<", 3, 4, $off, 0x400000 + $off, 0x400000 + $off, $ilen, $ilen, 1);
+	print $interp;
+' "$scratch/brew-home/.brew/lib/ld.so" >"$scratch/dyn-brew-ld"
+chmod 700 "$scratch/dyn-brew-ld"
+run 44 env -u CRAFT64_ROOTFS HOME="$scratch/brew-home" XDG_DATA_HOME="$scratch/empty-xdg" \
+	"$@" "$cli" --desktop --engine interp --artifact-cache off "$scratch/dyn-brew-ld"
+run 126 env -u CRAFT64_ROOTFS HOME="$scratch/brew-home" XDG_DATA_HOME="$scratch/empty-xdg" \
+	"$@" "$cli" --sandbox --engine interp --artifact-cache off "$scratch/dyn-brew-ld"
+if [ ! -e /lib/ld-linux-aarch64.so.1 ] && [ ! -e /usr/lib/ld-linux-aarch64.so.1 ] && \
+	[ ! -e /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 ] && \
+	[ ! -e /usr/share/craft64/rootfs/lib/ld-linux-aarch64.so.1 ] && \
+	[ ! -e /usr/local/share/craft64/rootfs/lib/ld-linux-aarch64.so.1 ]; then
+	run 126 env -u CRAFT64_ROOTFS HOME="$scratch/empty-home" XDG_DATA_HOME="$scratch/empty-xdg" \
+		"$@" "$cli" --desktop --engine interp --artifact-cache off "$scratch/dyn-host-ld"
+	grep -q 'error=load detail=not_found' "$scratch/err"
+fi
 echo "CLI: $count tests passed"

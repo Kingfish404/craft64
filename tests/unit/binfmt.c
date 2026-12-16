@@ -8,7 +8,9 @@
 #include "os/linux/desktop/internal.h"
 
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,6 +151,26 @@ static void binfmt_program_fd_exec(void) {
 	c64_loader_destroy(loader);
 }
 
+static void write_minimal_elf_dyn(const char *path, uint16_t machine) {
+	uint8_t ehdr[64] = {0};
+	ehdr[0] = 0x7fu;
+	ehdr[1] = 'E';
+	ehdr[2] = 'L';
+	ehdr[3] = 'F';
+	ehdr[4] = 2u; /* ELFCLASS64 */
+	ehdr[5] = 1u; /* ELFDATA2LSB */
+	ehdr[6] = 1u; /* EV_CURRENT */
+	c64_store_le16(ehdr + 16, 3u); /* ET_DYN */
+	c64_store_le16(ehdr + 18, machine);
+	c64_store_le32(ehdr + 20, 1u);
+	c64_store_le16(ehdr + 52, 64u);
+	c64_store_le16(ehdr + 54, 56u);
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, ehdr, sizeof(ehdr)) == (ssize_t)sizeof(ehdr));
+	close(fd);
+}
+
 static void rootfs_user_discovery(void) {
 	c64_test_begin("default rootfs discovery probes XDG_DATA_HOME and HOME/Applications/desktop-rootfs");
 	char dir[] = "/tmp/craft64-rootfs-XXXXXX";
@@ -161,9 +183,7 @@ static void rootfs_user_discovery(void) {
 	C64_REQUIRE(mkdir(p1, 0700) == 0 && mkdir(p2, 0700) == 0 && mkdir(p3, 0700) == 0 &&
 				mkdir(ld, 0700) == 0);
 	C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/xdg/craft64/rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
-	int fd = open(ld, O_CREAT | O_WRONLY, 0600);
-	C64_REQUIRE(fd >= 0);
-	close(fd);
+	write_minimal_elf_dyn(ld, 183u);
 
 	const char *old_xdg = getenv("XDG_DATA_HOME");
 	char *saved_xdg = old_xdg ? strdup(old_xdg) : nullptr;
@@ -182,9 +202,7 @@ static void rootfs_user_discovery(void) {
 	C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib", dir) > 0);
 	C64_REQUIRE(mkdir(p2, 0700) == 0 && mkdir(p3, 0700) == 0 && mkdir(ld, 0700) == 0);
 	C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
-	fd = open(ld, O_CREAT | O_WRONLY, 0600);
-	C64_REQUIRE(fd >= 0);
-	close(fd);
+	write_minimal_elf_dyn(ld, 183u);
 
 	options = (c64_cli_options){0};
 	C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
@@ -193,9 +211,7 @@ static void rootfs_user_discovery(void) {
 	/* Verify musl loader (Alpine) is also recognized by rootfs auto-discovery. */
 	C64_REQUIRE(unlink(ld) == 0);
 	C64_REQUIRE(snprintf(ld, sizeof(ld), "%s/Applications/desktop-rootfs/lib/ld-musl-aarch64.so.1", dir) > 0);
-	fd = open(ld, O_CREAT | O_WRONLY, 0600);
-	C64_REQUIRE(fd >= 0);
-	close(fd);
+	write_minimal_elf_dyn(ld, 183u);
 	options = (c64_cli_options){0};
 	C64_CHECK(c64_cli_default_rootfs(&options, "/nonexistent/craft64"));
 	C64_CHECK(options.image.rootfs != nullptr && strcmp(options.image.rootfs, p3) == 0);
@@ -424,7 +440,8 @@ static void probe_and_android_symlink_rootfs(void) {
 	C64_REQUIRE(fd >= 0);
 	C64_REQUIRE(write(fd, sbuf, sizeof(sbuf)) == (ssize_t)sizeof(sbuf));
 	c64_image_config img = {.use_program_fd = true, .program_fd = fd};
-	c64_guest_probe sp = c64_cli_probe_binary(&img);
+	c64_guest_probe sp;
+	c64_cli_probe_binary(&img, &sp);
 	C64_CHECK(sp.abi == C64_GUEST_ELF_STATIC && sp.interp[0] == '\0');
 	close(fd);
 
@@ -449,7 +466,8 @@ static void probe_and_android_symlink_rootfs(void) {
 	close(fd);
 
 	c64_image_config aimg = {.program = android_elf};
-	c64_guest_probe ap = c64_cli_probe_binary(&aimg);
+	c64_guest_probe ap;
+	c64_cli_probe_binary(&aimg, &ap);
 	C64_CHECK(ap.abi == C64_GUEST_ELF_ANDROID && strcmp(ap.interp, interp) == 0);
 
 	/* Construct android-rootfs with /system/bin/linker64 -> /apex/com.android.runtime/bin/linker64. */
@@ -464,9 +482,7 @@ static void probe_and_android_symlink_rootfs(void) {
 	C64_REQUIRE(snprintf(p_link, sizeof(p_link), "%s/system/bin/linker64", aroot) > 0);
 	C64_REQUIRE(mkdir(aroot, 0700) == 0 && mkdir(p_sys, 0700) == 0 && mkdir(p_sysbin, 0700) == 0 &&
 				mkdir(p_apex, 0700) == 0 && mkdir(p_rt, 0700) == 0 && mkdir(p_rtbin, 0700) == 0);
-	fd = open(p_real, O_CREAT | O_WRONLY, 0600);
-	C64_REQUIRE(fd >= 0);
-	close(fd);
+	write_minimal_elf_dyn(p_real, 183u);
 	C64_REQUIRE(symlink("/apex/com.android.runtime/bin/linker64", p_link) == 0);
 
 	const char *old_ar = getenv("CRAFT64_ANDROID_ROOTFS");
@@ -490,7 +506,8 @@ static void probe_and_android_symlink_rootfs(void) {
 	C64_REQUIRE(fd >= 0);
 	C64_REQUIRE(write(fd, mhdr, sizeof(mhdr)) == (ssize_t)sizeof(mhdr));
 	c64_image_config mimg = {.use_program_fd = true, .program_fd = fd};
-	c64_guest_probe mp = c64_cli_probe_binary(&mimg);
+	c64_guest_probe mp;
+	c64_cli_probe_binary(&mimg, &mp);
 #if defined(C64_ENABLE_DARWIN) && C64_ENABLE_DARWIN
 	C64_CHECK(mp.abi == C64_GUEST_MACHO);
 	opts = (c64_cli_options){0};
@@ -597,6 +614,263 @@ static void binfmt_profile_ini_unit(void) {
 	(void)rmdir(dir);
 }
 
+static void write_elf_with_pt_interp(const char *path, const char *interp, size_t interp_filesz) {
+	uint8_t buf[64 + 56 + 4200];
+	memset(buf, 0, sizeof(buf));
+	c64_test_elf_header(buf, 2, 0x400100, 1);
+	c64_test_phdr(buf + 64, 3, 4, 128, 0, interp_filesz, interp_filesz, 1);
+	memcpy(buf + 128, interp, interp_filesz);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, buf, 128 + interp_filesz) == (ssize_t)(128 + interp_filesz));
+	close(fd);
+}
+
+static void probe_pt_interp_edge_cases(void) {
+	c64_test_begin("ELF probe handles 4095/4096/4097 PT_INTERP, 65th PHDR, duplicates, short reads, wraparound");
+	char dir[] = "/tmp/craft64-probe-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+	char elf_path[256];
+	C64_REQUIRE(snprintf(elf_path, sizeof(elf_path), "%s/test.elf", dir) > 0);
+
+	/* 1. 4095-byte NUL-terminated PT_INTERP (p_filesz == 4096) and 4094-byte (p_filesz == 4095) succeed;
+		4097 bytes (p_filesz == 4097) is rejected. */
+	char long_interp[4098];
+	memset(long_interp, 'a', sizeof(long_interp));
+	long_interp[0] = '/';
+	long_interp[4094] = '\0';
+	write_elf_with_pt_interp(elf_path, long_interp, 4095);
+	c64_image_config img = {.program = elf_path};
+	c64_guest_probe probe;
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_ELF_OTHER_DYN && strlen(probe.interp) == 4094);
+
+	long_interp[4094] = 'a';
+	long_interp[4095] = '\0';
+	write_elf_with_pt_interp(elf_path, long_interp, 4096);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_ELF_OTHER_DYN && strlen(probe.interp) == 4095);
+
+	long_interp[4095] = 'a';
+	long_interp[4096] = '\0';
+	write_elf_with_pt_interp(elf_path, long_interp, 4097);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN && probe.interp[0] == '\0');
+
+	/* 2. Valid PT_INTERP at 65th PHDR (index 64). */
+	size_t ph_total = 65u * 56u;
+	size_t str_off = 64u + ph_total;
+	const char *glibc_ld = "/lib/ld-linux-aarch64.so.1";
+	size_t ld_sz = strlen(glibc_ld) + 1u;
+	uint8_t *big = calloc(1, str_off + ld_sz);
+	C64_REQUIRE(big != nullptr);
+	c64_test_elf_header(big, 2, 0x400100, 65);
+	c64_test_phdr(big + 64 + 64 * 56, 3, 4, str_off, 0, ld_sz, ld_sz, 1);
+	memcpy(big + str_off, glibc_ld, ld_sz);
+	int fd = open(elf_path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, big, str_off + ld_sz) == (ssize_t)(str_off + ld_sz));
+	close(fd);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_ELF_GLIBC && strcmp(probe.interp, glibc_ld) == 0);
+
+	/* 3. Duplicate PT_INTERP at index 63 and index 64 -> rejected. */
+	c64_test_phdr(big + 64 + 63 * 56, 3, 4, str_off, 0, ld_sz, ld_sz, 1);
+	fd = open(elf_path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, big, str_off + ld_sz) == (ssize_t)(str_off + ld_sz));
+	close(fd);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN && probe.interp[0] == '\0');
+
+	/* 4. Short-read PHDR table after a valid PT_INTERP at index 0 -> rejected. */
+	memset(big + 64, 0, ph_total);
+	c64_test_elf_header(big, 2, 0x400100, 4);
+	c64_test_phdr(big + 64, 3, 4, 64 + 2 * 56, 0, ld_sz, ld_sz, 1);
+	memcpy(big + 64 + 2 * 56, glibc_ld, ld_sz);
+	fd = open(elf_path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	/* Truncate before 4th PHDR finishes. */
+	C64_REQUIRE(write(fd, big, 64 + 2 * 56 + ld_sz) == (ssize_t)(64 + 2 * 56 + ld_sz));
+	close(fd);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN);
+
+	/* 5. UINT64_MAX wraparound in e_phoff and p_offset -> rejected cleanly. */
+	uint8_t wrap[128] = {0};
+	c64_test_elf_header(wrap, 2, 0x400100, 1);
+	c64_store_le64(wrap + 32, UINT64_MAX - 8u); /* e_phoff wrap */
+	fd = open(elf_path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, wrap, sizeof(wrap)) == (ssize_t)sizeof(wrap));
+	close(fd);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN);
+
+	memset(wrap, 0, sizeof(wrap));
+	c64_test_elf_header(wrap, 2, 0x400100, 1);
+	c64_test_phdr(wrap + 64, 3, 4, UINT64_MAX - 4u, 0, 16, 16, 1); /* p_offset wrap */
+	fd = open(elf_path, O_CREAT | O_RDWR | O_TRUNC, 0700);
+	C64_REQUIRE(fd >= 0);
+	C64_REQUIRE(write(fd, wrap, sizeof(wrap)) == (ssize_t)sizeof(wrap));
+	close(fd);
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN);
+
+	free(big);
+	(void)unlink(elf_path);
+	(void)rmdir(dir);
+}
+
+static void rootfs_cross_host_symlink_discovery(void) {
+	c64_test_begin("CLI/binfmt auto-rootfs resolves Homebrew host symlink, standalone loader, sandbox and ELOOP");
+	char dir[] = "/tmp/craft64-brew-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+
+	char brew[192], brew_lib[224], brew_ld[256], brew_loop[256];
+	char apps[192], rfs[224], rfs_lib[256], rfs_ld[288];
+	char xdg[192], xdg_c64[224], bad_rfs[256], bad_lib[288], bad_ld[320];
+	C64_REQUIRE(snprintf(brew, sizeof(brew), "%s/brew", dir) > 0);
+	C64_REQUIRE(snprintf(brew_lib, sizeof(brew_lib), "%s/brew/lib", dir) > 0);
+	C64_REQUIRE(snprintf(brew_ld, sizeof(brew_ld), "%s/brew/lib/ld.so", dir) > 0);
+	C64_REQUIRE(snprintf(brew_loop, sizeof(brew_loop), "%s/brew/lib/loop.so", dir) > 0);
+	C64_REQUIRE(snprintf(apps, sizeof(apps), "%s/Applications", dir) > 0);
+	C64_REQUIRE(snprintf(rfs, sizeof(rfs), "%s/Applications/desktop-rootfs", dir) > 0);
+	C64_REQUIRE(snprintf(rfs_lib, sizeof(rfs_lib), "%s/Applications/desktop-rootfs/lib", dir) > 0);
+	C64_REQUIRE(snprintf(rfs_ld, sizeof(rfs_ld), "%s/Applications/desktop-rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
+	C64_REQUIRE(snprintf(xdg, sizeof(xdg), "%s/xdg", dir) > 0);
+	C64_REQUIRE(snprintf(xdg_c64, sizeof(xdg_c64), "%s/xdg/craft64", dir) > 0);
+	C64_REQUIRE(snprintf(bad_rfs, sizeof(bad_rfs), "%s/xdg/craft64/rootfs", dir) > 0);
+	C64_REQUIRE(snprintf(bad_lib, sizeof(bad_lib), "%s/xdg/craft64/rootfs/lib", dir) > 0);
+	C64_REQUIRE(snprintf(bad_ld, sizeof(bad_ld), "%s/xdg/craft64/rootfs/lib/ld-linux-aarch64.so.1", dir) > 0);
+
+	C64_REQUIRE(mkdir(brew, 0700) == 0 && mkdir(brew_lib, 0700) == 0);
+	C64_REQUIRE(mkdir(apps, 0700) == 0 && mkdir(rfs, 0700) == 0 && mkdir(rfs_lib, 0700) == 0);
+	C64_REQUIRE(mkdir(xdg, 0700) == 0 && mkdir(xdg_c64, 0700) == 0 && mkdir(bad_rfs, 0700) == 0 &&
+				mkdir(bad_lib, 0700) == 0);
+	/* Put a wrong-arch (RISC-V EM_RISCV=243) loader in XDG rootfs and a valid AArch64 loader in desktop-rootfs. */
+	write_minimal_elf_dyn(bad_ld, 243u);
+	write_minimal_elf_dyn(rfs_ld, 183u);
+	C64_REQUIRE(symlink("/lib/ld-linux-aarch64.so.1", brew_ld) == 0);
+	C64_REQUIRE(symlink(brew_loop, brew_loop) == 0);
+
+	const char *old_xdg = getenv("XDG_DATA_HOME");
+	char *saved_xdg = old_xdg ? strdup(old_xdg) : nullptr;
+	const char *old_home = getenv("HOME");
+	char *saved_home = old_home ? strdup(old_home) : nullptr;
+	C64_REQUIRE(setenv("XDG_DATA_HOME", xdg, 1) == 0);
+	C64_REQUIRE(setenv("HOME", dir, 1) == 0);
+
+	c64_guest_probe probe = {.abi = C64_GUEST_ELF_OTHER_DYN};
+	C64_REQUIRE(snprintf(probe.interp, sizeof(probe.interp), "%s", brew_ld) > 0);
+
+	/* 1. Sandbox mode (!desktop): MUST NOT follow host symlink (both direct and binfmt CRAFT64_DESKTOP=0). */
+	c64_cli_options opts = {0};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs == nullptr);
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = false}};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs == nullptr);
+
+	/* 2. Desktop mode: follows host symlink -> /lib/ld-linux-aarch64.so.1, skips bad RV64 rootfs, picks desktop-rootfs. */
+	opts = (c64_cli_options){.run = {.desktop = true}};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+
+	/* 3. binfmt default mode (desktop=true): picks desktop-rootfs (never bogus '/'). */
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+
+	/* 4. Homebrew standalone host AArch64 loader: must pick desktop-rootfs (valid system loader), NOT '/'. */
+	C64_REQUIRE(unlink(brew_ld) == 0);
+	write_minimal_elf_dyn(brew_ld, 183u);
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+
+	/* 5. Homebrew standalone wrong-arch (RISC-V) host loader: must fail with ENOEXEC. */
+	write_minimal_elf_dyn(brew_ld, 243u);
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.rootfs_probe_errno == ENOEXEC);
+
+	/* 6. Symlink cycle in host PT_INTERP -> ELOOP preserved in rootfs_probe_errno. */
+	C64_REQUIRE(snprintf(probe.interp, sizeof(probe.interp), "%s", brew_loop) > 0);
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
+	C64_CHECK(!c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.rootfs_probe_errno == ELOOP);
+
+	/* 7. Independent 40-hop budget per rootfs candidate:
+		20 host hops -> /lib/hop20; first candidate (XDG) has 21 guest hops (total 41 -> ELOOP, skipped);
+		second candidate (desktop-rootfs) has 1 guest hop (total 21 -> selected!). */
+	char hcur[256], hprev[256];
+	C64_REQUIRE(snprintf(hcur, sizeof(hcur), "%s/xh0", brew_lib) > 0);
+	C64_REQUIRE(symlink("/lib/hop20", hcur) == 0);
+	for (unsigned i = 1; i < 20; ++i) {
+		C64_REQUIRE(snprintf(hcur, sizeof(hcur), "%s/xh%u", brew_lib, i) > 0);
+		C64_REQUIRE(snprintf(hprev, sizeof(hprev), "xh%u", i - 1u) > 0);
+		C64_REQUIRE(symlink(hprev, hcur) == 0);
+	}
+	/* In first candidate (bad_rfs/lib): hop20 -> hop19 -> ... -> hop0 -> ld-linux-aarch64.so.1 (21 hops). */
+	write_minimal_elf_dyn(bad_ld, 183u);
+	for (unsigned i = 0; i <= 20; ++i) {
+		C64_REQUIRE(snprintf(hcur, sizeof(hcur), "%s/hop%u", bad_lib, i) > 0);
+		if (i == 0)
+			C64_REQUIRE(symlink("ld-linux-aarch64.so.1", hcur) == 0);
+		else {
+			C64_REQUIRE(snprintf(hprev, sizeof(hprev), "hop%u", i - 1u) > 0);
+			C64_REQUIRE(symlink(hprev, hcur) == 0);
+		}
+	}
+	/* In second candidate (rfs/lib): hop20 -> ld-linux-aarch64.so.1 (1 hop, total 21). */
+	char rfs_hop[320];
+	C64_REQUIRE(snprintf(rfs_hop, sizeof(rfs_hop), "%s/hop20", rfs_lib) > 0);
+	C64_REQUIRE(symlink("ld-linux-aarch64.so.1", rfs_hop) == 0);
+
+	C64_REQUIRE(snprintf(probe.interp, sizeof(probe.interp), "%s/xh19", brew_lib) > 0);
+	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
+	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+
+	(void)unlink(rfs_hop);
+	for (unsigned i = 0; i <= 20; ++i) {
+		C64_REQUIRE(snprintf(hcur, sizeof(hcur), "%s/hop%u", bad_lib, i) > 0);
+		(void)unlink(hcur);
+	}
+	for (unsigned i = 0; i < 20; ++i) {
+		C64_REQUIRE(snprintf(hcur, sizeof(hcur), "%s/xh%u", brew_lib, i) > 0);
+		(void)unlink(hcur);
+	}
+
+	if (saved_xdg) {
+		(void)setenv("XDG_DATA_HOME", saved_xdg, 1);
+		free(saved_xdg);
+	} else {
+		(void)unsetenv("XDG_DATA_HOME");
+	}
+	if (saved_home) {
+		(void)setenv("HOME", saved_home, 1);
+		free(saved_home);
+	} else {
+		(void)unsetenv("HOME");
+	}
+	(void)unlink(brew_loop);
+	(void)unlink(brew_ld);
+	(void)rmdir(brew_lib);
+	(void)rmdir(brew);
+	(void)unlink(bad_ld);
+	(void)rmdir(bad_lib);
+	(void)rmdir(bad_rfs);
+	(void)rmdir(xdg_c64);
+	(void)rmdir(xdg);
+	(void)unlink(rfs_ld);
+	(void)rmdir(rfs_lib);
+	(void)rmdir(rfs);
+	(void)rmdir(apps);
+	(void)rmdir(dir);
+}
+
 void c64_test_binfmt(void) {
 	binfmt_cli_modes();
 	binfmt_program_fd_exec();
@@ -604,6 +878,8 @@ void c64_test_binfmt(void) {
 	subcmd_dispatch_unit();
 	probe_and_android_symlink_rootfs();
 	binfmt_profile_ini_unit();
+	probe_pt_interp_edge_cases();
+	rootfs_cross_host_symlink_discovery();
 #ifdef __linux__
 	x86_runner_dispatch_unit();
 #endif

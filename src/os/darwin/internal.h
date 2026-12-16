@@ -149,6 +149,7 @@ bool c64_darwin_write_std(c64_darwin_process *p, unsigned fd, const void *buf, s
 void c64_darwin_set_errno(c64_darwin_process *p, int darwin_err);
 
 char *c64_darwin_read_cstr(c64_vm *vm, uint64_t addr, size_t max_len);
+char *c64_darwin_read_path(c64_vm *vm, uint64_t addr);
 int c64_darwin_vsnprintf_guest(c64_darwin_process *p, char **out_buf, size_t *out_len,
 								uint64_t fmt_va, uint64_t va_addr);
 int c64_darwin_vsscanf_guest(c64_darwin_process *p, uint64_t str_va, uint64_t fmt_va,

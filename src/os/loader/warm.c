@@ -50,7 +50,7 @@ static c64_status file_error(int error) {
 		return C64_ERR_PERMISSION;
 	if (error == ENOMEM)
 		return C64_ERR_NOMEM;
-	if (error == ENAMETOOLONG || error == EISDIR || error == EINVAL)
+	if (error == ENOEXEC || error == ENAMETOOLONG || error == EISDIR || error == EINVAL)
 		return C64_ERR_FORMAT;
 	return C64_ERR_INTERNAL;
 }
@@ -207,9 +207,11 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 		loader->exe_fd = fcntl(main_fd, F_DUPFD_CLOEXEC, 0);
 	c64_status st = read_image(main_fd, C64_PIE_BASE, files);
 	if (st == C64_OK && main->interpreter) {
-		int fd = c64_root_file(loader->root, main->interpreter, 0);
-		if (fd < 0 && loader->run.desktop && (errno == ENOENT || errno == ENOTDIR))
-			fd = open(main->interpreter, O_RDONLY | O_CLOEXEC);
+		c64_interp_open_result ires;
+		int fd = c64_root_open_interp(loader->root, main->interpreter, loader->run.desktop, false,
+									&ires) == 0
+					? ires.fd
+					: -1;
 		if (fd >= 0)
 			loader->interp_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
 		st = read_image(fd, C64_INTERP_BASE, files + 1);

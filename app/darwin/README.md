@@ -25,7 +25,7 @@ RV64_HOST=<user@rv64-host> ./tools/rv64/setup-cross-env.sh --verify
 
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
-| Standalone Mach-O binaries & wrappers | `$HOME/Applications/darwin/` | Standalone `arm64`/`arm64e`/Universal binaries and wrapper scripts. |
-| macOS Homebrew prefix | `$HOME/.brew-macos/` | Standard upstream `Homebrew/brew` layout (`bin/`, `Cellar/`, `opt/`, `Library/`, `shims/`) for `arm64_sequoia` bottles. |
-| CLI entrypoints | `craft64 shell darwin` & `$HOME/.local/bin/` | Managed Darwin shell (`CRAFT64_DARWIN_PREFIX`, Homebrew shims) plus `craft64-darwin-*` and `craft64-macos-*` launchers. Optional `binfmt_misc` dispatch: `sudo craft64 binfmt register --darwin`. |
+| Standalone Mach-O binaries | `$HOME/Applications/darwin/` | Standalone `arm64`/`arm64e`/Universal Mach-O executables (zero wrapper scripts; invoked via `craft64 shell darwin`). |
+| macOS Homebrew prefix | `$HOME/.brew-macos/` | Standard upstream `Homebrew/brew` layout (`bin/`, `Cellar/`, `opt/`, `Library/`, `shims/`) for `arm64_sequoia` bottles; `/opt/homebrew` paths map natively to `CRAFT64_DARWIN_PREFIX` inside `craft64`. |
+| CLI entrypoints | `craft64 shell darwin` | Managed Darwin shell (`CRAFT64_DARWIN_PREFIX`, direct Mach-O execution, `--gui`/`--terminal` desktop flags). Optional `binfmt_misc` dispatch: `sudo craft64 binfmt register --darwin`. |
 | Desktop registration | `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` | Uses absolute `Exec=` and `Icon=` paths and GVFS trust metadata on `$HOME/Desktop/*.desktop`. |

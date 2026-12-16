@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
 	char *data;
@@ -104,6 +105,42 @@ char *c64_darwin_read_cstr(c64_vm *vm, uint64_t addr, size_t max_len) {
 	}
 	out[len] = '\0';
 	return out;
+}
+
+char *c64_darwin_read_path(c64_vm *vm, uint64_t addr) {
+	char *path = c64_darwin_read_cstr(vm, addr, 4096u);
+	if (!path)
+		return nullptr;
+	static const char brew_root[] = "/opt/homebrew";
+	const size_t brew_len = sizeof(brew_root) - 1u;
+	if (strncmp(path, brew_root, brew_len) != 0 ||
+		(path[brew_len] != '\0' && path[brew_len] != '/'))
+		return path;
+	char fallback[4096];
+	const char *prefix = getenv("CRAFT64_DARWIN_PREFIX");
+	if (!prefix || prefix[0] != '/') {
+		const char *home = getenv("HOME");
+		if (!home || home[0] != '/')
+			return path;
+		int n = snprintf(fallback, sizeof(fallback), "%s/.brew-macos", home);
+		if (n <= 0 || (size_t)n >= sizeof(fallback) || access(fallback, F_OK) != 0)
+			return path;
+		prefix = fallback;
+	}
+	size_t plen = strlen(prefix);
+	while (plen > 1u && prefix[plen - 1u] == '/')
+		--plen;
+	const char *rest = path + brew_len;
+	size_t rlen = strlen(rest);
+	if (plen + rlen >= 4096u)
+		return path;
+	char *mapped = malloc(plen + rlen + 1u);
+	if (!mapped)
+		return path;
+	memcpy(mapped, prefix, plen);
+	memcpy(mapped + plen, rest, rlen + 1u);
+	free(path);
+	return mapped;
 }
 
 static uint64_t va_next_u64(c64_vm *vm, uint64_t *va_addr) {

@@ -171,11 +171,11 @@ _craft64_complete_shell() {
 			return
 			;;
 		--backend)
-			COMPREPLY=($(compgen -W "auto podman distrobox" -- "$cur"))
+			COMPREPLY=($(compgen -W "auto podman docker nerdctl distrobox" -- "$cur"))
 			return
 			;;
 	esac
-	COMPREPLY=($(compgen -W "-c --rootfs --sandbox --prefix --image --name --backend --ephemeral --help --" -- "$cur"))
+	COMPREPLY=($(compgen -W "-c --rootfs --sandbox --prefix --image --name --backend --ephemeral --terminal --hold --gui --title --help --" -- "$cur"))
 }
 
 _craft64_complete_binfmt() {

@@ -53,7 +53,8 @@ Or if you installed the `.deb` release package (which ships `/usr/bin/craft64-st
 ```sh
 sudo craft64 binfmt register --static --interpreter /usr/bin/craft64-static --flags POCF --systemd
 craft64 binfmt status --container
-craft64 shell container --image alpine:latest
+craft64 shell container --image alpine:latest                 # auto-selects podman, docker, nerdctl or distrobox
+craft64 shell container --backend docker --image alpine:latest
 ```
 
 To deploy both dynamic `craft64` and static `craft64-static` to `$HOME/.local/bin` via the general RV64 installer:

@@ -71,8 +71,12 @@ complete -c craft64 -n "__fish_seen_subcommand_from shell" -l sandbox -d "Use sa
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l prefix -r -d "Darwin prefix"
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l image -r -d "Container image"
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l name -r -d "Container name"
-complete -c craft64 -n "__fish_seen_subcommand_from shell" -l backend -xa "auto podman distrobox" -d "Container backend"
+complete -c craft64 -n "__fish_seen_subcommand_from shell" -l backend -xa "auto podman docker nerdctl distrobox" -d "Container backend"
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l ephemeral -d "Always start fresh --rm container"
+complete -c craft64 -n "__fish_seen_subcommand_from shell" -l terminal -d "Open in host terminal emulator without TTY"
+complete -c craft64 -n "__fish_seen_subcommand_from shell" -l hold -d "Wait for Enter after command completes"
+complete -c craft64 -n "__fish_seen_subcommand_from shell" -l gui -d "Auto-configure X11 DISPLAY and graphics thunks"
+complete -c craft64 -n "__fish_seen_subcommand_from shell" -l title -r -d "Window title for GUI launches"
 
 complete -c craft64-shell -n "__fish_use_subcommand" -a "$shell_envs"
 

@@ -825,6 +825,47 @@ static void test_linux_stack_mremap_probe(void) {
 	c64_vm_destroy(vm);
 }
 
+static void test_darwin_homebrew_prefix_mapping(void) {
+	c64_test_begin("darwin-homebrew-prefix-mapping");
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48u, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{0x100000u}, {0x4000u}}, C64_PERM_READ | C64_PERM_WRITE) ==
+				C64_OK);
+	const char *old_prefix = getenv("CRAFT64_DARWIN_PREFIX");
+	char *saved_prefix = old_prefix ? strdup(old_prefix) : nullptr;
+	C64_REQUIRE(setenv("CRAFT64_DARWIN_PREFIX", "/tmp/custom-darwin-brew/", 1) == 0);
+
+	const char *p1 = "/opt/homebrew/share/figlet/fonts";
+	const char *p2 = "/opt/homebrew";
+	const char *p3 = "/opt/homebrew-other/file";
+	const char *p4 = "/usr/lib/libSystem.B.dylib";
+	C64_REQUIRE(c64_vm_write(vm, 0x100000u, p1, strlen(p1) + 1u, nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, 0x100100u, p2, strlen(p2) + 1u, nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, 0x100200u, p3, strlen(p3) + 1u, nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, 0x100300u, p4, strlen(p4) + 1u, nullptr) == C64_OK);
+
+	char *m1 = c64_darwin_read_path(vm, 0x100000u);
+	char *m2 = c64_darwin_read_path(vm, 0x100100u);
+	char *m3 = c64_darwin_read_path(vm, 0x100200u);
+	char *m4 = c64_darwin_read_path(vm, 0x100300u);
+	C64_CHECK(m1 && strcmp(m1, "/tmp/custom-darwin-brew/share/figlet/fonts") == 0);
+	C64_CHECK(m2 && strcmp(m2, "/tmp/custom-darwin-brew") == 0);
+	C64_CHECK(m3 && strcmp(m3, "/opt/homebrew-other/file") == 0);
+	C64_CHECK(m4 && strcmp(m4, "/usr/lib/libSystem.B.dylib") == 0);
+	free(m1);
+	free(m2);
+	free(m3);
+	free(m4);
+
+	if (saved_prefix) {
+		(void)setenv("CRAFT64_DARWIN_PREFIX", saved_prefix, 1);
+		free(saved_prefix);
+	} else {
+		(void)unsetenv("CRAFT64_DARWIN_PREFIX");
+	}
+	c64_vm_destroy(vm);
+}
+
 void c64_test_darwin(void) {
 	test_macho_parse_positive_and_negative();
 	test_darwin_vm_commpage_and_syscalls();
@@ -835,4 +876,5 @@ void c64_test_darwin(void) {
 	test_darwin_chained_fixups_libsystem();
 	test_darwin_ncurses60_symbol_binding();
 	test_linux_stack_mremap_probe();
+	test_darwin_homebrew_prefix_mapping();
 }

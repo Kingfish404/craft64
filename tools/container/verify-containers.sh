@@ -7,8 +7,8 @@
 #   RV64_HOST=<user@rv64-host> ./tools/container/verify-containers.sh [options]
 #
 # Options:
-#   --engine LIST      Comma-separated: auto,podman,docker,distrobox,nspawn,chroot,all (default: auto)
-#   --images LIST      Comma-separated OCI images for podman/docker (default: alpine,ubuntu:24.04)
+#   --engine LIST      Comma-separated: auto,podman,docker,nerdctl,distrobox,nspawn,chroot,all (default: auto)
+#   --images LIST      Comma-separated OCI images for podman/docker/nerdctl (default: alpine,ubuntu:24.04)
 #   --mirror PREFIX    Optional registry prefix for unqualified images (e.g. mirror.example/library)
 #   --build            Also test zero-emulator ARM64 container image builds
 #   --rootfs DIR       ARM64 rootfs directory for nspawn/chroot verification
@@ -150,7 +150,7 @@ want_engine() {
 	fi
 	if [[ "$engines_csv" == "auto" ]]; then
 		case "$target" in
-			podman|docker|distrobox) command -v "$target" >/dev/null 2>&1; return $? ;;
+			podman|docker|nerdctl|distrobox) command -v "$target" >/dev/null 2>&1; return $? ;;
 			nspawn) command -v systemd-nspawn >/dev/null 2>&1 && [[ -n "$rootfs_dir" ]]; return $? ;;
 			chroot) command -v chroot >/dev/null 2>&1 && [[ -n "$rootfs_dir" ]]; return $? ;;
 		esac
@@ -227,11 +227,14 @@ fi
 if want_engine docker; then
 	if ! command -v docker >/dev/null 2>&1; then
 		bad "docker requested but not installed"
+	elif ! docker info >/dev/null 2>&1; then
+		bad "docker daemon not reachable (check docker.service or docker group membership)"
 	else
 		log "checking docker ($(docker --version))"
 		for raw_img in "${image_list[@]}"; do
 			[[ -n "$raw_img" ]] || continue
 			img=$(resolve_img "$raw_img")
+			log "docker run --platform linux/arm64 $img"
 			out=$(docker run --rm --platform linux/arm64 "$img" /bin/sh -c '
 				if [ -e /usr/bin/craft64-static ] || [ -e /usr/local/bin/craft64-static ] || [ -e /usr/bin/qemu-aarch64-static ]; then
 					echo "unexpected-emulator-in-container"
@@ -252,11 +255,19 @@ if want_engine docker; then
 FROM $build_base
 RUN uname -m > /etc/craft64-built-arch && grep -qx aarch64 /etc/craft64-built-arch
 EOF
-			if docker buildx build --platform linux/arm64 --load -t craft64-verify-arm64:local "$tmp_ctx" >/dev/null 2>&1 &&
+			build_ok=0
+			if docker buildx version >/dev/null 2>&1; then
+				if docker buildx build --platform linux/arm64 --load -t craft64-verify-arm64:local "$tmp_ctx" >/dev/null 2>&1; then
+					build_ok=1
+				fi
+			elif docker build --platform linux/arm64 -t craft64-verify-arm64:local "$tmp_ctx" >/dev/null 2>&1; then
+				build_ok=1
+			fi
+			if [[ "$build_ok" -eq 1 ]] &&
 				[[ "$(docker run --rm --platform linux/arm64 craft64-verify-arm64:local cat /etc/craft64-built-arch)" == "aarch64" ]]; then
-				ok "docker buildx build --platform linux/arm64 produced native arm64 image"
+				ok "docker build --platform linux/arm64 produced native arm64 image"
 			else
-				bad "docker buildx build --platform linux/arm64 failed"
+				bad "docker build --platform linux/arm64 failed"
 			fi
 			docker rmi -f craft64-verify-arm64:local >/dev/null 2>&1 || true
 			rm -rf -- "$tmp_ctx"
@@ -266,13 +277,44 @@ else
 	skipped "docker"
 fi
 
+if want_engine nerdctl; then
+	if ! command -v nerdctl >/dev/null 2>&1; then
+		bad "nerdctl requested but not installed"
+	else
+		log "checking nerdctl ($(nerdctl --version))"
+		for raw_img in "${image_list[@]}"; do
+			[[ -n "$raw_img" ]] || continue
+			img=$(resolve_img "$raw_img")
+			log "nerdctl run --platform linux/arm64 $img"
+			out=$(nerdctl run --rm --platform linux/arm64 "$img" /bin/sh -c '
+				if [ -e /usr/bin/craft64-static ] || [ -e /usr/local/bin/craft64-static ] || [ -e /usr/bin/qemu-aarch64-static ]; then
+					echo "unexpected-emulator-in-container"
+					exit 9
+				fi
+				uname -m
+			' 2>&1) && rc=0 || rc=$?
+			if [[ "$rc" -eq 0 && "$out" == "aarch64" ]]; then
+				ok "nerdctl --platform linux/arm64 $img -> aarch64 (zero emulator in image)"
+			else
+				bad "nerdctl --platform linux/arm64 $img failed (rc=$rc): $out"
+			fi
+		done
+	fi
+else
+	skipped "nerdctl"
+fi
+
 if want_engine distrobox; then
 	if ! command -v distrobox >/dev/null 2>&1; then
 		bad "distrobox requested but not installed"
 	else
 		box_name="craft64-verify-arm64-$$"
+		box_arch_flag="--arch arm64"
+		if ! command -v podman >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+			box_arch_flag="--platform linux/arm64"
+		fi
 		log "checking distrobox ($box_name)"
-		if distrobox create --yes --name "$box_name" --image alpine:latest --additional-flags "--arch arm64" >/dev/null 2>&1 &&
+		if distrobox create --yes --name "$box_name" --image alpine:latest --additional-flags "$box_arch_flag" >/dev/null 2>&1 &&
 			[[ "$(distrobox enter --no-workdir "$box_name" -- uname -m 2>/dev/null | tail -n 1)" == "aarch64" ]]; then
 			ok "distrobox arm64 container -> aarch64"
 		else

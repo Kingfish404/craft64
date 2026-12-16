@@ -7,13 +7,13 @@
 | Guest ABI | Linux `arm64` ELF (`arm64_linux` Homebrew + Portable Ruby) |
 | Upstream source | `https://github.com/Homebrew/brew` + Ubuntu 24.04 `arm64` CLI overlay |
 | Install path | `$HOME/.brew/` (short prefix <= 26 chars for pre-built `arm64_linux` bottle relocation, zero `root`/`sudo` required) |
-| Launchers | `craft64-brew`, `craft64-brew-run` |
+| Entrypoint | `craft64 shell` (`craft64 shell brew ...`, `craft64 shell <cmd>`, or interactive `craft64 shell`) |
 | Desktop entry | `Homebrew Linux` (`Homebrew-Linux.desktop`) |
 
 ## Overview
 
-- Runs upstream Homebrew for ARM64 Linux (`arm64_linux`) with Portable Ruby under `craft64 --desktop --rootfs "$HOME/Applications/desktop-rootfs"`.
-- Installs `arm64_linux` bottles via `craft64-brew install <formula>` with automatic shim generation in `$HOME/.brew/shims/` and execution via `craft64-brew-run <cmd>` or inside the `Homebrew Linux` interactive shell.
+- Runs upstream Homebrew for ARM64 Linux (`arm64_linux`) with Portable Ruby inside `craft64 shell` (backed by `craft64 --desktop --rootfs "$HOME/Applications/desktop-rootfs"`).
+- Installs unmodified `arm64_linux` bottles via `craft64 shell brew install <formula>`; installed commands in `$HOME/.brew/bin/` run directly inside `craft64 shell` or transparently via `binfmt_misc` (with cross-host/rootfs `PT_INTERP` symlink resolution).
 
 ## Setup
 
@@ -26,24 +26,26 @@ RV64_HOST=<user@rv64-host> ./tools/linux/setup-homebrew-arm64.sh
 ## Usage
 
 ```sh
-craft64-brew --version
-craft64-brew search jq
-craft64-brew install hello
-craft64-brew-run hello
-craft64-brew install figlet
-craft64-brew-run figlet "Linux Brew"
+# Enter interactive ARM64 Linux shell (with $HOME/.brew/bin on PATH):
+craft64 shell
+
+# Or invoke commands directly from the host shell:
+craft64 shell brew --version
+craft64 shell brew search jq
+craft64 shell brew install hello
+craft64 shell hello
+craft64 shell brew install figlet
+craft64 shell figlet "Linux Brew"
 ```
 
 ## Desktop Integration
 
-`setup-homebrew-arm64.sh` installs a `128x128` icon (`craft64-linux-homebrew.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-linux-homebrew.desktop`, and `$HOME/Desktop/Homebrew-Linux.desktop` (`Name=Homebrew Linux`). Opening the terminal puts `brew` and every installed ARM64 Linux formula shim directly on `PATH`.
+`setup-homebrew-arm64.sh` installs a `128x128` icon (`craft64-linux-homebrew.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-linux-homebrew.desktop`, and `$HOME/Desktop/Homebrew-Linux.desktop` (`Name=Homebrew Linux`). Opening the terminal launches `craft64 shell` with `brew` and every installed ARM64 Linux formula directly on `PATH`.
 
 ## Cleanup
 
 ```sh
 rm -rf "$HOME/.brew" \
-       "$HOME/.local/bin/craft64-brew" \
-       "$HOME/.local/bin/craft64-brew-run" \
        "$HOME/Applications/icons/craft64-linux-homebrew.png" \
        "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-linux-homebrew.png" \
        "${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-linux-homebrew.desktop" \

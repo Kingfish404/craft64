@@ -14,7 +14,7 @@ Provision `$HOME/Applications/android-rootfs` without `root` privileges using [s
 RV64_HOST=<user@rv64-host> ./tools/android/setup-rootfs.sh
 ```
 
-To also install the NDK threading, TLS, `dlopen`/`dlclose` reload, and C++ exception verification utility (`craft64-android-ndk-check`), run:
+To also install the NDK threading, TLS, `dlopen`/`dlclose` reload, and C++ exception verification utility (`ndk-check`), run:
 
 ```sh
 RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
@@ -29,28 +29,17 @@ RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
   - `/linkerconfig/ld.config.txt` mapping `/system/bin/`, `/system/xbin/`, `/data/local/tmp/`, and `/apex/com.android.art/bin/`
   - Relative `/apex/*` symlinks pointing to `../system/apex/*`
 
-## 3. Launcher Script
+## 3. Running via `craft64 shell android`
 
-`tools/android/setup-apps.sh` installs `$HOME/Applications/android/run-android-toybox.sh` and symlinks `$HOME/.local/bin/craft64-android-toybox`:
-
-```sh
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="${CRAFT64_BIN:-$HOME/.local/bin/craft64}"
-ROOTFS="${CRAFT64_ANDROID_ROOTFS:-$HOME/Applications/android-rootfs}"
-exec "$CRAFT64" --desktop --rootfs "$ROOTFS" \
-	"$ROOTFS/system/bin/toybox" "$@"
-```
-
-## 4. Verification
+`tools/android/setup-apps.sh` installs `ndk-check` alongside `/system/bin/toybox` inside `$HOME/Applications/android-rootfs/system/bin/`. Both are invoked directly through `craft64 shell android`:
 
 ```sh
 # 1. Verify Bionic dynamic linking (with and without host libc/libm thunks):
-craft64-android-toybox echo ANDROID_TOYBOX_OK
-CRAFT64_HOST_THUNKS=0 craft64-android-toybox uname -m
+craft64 shell android -- toybox echo ANDROID_TOYBOX_OK
+CRAFT64_HOST_THUNKS=0 craft64 shell android -- toybox uname -m
 
 # 2. Verify multi-threaded pthreads, _Thread_local TLS, errno, 3x dlopen/dlclose, and C++ exceptions:
-craft64-android-ndk-check
+craft64 shell android -- ndk-check
 ```
 
 Expected output:

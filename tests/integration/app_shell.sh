@@ -682,6 +682,50 @@ out_ctr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" C
 	"$SHELL_TOOL" container --backend podman --image alpine:latest -- uname -m)"
 printf '%s\n' "$out_ctr" | grep -q '^podman:rootfs=UNSET:args=run --rm .*--arch arm64 alpine:latest uname -m$'
 
+# Mock docker backend: ephemeral run, running-container attach, stopped-container start+exec, --ephemeral, and auto-detection.
+cat >"$WORK/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "container" ] && [ "${2:-}" = "inspect" ]; then
+	name="${5:-}"
+	case "$name" in
+		running-box) printf 'true\n'; exit 0 ;;
+		stopped-box) printf 'false\n'; exit 0 ;;
+		*) exit 1 ;;
+	esac
+fi
+if [ "${1:-}" = "start" ]; then
+	printf 'started:%s\n' "${2:-}" >>"${MOCK_DOCKER_LOG:?}"
+	exit 0
+fi
+printf 'docker:rootfs=%s:args=%s\n' "${CRAFT64_ROOTFS:-UNSET}" "$*"
+EOF
+chmod +x "$WORK/bin/docker"
+out_dkr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+	"$SHELL_TOOL" container --backend docker --image alpine:latest -- uname -m)"
+printf '%s\n' "$out_dkr" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
+out_dkr_run="$(CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+	"$SHELL_TOOL" container --backend docker --name running-box -- id)"
+printf '%s\n' "$out_dkr_run" | grep -q '^docker:rootfs=UNSET:args=exec .*running-box id$'
+out_dkr_eph="$(CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+	"$SHELL_TOOL" container --backend docker --name running-box --ephemeral --image ubuntu:24.04 -- id)"
+printf '%s\n' "$out_dkr_eph" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 ubuntu:24.04 id$'
+: >"$WORK/docker-start.log"
+out_dkr_stop="$(MOCK_DOCKER_LOG="$WORK/docker-start.log" CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+	"$SHELL_TOOL" container --backend docker --name stopped-box -- id)"
+grep -qx 'started:stopped-box' "$WORK/docker-start.log"
+printf '%s\n' "$out_dkr_stop" | grep -q '^docker:rootfs=UNSET:args=exec .*stopped-box id$'
+# Environment override CRAFT64_CONTAINER_BACKEND=docker and auto-detection fallback.
+out_dkr_env="$(CRAFT64_CONTAINER_BACKEND=docker CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+	"$SHELL_TOOL" container --image alpine:latest -- uname -m)"
+printf '%s\n' "$out_dkr_env" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
+if [ ! -x /usr/bin/podman ] && [ ! -x /bin/podman ]; then
+	mkdir -p "$WORK/bin-docker-only"
+	ln -sf "$WORK/bin/docker" "$WORK/bin-docker-only/docker"
+	out_dkr_auto="$(PATH="$WORK/bin-docker-only:/usr/bin:/bin" CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
+		"$SHELL_TOOL" container --image alpine:latest -- uname -m)"
+	printf '%s\n' "$out_dkr_auto" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
+fi
+
 # --- Pure-shell Bash completion test (functional + latency) & Zsh syntax check ---
 comp_out="$(bash -c '
 	source "'"$BASH_COMP"'"
@@ -697,10 +741,15 @@ comp_out="$(bash -c '
 	COMP_CWORD=5
 	_craft64
 	printf "COMPS:%s\n" "${COMPREPLY[*]}"
+	COMP_WORDS=(craft64 shell container --backend "")
+	COMP_CWORD=4
+	_craft64
+	printf "BACKENDS:%s\n" "${COMPREPLY[*]}"
 ')"
 printf '%s\n' "$comp_out" | grep -q 'TOP:.*app.*shell.*binfmt'
 printf '%s\n' "$comp_out" | grep -q 'IDS:.*wps'
 printf '%s\n' "$comp_out" | grep -q 'COMPS:.*et'
+printf '%s\n' "$comp_out" | grep -q 'BACKENDS:.*podman.*docker.*nerdctl.*distrobox'
 if command -v zsh >/dev/null 2>&1; then
 	zsh -n "$BASE/tools/completions/_craft64"
 fi

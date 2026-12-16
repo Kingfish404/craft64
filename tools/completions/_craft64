@@ -158,8 +158,12 @@ _craft64_shell_cmd() {
 		'--prefix[Darwin prefix]:dir:_files -/' \
 		'--image[Container image]:image:' \
 		'--name[Container name]:name:' \
-		'--backend[Container backend]:backend:(auto podman distrobox)' \
+		'--backend[Container backend]:backend:(auto podman docker nerdctl distrobox)' \
 		'--ephemeral[Start fresh --rm container]' \
+		'--terminal[Open in host terminal emulator when launched without a TTY]' \
+		'--hold[Wait for Enter before closing after command exits]' \
+		'--gui[Auto-configure X11 DISPLAY/XAUTHORITY and graphics thunks]' \
+		'--title[Window title for GUI launches]:title:' \
 		'--help[Show help]'
 }
 

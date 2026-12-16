@@ -8,7 +8,7 @@
 | Upstream source | `ggml-org/llama.cpp` (`llama-simple`, `llama-bench`) |
 | Default model | `SmolLM2-135M-Instruct-Q4_K_M.gguf` (~100 MiB) |
 | Install path | `$HOME/Applications/android-rootfs/system/bin/llama-{simple,bench}` & `$HOME/Applications/android/models/` |
-| Launchers | `craft64-android-llama`, `craft64-android-llama-bench` |
+| Entrypoint | `craft64 shell android` (`llama-simple`, `llama-bench`) |
 
 ## Overview
 
@@ -30,15 +30,14 @@ RV64_HOST=<user@rv64-host> ./tools/android/setup-llama.sh
 ## Launch & Verification
 
 ```sh
-# Text completion (default prompt, 32 tokens):
-craft64-android-llama
-
-# Custom prompt:
-craft64-android-llama -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
+# Text completion (32 tokens):
+craft64 shell android -- llama-simple \
+  -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
   -n 32 "RISC-V is an open instruction set architecture that"
 
 # Multi-threaded throughput benchmark (pp32 / tg16):
-craft64-android-llama-bench -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
+craft64 shell android -- llama-bench \
+  -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
   -p 32 -n 16 -r 2 -t "$(nproc)"
 ```
 
@@ -50,8 +49,6 @@ craft64-android-llama-bench -m "$HOME/Applications/android/models/SmolLM2-135M-I
 
 ```sh
 rm -f "$HOME/Applications/android-rootfs/system/bin/llama-"{simple,bench} \
-      "$HOME/Applications/android/"{run-android-llama,run-android-llama-bench,demo-android-llama,launch-android-llama-desktop}.sh \
-      "$HOME/.local/bin/craft64-android-llama"{,-bench} \
       "$HOME/Applications/icons/craft64-android-llama.png" \
       "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-android-llama.png" \
       "${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-llama.desktop" \

@@ -8,7 +8,7 @@ set -euo pipefail
 #    xz, bzip2, file, patchelf, gawk, sed, grep, findutils, diffutils, patch,
 #    procps, ca-certificates) and extracts them into desktop-rootfs.
 # 2) Clones Homebrew/brew and pre-seeds official arm64_linux Portable Ruby.
-# 3) Installs $HOME/.local/bin/craft64-brew and $HOME/.local/bin/craft64-brew-run.
+# 3) Configures desktop integration launching `craft64 shell` with $HOME/.brew/bin on PATH.
 #
 # Usage:
 #   ./tools/linux/setup-homebrew-arm64.sh [--rootfs DIR] [--prefix DIR] [--no-test]
@@ -271,120 +271,15 @@ if [[ -r /etc/ssl/certs/ca-certificates.crt ]]; then
 	cp -f /etc/ssl/certs/ca-certificates.crt "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
 fi
 
-cat >"$BIN_DIR/craft64-brew" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-ROOTFS="\${CRAFT64_ROOTFS:-$ROOTFS}"
-export HOMEBREW_PREFIX="\${HOMEBREW_PREFIX:-$PREFIX}"
-export HOMEBREW_CELLAR="\$HOMEBREW_PREFIX/Cellar"
-export HOMEBREW_REPOSITORY="\$HOMEBREW_PREFIX"
-export HOMEBREW_NO_AUTO_UPDATE="\${HOMEBREW_NO_AUTO_UPDATE:-1}"
-export HOMEBREW_NO_ANALYTICS=1
-export HOMEBREW_NO_ENV_HINTS=1
-export HOMEBREW_FORCE_VENDOR_RUBY=1
-export HOMEBREW_CURL_PATH="/usr/bin/curl"
-export HOMEBREW_GIT_PATH="/usr/bin/git"
-export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
-export PATH="\$HOMEBREW_PREFIX/bin:\$HOMEBREW_PREFIX/sbin:/usr/local/bin:/usr/bin:/bin"
-rc=0
-"\$CRAFT64" --desktop --rootfs "\$ROOTFS" -- "\$ROOTFS/usr/bin/bash" "\$HOMEBREW_PREFIX/bin/brew" "\$@" || rc=\$?
-if [[ -e "\$ROOTFS/lib/ld-linux-aarch64.so.1" ]]; then
-	mkdir -p "\$HOMEBREW_PREFIX/lib"
-	ln -sfn "\$ROOTFS/lib/ld-linux-aarch64.so.1" "\$HOMEBREW_PREFIX/lib/ld.so"
-fi
-mkdir -p "\$HOMEBREW_PREFIX/shims"
-ln -sfn "\$HOME/.local/bin/craft64-brew" "\$HOMEBREW_PREFIX/shims/brew"
-for f in "\$HOMEBREW_PREFIX/bin"/*; do
-	[[ -e "\$f" ]] || continue
-	b="\$(basename "\$f")"
-	[[ "\$b" == "brew" ]] && continue
-	printf '#!/usr/bin/env bash\nexec "%s/craft64-brew-run" "%s" "\$@"\n' "$BIN_DIR" "\$b" >"\$HOMEBREW_PREFIX/shims/\$b"
-	chmod 755 "\$HOMEBREW_PREFIX/shims/\$b"
-done
-exit \$rc
-EOF
-
-cat >"$BIN_DIR/craft64-brew-run" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ \$# -lt 1 ]]; then
-	echo "Usage: craft64-brew-run <brew-installed-command> [args...]" >&2
-	exit 2
-fi
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-ROOTFS="\${CRAFT64_ROOTFS:-$ROOTFS}"
-PREFIX="\${HOMEBREW_PREFIX:-$PREFIX}"
-if [[ -e "\$ROOTFS/lib/ld-linux-aarch64.so.1" ]]; then
-	mkdir -p "\$PREFIX/lib"
-	ln -sfn "\$ROOTFS/lib/ld-linux-aarch64.so.1" "\$PREFIX/lib/ld.so"
-fi
-CMD="\$1"
-shift
-if [[ "\$CMD" == /* ]]; then
-	TARGET="\$CMD"
-elif [[ -x "\$PREFIX/bin/\$CMD" ]]; then
-	TARGET="\$PREFIX/bin/\$CMD"
-elif [[ -x "\$PREFIX/sbin/\$CMD" ]]; then
-	TARGET="\$PREFIX/sbin/\$CMD"
-else
-	echo "Command not found in \$PREFIX/bin: \$CMD" >&2
-	exit 127
-fi
-export LD_LIBRARY_PATH="\$PREFIX/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-export PATH="\$PREFIX/bin:\$PREFIX/sbin:/usr/local/bin:/usr/bin:/bin"
-exec "\$CRAFT64" --desktop --rootfs "\$ROOTFS" -- "\$TARGET" "\$@"
-EOF
-
-chmod 755 "$BIN_DIR/craft64-brew" "$BIN_DIR/craft64-brew-run"
-
-mkdir -p "$PREFIX/shims"
-ln -sfn "$BIN_DIR/craft64-brew" "$PREFIX/shims/brew"
-for f in "$PREFIX/bin"/*; do
-	[[ -e "$f" ]] || continue
-	b="$(basename "$f")"
-	[[ "$b" == "brew" ]] && continue
-	printf '#!/usr/bin/env bash\nexec "%s/craft64-brew-run" "%s" "$@"\n' "$BIN_DIR" "$b" >"$PREFIX/shims/$b"
-	chmod 755 "$PREFIX/shims/$b"
-done
+# Remove legacy host wrappers, shims and launcher scripts; Linux Homebrew runs directly via `craft64 shell`.
+rm -f "$BIN_DIR/craft64-brew" "$BIN_DIR/craft64-brew-run" \
+	"$PREFIX/demo-linux-homebrew.sh" "$PREFIX/launch-linux-homebrew-desktop.sh"
+rm -rf "$PREFIX/shims"
 
 ICON_DIR="$HOME/Applications/icons"
 XDG_ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
 XDG_APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$ICON_DIR" "$XDG_ICONS" "$XDG_APPS"
-
-cat >"$PREFIX/demo-linux-homebrew.sh" <<EOF
-#!/usr/bin/env bash
-set -u
-export PATH="$PREFIX/shims:$BIN_DIR:\$PATH"
-printf '\033[1;32m============================================================\033[0m\n'
-printf '\033[1;32m  Homebrew Linux ARM64 (arm64_linux)\033[0m\n'
-printf '\033[1;32m============================================================\033[0m\n\n'
-brew --version
-printf '\n\033[1;36mInstalled formulae:\033[0m\n'
-brew list --formula 2>/dev/null || true
-printf '\n\033[1;32mTry:\033[0m brew search cowsay | brew install hello && hello | brew install figlet && figlet "Linux Brew"\n\n'
-cat >"$PREFIX/shims/bashrc" <<'RC'
-export PS1='\[\e[1;32m\]linux-brew\[\e[0m\]:\w\$ '
-RC
-exec bash --noprofile --rcfile "$PREFIX/shims/bashrc" -i
-EOF
-
-cat >"$PREFIX/launch-linux-homebrew-desktop.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-DEMO="$PREFIX/demo-linux-homebrew.sh"
-if [[ -t 0 && -t 1 ]]; then
-	exec "\$DEMO"
-fi
-for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
-	if command -v "\$term" >/dev/null 2>&1; then
-		exec "\$term" -e "\$DEMO"
-	fi
-done
-exec "\$DEMO"
-EOF
-chmod 755 "$PREFIX/demo-linux-homebrew.sh" "$PREFIX/launch-linux-homebrew-desktop.sh"
 
 python3 - "$ICON_DIR/craft64-linux-homebrew.png" <<'PY'
 import struct, sys, zlib
@@ -424,7 +319,7 @@ cat >"$XDG_APPS/craft64-linux-homebrew.desktop" <<EOF
 Type=Application
 Name=Homebrew Linux
 Comment=Homebrew package manager for ARM64 Linux (arm64_linux)
-Exec=$PREFIX/launch-linux-homebrew-desktop.sh
+Exec=$BIN_DIR/craft64 shell --terminal
 Icon=$XDG_ICONS/craft64-linux-homebrew.png
 Terminal=false
 Categories=System;TerminalEmulator;
@@ -432,18 +327,11 @@ EOF
 chmod 755 "$XDG_APPS/craft64-linux-homebrew.desktop"
 if [[ -d "$HOME/Desktop" ]]; then
 	install -m 755 "$XDG_APPS/craft64-linux-homebrew.desktop" "$HOME/Desktop/Homebrew-Linux.desktop"
-	if command -v gio >/dev/null 2>&1; then
-		bus="${DBUS_SESSION_BUS_ADDRESS:-}"
-		[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Homebrew-Linux.desktop" metadata::trust true 2>/dev/null || true
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Homebrew-Linux.desktop" metadata::trusted true 2>/dev/null || true
-	fi
-	sleep 0.1
-	touch -c "$HOME/Desktop/Homebrew-Linux.desktop"
+	command -v craft64-trust-desktop >/dev/null 2>&1 && craft64-trust-desktop "$HOME/Desktop/Homebrew-Linux.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_APPS" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
-echo "[homebrew-arm64] installed craft64-brew, craft64-brew-run, and Homebrew Linux desktop launcher"
+echo "[homebrew-arm64] installed Homebrew Linux ARM64 (enter via: craft64 shell)"
 SH
 }
 
@@ -469,9 +357,9 @@ if [[ -n "$RV64_HOST" ]]; then
 		ssh "$RV64_HOST" 'bash -s' <<'EOF'
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
-craft64-brew --version
-craft64-brew install hello
-craft64-brew-run hello
+craft64 shell brew --version
+craft64 shell brew install hello
+craft64 shell hello
 EOF
 	fi
 else

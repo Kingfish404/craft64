@@ -204,7 +204,7 @@ static bool handle_math(c64_darwin_process *p, uint16_t sym_id) {
 static bool handle_posix_fd(c64_darwin_process *p, c64_guest_context *c, uint16_t sym_id) {
 	switch (sym_id) {
 	case DSYM_OPEN: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		int lflags = darwin_open_flags_to_linux((uint32_t)c->x[1]);
 		mode_t mode = 0666;
 		if (lflags & O_CREAT) {
@@ -632,7 +632,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 	switch (sym_id) {
 	case DSYM_STAT:
 	case DSYM_LSTAT: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		struct stat st;
 		int r = path ? (sym_id == DSYM_STAT ? stat(path, &st) : lstat(path, &st)) : -1;
 		int saved = errno;
@@ -663,7 +663,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 		return true;
 	}
 	case DSYM_READLINK: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		uint64_t dst = c->x[1], cap = c->x[2];
 		if (!path || cap == 0) {
 			free(path);
@@ -690,7 +690,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 		return true;
 	}
 	case DSYM_REALPATH: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		uint64_t dst = c->x[1];
 		char resolved[PATH_MAX];
 		char *r = path ? realpath(path, resolved) : nullptr;
@@ -711,7 +711,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 	}
 	case DSYM_REMOVE:
 	case DSYM_UNLINK: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		int r = path ? (sym_id == DSYM_UNLINK ? unlink(path) : remove(path)) : -1;
 		int saved = errno;
 		free(path);
@@ -722,8 +722,9 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 	}
 	case DSYM_RENAME:
 	case DSYM_SYMLINK: {
-		char *a = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
-		char *b = c64_darwin_read_cstr(p->vm, c->x[1], 4096u);
+		char *a = sym_id == DSYM_RENAME ? c64_darwin_read_path(p->vm, c->x[0])
+										: c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *b = c64_darwin_read_path(p->vm, c->x[1]);
 		int r = (a && b) ? (sym_id == DSYM_RENAME ? rename(a, b) : symlink(a, b)) : -1;
 		int saved = errno;
 		free(a);
@@ -734,7 +735,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 		return true;
 	}
 	case DSYM_MKDIR: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		int r = path ? mkdir(path, (mode_t)(c->x[1] & 07777u)) : -1;
 		int saved = errno;
 		free(path);
@@ -744,7 +745,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 		return true;
 	}
 	case DSYM_CHDIR: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		int r = path ? chdir(path) : -1;
 		int saved = errno;
 		free(path);
@@ -776,7 +777,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 		return true;
 	}
 	case DSYM_UTIMES: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		struct timeval tv[2];
 		struct timeval *tvp = nullptr;
 		if (c->x[1]) {
@@ -805,7 +806,7 @@ static bool handle_posix_fs(c64_darwin_process *p, c64_guest_context *c, uint16_
 static bool handle_posix_dir(c64_darwin_process *p, c64_guest_context *c, uint16_t sym_id) {
 	switch (sym_id) {
 	case DSYM_OPENDIR: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		DIR *d = path ? opendir(path) : nullptr;
 		int saved = errno;
 		free(path);

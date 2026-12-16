@@ -9,7 +9,7 @@ The dynamic `craft64` launcher exposes three fixed Git-style subcommands that fo
 | Subcommand | Helper | Purpose |
 | --- | --- | --- |
 | `app` | `craft64-app` | Validate, register, locally install/uninstall, launch (with dry-run JSON plan), inspect status, and stop registered applications. |
-| `shell` | `craft64-shell` | Enter an interactive ARM64 shell (`linux`, `android`, `darwin`, or `container`). |
+| `shell` | `craft64-shell` | Enter an interactive ARM64 shell (`linux`, `android`, `darwin`, or `container` via `podman`, `docker`, `nerdctl`, or `distrobox`). |
 | `binfmt` | `craft64-binfmt` | Print, inspect container readiness, register, reload, or remove Linux `binfmt_misc` entries (AArch64 ELF and optional ARM64 Mach-O; see [binfmt.md](binfmt.md)). |
 
 ## Launcher options
@@ -57,7 +57,7 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 
 | Variable | Behavior |
 | --- | --- |
-| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes the guest binary's `PT_INTERP` via `pread` and resolves candidates under guest symlink semantics (`c64_root_file`): `linker64` probes `CRAFT64_ANDROID_ROOTFS` and Android rootfs paths, `ld-musl-aarch64` probes `CRAFT64_ATL_ROOTFS` and standard paths, `ld-linux-aarch64` probes desktop/standard paths, and static ELFs use `/` under `binfmt_misc` or run directly without assuming glibc on the host. |
+| `CRAFT64_ROOTFS` | Default guest rootfs directory, `off` or empty to disable automatic discovery. Overridden by `--rootfs`. When neither is set, the launcher probes the guest binary's `PT_INTERP` via `pread` and validates candidates against an AArch64 `ET_DYN` interpreter (`c64_root_open_interp`): `linker64` probes `CRAFT64_ANDROID_ROOTFS` and Android rootfs paths, `ld-musl-aarch64` probes `CRAFT64_ATL_ROOTFS` and standard paths, `ld-linux-aarch64` probes desktop/standard paths, and under `--desktop` non-system host `PT_INTERP` paths (such as Homebrew bottles symlinking to `/lib/ld-linux-aarch64.so.1` or bundling a standalone ARM64 loader) follow host symlinks into the guest rootfs with a shared 40-hop budget without selecting host `/` unless it provides a valid AArch64 system loader. Static ELFs use `/` under `binfmt_misc` or run directly without assuming glibc on the host. |
 | `CRAFT64_ANDROID_ROOTFS` | Optional Android Bionic rootfs override probed automatically when an ELF requests `linker64`. |
 | `CRAFT64_ATL_ROOTFS` | Optional Alpine musl / ATL rootfs override probed automatically when an ELF requests `ld-musl-aarch64.so.1`. |
 | `CRAFT64_NO_SUBCMD` | Set to `1` to bypass top-level subcommand forwarding (`app`, `shell`, `binfmt`) and always parse `argv[1]` as a guest program. |

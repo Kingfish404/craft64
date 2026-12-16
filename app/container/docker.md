@@ -35,7 +35,20 @@ docker buildx version
 
 ## Running Unmodified ARM64 Containers
 
-### 1. Alpine & Ubuntu Smoke Checks
+### 1. Unified `craft64 shell container` (Docker & `nerdctl`)
+
+Once `craft64-static` is registered, `craft64 shell container` automatically uses `docker` (or `nerdctl`) when installed, or you can select it explicitly with `--backend docker` (or `CRAFT64_CONTAINER_BACKEND=docker`):
+
+```sh
+# Ephemeral Alpine ARM64 shell or one-shot command via Docker:
+craft64 shell container --backend docker --image alpine:latest -- uname -m
+
+# Attach to an existing named Docker container (starts it if stopped):
+docker run -d --name craft64-arm64 --platform linux/arm64 ubuntu:24.04 sleep infinity
+craft64 shell container --backend docker --name craft64-arm64 -- dpkg --print-architecture
+```
+
+### 2. Alpine & Ubuntu Smoke Checks
 
 ```sh
 docker run --rm --platform linux/arm64 alpine uname -m
@@ -47,7 +60,7 @@ docker run --rm --platform linux/arm64 ubuntu:24.04 /bin/bash -lc '
 '
 ```
 
-### 2. Multi-Process & Build Workloads
+### 3. Multi-Process, Compose & Persistent SHM Cache
 
 ```sh
 docker run --rm --platform linux/arm64 --shm-size=512m ubuntu:24.04 /bin/bash -lc '
@@ -57,9 +70,29 @@ docker run --rm --platform linux/arm64 --shm-size=512m ubuntu:24.04 /bin/bash -l
 '
 ```
 
-### 3. Building ARM64 Images with `docker buildx`
+To reuse CRaft64's shared translation cache across repeated `docker run` invocations (Strategy B in [README.md](README.md)), bind-mount a host directory into `/dev/shm/craft64-0`:
 
-Because `craft64-static` is registered at the kernel level with `POCF`, both the default `docker` driver and `docker-container` BuildKit builders execute ARM64 `RUN` instructions transparently:
+```sh
+mkdir -p -m 700 /dev/shm/craft64-containers
+docker run --rm --platform linux/arm64 \
+	-v /dev/shm/craft64-containers:/dev/shm/craft64-0:rw \
+	ubuntu:24.04 uname -m
+```
+
+In `compose.yaml` (`docker compose`), set `platform: linux/arm64` per service so ARM64 and native RV64 services can coexist in the same stack:
+
+```yaml
+services:
+  arm64-tool:
+    image: ubuntu:24.04
+    platform: linux/arm64
+    shm_size: 256m
+    command: ["uname", "-m"]
+```
+
+### 4. Building ARM64 Images with `docker buildx` or `docker build`
+
+Because `craft64-static` is registered at the kernel level with `POCF`, both `docker buildx` (default `docker` driver or `docker-container` BuildKit builder) and classic `docker build --platform linux/arm64` execute ARM64 `RUN` instructions transparently:
 
 ```sh
 tmpdir=$(mktemp -d)
@@ -69,7 +102,11 @@ RUN uname -m > /etc/built-arch && grep -qx aarch64 /etc/built-arch
 CMD ["cat", "/etc/built-arch"]
 EOF
 
-docker buildx build --platform linux/arm64 --load -t craft64-demo-arm64:local "$tmpdir"
+if docker buildx version >/dev/null 2>&1; then
+	docker buildx build --platform linux/arm64 --load -t craft64-demo-arm64:local "$tmpdir"
+else
+	docker build --platform linux/arm64 -t craft64-demo-arm64:local "$tmpdir"
+fi
 docker run --rm --platform linux/arm64 craft64-demo-arm64:local
 rm -rf "$tmpdir"
 ```

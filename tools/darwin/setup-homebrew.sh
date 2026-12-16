@@ -76,119 +76,15 @@ XDG_ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
 XDG_APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$PREFIX/Cellar" "$PREFIX/Caskroom" "$PREFIX/shims" "$BIN_DIR" "$ICON_DIR" "$XDG_ICONS" "$XDG_APPS"
 
-cat >"$BIN_DIR/craft64-macos-brew-run" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ \$# -lt 1 ]]; then
-	echo "Usage: craft64-macos-brew-run <macos-brew-command> [args...]" >&2
-	exit 2
-fi
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-PREFIX="\${HOMEBREW_MACOS_PREFIX:-$PREFIX}"
-CMD="\$1"
-shift
-if [[ "\$CMD" == /* ]]; then
-	TARGET="\$CMD"
-elif [[ -x "\$PREFIX/bin/\$CMD" ]]; then
-	TARGET="\$PREFIX/bin/\$CMD"
-elif [[ -x "\$PREFIX/sbin/\$CMD" ]]; then
-	TARGET="\$PREFIX/sbin/\$CMD"
-else
-	echo "Command not found in \$PREFIX/bin: \$CMD" >&2
-	exit 127
-fi
-export CRAFT64_DARWIN_PREFIX="\$PREFIX"
-extra_args=()
-# Route-A convenience until Route B maps /opt/homebrew -> \$CRAFT64_DARWIN_PREFIX in src/os/darwin/.
-if [[ "\$(basename "\$TARGET")" == "figlet" ]]; then
-	has_d=0
-	for a in "\$@"; do
-		[[ "\$a" == "-d" || "\$a" == -d* ]] && has_d=1 && break
-	done
-	if [[ "\$has_d" -eq 0 && -d "\$PREFIX/opt/figlet/share/figlet/fonts" ]]; then
-		extra_args=(-d "\$PREFIX/opt/figlet/share/figlet/fonts")
-	fi
-fi
-magic="\$(od -An -tx1 -N4 "\$TARGET" 2>/dev/null | tr -d ' \n')"
-case "\$magic" in
-cffaedfe|feedfacf|cafebabe|bebafeca)
-	exec "\$CRAFT64" --desktop -- "\$TARGET" "\${extra_args[@]}" "\$@"
-	;;
-*)
-	export PATH="\$PREFIX/shims:$BIN_DIR:\$PATH"
-	exec "\$TARGET" "\${extra_args[@]}" "\$@"
-	;;
-esac
-EOF
-chmod 755 "$BIN_DIR/craft64-macos-brew-run"
+mkdir -p "$PREFIX/libexec" "$PREFIX/shims"
+ln -sfn "$PREFIX/libexec/brew-driver" "$PREFIX/shims/brew"
 
-# Convenience entrypoints delegating to unmodified Homebrew Cellar links.
-for pair in "figlet:figlet" "tree:tree" "qjs:qjs" "tetris:tetris" "cmatrix:cmatrix" "clock:tty-clock"; do
-	alias_name="${pair%%:*}"
-	cmd_name="${pair#*:}"
-	cat >"$BIN_DIR/craft64-macos-$alias_name" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-exec "$BIN_DIR/craft64-macos-brew-run" "$cmd_name" "\$@"
-EOF
-	chmod 755 "$BIN_DIR/craft64-macos-$alias_name"
-done
-
-cat >"$PREFIX/demo-macos-homebrew.sh" <<EOF
-#!/usr/bin/env bash
-set -u
-export PATH="$PREFIX/shims:$BIN_DIR:\$PATH"
-printf '\033[1;33m============================================================\033[0m\n'
-printf '\033[1;33m  Homebrew macOS Apple Silicon (arm64_sequoia)\033[0m\n'
-printf '\033[1;33m============================================================\033[0m\n\n'
-command -v figlet >/dev/null 2>&1 && figlet "macOS Brew"
-brew --version
-printf '\n\033[1;36mInstalled Apple Silicon formulae:\033[0m\n'
-brew list --formula 2>/dev/null || true
-if command -v qjs >/dev/null 2>&1; then
-	printf '\n\033[1;36mQuickJS ES2023 (arm64_sequoia):\033[0m\n'
-	qjs -e 'const t0=Date.now(); let s=0n; for(let i=1n;i<=5000n;i++) s+=i*i; console.log("QuickJS BigInt sumSq(5000) =", s.toString(), "in", (Date.now()-t0)+"ms");'
-fi
-printf '\n\033[1;33mTry:\033[0m brew search game | brew info sl | brew install sl && sl | brew install ninvaders && ninvaders\n'
-printf '\033[1;33mPreinstalled:\033[0m tetris, cmatrix, tty-clock -c -s -C 6, figlet, tree, qjs\n\n'
-cat >"$PREFIX/shims/bashrc" <<'RC'
-export PS1='\[\e[1;33m\]macos-brew\[\e[0m\]:\w\$ '
-RC
-exec bash --noprofile --rcfile "$PREFIX/shims/bashrc" -i
-EOF
-
-cat >"$PREFIX/launch-macos-homebrew-desktop.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-DEMO="$PREFIX/demo-macos-homebrew.sh"
-if [[ -t 0 && -t 1 ]]; then
-	exec "\$DEMO"
-fi
-for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
-	if command -v "\$term" >/dev/null 2>&1; then
-		exec "\$term" -e "\$DEMO"
-	fi
-done
-exec "\$DEMO"
-EOF
-
-cat >"$PREFIX/launch-macos-tetris-desktop.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-APP="$BIN_DIR/craft64-macos-tetris"
-if [[ -t 0 && -t 1 ]]; then
-	exec "\$APP"
-fi
-for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
-	if command -v "\$term" >/dev/null 2>&1; then
-		exec "\$term" -e "\$APP"
-	fi
-done
-exec "\$APP"
-EOF
-
-chmod 755 "$PREFIX/demo-macos-homebrew.sh" "$PREFIX/launch-macos-homebrew-desktop.sh" "$PREFIX/launch-macos-tetris-desktop.sh"
-ln -sfn "$PREFIX/launch-macos-homebrew-desktop.sh" "$BIN_DIR/craft64-macos-homebrew"
+# Remove legacy wrappers and launcher scripts; enter directly via `craft64 shell darwin`.
+rm -f "$BIN_DIR"/craft64-macos-* \
+	"$PREFIX/libexec/brew-run" \
+	"$PREFIX/demo-macos-homebrew.sh" \
+	"$PREFIX/launch-macos-homebrew-desktop.sh" \
+	"$PREFIX/launch-macos-tetris-desktop.sh"
 
 python3 - "$ICON_DIR/craft64-macos-homebrew.png" <<'PY'
 import struct, sys, zlib
@@ -269,7 +165,7 @@ cat >"$XDG_APPS/craft64-macos-homebrew.desktop" <<EOF
 Type=Application
 Name=Homebrew macOS
 Comment=Homebrew package manager for Apple Silicon (arm64_sequoia)
-Exec=$PREFIX/launch-macos-homebrew-desktop.sh
+Exec=$BIN_DIR/craft64 shell darwin --prefix $PREFIX --terminal
 Icon=$XDG_ICONS/craft64-macos-homebrew.png
 Terminal=false
 Categories=System;TerminalEmulator;
@@ -279,7 +175,7 @@ cat >"$XDG_APPS/craft64-macos-tetris.desktop" <<EOF
 Type=Application
 Name=Tetris
 Comment=Interactive color Tetris (macOS arm64)
-Exec=$PREFIX/launch-macos-tetris-desktop.sh
+Exec=$BIN_DIR/craft64 shell darwin --prefix $PREFIX --terminal -- tetris
 Icon=$XDG_ICONS/craft64-macos-tetris.png
 Terminal=false
 Categories=Game;
@@ -288,20 +184,12 @@ chmod 755 "$XDG_APPS/craft64-macos-homebrew.desktop" "$XDG_APPS/craft64-macos-te
 if [[ -d "$HOME/Desktop" ]]; then
 	install -m 755 "$XDG_APPS/craft64-macos-homebrew.desktop" "$HOME/Desktop/macOS-Homebrew.desktop"
 	install -m 755 "$XDG_APPS/craft64-macos-tetris.desktop" "$HOME/Desktop/Tetris.desktop"
-	if command -v gio >/dev/null 2>&1; then
-		bus="${DBUS_SESSION_BUS_ADDRESS:-}"
-		[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
-		for f in "$HOME/Desktop/macOS-Homebrew.desktop" "$HOME/Desktop/Tetris.desktop"; do
-			DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$f" metadata::trust true 2>/dev/null || true
-			DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$f" metadata::trusted true 2>/dev/null || true
-		done
-	fi
-	sleep 0.1
-	touch -c "$HOME/Desktop/macOS-Homebrew.desktop" "$HOME/Desktop/Tetris.desktop"
+	command -v craft64-trust-desktop >/dev/null 2>&1 && \
+		craft64-trust-desktop "$HOME/Desktop/macOS-Homebrew.desktop" "$HOME/Desktop/Tetris.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_APPS" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
-echo "[darwin-homebrew] installed craft64-macos-brew, craft64-macos-brew-run, and desktop launchers"
+echo "[darwin-homebrew] installed macOS Homebrew in $PREFIX (enter via: craft64 shell darwin)"
 SH
 }
 
@@ -312,6 +200,7 @@ PREFIX="$1"
 BIN_DIR="$2"
 RUN_TEST="$3"
 shift 3
+export PATH="$BIN_DIR:$PATH"
 missing=()
 for pkg in "$@"; do
 	if [[ ! -d "$PREFIX/Cellar/$pkg" ]]; then
@@ -320,17 +209,17 @@ for pkg in "$@"; do
 done
 if [[ "${#missing[@]}" -gt 0 ]]; then
 	echo "[darwin-homebrew] installing unmodified macOS arm64_sequoia bottles via upstream brew: ${missing[*]}"
-	HOMEBREW_MACOS_PREFIX="$PREFIX" "$BIN_DIR/craft64-macos-brew" install "${missing[@]}"
+	HOMEBREW_MACOS_PREFIX="$PREFIX" "$PREFIX/libexec/brew-driver" install "${missing[@]}"
 else
 	echo "[darwin-homebrew] showcase formulae already installed in $PREFIX/Cellar"
-	HOMEBREW_MACOS_PREFIX="$PREFIX" "$BIN_DIR/craft64-macos-brew" link --overwrite "$@" >/dev/null 2>&1 || true
+	HOMEBREW_MACOS_PREFIX="$PREFIX" "$PREFIX/libexec/brew-driver" link --overwrite "$@" >/dev/null 2>&1 || true
 fi
 if [[ "$RUN_TEST" -eq 1 ]]; then
-	HOMEBREW_MACOS_PREFIX="$PREFIX" "$BIN_DIR/craft64-macos-brew" --version
-	HOMEBREW_MACOS_PREFIX="$PREFIX" "$BIN_DIR/craft64-macos-brew" list --formula
-	"$BIN_DIR/craft64-macos-figlet" "CRaft64"
-	"$BIN_DIR/craft64-macos-tree" -L 1 "$PREFIX/Cellar"
-	"$BIN_DIR/craft64-macos-qjs" -e 'console.log("qjs-ok", 6 * 7, Math.sqrt(144))'
+	craft64 shell darwin --prefix "$PREFIX" -- brew --version
+	craft64 shell darwin --prefix "$PREFIX" -- brew list --formula
+	craft64 shell darwin --prefix "$PREFIX" -- figlet "CRaft64"
+	craft64 shell darwin --prefix "$PREFIX" -- tree -L 1 "$PREFIX/Cellar"
+	craft64 shell darwin --prefix "$PREFIX" -- qjs -e 'console.log("qjs-ok", 6 * 7, Math.sqrt(144))'
 fi
 SH
 }
@@ -339,7 +228,7 @@ ensure_upstream_brew_cache
 
 if [[ -n "$RV64_HOST" ]]; then
 	echo "[darwin-homebrew] deploying unmodified upstream Homebrew/brew to $RV64_HOST"
-	ssh "$RV64_HOST" 'mkdir -p "$HOME/.brew-macos/Library/Homebrew/vendor" "$HOME/Applications/desktop-rootfs" "$HOME/.local/bin"'
+	ssh "$RV64_HOST" 'mkdir -p "$HOME/.brew-macos/Library/Homebrew/vendor" "$HOME/.brew-macos/libexec" "$HOME/Applications/desktop-rootfs" "$HOME/.local/bin"'
 	if ! ssh "$RV64_HOST" '[[ -x "$HOME/Applications/desktop-rootfs/usr/bin/git" && -x "$HOME/Applications/desktop-rootfs/usr/bin/curl" ]]'; then
 		tar -C "$CLI_OVERLAY" --exclude=.overlay-v1.ok -czf - . | \
 			ssh "$RV64_HOST" 'tar -C "$HOME/Applications/desktop-rootfs" -xzf - --keep-directory-symlink'
@@ -352,12 +241,12 @@ if [[ -n "$RV64_HOST" ]]; then
 		tar -C "$RUBY_DIR" -czf - portable-ruby | \
 			ssh "$RV64_HOST" 'tar -C "$HOME/.brew-macos/Library/Homebrew/vendor" -xzf -'
 	fi
-	scp -q "$ROOT/tools/darwin/craft64-macos-brew" "$RV64_HOST:.local/bin/craft64-macos-brew"
-	ssh "$RV64_HOST" 'chmod 755 "$HOME/.local/bin/craft64-macos-brew"'
+	scp -q "$ROOT/tools/darwin/craft64-macos-brew" "$RV64_HOST:.brew-macos/libexec/brew-driver"
+	ssh "$RV64_HOST" 'chmod 755 "$HOME/.brew-macos/libexec/brew-driver"'
 	install_runtime_script | ssh "$RV64_HOST" 'bash -s -- "$HOME/Applications/desktop-rootfs" "$HOME/.brew-macos" "$HOME/.local/bin"'
 	seed_formulae_script | ssh "$RV64_HOST" 'bash -s -- "$HOME/.brew-macos" "$HOME/.local/bin" "'"$RUN_TEST"'" '"${FORMULAS[*]}"
 else
-	mkdir -p "$ROOTFS" "$PREFIX/Library/Homebrew/vendor" "$BIN_DIR"
+	mkdir -p "$ROOTFS" "$PREFIX/Library/Homebrew/vendor" "$PREFIX/libexec" "$BIN_DIR"
 	if [[ ! -x "$ROOTFS/usr/bin/git" || ! -x "$ROOTFS/usr/bin/curl" ]]; then
 		tar -C "$CLI_OVERLAY" --exclude=.overlay-v1.ok -cf - . | tar -C "$ROOTFS" -xf - --keep-directory-symlink
 	fi
@@ -367,7 +256,7 @@ else
 	if [[ ! -d "$PREFIX/Library/Homebrew/vendor/portable-ruby/current" ]]; then
 		cp -a "$RUBY_DIR/portable-ruby" "$PREFIX/Library/Homebrew/vendor/"
 	fi
-	install -m 755 "$ROOT/tools/darwin/craft64-macos-brew" "$BIN_DIR/craft64-macos-brew"
+	install -m 755 "$ROOT/tools/darwin/craft64-macos-brew" "$PREFIX/libexec/brew-driver"
 	install_runtime_script | bash -s -- "$ROOTFS" "$PREFIX" "$BIN_DIR"
 	CRAFT64_BIN="${CRAFT64_BIN:-$ROOT/build/host/craft64}" \
 		seed_formulae_script | bash -s -- "$PREFIX" "$BIN_DIR" "$RUN_TEST" "${FORMULAS[@]}"

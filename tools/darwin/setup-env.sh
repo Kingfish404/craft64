@@ -91,61 +91,16 @@ install -m 755 "$STAGE/macos-gfx" "$APP_DIR/macos-gfx"
 install -m 644 "$STAGE/craft64-darwin-gfx.png" "$ICON_DIR/craft64-darwin-gfx.png"
 install -m 644 "$STAGE/craft64-darwin-gfx.png" "$XDG_ICONS/craft64-darwin-gfx.png"
 
-cat >"$APP_DIR/run-darwin-probe.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="${CRAFT64_BIN:-$HOME/.local/bin/craft64}"
-DIR="$HOME/Applications/darwin"
-target="${1:-all}"
-case "$target" in
-	macos) exec "$CRAFT64" "$DIR/macos-probe" ;;
-	arm64e) exec "$CRAFT64" "$DIR/macos-arm64e-probe" ;;
-	ios) exec "$CRAFT64" "$DIR/ios-probe" ;;
-	universal) exec "$CRAFT64" "$DIR/universal-probe" ;;
-	all)
-		for bin in macos-probe macos-arm64e-probe ios-probe universal-probe; do
-			printf '%s: ' "$bin"
-			"$CRAFT64" "$DIR/$bin"
-		done
-		;;
-	*) echo "Usage: craft64-darwin-probe [all|macos|arm64e|ios|universal]" >&2; exit 2 ;;
-esac
-EOF
-
-cat >"$APP_DIR/run-darwin-gfx.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="${CRAFT64_BIN:-$HOME/.local/bin/craft64}"
-if [[ -z "${DISPLAY+x}" ]]; then
-	for sock in /tmp/.X11-unix/X*; do
-		[[ -S "$sock" && -O "$sock" ]] && { export DISPLAY=":${sock##*/X}"; break; }
-	done
-	export DISPLAY="${DISPLAY:-:0}"
-fi
-if [[ -n "${DISPLAY:-}" && -z "${XAUTHORITY:-}" ]]; then
-	auth="$(ps -eo args= | awk -v d="$DISPLAY" '
-		index($0, " " d " ") || $0 ~ (" " d "$") {
-			for (i = 1; i < NF; ++i) if ($i == "-auth") { print $(i + 1); exit }
-		}')"
-	if [[ -n "$auth" && -r "$auth" ]]; then
-		export XAUTHORITY="$auth"
-	elif [[ -r "$HOME/.Xauthority" ]]; then
-		export XAUTHORITY="$HOME/.Xauthority"
-	fi
-fi
-exec "$CRAFT64" --desktop "$HOME/Applications/darwin/macos-gfx" "$@"
-EOF
-
-chmod 755 "$APP_DIR/run-darwin-probe.sh" "$APP_DIR/run-darwin-gfx.sh"
-ln -sfn "$APP_DIR/run-darwin-probe.sh" "$BIN_DIR/craft64-darwin-probe"
-ln -sfn "$APP_DIR/run-darwin-gfx.sh" "$BIN_DIR/craft64-darwin-gfx"
+# Remove legacy wrapper scripts; Mach-O binaries run directly via `craft64 shell darwin`.
+rm -rf "$APP_DIR/bin" "$APP_DIR/run-darwin-probe.sh" "$APP_DIR/run-darwin-gfx.sh" \
+	"$BIN_DIR/craft64-darwin-probe" "$BIN_DIR/craft64-darwin-gfx"
 
 cat >"$XDG_APPS/craft64-darwin-gfx.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Darwin Graphics
 Comment=arm64e graphics showcase
-Exec=$BIN_DIR/craft64-darwin-gfx
+Exec=$BIN_DIR/craft64 shell darwin --gui -- macos-gfx
 Icon=$XDG_ICONS/craft64-darwin-gfx.png
 Terminal=false
 Categories=Graphics;
@@ -153,18 +108,11 @@ EOF
 chmod 755 "$XDG_APPS/craft64-darwin-gfx.desktop"
 if [[ -d "$HOME/Desktop" ]]; then
 	install -m 755 "$XDG_APPS/craft64-darwin-gfx.desktop" "$HOME/Desktop/Darwin-GFX.desktop"
-	if command -v gio >/dev/null 2>&1; then
-		bus="${DBUS_SESSION_BUS_ADDRESS:-}"
-		[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Darwin-GFX.desktop" metadata::trust true 2>/dev/null || true
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Darwin-GFX.desktop" metadata::trusted true 2>/dev/null || true
-	fi
-	sleep 0.1
-	touch -c "$HOME/Desktop/Darwin-GFX.desktop"
+	command -v craft64-trust-desktop >/dev/null 2>&1 && craft64-trust-desktop "$HOME/Desktop/Darwin-GFX.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_APPS" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
-echo "Installed Darwin Mach-O apps in $APP_DIR and $BIN_DIR"
+echo "Installed Darwin Mach-O apps in $APP_DIR (run via: craft64 shell darwin)"
 SH
 }
 

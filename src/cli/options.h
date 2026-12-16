@@ -2,6 +2,7 @@
 #define C64_CLI_OPTIONS_H
 
 #include "craft64/loader.h"
+#include "os/linux/personality.h"
 #include <stdio.h>
 
 typedef enum { C64_CLI_RUN, C64_CLI_HELP, C64_CLI_VERSION } c64_cli_action;
@@ -25,6 +26,7 @@ typedef struct {
 	const char *error_option;
 	bool rootfs_disabled;
 	bool binfmt_active;
+	int rootfs_probe_errno;
 	char **guest_argv;
 	char **guest_environment;
 	char **profile_owned;
@@ -55,13 +57,13 @@ typedef enum {
 
 typedef struct {
 	c64_guest_abi abi;
-	char interp[256];
+	char interp[C64_PATH_LIMIT];
 } c64_guest_probe;
 
 /* Resolve default paths without opening a channel or creating cache storage. */
 void c64_cli_default_cache(c64_cli_options *options, const char *runtime);
 [[nodiscard]] bool c64_cli_default_worker(c64_cli_options *options, const char *launcher);
-[[nodiscard]] c64_guest_probe c64_cli_probe_binary(const c64_image_config *image);
+void c64_cli_probe_binary(const c64_image_config *image, c64_guest_probe *out);
 [[nodiscard]] bool c64_cli_default_rootfs_for(c64_cli_options *options, const char *launcher,
 											const c64_guest_probe *probe);
 [[nodiscard]] bool c64_cli_default_rootfs(c64_cli_options *options, const char *launcher);

@@ -15,7 +15,6 @@ set -euo pipefail
 CRAFT64="${CRAFT64_BIN:-$(command -v craft64 || echo "$HOME/.local/bin/craft64")}"
 ROOTFS="${CRAFT64_ROOTFS:-$HOME/Applications/desktop-rootfs}"
 PREFIX="${HOMEBREW_MACOS_PREFIX:-$HOME/.brew-macos}"
-BIN_DIR="${CRAFT64_BIN_DIR:-$HOME/.local/bin}"
 MACOS_OS="${CRAFT64_MACOS_OS:-sequoia}"
 RUNTIME="${CRAFT64_MACOS_BREW_RUNTIME:-auto}"
 
@@ -65,9 +64,10 @@ run_upstream_brew() {
 
 sync_shims() {
 	local shim_dir="$PREFIX/shims"
-	local run_bin="$BIN_DIR/craft64-macos-brew-run"
-	mkdir -p "$shim_dir"
-	ln -sfn "$BIN_DIR/craft64-macos-brew" "$shim_dir/brew"
+	local libexec_dir="$PREFIX/libexec"
+	local driver_bin="$libexec_dir/brew-driver"
+	mkdir -p "$shim_dir" "$libexec_dir"
+	ln -sfn "$driver_bin" "$shim_dir/brew"
 
 	# Remove stale shims for uninstalled commands.
 	for s in "$shim_dir"/*; do
@@ -80,16 +80,24 @@ sync_shims() {
 		fi
 	done
 
-	# Create shims for every linked Homebrew command.
+	# Create direct shims invoking craft64 natively (or native scripts directly).
 	for dir in "$PREFIX/bin" "$PREFIX/sbin"; do
 		[[ -d "$dir" ]] || continue
 		for f in "$dir"/*; do
 			[[ -e "$f" ]] || continue
-			local b
+			local b magic
 			b="$(basename "$f")"
 			[[ "$b" == "brew" ]] && continue
-			printf '#!/usr/bin/env bash\nexec "%s" "%s" "$@"\n' "$run_bin" "$b" >"$shim_dir/$b"
-			chmod 755 "$shim_dir/$b"
+			magic="$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \n' || true)"
+			case "$magic" in
+			cffaedfe|feedfacf|cafebabe|bebafeca)
+				printf '#!/usr/bin/env bash\nexport CRAFT64_DARWIN_PREFIX="%s"\nexec "${CRAFT64_BIN:-$(command -v craft64 || echo "$HOME/.local/bin/craft64")}" --desktop -- "%s" "$@"\n' "$PREFIX" "$f" >"$shim_dir/$b"
+				chmod 755 "$shim_dir/$b"
+				;;
+			*)
+				ln -sfn "$f" "$shim_dir/$b"
+				;;
+			esac
 		done
 	done
 }

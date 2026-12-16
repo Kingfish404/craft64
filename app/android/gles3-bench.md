@@ -6,8 +6,8 @@
 | --- | --- |
 | Guest ABI | Android NDK API 30 `arm64-v8a` (`libEGL.so` + `libGLESv3.so`) |
 | Source | `tools/android/apps/gles3_bench.c` |
-| Install path | `$HOME/Applications/android-rootfs/system/bin/craft64-android-gles3-bench-bin` |
-| Launcher | `craft64-android-gles3-bench` |
+| Install path | `$HOME/Applications/android-rootfs/system/bin/craft64-android-gles3-bench-bin` (`gles3-bench`) |
+| Entrypoint | `craft64 shell android --gui -- gles3-bench` |
 
 ## Benchmark Scenes
 
@@ -28,10 +28,10 @@ RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
 
 ```sh
 # Windowed on an active X11 / Xwayland display:
-craft64-android-gles3-bench --frames 120
+craft64 shell android --gui -- gles3-bench --frames 120
 
 # Headless or MIT-SHM surfaceless EGL benchmark:
-CRAFT64_EGL_SURFACELESS=1 craft64-android-gles3-bench --frames 120
+CRAFT64_EGL_SURFACELESS=1 craft64 shell android --gui -- gles3-bench --frames 120
 ```
 
 ## Desktop Integration
@@ -41,9 +41,7 @@ CRAFT64_EGL_SURFACELESS=1 craft64-android-gles3-bench --frames 120
 ## Cleanup
 
 ```sh
-rm -f "$HOME/Applications/android-rootfs/system/bin/craft64-android-gles3-bench-bin" \
-      "$HOME/Applications/android/"{run-android-gles3-bench,demo-android-gles3-bench,launch-android-gles3-bench-desktop}.sh \
-      "$HOME/.local/bin/craft64-android-gles3-bench" \
+rm -f "$HOME/Applications/android-rootfs/system/bin/"{craft64-android-gles3-bench-bin,gles3-bench} \
       "$HOME/Applications/icons/craft64-android-gles3-bench.png" \
       "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-android-gles3-bench.png" \
       "${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-gles3-bench.desktop" \

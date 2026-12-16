@@ -226,6 +226,18 @@ static void apply_desktop_env_defaults(c64_cli_options *options) {
 		options->image.envp = environ;
 }
 
+static c64_status rootfs_errno_status(int error) {
+	if (error == 0 || error == ENOENT || error == ENOTDIR)
+		return C64_ERR_NOT_FOUND;
+	if (error == EACCES || error == EPERM || error == ELOOP)
+		return C64_ERR_PERMISSION;
+	if (error == ENOMEM)
+		return C64_ERR_NOMEM;
+	if (error == ENOEXEC || error == ENAMETOOLONG || error == EISDIR || error == EINVAL)
+		return C64_ERR_FORMAT;
+	return C64_ERR_INTERNAL;
+}
+
 int main(int argc, char **argv) {
 	c64_set_host_argv(argc, argv);
 	c64_cli_options options;
@@ -258,9 +270,13 @@ int main(int argc, char **argv) {
 	if (options.image_fd >= 0)
 		(void)fcntl(options.image_fd, F_SETFD, FD_CLOEXEC);
 	(void)c64_cli_apply_binfmt_profile(&options);
-	c64_guest_probe probe = c64_cli_probe_binary(&options.image);
-	if (!options.image.rootfs && !options.rootfs_disabled)
-		(void)c64_cli_default_rootfs_for(&options, argv[0], &probe);
+	c64_guest_probe probe;
+	c64_cli_probe_binary(&options.image, &probe);
+	bool auto_rootfs_failed = false;
+	if (!options.image.rootfs && !options.rootfs_disabled) {
+		if (!c64_cli_default_rootfs_for(&options, argv[0], &probe))
+			auto_rootfs_failed = true;
+	}
 	apply_desktop_env_defaults(&options);
 	if (options.run.loader_repeat == 1 && !options.run.desktop)
 		options.run.services.output = stream_output;
@@ -324,10 +340,18 @@ int main(int argc, char **argv) {
 #endif
 	c64_loader *loader = nullptr;
 	uint64_t started = c64_monotonic_ns();
-	c64_status st =
-		options.executor_fd >= 0 && !c64_exec_boot(options.executor_fd, options.executor_generation)
-			? C64_ERR_UNSUPPORTED
-			: c64_loader_prepare(&options.image, &options.run, &loader);
+	c64_status st;
+	if (options.executor_fd >= 0 && !c64_exec_boot(options.executor_fd, options.executor_generation)) {
+		st = C64_ERR_UNSUPPORTED;
+	} else if (options.run.desktop && options.run.executor == C64_EXECUTOR_PROCESS) {
+		st = C64_ERR_UNSUPPORTED;
+	} else if (auto_rootfs_failed && probe.interp[0] == '/') {
+		st = rootfs_errno_status(options.rootfs_probe_errno);
+		if (options.run.loader_timing && options.rootfs_probe_errno)
+			c64_diagnostic("rootfs_probe_errno=%d", options.rootfs_probe_errno);
+	} else {
+		st = c64_loader_prepare(&options.image, &options.run, &loader);
+	}
 	if (binfmt.has_execfd)
 		close(binfmt.execfd);
 	if (options.image_fd >= 0)

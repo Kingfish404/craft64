@@ -200,7 +200,7 @@ void c64_darwin_libsystem_stdio_call(c64_darwin_process *p, uint16_t sym_id) {
 		return;
 	}
 	case DSYM_FOPEN: {
-		char *path = c64_darwin_read_cstr(p->vm, c->x[0], 4096u);
+		char *path = c64_darwin_read_path(p->vm, c->x[0]);
 		char *mode = c64_darwin_read_cstr(p->vm, c->x[1], 32u);
 		FILE *fp = (path && mode) ? fopen(path, mode) : nullptr;
 		int saved = errno;

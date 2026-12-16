@@ -115,7 +115,7 @@ window.C64_APPS_DATA = {
 			name: { en: "llama.cpp (Android arm64-v8a)", zh: "llama.cpp（Android 端侧大模型）" },
 			platform: "Android Bionic",
 			gpuLabel: { en: "NEON to RVV 1.0 JIT", zh: "NEON 直降 RVV 1.0 JIT" },
-			command: "craft64-android-llama",
+			command: "craft64 shell android -- llama-simple",
 			runbook: "app/android/llama-cpp.md",
 			summary: {
 				en: "Executes Android NDK quantized GGUF Transformer inference (SmolLM2) over Bionic pthreads and RVV 1.0.",
@@ -130,7 +130,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Homebrew for macOS", zh: "macOS Apple Silicon Homebrew" },
 			platform: "macOS arm64 Mach-O",
 			gpuLabel: { en: "libSystem + ncurses", zh: "libSystem + ncurses" },
-			command: "craft64-macos-brew",
+			command: "craft64 shell darwin brew",
 			runbook: "app/darwin/homebrew-cli.md",
 			summary: {
 				en: "Installs and runs unmodified arm64_sequoia bottles (QuickJS, figlet, tree, vitetris, cmatrix) directly on RV64 Linux.",
@@ -284,7 +284,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Termux (aarch64 CLI)", zh: "Termux（aarch64 命令行）" },
 			platform: "Android Bionic",
 			gpuLabel: { en: "Bionic linker64", zh: "Bionic linker64" },
-			command: "craft64-android-jq",
+			command: "craft64 shell android",
 			runbook: "app/android/termux-cli.md",
 			summary: {
 				en: "Runs upstream Termux ARM64 .deb packages (jq, lua, sqlite3, cmatrix) directly under the shared Android 13 rootfs.",
@@ -299,7 +299,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Android NDK GLES 3.0 Showcase", zh: "Android NDK GLES 3.0 3D 演示" },
 			platform: "Android NDK API 30",
 			gpuLabel: { en: "Host EGL/GLES3 thunk", zh: "宿主 EGL/GLES3 直通" },
-			command: "craft64-android-gles3",
+			command: "craft64 shell android --gui -- gles3",
 			runbook: "app/android/gles3-demo.md",
 			summary: {
 				en: "Links genuine Android libEGL.so and libGLESv3.so with automatic X11 windowing and Route 1 hardware GPU rendering.",
@@ -314,7 +314,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Android NDK GLES 3.0 Benchmark", zh: "Android NDK GLES 3.0 基准测试" },
 			platform: "Android NDK API 30",
 			gpuLabel: { en: "Host EGL/GLES3 thunk", zh: "宿主 EGL/GLES3 直通" },
-			command: "craft64-android-gles3-bench",
+			command: "craft64 shell android --gui -- gles3-bench",
 			runbook: "app/android/gles3-bench.md",
 			summary: {
 				en: "Four-scene hardware OpenGL ES 3.0 3D benchmark (Phong torus, wave terrain, instanced cubes, plasma tunnel).",
@@ -329,7 +329,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Android 13 Toybox & Bionic CLI", zh: "Android 13 Toybox 与 Bionic" },
 			platform: "Android 13 Bionic",
 			gpuLabel: { en: "linker64 / NDK check", zh: "linker64 / NDK 校验" },
-			command: "craft64-android-toybox",
+			command: "craft64 shell android -- toybox",
 			runbook: "app/android/toybox-cli.md",
 			summary: {
 				en: "Runs genuine Android 13 Bionic binaries with pthreads, TLS, dlopen/dlclose reload, and C++ exception unwinding.",
@@ -344,7 +344,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Apple Silicon arm64e Graphics", zh: "Apple Silicon arm64e 图形演示" },
 			platform: "macOS arm64e Mach-O",
 			gpuLabel: { en: "PAC stripping + X11 SHM", zh: "PAC 剥离 + X11 SHM" },
-			command: "craft64-darwin-gfx",
+			command: "craft64 shell darwin --gui -- macos-gfx",
 			runbook: "app/darwin/macos-gfx.md",
 			summary: {
 				en: "Runs an arm64e macOS Mach-O graphical binary with Stage 2 PAC stripping, 16 KiB pages, and MIT-SHM X11 presentation.",
@@ -359,7 +359,7 @@ window.C64_APPS_DATA = {
 			name: { en: "macOS / iOS / Universal Mach-O", zh: "macOS / iOS / 通用 Mach-O" },
 			platform: "Darwin arm64 / arm64e",
 			gpuLabel: { en: "BSD & Mach svc #0x80", zh: "BSD 与 Mach 系统调用" },
-			command: "craft64-darwin-probe",
+			command: "craft64 shell darwin -- macos-probe",
 			runbook: "app/darwin/macos-cli.md",
 			summary: {
 				en: "Runs thin arm64/arm64e macOS, iOS 17, and Fat Universal Mach-O binaries with commpage, MAP_JIT W^X, and TSD TLS.",
@@ -374,11 +374,11 @@ window.C64_APPS_DATA = {
 			name: { en: "Homebrew for ARM64 Linux", zh: "ARM64 Linux Homebrew" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "arm64_linux bottles", zh: "arm64_linux 软件包" },
-			command: "craft64-brew",
+			command: "craft64 shell brew",
 			runbook: "app/cli/homebrew-arm64.md",
 			summary: {
-				en: "Runs upstream Homebrew and Portable Ruby rootlessly under $HOME/.brew with automatic ARM64 command shims.",
-				zh: "在 $HOME/.brew 无 root 运行官方 ARM64 Linux Homebrew 与 Portable Ruby 并自动生成命令垫片。"
+				en: "Runs upstream Homebrew and Portable Ruby rootlessly under $HOME/.brew directly inside craft64 shell.",
+				zh: "在 craft64 shell 中无 root 运行官方 ARM64 Linux Homebrew 与 Portable Ruby。"
 			}
 		},
 		{
@@ -389,7 +389,7 @@ window.C64_APPS_DATA = {
 			name: { en: "Herdr CLI", zh: "Herdr 终端工作区" },
 			platform: "Linux ARM64",
 			gpuLabel: { en: "CLI / TUI", zh: "命令行 / TUI" },
-			command: "craft64-herdr",
+			command: "craft64 shell herdr",
 			runbook: "app/cli/herdr.md",
 			summary: {
 				en: "Runs the official static ARM64 terminal workspace manager directly on RV64 Linux.",

@@ -129,77 +129,10 @@ XDG_ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
 XDG_APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APP_DIR" "$BIN_DIR" "$MODEL_DST" "$ROOTFS/system/bin" "$ICON_DIR" "$XDG_ICONS" "$XDG_APPS"
 
-cat >"$APP_DIR/run-android-llama.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-ROOTFS="\${CRAFT64_ANDROID_ROOTFS:-$ROOTFS}"
-MODEL="\${CRAFT64_LLAMA_MODEL:-$MODEL_DST/$MODEL_NAME}"
-export CRAFT64_HOST_THUNKS=0
-if [[ \$# -eq 0 ]]; then
-	set -- -m "\$MODEL" -n 32 "RISC-V is an open instruction set architecture that"
-elif [[ "\$1" != -* ]]; then
-	set -- -m "\$MODEL" -n 32 "\$@"
-fi
-exec "\$CRAFT64" --desktop --rootfs "\$ROOTFS" -- "\$ROOTFS/system/bin/llama-simple" "\$@"
-EOF
-
-cat >"$APP_DIR/run-android-llama-bench.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="\${CRAFT64_BIN:-\$(command -v craft64 || echo "\$HOME/.local/bin/craft64")}"
-ROOTFS="\${CRAFT64_ANDROID_ROOTFS:-$ROOTFS}"
-MODEL="\${CRAFT64_LLAMA_MODEL:-$MODEL_DST/$MODEL_NAME}"
-export CRAFT64_HOST_THUNKS=0
-if [[ \$# -eq 0 ]]; then
-	set -- -m "\$MODEL" -p 32 -n 16 -r 1 -t "\$(nproc)"
-fi
-exec "\$CRAFT64" --desktop --rootfs "\$ROOTFS" -- "\$ROOTFS/system/bin/llama-bench" "\$@"
-EOF
-
-cat >"$APP_DIR/demo-android-llama.sh" <<'EOF'
-#!/usr/bin/env bash
-set -u
-export PATH="$HOME/.local/bin:$PATH"
-printf '\033[1;35m============================================================\033[0m\n'
-printf '\033[1;35m  CRaft64 Android arm64-v8a llama.cpp (SmolLM2-135M Q4_K_M)\033[0m\n'
-printf '\033[1;35m============================================================\033[0m\n\n'
-printf 'Running sample completion (24 tokens)...\n\n'
-craft64-android-llama -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
-	-n 24 "RISC-V is an open instruction set architecture that" 2>&1 | \
-	grep -Ev "^(llama_model_loader:|llama_graph_|print_info:|load_tensors:|create_tensor:)" || true
-printf '\n\033[1;33mType a prompt to continue, "bench" for llama-bench, or empty line to exit:\033[0m\n'
-while read -r -p "> " prompt; do
-	[[ -z "$prompt" ]] && break
-	if [[ "$prompt" == "bench" ]]; then
-		craft64-android-llama-bench
-	else
-		craft64-android-llama -m "$HOME/Applications/android/models/SmolLM2-135M-Instruct-Q4_K_M.gguf" \
-			-n 32 "$prompt" 2>&1 | \
-			grep -Ev "^(llama_model_loader:|llama_graph_|print_info:|load_tensors:|create_tensor:)" || true
-	fi
-done
-EOF
-
-cat >"$APP_DIR/launch-android-llama-desktop.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-DEMO="$HOME/Applications/android/demo-android-llama.sh"
-if [[ -t 0 && -t 1 ]]; then
-	exec "$DEMO"
-fi
-for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
-	if command -v "$term" >/dev/null 2>&1; then
-		exec "$term" -e "$DEMO"
-	fi
-done
-exec "$DEMO"
-EOF
-
-chmod 755 "$APP_DIR/run-android-llama.sh" "$APP_DIR/run-android-llama-bench.sh" \
-	"$APP_DIR/demo-android-llama.sh" "$APP_DIR/launch-android-llama-desktop.sh"
-ln -sfn "$APP_DIR/run-android-llama.sh" "$BIN_DIR/craft64-android-llama"
-ln -sfn "$APP_DIR/run-android-llama-bench.sh" "$BIN_DIR/craft64-android-llama-bench"
+# Remove legacy wrapper and launcher scripts; invoke via `craft64 shell android -- llama-simple|llama-bench`.
+rm -f "$APP_DIR/run-android-llama.sh" "$APP_DIR/run-android-llama-bench.sh" \
+	"$APP_DIR/demo-android-llama.sh" "$APP_DIR/launch-android-llama-desktop.sh" \
+	"$BIN_DIR/craft64-android-llama" "$BIN_DIR/craft64-android-llama-bench"
 
 python3 - "$ICON_DIR/craft64-android-llama.png" <<'PY'
 import struct, sys, zlib
@@ -239,7 +172,7 @@ cat >"$XDG_APPS/craft64-android-llama.desktop" <<EOF
 Type=Application
 Name=Llama.cpp
 Comment=Local LLM inference and benchmark (SmolLM2-135M)
-Exec=$APP_DIR/launch-android-llama-desktop.sh
+Exec=$BIN_DIR/craft64 shell android --terminal --hold -- llama-simple -m $MODEL_DST/$MODEL_NAME -n 32 "RISC-V is an open instruction set architecture that"
 Icon=$XDG_ICONS/craft64-android-llama.png
 Terminal=false
 Categories=Development;
@@ -247,14 +180,7 @@ EOF
 chmod 755 "$XDG_APPS/craft64-android-llama.desktop"
 if [[ -d "$HOME/Desktop" ]]; then
 	install -m 755 "$XDG_APPS/craft64-android-llama.desktop" "$HOME/Desktop/Android-Llama.desktop"
-	if command -v gio >/dev/null 2>&1; then
-		bus="${DBUS_SESSION_BUS_ADDRESS:-}"
-		[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Android-Llama.desktop" metadata::trust true 2>/dev/null || true
-		DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/Android-Llama.desktop" metadata::trusted true 2>/dev/null || true
-	fi
-	sleep 0.1
-	touch -c "$HOME/Desktop/Android-Llama.desktop"
+	command -v craft64-trust-desktop >/dev/null 2>&1 && craft64-trust-desktop "$HOME/Desktop/Android-Llama.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_APPS" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true

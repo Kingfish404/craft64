@@ -432,11 +432,10 @@ int c64_exec_load_cached_interp(const c64_process *p, const char *interp_name, c
 								int *out_fd) {
 	if (out_fd)
 		*out_fd = -1;
-	int ifd = c64_root_file(p->root, interp_name, 0);
-	if (ifd < 0 && (errno == ENOENT || errno == ENOTDIR))
-		ifd = open(interp_name, O_RDONLY | O_CLOEXEC);
-	if (ifd < 0)
+	c64_interp_open_result ires;
+	if (c64_root_open_interp(p->root, interp_name, true, false, &ires) != 0)
 		return -errno;
+	int ifd = ires.fd;
 	struct stat st;
 	if (fstat(ifd, &st) < 0) {
 		int err = -errno;

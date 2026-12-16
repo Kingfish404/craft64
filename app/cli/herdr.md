@@ -27,27 +27,22 @@ mv -f "$HOME/Applications/bin/herdr-linux-aarch64.new" "$HOME/Applications/bin/h
 - **Guest rootfs**: None required (`herdr-linux-aarch64` is statically linked with musl and has no `DT_NEEDED` shared-library dependencies). The wrapper defaults to `CRAFT64_ROOTFS=off` so `craft64` does not auto-bind `$HOME/Applications/desktop-rootfs`, ensuring spawned shells inside Herdr panes execute the host's native RV64 `$SHELL` (`/bin/bash`, `/bin/zsh`, etc.) directly without double translation.
 - **CRaft64 runtime**: Requires `craft64` with full Linux compatibility mode (default in CLI) and 32-bit `ioctl` command truncation + PTY `ioctl` support (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTPEER`, `TIOCSCTTY`) so musl's sign-extended `_IOR` `openpty()` calls succeed.
 
-## 3. Wrapper Script (`$HOME/.local/bin/herdr`)
+## 3. Running via `craft64 shell` or `binfmt_misc`
 
-Create the CLI launcher in `$HOME/.local/bin/herdr` and add the `craft64-herdr` alias:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/bin:$PATH"
-c64="${CRAFT64_BIN:-$(command -v craft64 || printf '%s' "$HOME/.local/bin/craft64")}"
-exec env CRAFT64_ROOTFS="${CRAFT64_ROOTFS:-off}" \
-  "$c64" -- "$HOME/Applications/bin/herdr-linux-aarch64" "$@"
-```
-
-Install permissions and alias symlink:
+Place the binary in `$HOME/Applications/bin/herdr` (or install the upstream `arm64_linux` bottle via `craft64 shell brew install herdr`) and invoke it through `craft64 shell`:
 
 ```sh
-chmod 755 "$HOME/.local/bin/herdr"
-ln -sf "herdr" "$HOME/.local/bin/craft64-herdr"
+ln -sf "herdr-linux-aarch64" "$HOME/Applications/bin/herdr"
+craft64 shell herdr --version
 ```
 
-*(If `craft64` is registered with Linux `binfmt_misc`, `$HOME/Applications/bin/herdr-linux-aarch64` can also be invoked directly with `CRAFT64_ROOTFS=off`.)*
+If you want Herdr panes to spawn the host's native RV64 `$SHELL` directly without binding `desktop-rootfs`, run the static binary with `CRAFT64_ROOTFS=off`:
+
+```sh
+CRAFT64_ROOTFS=off craft64 -- "$HOME/Applications/bin/herdr-linux-aarch64" --version
+```
+
+*(If `craft64` is registered with Linux `binfmt_misc`, `$HOME/.brew/bin/herdr` or `$HOME/Applications/bin/herdr-linux-aarch64` can also be invoked directly.)*
 
 ## 4. Verification
 

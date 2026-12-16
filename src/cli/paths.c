@@ -59,13 +59,16 @@ bool c64_cli_default_worker(c64_cli_options *options, const char *launcher) {
 	if (count > 0 && (size_t)count < capacity) {
 		path[count] = '\0';
 	} else {
-		if (launcher == nullptr || strlen(launcher) >= capacity) return false;
+		if (launcher == nullptr || strlen(launcher) >= capacity)
+			return false;
 		strcpy(path, launcher);
 	}
 	const char *slash = strrchr(path, '/');
-	if (slash == nullptr) return false;
+	if (slash == nullptr)
+		return false;
 	const size_t prefix = (size_t)(slash - path) + 1;
-	if (sizeof(worker) > capacity - prefix) return false;
+	if (sizeof(worker) > capacity - prefix)
+		return false;
 	memcpy(path + prefix, worker, sizeof(worker));
 	options->run.compiler_worker = path;
 	return true;
@@ -89,10 +92,26 @@ static ssize_t pread_all(int fd, uint8_t *buf, size_t len, uint64_t offset) {
 	return (ssize_t)done;
 }
 
-c64_guest_probe c64_cli_probe_binary(const c64_image_config *image) {
-	c64_guest_probe out = {.abi = C64_GUEST_UNKNOWN};
+static c64_guest_abi classify_interp_basename(const char *path) {
+	if (path == nullptr || path[0] != '/')
+		return C64_GUEST_ELF_OTHER_DYN;
+	const char *slash = strrchr(path, '/');
+	const char *base = slash ? slash + 1 : path;
+	if (strcmp(base, "linker64") == 0)
+		return C64_GUEST_ELF_ANDROID;
+	if (strncmp(base, "ld-musl-aarch64", 15) == 0)
+		return C64_GUEST_ELF_MUSL;
+	if (strncmp(base, "ld-linux-aarch64", 16) == 0)
+		return C64_GUEST_ELF_GLIBC;
+	return C64_GUEST_ELF_OTHER_DYN;
+}
+
+void c64_cli_probe_binary(const c64_image_config *image, c64_guest_probe *out) {
+	if (out == nullptr)
+		return;
+	*out = (c64_guest_probe){.abi = C64_GUEST_UNKNOWN};
 	if (image == nullptr)
-		return out;
+		return;
 
 	int fd = -1;
 	bool owned_fd = false;
@@ -100,114 +119,250 @@ c64_guest_probe c64_cli_probe_binary(const c64_image_config *image) {
 		fd = image->program_fd;
 	} else {
 		const char *path =
-			image->program != nullptr ? image->program
-									: (image->argc > 0 && image->argv != nullptr ? image->argv[0] : nullptr);
+			image->program != nullptr
+				? image->program
+				: (image->argc > 0 && image->argv != nullptr ? image->argv[0] : nullptr);
 		if (path == nullptr || path[0] == '\0')
-			return out;
-		fd = open(path, O_RDONLY | O_CLOEXEC);
+			return;
+		fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
 		if (fd < 0)
-			return out;
+			return;
 		owned_fd = true;
 	}
 
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4)
+		goto done;
+	uint64_t file_size = (uint64_t)st.st_size;
+
 	uint8_t hdr[64] = {0};
-	ssize_t got = pread_all(fd, hdr, sizeof(hdr), 0);
+	ssize_t got = pread_all(fd, hdr, file_size < sizeof(hdr) ? (size_t)file_size : sizeof(hdr), 0);
 	if (got >= 4) {
 #if defined(C64_ENABLE_DARWIN) && C64_ENABLE_DARWIN
 		if (c64_macho_is_file((c64_byte_span){hdr, 4})) {
-			out.abi = C64_GUEST_MACHO;
-			if (owned_fd)
-				close(fd);
-			return out;
+			out->abi = C64_GUEST_MACHO;
+			goto done;
 		}
 #endif
 	}
 
-	if (got == 64 && hdr[0] == 0x7fu && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
-		hdr[4] == 2u && hdr[5] == 1u) {
-		uint64_t phoff = c64_load_le64(hdr + 32);
-		uint16_t phentsize = c64_load_le16(hdr + 54);
-		uint16_t phnum = c64_load_le16(hdr + 56);
-		out.abi = C64_GUEST_ELF_STATIC;
-		if (phoff > 0 && phentsize >= 56u && phnum > 0) {
-			uint16_t limit = phnum > 64u ? 64u : phnum;
-			for (uint16_t i = 0; i < limit; ++i) {
-				uint8_t ph[56];
-				uint64_t off = phoff + (uint64_t)i * (uint64_t)phentsize;
-				if (pread_all(fd, ph, sizeof(ph), off) != (ssize_t)sizeof(ph))
-					break;
-				uint32_t p_type = c64_load_le32(ph);
-				if (p_type != 3u) /* PT_INTERP */
-					continue;
-				uint64_t p_offset = c64_load_le64(ph + 8);
-				uint64_t p_filesz = c64_load_le64(ph + 32);
-				if (p_filesz > 0 && p_filesz < sizeof(out.interp)) {
-					ssize_t n = pread_all(fd, (uint8_t *)out.interp, (size_t)p_filesz, p_offset);
-					if (n > 0) {
-						size_t ilen = (size_t)n;
-						if (ilen >= sizeof(out.interp))
-							ilen = sizeof(out.interp) - 1u;
-						out.interp[ilen] = '\0';
-						if (strstr(out.interp, "linker64") != nullptr)
-							out.abi = C64_GUEST_ELF_ANDROID;
-						else if (strstr(out.interp, "ld-musl-aarch64") != nullptr)
-							out.abi = C64_GUEST_ELF_MUSL;
-						else if (strstr(out.interp, "ld-linux-aarch64") != nullptr)
-							out.abi = C64_GUEST_ELF_GLIBC;
-						else
-							out.abi = C64_GUEST_ELF_OTHER_DYN;
-					}
-				}
-				break;
-			}
-		}
-	}
+	if (got != (ssize_t)sizeof(hdr) || memcmp(hdr, "\177ELF", 4) != 0 || hdr[4] != 2u ||
+		hdr[5] != 1u || hdr[6] != 1u)
+		goto done;
+	uint16_t e_type = c64_load_le16(hdr + 16);
+	uint16_t e_machine = c64_load_le16(hdr + 18);
+	uint32_t e_version = c64_load_le32(hdr + 20);
+	uint64_t e_phoff = c64_load_le64(hdr + 32);
+	uint16_t e_ehsize = c64_load_le16(hdr + 52);
+	uint16_t e_phentsize = c64_load_le16(hdr + 54);
+	uint16_t e_phnum = c64_load_le16(hdr + 56);
+	if ((e_type != 2u && e_type != 3u) || e_machine != 183u || e_version != 1u ||
+		e_ehsize != 64u || e_phentsize != 56u || e_phnum == 0u || e_phoff < 64u)
+		goto done;
 
+	uint64_t ph_bytes = (uint64_t)e_phnum * 56u;
+	if (e_phoff > file_size || ph_bytes > file_size - e_phoff)
+		goto done;
+
+	bool seen_interp = false;
+	c64_guest_abi detected = C64_GUEST_ELF_STATIC;
+	for (uint16_t i = 0; i < e_phnum; ++i) {
+		uint8_t ph[56];
+		uint64_t off = e_phoff + (uint64_t)i * 56u;
+		if (pread_all(fd, ph, sizeof(ph), off) != (ssize_t)sizeof(ph)) {
+			detected = C64_GUEST_UNKNOWN;
+			out->interp[0] = '\0';
+			break;
+		}
+		uint32_t p_type = c64_load_le32(ph);
+		if (p_type != 3u) /* PT_INTERP */
+			continue;
+		if (seen_interp) {
+			detected = C64_GUEST_UNKNOWN;
+			out->interp[0] = '\0';
+			break;
+		}
+		seen_interp = true;
+		uint64_t p_offset = c64_load_le64(ph + 8);
+		uint64_t p_filesz = c64_load_le64(ph + 32);
+		if (p_filesz < 2u || p_filesz > sizeof(out->interp) || p_offset > file_size ||
+			p_filesz > file_size - p_offset) {
+			detected = C64_GUEST_UNKNOWN;
+			out->interp[0] = '\0';
+			break;
+		}
+		if (pread_all(fd, (uint8_t *)out->interp, (size_t)p_filesz, p_offset) !=
+			(ssize_t)p_filesz) {
+			detected = C64_GUEST_UNKNOWN;
+			out->interp[0] = '\0';
+			break;
+		}
+		if (out->interp[0] != '/' || out->interp[p_filesz - 1u] != '\0' ||
+			memchr(out->interp, '\0', (size_t)p_filesz - 1u) != nullptr) {
+			detected = C64_GUEST_UNKNOWN;
+			out->interp[0] = '\0';
+			break;
+		}
+		detected = classify_interp_basename(out->interp);
+	}
+	out->abi = detected;
+
+done:
 	if (owned_fd)
 		close(fd);
-	return out;
 }
 
-/* Resolve guest_path strictly under rootfs symlink semantics (e.g. Android's
-	/system/bin/linker64 -> /apex/com.android.runtime/bin/linker64). */
-static bool rootfs_has_guest_file(const char *root, const char *guest_path) {
-	if (root == nullptr || root[0] == '\0' || guest_path == nullptr || guest_path[0] != '/')
-		return false;
-	int rfd = c64_root_open(root);
-	if (rfd < 0)
-		return false;
-	int fd = c64_root_file(rfd, guest_path, C64_O_CLOEXEC);
-	struct stat st;
-	bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
-	if (fd >= 0)
-		close(fd);
-	close(rfd);
-	return ok;
+static unsigned probe_errno_rank(int err) {
+	if (err == 0)
+		return 0;
+	if (err == ENOENT)
+		return 1;
+	if (err == ENOTDIR)
+		return 2;
+	if (err == ENAMETOOLONG || err == EISDIR || err == EINVAL)
+		return 3;
+	if (err == EACCES || err == EPERM)
+		return 4;
+	if (err == ELOOP)
+		return 5;
+	if (err == ENOEXEC)
+		return 6;
+	/* ENOMEM, EMFILE, EIO, and other system/resource errors rank highest. */
+	return 7;
 }
 
-static bool has_aarch64_loader(const char *root, const char *required_interp) {
-	if (required_interp != nullptr && required_interp[0] == '/')
-		return rootfs_has_guest_file(root, required_interp);
+static void record_probe_errno(c64_cli_options *options, int err) {
+	if (err <= 0)
+		return;
+	if (probe_errno_rank(err) > probe_errno_rank(options->rootfs_probe_errno))
+		options->rootfs_probe_errno = err;
+}
+
+/* Three-state host root identity check: returns 0 with *out_is_host_root set,
+	or positive errno on fstat/stat("/") failure. */
+static int check_dir_is_host_root(int rfd, bool *out_is_host_root) {
+	struct stat cand_st, root_st;
+	if (fstat(rfd, &cand_st) != 0)
+		return errno;
+	if (stat("/", &root_st) != 0)
+		return errno;
+	*out_is_host_root = (cand_st.st_dev == root_st.st_dev && cand_st.st_ino == root_st.st_ino);
+	return 0;
+}
+
+static c64_guest_abi infer_target_abi(const char *resolved_path, const char *raw_interp,
+									c64_guest_abi expected_abi) {
+	c64_guest_abi abi = classify_interp_basename(resolved_path);
+	if (abi != C64_GUEST_ELF_OTHER_DYN)
+		return abi;
+	abi = classify_interp_basename(raw_interp);
+	if (abi != C64_GUEST_ELF_OTHER_DYN)
+		return abi;
+	return expected_abi;
+}
+
+static bool rootfs_has_system_loader_for_abi(int rfd, c64_guest_abi abi, bool allow_dotdot,
+											int *out_err) {
+	if (abi == C64_GUEST_ELF_ANDROID) {
+		if (c64_root_has_aarch64_dyn(rfd, "/system/bin/linker64", allow_dotdot))
+			return true;
+		if (out_err)
+			*out_err = errno;
+		return false;
+	}
+	if (abi == C64_GUEST_ELF_MUSL) {
+		if (c64_root_has_aarch64_dyn(rfd, "/lib/ld-musl-aarch64.so.1", allow_dotdot))
+			return true;
+		if (out_err)
+			*out_err = errno;
+		return false;
+	}
+	if (abi == C64_GUEST_ELF_GLIBC) {
+		if (c64_root_has_aarch64_dyn(rfd, "/lib/ld-linux-aarch64.so.1", allow_dotdot))
+			return true;
+		if (out_err)
+			*out_err = errno;
+		return false;
+	}
+	int best = 0;
 	static const char *const loaders[] = {
 		"/lib/ld-linux-aarch64.so.1",
 		"/lib/ld-musl-aarch64.so.1",
 	};
 	for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); ++i) {
-		if (rootfs_has_guest_file(root, loaders[i]))
+		if (c64_root_has_aarch64_dyn(rfd, loaders[i], allow_dotdot))
 			return true;
+		if (probe_errno_rank(errno) > probe_errno_rank(best))
+			best = errno;
 	}
+	if (out_err)
+		*out_err = best ? best : ENOENT;
 	return false;
 }
 
-static bool try_rootfs(c64_cli_options *options, const char *candidate, const char *required_interp) {
+static bool try_rootfs_for_interp(c64_cli_options *options, const char *candidate,
+								const char *raw_interp, c64_guest_abi expected_abi) {
 	if (candidate == nullptr || candidate[0] == '\0')
 		return false;
-	if (!has_aarch64_loader(candidate, required_interp))
-		return false;
-	if (!c64_format(options->default_rootfs, sizeof(options->default_rootfs), "%s", candidate))
-		return false;
+	int rfd = -1;
+	c64_interp_open_result ires = {.fd = -1};
+	bool ok = false;
+
+	rfd = c64_root_open(candidate);
+	if (rfd < 0) {
+		record_probe_errno(options, errno);
+		goto done;
+	}
+	bool candidate_is_host_root = false;
+	int id_err = check_dir_is_host_root(rfd, &candidate_is_host_root);
+	if (id_err != 0) {
+		record_probe_errno(options, id_err);
+		goto done;
+	}
+	if (!options->run.desktop && candidate_is_host_root && raw_interp != nullptr &&
+		raw_interp[0] == '/' && !c64_path_is_guest_system(raw_interp))
+		goto done;
+
+	if (raw_interp != nullptr && raw_interp[0] == '/') {
+		if (c64_root_open_interp(rfd, raw_interp, options->run.desktop, true, &ires) != 0) {
+			record_probe_errno(options, errno);
+			goto done;
+		}
+		close(ires.fd);
+		ires.fd = -1;
+
+		bool require_system_loader = ires.from_host || candidate_is_host_root;
+		if (require_system_loader) {
+			c64_guest_abi target_abi =
+				infer_target_abi(ires.resolved_path, raw_interp, expected_abi);
+			int sys_err = 0;
+			if (!rootfs_has_system_loader_for_abi(rfd, target_abi, options->run.desktop,
+												&sys_err)) {
+				record_probe_errno(options, sys_err);
+				goto done;
+			}
+		}
+	} else {
+		int sys_err = 0;
+		if (!rootfs_has_system_loader_for_abi(rfd, expected_abi, options->run.desktop, &sys_err)) {
+			record_probe_errno(options, sys_err);
+			goto done;
+		}
+	}
+
+	if (!c64_format(options->default_rootfs, sizeof(options->default_rootfs), "%s", candidate)) {
+		record_probe_errno(options, ENAMETOOLONG);
+		goto done;
+	}
 	options->image.rootfs = options->default_rootfs;
-	return true;
+	ok = true;
+
+done:
+	if (ires.fd >= 0)
+		close(ires.fd);
+	if (rfd >= 0)
+		close(rfd);
+	return ok;
 }
 
 static bool set_rootfs_direct(c64_cli_options *options, const char *candidate) {
@@ -221,56 +376,60 @@ static bool set_rootfs_direct(c64_cli_options *options, const char *candidate) {
 	return true;
 }
 
-static bool search_android_rootfs(c64_cli_options *options, const char *interp) {
-	const char *req = (interp != nullptr && interp[0] == '/') ? interp : "/system/bin/linker64";
+static bool search_android_rootfs(c64_cli_options *options, const char *raw_interp) {
+	const char *req =
+		(raw_interp != nullptr && raw_interp[0] == '/') ? raw_interp : "/system/bin/linker64";
 	const char *env_root = getenv("CRAFT64_ANDROID_ROOTFS");
-	if (env_root != nullptr && env_root[0] == '/' && try_rootfs(options, env_root, req))
+	if (env_root != nullptr && env_root[0] == '/' &&
+		try_rootfs_for_interp(options, env_root, req, C64_GUEST_ELF_ANDROID))
 		return true;
 	const char *home = getenv("HOME");
 	if (home != nullptr && home[0] == '/') {
 		char candidate[4096];
 		if (c64_format(candidate, sizeof(candidate), "%s/Applications/android-rootfs", home) &&
-			try_rootfs(options, candidate, req))
+			try_rootfs_for_interp(options, candidate, req, C64_GUEST_ELF_ANDROID))
 			return true;
 	}
 	const char *xdg_data = getenv("XDG_DATA_HOME");
 	if (xdg_data != nullptr && xdg_data[0] == '/') {
 		char candidate[4096];
 		if (c64_format(candidate, sizeof(candidate), "%s/craft64/android-rootfs", xdg_data) &&
-			try_rootfs(options, candidate, req))
+			try_rootfs_for_interp(options, candidate, req, C64_GUEST_ELF_ANDROID))
 			return true;
 	}
 	if (home != nullptr && home[0] == '/') {
 		char candidate[4096];
-		if (c64_format(candidate, sizeof(candidate), "%s/.local/share/craft64/android-rootfs", home) &&
-			try_rootfs(options, candidate, req))
+		if (c64_format(candidate, sizeof(candidate), "%s/.local/share/craft64/android-rootfs",
+						home) &&
+			try_rootfs_for_interp(options, candidate, req, C64_GUEST_ELF_ANDROID))
 			return true;
 	}
 	static const char *const standard[] = {
 		"/usr/share/craft64/android-rootfs",
-		"/usr/local/share/craft64/android-rootfs"
+		"/usr/local/share/craft64/android-rootfs",
 	};
 	for (size_t i = 0; i < sizeof(standard) / sizeof(standard[0]); ++i) {
-		if (try_rootfs(options, standard[i], req))
+		if (try_rootfs_for_interp(options, standard[i], req, C64_GUEST_ELF_ANDROID))
 			return true;
 	}
 	return false;
 }
 
 static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
-								const char *required_interp, bool prefer_atl) {
-	if (options->binfmt_active && try_rootfs(options, "/", required_interp))
+								const char *raw_interp, c64_guest_abi expected_abi,
+								bool prefer_atl) {
+	if (options->binfmt_active && try_rootfs_for_interp(options, "/", raw_interp, expected_abi))
 		return true;
 	if (prefer_atl) {
 		const char *atl_env = getenv("CRAFT64_ATL_ROOTFS");
 		if (atl_env != nullptr && atl_env[0] == '/' &&
-			try_rootfs(options, atl_env, required_interp))
+			try_rootfs_for_interp(options, atl_env, raw_interp, expected_abi))
 			return true;
 		const char *home = getenv("HOME");
 		if (home != nullptr && home[0] == '/') {
 			char candidate[4096];
 			if (c64_format(candidate, sizeof(candidate), "%s/Applications/atl-rootfs", home) &&
-				try_rootfs(options, candidate, required_interp))
+				try_rootfs_for_interp(options, candidate, raw_interp, expected_abi))
 				return true;
 		}
 	}
@@ -289,8 +448,9 @@ static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
 		static const char *const relative[] = {"../share/craft64/rootfs", "../rootfs"};
 		for (size_t i = 0; i < sizeof(relative) / sizeof(relative[0]); ++i) {
 			char candidate[4096];
-			if (c64_format(candidate, sizeof(candidate), "%s/%s", exe[0] ? exe : "/", relative[i]) &&
-				try_rootfs(options, candidate, required_interp))
+			if (c64_format(candidate, sizeof(candidate), "%s/%s", exe[0] ? exe : "/",
+							relative[i]) &&
+				try_rootfs_for_interp(options, candidate, raw_interp, expected_abi))
 				return true;
 		}
 	}
@@ -298,7 +458,7 @@ static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
 	if (xdg_data != nullptr && xdg_data[0] == '/') {
 		char candidate[4096];
 		if (c64_format(candidate, sizeof(candidate), "%s/craft64/rootfs", xdg_data) &&
-			try_rootfs(options, candidate, required_interp))
+			try_rootfs_for_interp(options, candidate, raw_interp, expected_abi))
 			return true;
 	}
 	const char *home = getenv("HOME");
@@ -308,7 +468,7 @@ static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
 		for (size_t i = 0; i < sizeof(user_paths) / sizeof(user_paths[0]); ++i) {
 			char candidate[4096];
 			if (c64_format(candidate, sizeof(candidate), "%s/%s", home, user_paths[i]) &&
-				try_rootfs(options, candidate, required_interp))
+				try_rootfs_for_interp(options, candidate, raw_interp, expected_abi))
 				return true;
 		}
 	}
@@ -316,10 +476,10 @@ static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
 		"/usr/share/craft64/rootfs",
 		"/usr/local/share/craft64/rootfs",
 		"/usr/aarch64-linux-gnu",
-		"/"
+		"/",
 	};
 	for (size_t i = 0; i < sizeof(standard) / sizeof(standard[0]); ++i) {
-		if (try_rootfs(options, standard[i], required_interp))
+		if (try_rootfs_for_interp(options, standard[i], raw_interp, expected_abi))
 			return true;
 	}
 	return false;
@@ -327,8 +487,9 @@ static bool search_linux_rootfs(c64_cli_options *options, const char *launcher,
 
 bool c64_cli_default_rootfs_for(c64_cli_options *options, const char *launcher,
 								const c64_guest_probe *probe) {
+	options->rootfs_probe_errno = 0;
 	if (probe == nullptr || probe->abi == C64_GUEST_UNKNOWN)
-		return search_linux_rootfs(options, launcher, nullptr, false);
+		return search_linux_rootfs(options, launcher, nullptr, C64_GUEST_UNKNOWN, false);
 	switch (probe->abi) {
 	case C64_GUEST_MACHO:
 		return false;
@@ -340,14 +501,32 @@ bool c64_cli_default_rootfs_for(c64_cli_options *options, const char *launcher,
 	case C64_GUEST_ELF_ANDROID:
 		return search_android_rootfs(options, probe->interp);
 	case C64_GUEST_ELF_MUSL:
-		return search_linux_rootfs(options, launcher, probe->interp, true);
+		return search_linux_rootfs(options, launcher, probe->interp, C64_GUEST_ELF_MUSL, true);
 	case C64_GUEST_ELF_GLIBC:
-	case C64_GUEST_ELF_OTHER_DYN:
-		return search_linux_rootfs(options, launcher, probe->interp, false);
+		return search_linux_rootfs(options, launcher, probe->interp, C64_GUEST_ELF_GLIBC, false);
+	case C64_GUEST_ELF_OTHER_DYN: {
+		c64_guest_abi routed = C64_GUEST_ELF_OTHER_DYN;
+		if (options->run.desktop && probe->interp[0] == '/' &&
+			!c64_path_is_guest_system(probe->interp)) {
+			c64_host_walk_result wres;
+			c64_host_probe_interp(probe->interp, &wres);
+			if (wres.kind == C64_HOST_WALK_GUEST_REDIRECT || wres.kind == C64_HOST_WALK_HOST_FD)
+				routed = classify_interp_basename(wres.resolved_path);
+		}
+		if (routed == C64_GUEST_ELF_ANDROID) {
+			if (search_android_rootfs(options, probe->interp))
+				return true;
+			return search_linux_rootfs(options, launcher, probe->interp, C64_GUEST_ELF_ANDROID,
+										false);
+		}
+		if (routed == C64_GUEST_ELF_MUSL)
+			return search_linux_rootfs(options, launcher, probe->interp, C64_GUEST_ELF_MUSL, true);
+		return search_linux_rootfs(options, launcher, probe->interp, routed, false);
+	}
 	case C64_GUEST_UNKNOWN:
 		break;
 	}
-	return search_linux_rootfs(options, launcher, nullptr, false);
+	return search_linux_rootfs(options, launcher, nullptr, C64_GUEST_UNKNOWN, false);
 }
 
 bool c64_cli_default_rootfs(c64_cli_options *options, const char *launcher) {

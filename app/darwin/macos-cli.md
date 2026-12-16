@@ -28,35 +28,15 @@ ld64.lld -arch arm64 -platform_version macos 14.0 14.0 -e __start \
 - Host build toolchain (workstation): `clang`, `ld64.lld`, and optionally `llvm-lipo` (for Fat/Universal Mach-O).
 - Target RV64 runtime: `$HOME/.local/bin/craft64` installed via [install.sh](../../tools/rv64/install.sh). No Darwin sysroot or `root` privileges required for standalone Mach-O executables.
 
-## 3. Launcher Script
+## 3. Running via `craft64 shell darwin`
 
-Installed at `$HOME/Applications/darwin/run-darwin-probe.sh` and symlinked to `$HOME/.local/bin/craft64-darwin-probe`:
-
-```sh
-#!/usr/bin/env bash
-set -euo pipefail
-CRAFT64="${CRAFT64_BIN:-$HOME/.local/bin/craft64}"
-DIR="$HOME/Applications/darwin"
-target="${1:-all}"
-case "$target" in
-	macos) exec "$CRAFT64" "$DIR/macos-probe" ;;
-	arm64e) exec "$CRAFT64" "$DIR/macos-arm64e-probe" ;;
-	ios) exec "$CRAFT64" "$DIR/ios-probe" ;;
-	universal) exec "$CRAFT64" "$DIR/universal-probe" ;;
-	all)
-		for bin in macos-probe macos-arm64e-probe ios-probe universal-probe; do
-			printf '%s: ' "$bin"
-			"$CRAFT64" "$DIR/$bin"
-		done
-		;;
-	*) echo "Usage: craft64-darwin-probe [all|macos|arm64e|ios|universal]" >&2; exit 2 ;;
-esac
-```
-
-## 4. Verification
+`setup-env.sh` installs the standalone Mach-O binaries (`macos-probe`, `macos-arm64e-probe`, `ios-probe`, `universal-probe`) directly into `$HOME/Applications/darwin/` with zero wrapper scripts. Run them directly through `craft64 shell darwin`:
 
 ```sh
-craft64-darwin-probe all
+for bin in macos-probe macos-arm64e-probe ios-probe universal-probe; do
+	printf '%s: ' "$bin"
+	craft64 shell darwin -- "$bin"
+done
 ```
 
 Expected output:

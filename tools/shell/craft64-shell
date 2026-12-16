@@ -12,7 +12,7 @@ Environments:
   linux       ARM64 Linux rootfs shell (default)
   android     ARM64 Android Bionic / Termux shell (/system/bin/sh mksh; never toybox sh)
   darwin      ARM64 macOS / Darwin managed shell (Homebrew shims & CRAFT64_DARWIN_PREFIX)
-  container   ARM64 OCI container shell via podman or distrobox (requires binfmt --container)
+  container   ARM64 OCI container shell via podman, docker, nerdctl or distrobox (requires binfmt --container)
 
 Common options:
   -c CMD              Run a shell command string non-interactively
@@ -21,8 +21,12 @@ Common options:
   --prefix PATH       Override Darwin prefix (default: ~/.brew-macos)
   --image REF         Container image for new runs (default: ${CRAFT64_CONTAINER_IMAGE:-alpine:latest})
   --name NAME         Existing container name to attach to (default: craft64-arm64)
-  --backend TOOL      Container backend: auto|podman|distrobox (default: auto)
+  --backend TOOL      Container backend: auto|podman|docker|nerdctl|distrobox (default: ${CRAFT64_CONTAINER_BACKEND:-auto})
   --ephemeral         Always start a fresh --rm container instead of attaching to --name
+  --terminal          Open in a host terminal emulator when launched without a TTY (for .desktop entries)
+  --hold              Wait for Enter before closing after a non-interactive command completes
+  --gui               Auto-configure host X11 DISPLAY/XAUTHORITY and graphics thunks for GUI launches
+  --title TITLE       Set window title (CRAFT64_WINDOW_TITLE) for GUI launches
   -h, --help          Show this help
 EOF
 }
@@ -106,6 +110,7 @@ find_android_rootfs() {
 	return 1
 }
 
+ORIG_ARGS=("$@")
 ENV_KIND="linux"
 if [ $# -gt 0 ]; then
 	case "$1" in
@@ -125,8 +130,12 @@ OPT_SANDBOX=0
 OPT_PREFIX="${CRAFT64_DARWIN_PREFIX:-$HOME/.brew-macos}"
 OPT_IMAGE="${CRAFT64_CONTAINER_IMAGE:-alpine:latest}"
 OPT_NAME="craft64-arm64"
-OPT_BACKEND="auto"
+OPT_BACKEND="${CRAFT64_CONTAINER_BACKEND:-auto}"
 OPT_EPHEMERAL=0
+OPT_TERMINAL=0
+OPT_HOLD=0
+OPT_GUI=0
+OPT_TITLE=""
 OPT_CMD=""
 HAS_OPT_CMD=0
 CMD_ARGS=()
@@ -168,6 +177,19 @@ while [ $# -gt 0 ]; do
 		--ephemeral)
 			OPT_EPHEMERAL=1; shift
 			;;
+		--terminal)
+			OPT_TERMINAL=1; shift
+			;;
+		--hold)
+			OPT_HOLD=1; shift
+			;;
+		--gui)
+			OPT_GUI=1; shift
+			;;
+		--title)
+			[ $# -ge 2 ] || { echo "craft64-shell: missing argument for --title" >&2; exit 2; }
+			OPT_TITLE="$2"; shift 2
+			;;
 		-h|--help)
 			usage
 			exit 0
@@ -182,6 +204,70 @@ while [ $# -gt 0 ]; do
 			;;
 	esac
 done
+
+ensure_x11_display() {
+	if [ -z "${DISPLAY+x}" ]; then
+		local sock
+		for sock in /tmp/.X11-unix/X*; do
+			if [ -S "$sock" ] && [ -O "$sock" ]; then
+				export DISPLAY=":${sock##*/X}"
+				break
+			fi
+		done
+		export DISPLAY="${DISPLAY:-:0}"
+	fi
+	if [ -n "${DISPLAY:-}" ] && [ -z "${XAUTHORITY:-}" ]; then
+		local auth=""
+		auth="$(ps -eo args= | awk -v d="$DISPLAY" '
+			index($0, " " d " ") || $0 ~ (" " d "$") {
+				for (i = 1; i < NF; ++i) if ($i == "-auth") { print $(i + 1); exit }
+			}' 2>/dev/null || true)"
+		if [ -n "$auth" ] && [ -r "$auth" ]; then
+			export XAUTHORITY="$auth"
+		elif [ -r "$HOME/.Xauthority" ]; then
+			export XAUTHORITY="$HOME/.Xauthority"
+		fi
+	fi
+	unset WAYLAND_DISPLAY
+	export XDG_SESSION_TYPE="x11"
+	export CRAFT64_GRAPHICS_THUNKS="${CRAFT64_GRAPHICS_THUNKS:-1}"
+	export CRAFT64_WINDOW_SIZE="${CRAFT64_WINDOW_SIZE:-640x480}"
+	if [ -n "$OPT_TITLE" ]; then
+		export CRAFT64_WINDOW_TITLE="$OPT_TITLE"
+	fi
+}
+
+if [ "$OPT_TERMINAL" -eq 1 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+	relaunch_args=()
+	stripped_term=0
+	for a in "${ORIG_ARGS[@]}"; do
+		if [ "$stripped_term" -eq 0 ] && [ "$a" = "--terminal" ]; then
+			stripped_term=1
+			continue
+		fi
+		relaunch_args+=("$a")
+	done
+	for term in qterminal x-terminal-emulator xfce4-terminal lxterminal konsole xterm; do
+		if command -v "$term" >/dev/null 2>&1; then
+			exec "$term" -e "$0" "${relaunch_args[@]}"
+		fi
+	done
+fi
+
+if [ "$OPT_GUI" -eq 1 ]; then
+	ensure_x11_display
+fi
+
+run_maybe_hold() {
+	if [ "$OPT_HOLD" -eq 1 ]; then
+		local rc=0
+		"$@" || rc=$?
+		printf '\nPress Enter to close...'
+		read -r _ || true
+		exit "$rc"
+	fi
+	exec "$@"
+}
 
 run_linux_shell() {
 	local c64 rootfs shell_bin mode_flag
@@ -207,7 +293,18 @@ run_linux_shell() {
 
 	local guest_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	[ -d "$HOME/Applications/bin" ] && guest_path="$HOME/Applications/bin:$guest_path"
-	[ -d "$HOME/.brew/bin" ] && guest_path="$HOME/.brew/bin:$HOME/.brew/sbin:$guest_path"
+	if [ -d "$HOME/.brew" ]; then
+		guest_path="$HOME/.brew/bin:$HOME/.brew/sbin:$guest_path"
+		export HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-$HOME/.brew}"
+		export HOMEBREW_CELLAR="${HOMEBREW_CELLAR:-$HOMEBREW_PREFIX/Cellar}"
+		export HOMEBREW_REPOSITORY="${HOMEBREW_REPOSITORY:-$HOMEBREW_PREFIX}"
+		export HOMEBREW_NO_AUTO_UPDATE="${HOMEBREW_NO_AUTO_UPDATE:-1}"
+		export HOMEBREW_NO_ANALYTICS="${HOMEBREW_NO_ANALYTICS:-1}"
+		export HOMEBREW_NO_ENV_HINTS="${HOMEBREW_NO_ENV_HINTS:-1}"
+		export HOMEBREW_FORCE_VENDOR_RUBY="${HOMEBREW_FORCE_VENDOR_RUBY:-1}"
+		export HOMEBREW_CURL_PATH="${HOMEBREW_CURL_PATH:-/usr/bin/curl}"
+		export HOMEBREW_GIT_PATH="${HOMEBREW_GIT_PATH:-/usr/bin/git}"
+	fi
 
 	export CRAFT64_SHELL="linux"
 	export PATH="$guest_path"
@@ -217,10 +314,10 @@ run_linux_shell() {
 	fi
 
 	if [ "$HAS_OPT_CMD" -eq 1 ]; then
-		exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c "$OPT_CMD"
+		run_maybe_hold "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c "$OPT_CMD"
 	fi
 	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
-		exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+		run_maybe_hold "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
 	fi
 	exec "$c64" "$mode_flag" --rootfs "$rootfs" -- "$shell_bin" -i
 }
@@ -247,12 +344,17 @@ run_android_shell() {
 	fi
 
 	export CRAFT64_SHELL="android"
-	export CRAFT64_HOST_THUNKS=0
+	if [ "$OPT_GUI" -eq 0 ]; then
+		export CRAFT64_HOST_THUNKS="${CRAFT64_HOST_THUNKS:-0}"
+	fi
 	export ANDROID_ROOT="/system"
 	export ANDROID_DATA="/data"
 	export PREFIX="$termux_usr"
 	export PATH="$termux_usr/bin:/system/bin:/apex/com.android.runtime/bin"
-	export LD_LIBRARY_PATH="$termux_usr/lib:/system/lib64:/apex/com.android.runtime/lib64"
+	export LD_LIBRARY_PATH="$termux_usr/lib:/system/lib64:/apex/com.android.runtime/lib64/bionic:/apex/com.android.runtime/lib64"
+	if [ -z "${TERMINFO:-}" ] && [ -d "$aroot$termux_usr/share/terminfo" ]; then
+		export TERMINFO="$termux_usr/share/terminfo"
+	fi
 	export PS1='[craft64:android $PWD]$ '
 
 	# Provide an apk-run helper in interactive sessions via mksh ENV.
@@ -274,16 +376,29 @@ EOF
 	fi
 
 	if [ "$HAS_OPT_CMD" -eq 1 ]; then
-		exec "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c "$OPT_CMD"
+		run_maybe_hold "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c "$OPT_CMD"
 	fi
 	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
-		exec "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+		run_maybe_hold "$c64" --desktop --rootfs "$aroot" -- "$shell_bin" -c 'exec "$@"' _ "${CMD_ARGS[@]}"
 	fi
 	"$c64" --desktop --rootfs "$aroot" -- "$shell_bin"
 }
 
+is_macho_file() {
+	local path="$1"
+	[ -f "$path" ] && [ -r "$path" ] || return 1
+	local magic=""
+	magic="$(od -An -tx1 -N4 "$path" 2>/dev/null | tr -d ' \n' || true)"
+	case "$magic" in
+		cffaedfe|feedfacf|cafebabe|bebafeca) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
 run_darwin_shell() {
 	local prefix="$OPT_PREFIX"
+	local c64=""
+	c64="$(resolve_craft64_bin)"
 	export CRAFT64_SHELL="darwin"
 	export CRAFT64_DARWIN_PREFIX="$prefix"
 	export HOMEBREW_PREFIX="$prefix"
@@ -292,16 +407,34 @@ run_darwin_shell() {
 
 	local new_path="$PATH"
 	[ -d "$HOME/.local/bin" ] && new_path="$HOME/.local/bin:$new_path"
+	[ -d "$HOME/Applications/darwin" ] && new_path="$HOME/Applications/darwin:$new_path"
 	[ -d "$prefix/bin" ] && new_path="$prefix/bin:$new_path"
 	[ -d "$prefix/shims" ] && new_path="$prefix/shims:$new_path"
 	export PATH="$new_path"
 	export PS1='[craft64:darwin \W]\$ '
 
 	if [ "$HAS_OPT_CMD" -eq 1 ]; then
-		exec bash -c "$OPT_CMD"
+		run_maybe_hold bash -c "$OPT_CMD"
 	fi
 	if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
-		exec bash -c 'exec "$@"' _ "${CMD_ARGS[@]}"
+		local cmd="${CMD_ARGS[0]}"
+		local target=""
+		if [[ "$cmd" == */* ]]; then
+			target="$cmd"
+		else
+			local dir
+			for dir in "$HOME/Applications/darwin" "$prefix/bin" "$prefix/sbin"; do
+				if [ -x "$dir/$cmd" ] && is_macho_file "$dir/$cmd"; then
+					target="$dir/$cmd"
+					break
+				fi
+			done
+		fi
+		if [ -n "$target" ] && is_macho_file "$target"; then
+			[ -n "$c64" ] || { echo "craft64-shell: craft64 binary not found" >&2; exit 12; }
+			run_maybe_hold "$c64" --desktop -- "$target" "${CMD_ARGS[@]:1}"
+		fi
+		run_maybe_hold bash -c 'exec "$@"' _ "${CMD_ARGS[@]}"
 	fi
 	exec bash -i
 }
@@ -325,10 +458,14 @@ run_container_shell() {
 	if [ "$backend" = "auto" ]; then
 		if command -v podman >/dev/null 2>&1; then
 			backend="podman"
+		elif command -v docker >/dev/null 2>&1; then
+			backend="docker"
+		elif command -v nerdctl >/dev/null 2>&1; then
+			backend="nerdctl"
 		elif command -v distrobox >/dev/null 2>&1; then
 			backend="distrobox"
 		else
-			echo "craft64-shell: neither podman nor distrobox found in PATH" >&2
+			echo "craft64-shell: no supported container engine found in PATH (tried podman, docker, nerdctl, distrobox)" >&2
 			exit 12
 		fi
 	fi
@@ -358,6 +495,25 @@ run_container_shell() {
 			fi
 			exec podman run --rm "${tty_flags[@]}" --arch arm64 "$OPT_IMAGE" /bin/sh
 			;;
+		docker|nerdctl)
+			command -v "$backend" >/dev/null 2>&1 || { echo "craft64-shell: $backend not found" >&2; exit 12; }
+			if [ "$OPT_EPHEMERAL" -eq 0 ]; then
+				local running_state=""
+				if running_state="$("$backend" container inspect --format '{{.State.Running}}' "$OPT_NAME" 2>/dev/null)"; then
+					if [ "$running_state" != "true" ]; then
+						"$backend" start "$OPT_NAME" >/dev/null
+					fi
+					if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+						exec "$backend" exec "${tty_flags[@]}" "$OPT_NAME" "${CMD_ARGS[@]}"
+					fi
+					exec "$backend" exec "${tty_flags[@]}" "$OPT_NAME" /bin/sh
+				fi
+			fi
+			if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
+				exec "$backend" run --rm "${tty_flags[@]}" --platform linux/arm64 "$OPT_IMAGE" "${CMD_ARGS[@]}"
+			fi
+			exec "$backend" run --rm "${tty_flags[@]}" --platform linux/arm64 "$OPT_IMAGE" /bin/sh
+			;;
 		distrobox)
 			command -v distrobox >/dev/null 2>&1 || { echo "craft64-shell: distrobox not found" >&2; exit 12; }
 			if [ "${#CMD_ARGS[@]}" -gt 0 ]; then
@@ -366,7 +522,7 @@ run_container_shell() {
 			exec distrobox enter "$OPT_NAME"
 			;;
 		*)
-			echo "craft64-shell: unsupported container backend '$backend' (expected auto|podman|distrobox)" >&2
+			echo "craft64-shell: unsupported container backend '$backend' (expected auto|podman|docker|nerdctl|distrobox)" >&2
 			exit 2
 			;;
 	esac
