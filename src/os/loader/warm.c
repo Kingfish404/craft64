@@ -170,7 +170,8 @@ static void ensure_analyzed(const c64_loader *cloader) {
 			count = 1;
 			if (loader->interp_fd >= 0) {
 				int ifd = fcntl(loader->interp_fd, F_DUPFD_CLOEXEC, 0);
-				st = ifd >= 0 ? read_image(ifd, C64_INTERP_BASE, &files[1]) : C64_ERR_INTERNAL;
+				uint64_t interp_bias = c64_elf_interp_bias(&files[0].plan);
+				st = ifd >= 0 ? read_image(ifd, interp_bias, &files[1]) : C64_ERR_INTERNAL;
 				if (st == C64_OK)
 					count = 2;
 			}
@@ -214,7 +215,7 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 					: -1;
 		if (fd >= 0)
 			loader->interp_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-		st = read_image(fd, C64_INTERP_BASE, files + 1);
+		st = read_image(fd, c64_elf_interp_bias(main), files + 1);
 		interp = &files[1].plan;
 		++count;
 	}
@@ -222,7 +223,7 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 		c64_vm *vm = c64_engine_memory(loader->initial);
 		st = c64_elf_map_fd(vm, main, loader->exe_fd, interp, loader->interp_fd, &loader->image);
 		if (st == C64_OK && interp && loader->run.desktop && !loader->run.services.clock)
-			c64_vm_register_libc_memory(vm, interp->file.data, interp->file.size, C64_INTERP_BASE);
+			c64_vm_register_libc_memory(vm, interp->file.data, interp->file.size, interp->bias);
 	}
 	if (st == C64_OK) {
 		size_t segments = main->count + (interp ? interp->count : 0);
@@ -409,6 +410,8 @@ static c64_status run_engine(const c64_loader *loader, c64_engine *engine, c64_r
 	c64_status st = C64_OK;
 	c64_process p;
 	c64_process_init(&p, engine, loader->root, loader->image.heap, &loader->run);
+	if (loader->image.mmap_base > p.mmap_floor)
+		p.mmap_floor = p.mmap_cursor = loader->image.mmap_base;
 	p.rootfs_path = loader->rootfs_path;
 	p.exe_fd = loader->exe_fd;
 	p.exe_path = loader->exe_path;

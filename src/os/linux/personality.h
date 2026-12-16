@@ -8,7 +8,7 @@
 
 #define C64_IO_LIMIT (16u * 1024u * 1024u)
 #define C64_CAPTURE_LIMIT (64u * 1024u * 1024u)
-#define C64_VM_LIMIT_PAGES 1048576u
+#define C64_VM_LIMIT_PAGES 2097152u
 #define C64_PATH_LIMIT 4096u
 #define C64_AT_FDCWD ((uint64_t)(int64_t)-100)
 #define C64_REPLAY_SEED UINT64_C(0x633634d1a57e5eed)
@@ -146,7 +146,7 @@ struct c64_process {
 	uint8_t actions[64][32], altstack[24];
 	uint64_t sigmask, robust_head;
 	c64_buffer streams[2];
-	uint64_t heap_floor, brk, mmap_cursor, random;
+	uint64_t heap_floor, brk, mmap_floor, mmap_cursor, random;
 	int64_t started_sec;
 	uint32_t started_nsec;
 	bool started, trace, exited;

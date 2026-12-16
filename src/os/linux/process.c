@@ -26,6 +26,7 @@ static void c64_gate_destroy(c64_process *p) {
 
 void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
 						const c64_run_config *config) {
+	uint64_t mmap_base = c64_elf_mmap_base(heap, 0);
 	*p = (c64_process){.engine = engine,
 						.vm = c64_engine_memory(engine),
 						.root = root,
@@ -36,7 +37,8 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 						.i386_runner_fd = -1,
 						.heap_floor = heap,
 						.brk = heap,
-						.mmap_cursor = 0x80000000,
+						.mmap_floor = mmap_base,
+						.mmap_cursor = mmap_base,
 						.random = C64_REPLAY_SEED,
 						.name = "craft64",
 						.altstack = {[8] = 2},

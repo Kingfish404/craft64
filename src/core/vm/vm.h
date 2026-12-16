@@ -29,7 +29,7 @@ typedef struct c64_mem_ops {
 	c64_status (*write)(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault);
 } c64_mem_ops;
 
-enum { C64_CODE_INVAL_SLOTS = 1024, C64_VM_RO_FILES = 8 };
+enum { C64_CODE_INVAL_SLOTS = 1024, C64_VM_RO_FILES = 32 };
 
 struct c64_vm {
 	c64_page **pages; /* Sorted by guest page number. */

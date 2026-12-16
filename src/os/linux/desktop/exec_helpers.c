@@ -393,7 +393,7 @@ int c64_exec_read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *ou
 		return -errno;
 	if (!S_ISREG(st.st_mode) || st.st_size < 64)
 		return -ENOEXEC;
-	if ((uintmax_t)st.st_size > 128u * 1024u * 1024u)
+	if ((uintmax_t)st.st_size > (uintmax_t)C64_IMAGE_PAGES * C64_PAGE_SIZE)
 		return 1;
 	size_t size = (size_t)st.st_size;
 	if (out_mapped) {
@@ -406,6 +406,8 @@ int c64_exec_read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *ou
 		}
 		*out_mapped = false;
 	}
+	if (size > 128u * 1024u * 1024u)
+		return 1;
 	uint8_t *buf = malloc(size);
 	if (!buf)
 		return -ENOMEM;

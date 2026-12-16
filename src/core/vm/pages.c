@@ -294,22 +294,36 @@ c64_status c64_vm_stage_file(uint8_t va_bits, c64_byte_span file, const c64_file
 		uint64_t end = s->address + s->memsz, file_end = s->address + s->filesz;
 		for (uint64_t addr = s->address & ~UINT64_C(4095); addr < end; addr += C64_PAGE_SIZE) {
 			uint64_t number = addr / C64_PAGE_SIZE;
+			uint64_t first = addr < s->address ? s->address : addr;
+			uint64_t last = file_end < addr + C64_PAGE_SIZE ? file_end : addr + C64_PAGE_SIZE;
+			bool has_data = first < last;
 			c64_page *p = vm->count ? vm->pages[vm->count - 1] : nullptr;
 			if (!p || p->number != number) {
 				if (vm->count >= page_count || number >= vm->limit / C64_PAGE_SIZE) {
 					c64_vm_destroy(vm);
 					return C64_ERR_FORMAT;
 				}
-				p = calloc(1, C64_PAGE_FULL_SIZE);
+				p = calloc(1, has_data ? C64_PAGE_FULL_SIZE : sizeof(*p));
 				if (!p) goto nomem;
 				p->refs = 1;
 				p->number = number;
+				if (!has_data) {
+					p->direct_only = true;
+					p->zero_clean = true;
+				}
 				vm->pages[vm->count++] = p;
+			} else if (has_data && p->direct_only) {
+				c64_page *full = calloc(1, C64_PAGE_FULL_SIZE);
+				if (!full) goto nomem;
+				*full = *p;
+				full->direct_only = false;
+				full->zero_clean = false;
+				free(p);
+				p = full;
+				vm->pages[vm->count - 1] = p;
 			}
 			p->permissions |= s->permissions;
-			uint64_t first = addr < s->address ? s->address : addr;
-			uint64_t last = file_end < addr + C64_PAGE_SIZE ? file_end : addr + C64_PAGE_SIZE;
-			if (first < last)
+			if (has_data)
 				memcpy(p->data + (first - addr), file.data + s->offset + (first - s->address),
 						(size_t)(last - first));
 		}

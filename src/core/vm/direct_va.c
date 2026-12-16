@@ -456,7 +456,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 			d->generations[q->number] = q->generation;
 			if (d->permissions)
 				d->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
-			if (ro_fd < 0 && !q->zero_clean) {
+			if (ro_fd < 0 && !q->zero_clean && !(q->direct_only && !q->shared_host)) {
 				memcpy(d->alias + q->number * C64_PAGE_SIZE,
 						q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
 			}
@@ -483,7 +483,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 				goto fail;
 			for (size_t k = i; k < j; ++k) {
 				c64_page *q = vm->pages[k];
-				if (!q->zero_clean)
+				if (!q->zero_clean && !(q->direct_only && !q->shared_host))
 					memcpy(d->alias + q->number * C64_PAGE_SIZE,
 							q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
 			}
@@ -580,7 +580,8 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 			nd->generations[q->number] = q->generation;
 			nd->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
 			if (ro_fd < 0 && !q->zero_clean) {
-				const uint8_t *src = q->shared_host ? q->shared_host : q->data;
+				const uint8_t *src =
+					q->shared_host ? q->shared_host : (q->direct_only ? c64_zero_page : q->data);
 				uint8_t *dst = nd->alias + q->number * C64_PAGE_SIZE;
 				if (!(prev && !(prev & C64_PERM_WRITE) && !(q->permissions & C64_PERM_WRITE) &&
 					memcmp(dst, src, C64_PAGE_SIZE) == 0))

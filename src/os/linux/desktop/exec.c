@@ -151,7 +151,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		err = c64_exec_load_cached_interp(p, main_elf.interpreter, &interp_span, &interp_fd);
 		if (err)
 			goto fail;
-		st = c64_elf_parse(interp_span, C64_INTERP_BASE, &interp_elf);
+		st = c64_elf_parse(interp_span, c64_elf_interp_bias(&main_elf), &interp_elf);
 		if (st != C64_OK) {
 			err = st == C64_ERR_NOMEM ? -ENOMEM : -ENOEXEC;
 			goto fail;
@@ -178,7 +178,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	if (!p->services.clock) {
 		if (interp_ptr)
 			c64_vm_register_libc_memory(new_vm, interp_ptr->file.data, interp_ptr->file.size,
-										C64_INTERP_BASE);
+										interp_ptr->bias);
 		img.vdso = C64_VDSO_BASE;
 		const char *ht = getenv("CRAFT64_HOST_THUNKS");
 		bool vdso_thunks = !(ht && (!strcmp(ht, "0") || !strcmp(ht, "off") || !strcmp(ht, "false")));
@@ -281,7 +281,9 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	(void)prctl(PR_SET_NAME, p->name, 0, 0, 0);
 	p->heap_floor = img.heap;
 	p->brk = img.heap;
-	p->mmap_cursor = 0x80000000;
+	uint64_t mmap_base = img.mmap_base ? img.mmap_base : c64_elf_mmap_base(img.heap, 0);
+	p->mmap_floor = mmap_base;
+	p->mmap_cursor = mmap_base;
 	p->fork_keep_slice = false;
 	if (p->fork_pool_stale) {
 		for (unsigned pi = 0; pi < p->jit_pool_count; ++pi) {

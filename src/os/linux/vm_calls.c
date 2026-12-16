@@ -218,7 +218,7 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 		if (p->desktop && reserve && size >= (UINT64_C(1) << 20) &&
 			(size & (size - 1)) == 0 && size <= (C64_APERTURE >> 1)) {
 			uint64_t aligned_addr;
-			if (free_range_aligned(p, UINT64_C(0x80000000), size, size, &aligned_addr) &&
+			if (free_range_aligned(p, p->mmap_floor, size, size, &aligned_addr) &&
 				aligned_addr <= C64_APERTURE - size) {
 				addr = aligned_addr;
 				placed = true;
@@ -236,10 +236,10 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 					return -C64_ENOMEM;
 				/* Keep desktop mappings (including V8/PartitionAlloc cages up to 32 GiB
 					and shared compositor/Mojo buffers) inside the Direct-VA aperture by
-					reclaiming freed gaps in [2 GiB, C64_APERTURE) before spilling above it. */
+					reclaiming freed gaps in [mmap_floor, C64_APERTURE) before spilling above it. */
 				if (p->desktop && size < C64_APERTURE && addr >= C64_APERTURE) {
 					uint64_t low;
-					if (c64_free_range(p, UINT64_C(0x80000000), size, &low) &&
+					if (c64_free_range(p, p->mmap_floor, size, &low) &&
 						low <= C64_APERTURE - size)
 						addr = low;
 				}

@@ -409,6 +409,8 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 	if (!vm->direct.mapping && file_pages && vm->ro_file_count < C64_VM_RO_FILES &&
 		c64_in_aperture(r.number + file_pages - 1)) {
 		int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+		if (dup_fd < 0)
+			dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 		if (dup_fd >= 0) {
 			vm->ro_files[vm->ro_file_count++] = (c64_vm_ro_file){
 				.start_page = r.number,
@@ -809,7 +811,8 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 			p->zero_clean = false;
 		else
 			memcpy(vm->direct.alias + p->number * C64_PAGE_SIZE,
-					p->shared_host ? p->shared_host : p->data, C64_PAGE_SIZE);
+					p->shared_host ? p->shared_host : (p->direct_only ? c64_zero_page : p->data),
+					C64_PAGE_SIZE);
 		if (p->heap_data) {
 			free(p->shared_host);
 			p->shared_host = nullptr;

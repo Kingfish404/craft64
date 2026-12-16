@@ -50,8 +50,9 @@ c64_status c64_exec_install(c64_vm *vm, c64_vm *staged, bool replace) {
 		if (p->number != staged->pages[0]->number + i || p->permissions != staged->pages[0]->permissions)
 			st = C64_ERR_FORMAT;
 		else
-			st = c64_remote_buffer(vm->remote, C64_BUF_STAGE, p->number * C64_PAGE_SIZE, p->data,
-									C64_PAGE_SIZE, C64_ACCESS_WRITE, 1, nullptr);
+			st = c64_remote_buffer(vm->remote, C64_BUF_STAGE, p->number * C64_PAGE_SIZE,
+									c64_page_data(staged, p), C64_PAGE_SIZE, C64_ACCESS_WRITE, 1,
+									nullptr);
 	}
 	c64_status commit = c64_remote_map(vm->remote, st == C64_OK ? C64_MAP_COMMIT : C64_MAP_ABORT,
 										(c64_guest_range){0}, st == C64_OK && replace, vm->mapping_epoch);

@@ -2,6 +2,8 @@
 #include "core/base/endian.h"
 #include "os/format/elf/elf.h"
 #include "core/vm/vm.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum) {
@@ -62,7 +64,7 @@ static void rejected(void) {
 				{80, 8, UINT64_C(1) << 48},
 				{112, 8, 3},
 				{80, 8, 0x40001},
-				{104, 8, UINT64_C(65537) * 4096},
+				{104, 8, (uint64_t)(C64_IMAGE_PAGES + 1u) * C64_PAGE_SIZE},
 				{24, 8, 0x40200},
 				{24, 8, 0x40101},
 				{64, 4, 0}};
@@ -301,6 +303,130 @@ static void discovery(void) {
 	c64_elf_destroy(&elf);
 }
 
+static void large_images(void) {
+	c64_test_begin("large ELF images (up to 4 GiB), dynamic interp/mmap layout, lazy BSS and RO files");
+	uint8_t raw[512] = {0}, linker[192] = {0};
+	c64_test_elf_header(raw, 2, 0x400100, 1);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0x400000, 512, UINT64_C(80106) * C64_PAGE_SIZE, 0x10000);
+	c64_elf elf;
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, 0, &elf) == C64_OK);
+	C64_CHECK(elf.pages == 80106u);
+	c64_elf_destroy(&elf);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0x400000, 512, (uint64_t)C64_IMAGE_PAGES * C64_PAGE_SIZE,
+				0x10000);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, 0, &elf) == C64_OK);
+	C64_CHECK(elf.pages == C64_IMAGE_PAGES);
+	c64_elf_destroy(&elf);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0x400000, 512, (uint64_t)(C64_IMAGE_PAGES + 1u) * C64_PAGE_SIZE,
+				0x10000);
+	C64_CHECK(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, 0, &elf) == C64_ERR_FORMAT);
+
+	/* Dynamic interp and mmap_base relocation for large PIE (>512 MiB / 3 GiB)
+		and high ET_EXEC near vDSO/stack. */
+	c64_test_elf_header(linker, 3, 128, 1);
+	c64_test_phdr(linker + 64, 1, 5, 0, 0, sizeof(linker), sizeof(linker), 1);
+	memset(raw, 0, sizeof(raw));
+	c64_test_elf_header(raw, 3, 256, 3);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0, sizeof(raw), C64_PAGE_SIZE, C64_PAGE_SIZE);
+	c64_test_phdr(raw + 120, 1, 6, 0, UINT64_C(600) << 20, 0, C64_PAGE_SIZE, C64_PAGE_SIZE);
+	c64_test_phdr(raw + 176, 3, 4, 300, 300, 7, 7, 1);
+	memcpy(raw + 300, "/ld.so", 7);
+	c64_elf exe = {0}, ld = {0};
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, C64_PIE_BASE, &exe) == C64_OK);
+	uint64_t ibias = c64_elf_interp_bias(&exe);
+	C64_CHECK(ibias > exe.end && ibias < C64_VDSO_BASE && (ibias & ((UINT64_C(2) << 20) - 1u)) == 0);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){linker, sizeof(linker)}, ibias, &ld) == C64_OK);
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	c64_image_info info = {0};
+	C64_REQUIRE(c64_elf_map(vm, &exe, &ld, &info) == C64_OK);
+	C64_CHECK(info.base == ibias && info.pc == ibias + 128 && info.mmap_base == C64_MMAP_BASE);
+	c64_vm_destroy(vm);
+	c64_elf_destroy(&ld);
+	c64_elf_destroy(&exe);
+
+	/* 3 GiB PIE span: relocates both interp and mmap_base above main->end. */
+	c64_test_phdr(raw + 120, 1, 6, 0, UINT64_C(3) << 30, 0, C64_PAGE_SIZE, C64_PAGE_SIZE);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, C64_PIE_BASE, &exe) == C64_OK);
+	ibias = c64_elf_interp_bias(&exe);
+	C64_CHECK(ibias >= exe.end + (UINT64_C(64) << 20) && ibias < C64_VDSO_BASE);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){linker, sizeof(linker)}, ibias, &ld) == C64_OK);
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_elf_map(vm, &exe, &ld, &info) == C64_OK);
+	C64_CHECK(info.base == ibias && info.mmap_base >= ld.end && info.mmap_base < C64_VDSO_BASE);
+	c64_vm_destroy(vm);
+	c64_elf_destroy(&ld);
+	c64_elf_destroy(&exe);
+
+	/* ET_EXEC extending close to C64_VDSO_BASE skips above C64_STACK_TOP. */
+	memset(raw, 0, sizeof(raw));
+	c64_test_elf_header(raw, 2, 0x400100, 3);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0x400000, sizeof(raw), C64_PAGE_SIZE, C64_PAGE_SIZE);
+	c64_test_phdr(raw + 120, 1, 6, 0, C64_INTERP_BASE, 0, C64_PAGE_SIZE, C64_PAGE_SIZE);
+	c64_test_phdr(raw + 176, 1, 6, 0, C64_VDSO_BASE - (UINT64_C(32) << 20), 0, C64_PAGE_SIZE,
+				C64_PAGE_SIZE);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, 0, &exe) == C64_OK);
+	ibias = c64_elf_interp_bias(&exe);
+	uint64_t mbase = c64_elf_mmap_base(exe.end, ibias + C64_PAGE_SIZE);
+	C64_CHECK(ibias > C64_STACK_TOP && mbase > C64_STACK_TOP);
+	c64_elf_destroy(&exe);
+
+	/* Lazy slim-zero BSS pages + shared boundary promotion. */
+	memset(raw, 0, sizeof(raw));
+	c64_test_elf_header(raw, 2, 0x400100, 3);
+	c64_test_phdr(raw + 64, 1, 5, 0, 0x400000, sizeof(raw), C64_PAGE_SIZE, 1);
+	c64_test_phdr(raw + 120, 1, 6, 256, 0x410000, 4, (UINT64_C(64) << 20) + 128u, 1);
+	c64_test_phdr(raw + 176, 1, 4, 260, 0x410000 + (UINT64_C(64) << 20) + 128u, 4, 4, 1);
+	c64_store_le32(raw + 256, 0x11223344u);
+	c64_store_le32(raw + 260, 0x55667788u);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){raw, sizeof(raw)}, 0, &exe) == C64_OK);
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_elf_map(vm, &exe, nullptr, &info) == C64_OK);
+	c64_page *bss_mid = c64_translate_page(vm, (0x410000 + (UINT64_C(32) << 20)) / C64_PAGE_SIZE);
+	c64_page *bss_adj = c64_translate_page(vm, (0x410000 + (UINT64_C(32) << 20)) / C64_PAGE_SIZE + 1);
+	C64_REQUIRE(bss_mid != nullptr && bss_adj != nullptr);
+	C64_CHECK(bss_mid->direct_only && bss_mid->zero_clean && !bss_mid->shared_host);
+	uint32_t word = 1u;
+	C64_CHECK(c64_vm_read(vm, 0x410000 + (UINT64_C(32) << 20), &word, sizeof(word), nullptr) ==
+				C64_OK &&
+			word == 0u);
+	const uint32_t marker = 0xdeadbeefu;
+	C64_CHECK(c64_vm_write(vm, 0x410000 + (UINT64_C(32) << 20), &marker, sizeof(marker), nullptr) ==
+			C64_OK);
+	C64_CHECK(c64_vm_read(vm, 0x410000 + (UINT64_C(32) << 20), &word, sizeof(word), nullptr) ==
+				C64_OK &&
+			word == marker);
+	C64_CHECK(bss_mid->heap_data && !bss_adj->shared_host && bss_adj->zero_clean);
+	C64_CHECK(c64_vm_read(vm, 0x410000 + (UINT64_C(64) << 20) + 128u, &word, sizeof(word), nullptr) ==
+				C64_OK &&
+			word == 0x55667788u);
+	c64_vm_destroy(vm);
+	c64_elf_destroy(&exe);
+
+	enum { SEG_COUNT = 12 };
+	size_t img_size = SEG_COUNT * C64_PAGE_SIZE;
+	uint8_t *img = calloc(1, img_size);
+	C64_REQUIRE(img != nullptr);
+	c64_test_elf_header(img, 2, 0x200100, SEG_COUNT);
+	for (unsigned i = 0; i < SEG_COUNT; ++i) {
+		uint64_t off = (uint64_t)i * C64_PAGE_SIZE;
+		uint64_t va = UINT64_C(0x200000) + (uint64_t)i * 0x10000u + off;
+		c64_test_phdr(img + 64 + i * 56, 1, i == 0 ? 5u : 4u, off, va, C64_PAGE_SIZE, C64_PAGE_SIZE,
+					0x10000);
+	}
+	FILE *fp = tmpfile();
+	C64_REQUIRE(fp != nullptr);
+	C64_REQUIRE(fwrite(img, 1, img_size, fp) == img_size && fflush(fp) == 0);
+	C64_REQUIRE(c64_elf_parse((c64_byte_span){img, img_size}, 0, &elf) == C64_OK);
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_elf_map_fd(vm, &elf, fileno(fp), nullptr, -1, &info) == C64_OK);
+	C64_CHECK(vm->ro_file_count == SEG_COUNT);
+	c64_vm_destroy(vm);
+	c64_elf_destroy(&elf);
+	fclose(fp);
+	free(img);
+}
+
 void c64_test_elf(void) {
 	rejected();
 	headers_in_memory();
@@ -308,4 +434,5 @@ void c64_test_elf(void) {
 	dynamic();
 	initial_stack();
 	discovery();
+	large_images();
 }
