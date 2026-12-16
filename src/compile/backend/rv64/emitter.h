@@ -13,6 +13,11 @@ typedef struct {
 	uint32_t tiny_dsts; /* Host F or V registers holding possible minimum normals. */
 	bool sets_nx;
 } rv_fp_result;
+/* A range-checked FMA has retired. Its operands can reconstruct IXC if
+	the next guard has to discard its own speculative flags. */
+typedef struct {
+	uint8_t fn, acc, n, m;
+} rv_fp_nx;
 typedef struct {
 	c64_artifact *art;
 	const c64_ir *unit;
@@ -26,9 +31,11 @@ typedef struct {
 	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
 		defer_mutation, f_ever_used, fflags_pending, stride_proven, hoist_t3;
 	struct rv_fp_batch {
-		uint32_t origin, end, dsts, tiny;
+		uint32_t origin, end, dsts, tiny, spare;
+		unsigned cold, size, tmp, mask;
 		bool sets_nx;
 	} fp_batch;
+	rv_fp_nx prior_fma;
 	bool loop_defers_fflags, scalar_fp_pending, rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
 	uint32_t loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
 	uint32_t last_aes_origin, last_aes_word_off;
@@ -80,6 +87,9 @@ typedef struct {
 		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t fp_branch, fp_resume;
 		rv_fp_result fp_probe;
+		rv_fp_nx prior_fma;
+		uint32_t fp_saved, fp_copies; /* Guest and backup V registers in matching bit order. */
+		unsigned fp_rewind; /* One-based index of the FP guard preceding this load. */
 		uint8_t fp_acc, fp_backup; /* Distinct only for an in-place speculative FMA. */
 		uint32_t hi_tlb_br, hi_tlb_resume;
 		uint32_t f_dirty, f_double;

@@ -154,9 +154,9 @@ void c64_ir_fold(c64_ir *u) {
 			}
 		}
 	}
-	uint32_t cse[256] = {0};
+	uint16_t cse[256] = {0};
 	uint32_t cse_floor = 0, last_origin = 0;
-	uint32_t count = 0, values = 0;
+	uint16_t count = 0, values = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_op op = u->ops[i];
 		if (has_join) {
@@ -265,7 +265,7 @@ void c64_ir_fold(c64_ir *u) {
 		if (cse_eligible) {
 			if (cse[h1] && h2 != h1)
 				cse[h2] = cse[h1];
-			cse[h1] = count + 1u;
+			cse[h1] = (uint16_t)(count + 1u);
 		}
 		u->ops[count++] = op;
 	}

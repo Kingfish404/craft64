@@ -4,6 +4,50 @@
 #include "runtime/state/session.h"
 #include <string.h>
 
+static_assert(sizeof(c64_ir_op) <= 32);
+static_assert(sizeof(c64_value) == 2);
+
+static void compact_indices(void) {
+	c64_test_begin("maximum block preserves dense SSA IDs, origins, immediates and effect chains");
+	c64_ir u;
+	alignas(c64_ir_op) uint8_t storage[C64_IR_OPS * (sizeof(c64_ir_op) + sizeof(*u.definitions)) +
+										C64_BLOCK_INSNS * sizeof(c64_origin)];
+	c64_arena arena = {.base = storage, .capacity = sizeof(storage)};
+	c64_builder b;
+	c64_guest_pc pc = {0x10000};
+	C64_CHECK(c64_ir_begin(&b, &u, &arena, pc, C64_BLOCK_INSNS + 1, 1) == C64_ERR_ARGUMENT);
+	C64_CHECK(c64_ir_begin(&b, &u, &arena, pc, 1, C64_IR_OPS + 1) == C64_ERR_ARGUMENT);
+	C64_CHECK(c64_ir_begin(&b, &u, &arena, pc, 1, UINT16_MAX + 1u) == C64_ERR_ARGUMENT);
+	C64_CHECK(!arena.used);
+	for (unsigned writes = 0; writes < 2; ++writes) {
+		c64_arena_reset(&arena);
+		C64_REQUIRE(c64_ir_begin(&b, &u, &arena, pc, C64_BLOCK_INSNS, C64_IR_OPS) == C64_OK);
+		C64_CHECK(arena.used == sizeof(storage));
+		for (unsigned i = 0; i < C64_BLOCK_INSNS; ++i)
+			u.origins[i] = (c64_origin){{pc.value + i * 4}, 0x91000400, C64_OP_ADD_IMM};
+		for (unsigned i = 0; i < C64_IR_OPS; ++i) {
+			b.origin = i * C64_BLOCK_INSNS / C64_IR_OPS;
+			if (writes && i)
+				c64_lift_write(&b, (c64_register){C64_REG_GPR, 1, 64}, 1);
+			else
+				c64_lift_const(&b, C64_I64, UINT64_MAX - i);
+		}
+		C64_REQUIRE(c64_ir_end(&b, (c64_terminator){.tag = C64_FALLTHROUGH,
+								.next = {pc.value + 4 * C64_BLOCK_INSNS}}) == C64_OK);
+		C64_REQUIRE(c64_ir_verify(&u) == C64_VERIFY_OK);
+		c64_ir_fold(&u);
+		C64_REQUIRE(c64_ir_verify(&u) == C64_VERIFY_OK && u.count == C64_IR_OPS);
+		const c64_ir_op *last = &u.ops[C64_IR_OPS - 1];
+		C64_CHECK(last->origin == C64_BLOCK_INSNS - 1);
+		if (writes)
+			C64_CHECK(last->effect_in == C64_IR_OPS - 2 && last->effect_out == C64_IR_OPS - 1 &&
+						u.term.effect == last->effect_out);
+		else
+			C64_CHECK(last->dst == C64_IR_OPS && u.definitions[last->dst - 1] == C64_IR_OPS - 1 &&
+						last->imm == UINT64_MAX - (C64_IR_OPS - 1));
+	}
+}
+
 static bool lift_word(uint32_t word, c64_arena *arena, c64_ir *u) {
 	c64_guest_profile profile = c64_profile_default();
 	c64_decoded d;
@@ -243,6 +287,7 @@ static void overflow(void) {
 	c64_engine_destroy(e);
 }
 void c64_test_ir(void) {
+	compact_indices();
 	inventory();
 	verifier();
 	passes();

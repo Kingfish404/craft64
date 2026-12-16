@@ -298,13 +298,14 @@ static void invalidation(void) {
 	c64_engine_destroy(e);
 
 	c64_test_begin("helper-only negative cache invalidates when replaced by scalar code");
-	uint32_t helper = 0xd53b4420; /* MRS X0,FPSR */
+	uint32_t helper = 0xd51b4420; /* MSR FPSR,X0 */
 	e = program(&helper, 1);
 	C64_REQUIRE(e && enable(e, true, C64_PRETRANSLATE_OFF));
-	e->context.fpsr = 91;
+	e->context.x[0] = 91;
 	for (unsigned i = 0; i < 2; ++i) {
 		e->context.pc.value = 0x1000;
-		C64_CHECK(c64_engine_step(e).instructions == 1 && e->context.x[0] == 91);
+		e->context.fpsr = 0;
+		C64_CHECK(c64_engine_step(e).instructions == 1 && e->context.fpsr == 91);
 	}
 	C64_CHECK(e->jit->stats.fallbacks == 2 && e->jit->stats.negative_hits == 1 &&
 				e->jit->stats.unsupported_blocks == 1 && e->jit->stats.instruction_helper_calls == 2);

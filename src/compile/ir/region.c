@@ -216,7 +216,7 @@ bool c64_region_mem_forward(c64_ir *u, bool allow_store_forward) {
 		}
 	}
 	if (changed) {
-		uint32_t effect = 0;
+		uint16_t effect = 0;
 		for (uint32_t i = 0; i < u->count; ++i) {
 			u->ops[i].effect_in = effect;
 			if (u->ops[i].tag >= C64_IR_LOAD)

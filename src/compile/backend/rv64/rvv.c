@@ -330,6 +330,8 @@ void rv_v_load(rv_emitter *e, unsigned q) {
 	}
 }
 unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved) {
+	if (e->prior_fma.fn)
+		*reserved |= rv_v_bit(e->prior_fma.acc) | rv_v_bit(e->prior_fma.n) | rv_v_bit(e->prior_fma.m);
 	uint32_t all_pin = e->loop_q_pin | e->loop_q_ro;
 	uint32_t clean = ~(*reserved | e->q_loaded | e->q_dirty | all_pin);
 	uint32_t nonpin = ~(*reserved | all_pin);
@@ -468,6 +470,15 @@ void rv_vector_emit(rv_emitter *e, unsigned i) {
 	if (rv_v_scalar_fp_form(&h)) {
 		rv_v_scalar_fp_emit(e, &h, i);
 		return;
+	}
+	/* Full-width register moves and bitwise operations use neither a0
+		nor a3. Reuse the last flags read across copies of accumulators. */
+	if (i && !e->diamond_join[i] && h.length == 16 &&
+		(h.id == C64_H_VORR || h.id == C64_H_VAND || h.id == C64_H_VEOR)) {
+		if (e->nx_in_a0_at == i)
+			e->nx_in_a0_at = i + 1;
+		if (e->nx_in_a3_at == i)
+			e->nx_in_a3_at = i + 1;
 	}
 	rv_v_alu_emit(e, &h, i);
 }

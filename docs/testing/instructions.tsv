@@ -477,12 +477,12 @@ D1	atomic.clrex	0	d5033f5f	-	CLREX	helper	-	-	112b0800a6328aef1b589f5b518aae5aba
 D1	sys.read.tpidr_el0	0	d53bd040	-	READ_TLS	helper	-	-	4dc2b306f5f295721d6a1cab1d375c74ec30908279a4f60b77d6ca628c550419
 D2	sys.write.tpidr_el0	0	d51bd040	-	WRITE_TLS	helper	-	-	d77145a44231c2d27f4783bdc05d20b5e03a20492199e37594bc829c1671724a
 D2	sys.write.tpidr_el0	1	d53bd041	-	READ_TLS	helper	-	-	d77145a44231c2d27f4783bdc05d20b5e03a20492199e37594bc829c1671724a
-D1	sys.read.fpcr	0	d53b4400	-	READ_FPCR	helper	-	-	298d3abbf962131e31fcef8024abe5dececb480294bd4c2138b35ddc7e084e59
+D1	sys.read.fpcr	0	d53b4400	-	READ_FPCR	RVV eligible / GC helper	-	-	298d3abbf962131e31fcef8024abe5dececb480294bd4c2138b35ddc7e084e59
 D2	sys.write.fpcr	0	d51b4400	-	WRITE_FPCR	helper	-	-	61efea086834d430a51413014765b6f9dcf4349ce50d3eb985cce8c9f9e38b61
-D2	sys.write.fpcr	1	d53b4401	-	READ_FPCR	helper	-	-	61efea086834d430a51413014765b6f9dcf4349ce50d3eb985cce8c9f9e38b61
-D1	sys.read.fpsr	0	d53b4420	-	READ_FPSR	helper	-	-	298d3abbf962131e31fcef8024abe5dececb480294bd4c2138b35ddc7e084e59
+D2	sys.write.fpcr	1	d53b4401	-	READ_FPCR	RVV eligible / GC helper	-	-	61efea086834d430a51413014765b6f9dcf4349ce50d3eb985cce8c9f9e38b61
+D1	sys.read.fpsr	0	d53b4420	-	READ_FPSR	RVV eligible / GC helper	-	-	298d3abbf962131e31fcef8024abe5dececb480294bd4c2138b35ddc7e084e59
 D2	sys.write.fpsr	0	d51b4420	-	WRITE_FPSR	helper	-	-	83a9b4fca7d5c9a97754bd49eefefd55d8337f67fde717efdf6cc84bd5d718d5
-D2	sys.write.fpsr	1	d53b4421	-	READ_FPSR	helper	-	-	83a9b4fca7d5c9a97754bd49eefefd55d8337f67fde717efdf6cc84bd5d718d5
+D2	sys.write.fpsr	1	d53b4421	-	READ_FPSR	RVV eligible / GC helper	-	-	83a9b4fca7d5c9a97754bd49eefefd55d8337f67fde717efdf6cc84bd5d718d5
 D1	sys.dmb	0	d5033bbf	-	DMB	helper	-	-	112b0800a6328aef1b589f5b518aae5aba94fcde8585b6f07b5b74c0af5f287c
 D1	sys.dsb	0	d5033f9f	-	DSB	helper	-	-	112b0800a6328aef1b589f5b518aae5aba94fcde8585b6f07b5b74c0af5f287c
 D1	sys.isb	0	d5033fdf	-	ISB	helper	-	-	112b0800a6328aef1b589f5b518aae5aba94fcde8585b6f07b5b74c0af5f287c

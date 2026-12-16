@@ -35,6 +35,8 @@ void rv_v_guard_fflags(rv_emitter *e, struct rv_vec_cold *vc);
 void rv_v_save_batch_nx(rv_emitter *e, unsigned i);
 void rv_v_fp_flags_stub(rv_emitter *e);
 void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub);
+void rv_v_fp_fault(rv_emitter *e, rv_fp_result r, uint32_t replay);
+bool rv_v_batch_load(const rv_emitter *e, const c64_helper *h, unsigned i, bool vector);
 void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_result result);
 typedef struct {
 	enum { RV_CMP_LE, RV_CMP_LT, RV_CMP_EQ } predicate; /* scalar FCOMPARE funct3 */

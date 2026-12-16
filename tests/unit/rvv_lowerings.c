@@ -69,8 +69,66 @@ static void pot3d_form(unsigned pc, const uint32_t *ops, unsigned n) {
 	C64_CHECK(!spills && !configs && !checks);
 	bool long_loop = ops == stencil;
 	C64_CHECK(wide == (long_loop ? 15u : 7u) && direct == (long_loop ? 6u : 2u));
-	C64_CHECK(reads == (long_loop ? 7u : 2u));
-	C64_CHECK(hot <= (long_loop ? 232u : 104u) && a.reloc_count <= (long_loop ? 60u : 28u));
+	C64_CHECK(reads == 1);
+	C64_CHECK(end - begin <= (long_loop ? 110u : 59u));
+	C64_CHECK(hot <= (long_loop ? 178u : 95u) && a.reloc_count <= (long_loop ? 25u : 21u));
+}
+
+static void update_replay(unsigned sample) {
+	c64_test_begin("Indexed FMA replay preserves precisely the store and flags before the failing FMA");
+	c64_engine *ref = c64_test_chain_program(0x24888, update, C64_COUNT(update)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	const uint64_t one = UINT64_C(0x3ff0000000000000);
+	/* Exchange which FMA is inexact in the low lane. Invalid in the
+		second high lane must discard only the second FMA's NX. */
+	c64_vector128 data[] = {
+		{one + (sample == 0), 0x7ff0000000001234}, {0, one},
+		{0, one}, {one + (sample == 1), one}
+	};
+	if (sample == 2)
+		data[3].hi = 0xfff8000000005678; /* replay before the first store */
+	if (sample == 3) {
+		data[3].hi = 1;
+		data[2].hi = UINT64_C(1) << 52;
+	}
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x52000, data, sizeof(data), nullptr) == C64_OK);
+	ref->context.x[2] = 0x52000;
+	ref->context.x[3] = 0x52010;
+	ref->context.x[4] = 0x52020;
+	ref->context.x[7] = 0x52030;
+	ref->context.x[5] = 16;
+	ref->context.v[1] = (c64_vector128){one + 1, sample == 3 ? UINT64_C(0xbfc0000000000000) : one};
+	ref->context.fpsr = 0x08000002;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_jit *j = jit->jit;
+	j->open_budget = true;
+	c64_jit_block *b;
+	C64_REQUIRE(c64_jit_lookup(jit, jit->context.pc, false, &b) == C64_OK && b->rx.base);
+	C64_REQUIRE(b->key.count == C64_COUNT(update) && (b->key.flags & C64_INDEX_GUARD));
+	c64_native_frame f = {.ctx = &jit->context, .vm = jit->vm, .jit = j, .entry = b->rx.base,
+						.bias = jit->vm->direct.bias, .table = j->table,
+						.exit = (uint8_t *)j->trampoline.base + j->exit_offset};
+	uint64_t token = c64_native_call(&j->trampoline, &f, C64_COUNT(update));
+	C64_CHECK(c64_native_result(&f, token) == C64_REPLAY_EXIT);
+	unsigned retired = sample < 2 ? 6u : 2u;
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, retired});
+	C64_CHECK(first.kind == C64_EXIT_LIMIT && ref->context.pc.value == jit->context.pc.value);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr);
+	c64_vector128 want[4], got[4];
+	C64_REQUIRE(c64_vm_read(ref->vm, 0x52000, want, sizeof(want), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_read(jit->vm, 0x52000, got, sizeof(got), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(want, got, sizeof(got)));
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
 }
 
 static void pot3d_run(unsigned pc, const uint32_t *ops, unsigned n, bool replay) {
@@ -705,6 +763,8 @@ void c64_test_rvv_lowerings(void) {
 	c64_test_begin("Indexed pot3d vector loop shapes");
 	pot3d_form(0x243f0, stencil, C64_COUNT(stencil));
 	pot3d_form(0x24888, update, C64_COUNT(update));
+	for (unsigned sample = 0; sample < 4; ++sample)
+		update_replay(sample);
 	for (unsigned i = 0; i < 2; ++i) {
 		c64_test_begin("pot3d stencil loop matches the interpreter across FMLA and replay");
 		pot3d_run(0x243f0, stencil, C64_COUNT(stencil), i != 0);

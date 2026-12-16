@@ -294,6 +294,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		}
 		bool nonneg_add32 = false;
 		if (p->type == C64_I32 && p->tag == C64_IR_ADD && !pattern->valid && p->a && p->b) {
+			/* word_loop_guards bounds the final update too. ADDIW already
+				has the required zero upper word on every admitted path. */
+			if (e->unit->vector_prefix && e->loop_flag_delta &&
+				e->unit->ops[e->loop_flag_write_op].a == p->dst)
+				nonneg_add32 = true;
 			uint32_t da = e->unit->definitions[p->a - 1];
 			const c64_ir_op *oa = &e->unit->ops[da];
 			const c64_ir_op *db = &e->unit->ops[e->unit->definitions[p->b - 1]];
@@ -369,7 +374,6 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		rv_plan_loop_flag(e, u);
 		rv_plan_page_base(e, u, is_self_loop);
 		rv_plan_loop_consts(e, u, is_self_loop);
-		rv_plan_scalar_fp(e, u);
 		rv_plan_vector_loop(e, u);
 		rv_plan_diamonds(e, u);
 		unsigned guards = rv_entry_guards(e, u, exits);

@@ -736,6 +736,52 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 		e->status = C64_ERR_CAPACITY;
 }
 
+/* Keep the primary planner's ordering (including the compressed registers).
+	Only a full pool needs a second look at the remaining scalar operands. */
+static void allocate_scalar_fp(rv_emitter *e, const c64_ir *u) {
+	rv_plan_scalar_fp(e, u);
+	if (!u->vector_prefix || e->spills >= RV_FLOAT_SCRATCH)
+		return;
+	unsigned mapped = 0;
+	for (unsigned q = 0; q < 32; ++q)
+		mapped += e->f_reg[q] != 0;
+	unsigned first = e->spills > RV_FLOAT_CALLEE ? e->spills : RV_FLOAT_CALLEE;
+	if (mapped < 8u + (first - e->spills)) /* fa0..fa7 plus unused fs0..fs11 */
+		return;
+	uint16_t uses[32] = {0};
+	for (uint32_t i = 0; i < u->instructions; ++i) {
+		c64_helper h;
+		if (u->origins[i].opcode != C64_OP_SIMD || !c64_helper_classify(u->origins[i].word, &h))
+			continue;
+		bool transfer = (h.size == 4 || h.size == 8) && (h.id == C64_H_VLDR_LITERAL ||
+						(h.count && h.count <= 2 && !h.lane && h.id != C64_H_LDST2 && h.id != C64_H_LD1R));
+		if (!transfer && !rv_v_scalar_fp_form(&h))
+			continue;
+		uint64_t m = h.effects.read_vec | h.effects.write_vec;
+		for (; m; m &= m - 1u)
+			++uses[__builtin_ctzll(m)];
+	}
+	/* Integer spills own [0, spills). The remaining ft0..ft8 exclude
+		ft9..ft11 (FP temporaries). Skip f0, the unmapped sentinel.
+		memory_slow preserves ALL ft0..ft8. rv_call_preserve only saves
+		occupied spill slots, but checked memory, crypto and CNTVCT flush
+		and invalidate the FP cache. Rejoining flag/IVAU/portable slow
+		calls snapshot dirty values and rv_vector_cold_f_reload restores
+		every loaded mapping. Thunk prefixes precede all FP loads. */
+	for (unsigned slot = first; slot < RV_FLOAT_SCRATCH; ++slot) {
+		unsigned fr = rv_float_scratch(slot);
+		if (!fr)
+			continue;
+		unsigned best = 32;
+		for (unsigned q = 0; q < 32; ++q)
+			if (!e->f_reg[q] && uses[q] && (best == 32 || uses[q] > uses[best]))
+				best = q;
+		if (best == 32)
+			break;
+		e->f_reg[best] = (uint8_t)fr;
+	}
+}
+
 void rv_allocate(rv_emitter *e, const c64_ir *u) {
 	uint32_t until[RV_VALUES];
 	unsigned limit = u->values + RV_LOCAL_REGS;
@@ -747,6 +793,8 @@ void rv_allocate(rv_emitter *e, const c64_ir *u) {
 	unsigned size = rv_regalloc_prepare(e, u, guest, pool);
 	regalloc_compute_uses_and_coalesce(e, u, guest);
 	regalloc_assign_registers(e, u, until, guest, pool, size, limit);
+	if (e->chain && e->status == C64_OK)
+		allocate_scalar_fp(e, u);
 }
 
 static int spill_offset(const rv_emitter *e, int loc) {

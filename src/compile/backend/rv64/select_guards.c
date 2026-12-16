@@ -1,16 +1,17 @@
 #include "compile/backend/rv64/emitter.h"
 #include "core/vm/layout.h"
 
-/* A single X-register update by a constant. Magnitude is independent of
-	ADD versus SUB and stays defined even for an INT64_MIN immediate. */
-static uint64_t stride_magnitude(const c64_ir *u, const c64_ir_op *step, unsigned g) {
+/* W indices only advance. X strides may run in either direction. */
+static uint64_t stride_magnitude(const c64_ir *u, const c64_ir_op *step, unsigned g, c64_ir_type type) {
 	if ((step->tag != C64_IR_ADD && step->tag != C64_IR_SUB) ||
-		step->type != C64_I64 || !step->a || !step->b)
+		step->type != type || !step->a || !step->b)
 		return 0;
 	const c64_ir_op *a = &u->ops[u->definitions[step->a - 1]];
 	const c64_ir_op *b = &u->ops[u->definitions[step->b - 1]];
-	if (a->tag != C64_IR_IMPORT || a->type != C64_I64 || a->reg != g || b->tag != C64_IR_CONST)
+	if (a->tag != C64_IR_IMPORT || a->type != type || a->reg != g || b->tag != C64_IR_CONST)
 		return 0;
+	if (type == C64_I32)
+		return step->tag == C64_IR_ADD ? b->imm : 0;
 	return b->imm > INT64_MAX ? -b->imm : b->imm;
 }
 
@@ -45,6 +46,28 @@ static void pointer_guard(rv_emitter *e, uint32_t check, unsigned mask, unsigned
 		rv_shift_i(e, R_T0, combined, shift, C64_SHIFT_LSR);
 }
 
+/* indexed_word_loop guards the invariant limit below 2^31. Compare the
+	full X registers strictly: an equal start would miss the first B.NE exit.
+	For larger steps NE must hit the limit exactly, LT/LO may overshoot it
+	by at most step - 1. Even the last ADDW therefore has a zero high word. */
+static unsigned word_loop_guards(rv_emitter *e, const c64_ir *u, uint32_t *exits) {
+	unsigned index = e->loop_flag_ra, limit = e->loop_flag_rb;
+	unsigned step = (unsigned)e->loop_flag_delta;
+	exits[0] = rv_edge(e, rv_b(7, index, limit, 0));
+	if (step == 1)
+		return 1;
+	if (u->term.condition == C64_NE) {
+		rv_alu(e, R_T0, 0, limit, index, 32);
+		rv_li(e, R_T1, step);
+		rv_alu(e, R_T0, 7, R_T0, R_T1, 1); /* remu */
+		exits[1] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else {
+		rv_li(e, R_T0, (UINT32_C(1) << 31) - step);
+		exits[1] = rv_edge(e, rv_b(6, R_T0, limit, 0));
+	}
+	return 2;
+}
+
 /* On the first iteration each addend is below the aperture, so base + scaled
 	index stays inside the aperture plus the C64_INDEX_GUARD PROT_NONE tail.
 	Thereafter each effective address moves by at most one page, even across
@@ -57,7 +80,7 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO))
 		return 0;
 	uint64_t stride[32] = {0};
-	uint32_t update[32] = {0}, seen = 0;
+	uint32_t update[32] = {0}, seen = 0, word_updates = 0;
 	bool uniform = fp64;
 	for (uint32_t j = 0; j < u->count; ++j) {
 		const c64_ir_op *p = &u->ops[j];
@@ -68,14 +91,18 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		if (p->tag != C64_IR_WRITE)
 			continue;
 		uint32_t bit = rv_v_bit(p->reg);
-		if ((seen & bit) || p->type != C64_I64)
+		if (p->type == C64_I32)
+			word_updates |= bit;
+		if ((seen & bit) || e->dead_write[j] || e->word_store[j] || e->fault_zext_end[j] ||
+			(e->deferred_zext & bit) || (p->type == C64_I32 && e->low_only[p->a - 1]))
 			stride[p->reg] = 0;
 		else
-			stride[p->reg] = stride_magnitude(u, &u->ops[u->definitions[p->a - 1]], p->reg);
+			stride[p->reg] = stride_magnitude(u, &u->ops[u->definitions[p->a - 1]], p->reg, p->type);
 		seen |= bit;
 		update[p->reg] = p->origin;
 	}
-	uint32_t check = 0, scaled = 0, aligned = 0;
+	uint32_t check = 0, scaled = 0, aligned = 0, advancing = 0, words = 0;
+	uint32_t bounded = e->loop_flag_delta ? rv_v_bit(u->ops[e->loop_flag_write_op].reg) : 0;
 	unsigned shift = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
@@ -87,21 +114,38 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		}
 		if (full_double_op(&h))
 			continue;
+		/* A plain scalar load before the sole X update also witnesses
+			every step. A failed load exits before the next update. */
+		if ((h.id == C64_H_V_SCALED || h.id == C64_H_V_UNSCALED) &&
+			h.load && !h.offset && (h.size == 4 || h.size == 8) &&
+			!((word_updates | vec_writes) & rv_v_bit(h.rn)) && update[h.rn] > i &&
+			stride[h.rn] && stride[h.rn] <= 4096) {
+			advancing |= rv_v_bit(h.rn);
+			uniform = false;
+			continue;
+		}
 		unsigned ext = h.word >> 13 & 7u;
+		bool word = ext == C64_UXTW || ext == C64_SXTW;
 		if (h.id != C64_H_V_INDEXED || h.size < 4 || h.rm == 31 ||
-			(ext != C64_UXTX && ext != C64_SXTX) ||
+			(!word && ext != C64_UXTX && ext != C64_SXTX) ||
 			((written | vec_writes) & rv_v_bit(h.rn)) || (vec_writes & rv_v_bit(h.rm))) {
 			uniform = false;
 			continue;
 		}
 		uint32_t base = rv_v_bit(h.rn), index = rv_v_bit(h.rm);
 		uint64_t mag = stride[h.rm];
-		if ((written & index) && (!mag || mag > (4096u >> h.shift) || update[h.rm] <= i)) {
+		if ((word && (!h.load || !(word_updates & index) || (ext == C64_SXTW && !(bounded & index)))) ||
+			(!word && (word_updates & index)) ||
+			((written & index) && (!mag || mag > (4096u >> h.shift) || update[h.rm] <= i))) {
 			uniform = false;
 			continue;
 		}
 		check |= base;
-		if (h.shift) {
+		if (word) {
+			/* Unbounded UXTW retains the architectural zero extension.
+				A 32-bit wrap returns to the guarded base plus < one page. */
+			words |= index & ~bounded;
+		} else if (h.shift) {
 			scaled |= index;
 			if (h.shift > shift)
 				shift = h.shift;
@@ -116,10 +160,15 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		if (mag)
 			e->stride_proven = true;
 	}
+	check |= advancing;
 	if (!check)
 		return 0;
 	unsigned n = 0;
 	const unsigned bits = C64_APERTURE_BITS;
+	if (words) {
+		pointer_guard(e, words, 0, 31);
+		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
 	if (aligned) {
 		rv_li(e, R_T2, (UINT64_MAX << bits) | 7u);
 		pointer_guard(e, aligned, R_T2, 0);
@@ -133,7 +182,8 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		pointer_guard(e, check & ~(aligned | scaled), 0, bits);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
-	e->checked_gpr |= (check | scaled) & ~written;
+	e->checked_gpr |= ((check | scaled) & ~written) | advancing;
+	e->stride_proven |= advancing != 0;
 	/* Only full .2D arithmetic and proven Q transfers can reach this
 		back edge. All of them preserve VL=2, e64, m1, including FP resumes. */
 	if (uniform) {
@@ -276,7 +326,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			if (self && !(loop_proven & (UINT32_C(1) << g)) && !rv_has(e, C64_BIASED) &&
 				w_cnt == 1) {
 				const c64_ir_op *step = &u->ops[u->definitions[lv - 1]];
-				uint64_t mag = stride_magnitude(u, step, g);
+				uint64_t mag = stride_magnitude(u, step, g, C64_I64);
 				if (mag > 0 && mag <= 4096) {
 					for (uint32_t j = 0; j < u->count; ++j) {
 						const c64_ir_op *q = &u->ops[j];
@@ -425,6 +475,8 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			e->q_size = 0;
 			e->vset_word = 0;
 			e->vset_pos = 0;
+			if (u->vector_prefix && e->loop_flag_delta)
+				count += word_loop_guards(e, u, exits + count);
 			if (indexed)
 				count += vector_index_guards(e, u, written, vec_writes, fp64, exits + count);
 			e->pass1_guards = count;

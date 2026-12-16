@@ -3,14 +3,15 @@
 
 c64_status c64_ir_begin(c64_builder *b, c64_ir *u, c64_arena *arena, c64_guest_pc entry,
 						uint32_t instructions, uint32_t capacity) {
-	if (!b || !u || !arena || !instructions || !capacity || capacity == UINT32_MAX)
+	if (!b || !u || !arena || !instructions || instructions > C64_BLOCK_INSNS ||
+		!capacity || capacity > C64_IR_OPS)
 		return C64_ERR_ARGUMENT;
 	size_t mark = arena->used;
 	*u = (c64_ir){.entry = entry,
 					.profile = c64_profile_default(),
-					.capacity = capacity,
+					.capacity = (uint16_t)capacity,
 					.instructions = instructions,
-					.origin_capacity = instructions};
+					.origin_capacity = (uint16_t)instructions};
 	u->origins = c64_arena_alloc(arena, instructions, sizeof(*u->origins), alignof(c64_origin));
 	u->ops = c64_arena_alloc(arena, capacity, sizeof(*u->ops), alignof(c64_ir_op));
 	u->definitions = c64_arena_alloc(arena, capacity, sizeof(uint32_t), alignof(uint32_t));
@@ -81,9 +82,9 @@ c64_value c64_ir_emit(c64_builder *b, c64_ir_op op) {
 c64_status c64_ir_end(c64_builder *b, c64_terminator term) {
 	if (b->status != C64_OK)
 		return b->status;
-	if (b->unit->term.tag || !term.tag)
+	if (b->unit->term.tag || !term.tag || b->origin >= b->unit->instructions)
 		return b->status = C64_ERR_FORMAT;
-	term.origin = b->origin;
+	term.origin = (uint16_t)b->origin;
 	term.effect = b->unit->effects;
 	b->unit->term = term;
 	return C64_OK;

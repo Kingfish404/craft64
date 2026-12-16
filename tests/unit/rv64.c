@@ -214,18 +214,8 @@ static void floating_encodings(void) {
 
 static void materialization(void) {
 	c64_test_begin("RV64 immediate materialization agrees with the independent integer model");
-	uint64_t edges[] = {0,
-						1,
-						2047,
-						2048,
-						4095,
-						UINT64_MAX,
-						UINT64_MAX - 2048,
-						UINT32_MAX,
-						INT32_MAX,
-						UINT64_C(0xffffffff80000000),
-						UINT64_C(0x8000000000000000),
-						INT64_MAX};
+	uint64_t edges[] = {0, 1, 2047, 2048, 4095, UINT64_MAX, UINT64_MAX - 2048, UINT32_MAX,
+						INT32_MAX, UINT64_C(0xffffffff80000000), UINT64_C(0x8000000000000000), INT64_MAX};
 	uint64_t seed = 1;
 	for (unsigned i = 0; i < 1024; ++i) {
 		seed = seed * UINT64_C(6364136223846793005) + 1;
@@ -550,47 +540,27 @@ static void scalar_extensions(void) {
 		uint32_t word;
 		unsigned operand, isa;
 	} vectors[] = {
-		{0x20c5a533u, 12, C64_ZBA},    /* sh1add */
-		{0x20c5c533u, 12, C64_ZBA},    /* sh2add */
-		{0x20c5e533u, 12, C64_ZBA},    /* sh3add */
-		{0x08c5853bu, 12, C64_ZBA},    /* add.uw */
-		{0x0a55951bu, 37, C64_ZBA},    /* slli.uw */
-		{0x40c5f533u, 12, C64_ZBB},    /* andn */
-		{0x40c5e533u, 12, C64_ZBB},    /* orn */
-		{0x40c5c533u, 12, C64_ZBB},    /* xnor */
-		{0x60059513u, 0, C64_ZBB},     /* clz */
-		{0x6005951bu, 0, C64_ZBB},     /* clzw */
-		{0x60159513u, 0, C64_ZBB},     /* ctz */
-		{0x6015951bu, 0, C64_ZBB},     /* ctzw */
-		{0x60259513u, 0, C64_ZBB},     /* cpop */
-		{0x6025951bu, 0, C64_ZBB},     /* cpopw */
-		{0x0ac5c533u, 12, C64_ZBB},    /* min */
-		{0x0ac5e533u, 12, C64_ZBB},    /* max */
-		{0x0ac5d533u, 12, C64_ZBB},    /* minu */
-		{0x0ac5f533u, 12, C64_ZBB},    /* maxu */
-		{0x60459513u, 0, C64_ZBB},     /* sext.b */
-		{0x60559513u, 0, C64_ZBB},     /* sext.h */
-		{0x0805c53bu, 0, C64_ZBB},     /* zext.h */
-		{0x60c59533u, 12, C64_ZBB},    /* rol */
-		{0x60c5d533u, 12, C64_ZBB},    /* ror */
-		{0x60c5953bu, 12, C64_ZBB},    /* rolw */
-		{0x60c5d53bu, 12, C64_ZBB},    /* rorw */
-		{0x6255d513u, 37, C64_ZBB},    /* rori */
-		{0x60d5d51bu, 13, C64_ZBB},    /* roriw */
-		{0x6b85d513u, 0, C64_ZBB},     /* rev8 */
-		{0x28c59533u, 12, C64_ZBS},    /* bset */
-		{0x48c59533u, 12, C64_ZBS},    /* bclr */
-		{0x68c59533u, 12, C64_ZBS},    /* binv */
-		{0x48c5d533u, 12, C64_ZBS},    /* bext */
-		{0x2a559513u, 37, C64_ZBS},    /* bseti */
-		{0x4a559513u, 37, C64_ZBS},    /* bclri */
-		{0x6a559513u, 37, C64_ZBS},    /* binvi */
-		{0x4a55d513u, 37, C64_ZBS},    /* bexti */
-		{0x0ec5d533u, 12, C64_ZICOND}, /* czero.eqz */
-		{0x0ec5f533u, 12, C64_ZICOND}, /* czero.nez */
-		{0x20c5a53bu, 12, C64_ZBA},    /* sh1add.uw */
-		{0x20c5c53bu, 12, C64_ZBA},    /* sh2add.uw */
-		{0x20c5e53bu, 12, C64_ZBA},    /* sh3add.uw */
+		{0x20c5a533u, 12, C64_ZBA}, {0x20c5c533u, 12, C64_ZBA}, /* sh1add, sh2add */
+		{0x20c5e533u, 12, C64_ZBA}, {0x08c5853bu, 12, C64_ZBA}, /* sh3add, add.uw */
+		{0x0a55951bu, 37, C64_ZBA}, {0x40c5f533u, 12, C64_ZBB}, /* slli.uw, andn */
+		{0x40c5e533u, 12, C64_ZBB}, {0x40c5c533u, 12, C64_ZBB}, /* orn, xnor */
+		{0x60059513u, 0, C64_ZBB}, {0x6005951bu, 0, C64_ZBB}, /* clz, clzw */
+		{0x60159513u, 0, C64_ZBB}, {0x6015951bu, 0, C64_ZBB}, /* ctz, ctzw */
+		{0x60259513u, 0, C64_ZBB}, {0x6025951bu, 0, C64_ZBB}, /* cpop, cpopw */
+		{0x0ac5c533u, 12, C64_ZBB}, {0x0ac5e533u, 12, C64_ZBB}, /* min, max */
+		{0x0ac5d533u, 12, C64_ZBB}, {0x0ac5f533u, 12, C64_ZBB}, /* minu, maxu */
+		{0x60459513u, 0, C64_ZBB}, {0x60559513u, 0, C64_ZBB}, /* sext.b, sext.h */
+		{0x0805c53bu, 0, C64_ZBB}, {0x60c59533u, 12, C64_ZBB}, /* zext.h, rol */
+		{0x60c5d533u, 12, C64_ZBB}, {0x60c5953bu, 12, C64_ZBB}, /* ror, rolw */
+		{0x60c5d53bu, 12, C64_ZBB}, {0x6255d513u, 37, C64_ZBB}, /* rorw, rori */
+		{0x60d5d51bu, 13, C64_ZBB}, {0x6b85d513u, 0, C64_ZBB}, /* roriw, rev8 */
+		{0x28c59533u, 12, C64_ZBS}, {0x48c59533u, 12, C64_ZBS}, /* bset, bclr */
+		{0x68c59533u, 12, C64_ZBS}, {0x48c5d533u, 12, C64_ZBS}, /* binv, bext */
+		{0x2a559513u, 37, C64_ZBS}, {0x4a559513u, 37, C64_ZBS}, /* bseti, bclri */
+		{0x6a559513u, 37, C64_ZBS}, {0x4a55d513u, 37, C64_ZBS}, /* binvi, bexti */
+		{0x0ec5d533u, 12, C64_ZICOND}, {0x0ec5f533u, 12, C64_ZICOND}, /* czero.eqz, czero.nez */
+		{0x20c5a53bu, 12, C64_ZBA}, {0x20c5c53bu, 12, C64_ZBA}, /* sh1add.uw, sh2add.uw */
+		{0x20c5e53bu, 12, C64_ZBA}, /* sh3add.uw */
 	};
 	static_assert(C64_COUNT(vectors) == RV_SCALAR_COUNT);
 	unsigned isa = c64_host_capabilities().scalar_isa;
@@ -634,53 +604,18 @@ static void scalar_extensions(void) {
 static void selected_idioms(void) {
 	c64_test_begin("guest scalar idioms select the native extension and still verify in GC mode");
 	static const uint32_t source[] = {
-		0x8b020420u, /* add x0,x1,x2,lsl #1 */
-		0x8b020820u, /* add x0,x1,x2,lsl #2 */
-		0x8b020c20u, /* add x0,x1,x2,lsl #3 */
-		0x8b224020u, /* add x0,x1,w2,uxtw */
-		0xd37b7c20u, /* ubfiz x0,x1,#5,#32 */
-		0x8a220020u, /* bic x0,x1,x2 */
-		0xaa220020u, /* orn x0,x1,x2 */
-		0xca220020u, /* eon x0,x1,x2 */
-		0xdac00023u, /* rbit x3,x1 */
-		0xdac01060u, /* clz x0,x3 */
-		0x5ac00023u, /* rbit w3,w1 */
-		0x5ac01060u, /* clz w0,w3 */
-		0xeb02003fu, /* cmp x1,x2 */
-		0x9a82b020u, /* csel x0,x1,x2,lt */
-		0x9a82a020u, /* csel x0,x1,x2,ge */
-		0x6b02003fu, /* cmp w1,w2 */
-		0x1a823020u, /* csel w0,w1,w2,cc */
-		0x1a822020u, /* csel w0,w1,w2,cs */
-		0xcb0203e2u, /* neg x2,x2 */
-		0x9ac22c20u, /* ror x0,x1,x2 */
-		0x9ac22423u, /* lsrv x3,x1,x2 */
-		0x92400060u, /* and x0,x3,#1 */
-		0xd2800023u, /* mov x3,1 */
-		0x9ac22064u, /* lsl x4,x3,x2 */
-		0xaa040020u, /* orr x0,x1,x4 */
-		0x8a240020u, /* bic x0,x1,x4 */
-		0xca040020u, /* eor x0,x1,x4 */
-		0xb2600020u, /* orr x0,x1,#0x100000000 */
-		0x925ff820u, /* and x0,x1,#0xfffffffeffffffff */
-		0xd2600020u, /* eor x0,x1,#0x100000000 */
-		0xd3618420u, /* ubfx x0,x1,#33,#1 */
-		0x9a820020u, /* csel x0,x1,x2,eq */
-		0x9a820420u, /* csinc x0,x1,x2,eq */
-		0xda820020u, /* csinv x0,x1,x2,eq */
-		0xda820420u, /* csneg x0,x1,x2,eq */
-		0xd341fc22u, /* lsr x2,x1,#1 */
-		0x9200f042u, /* and x2,x2,#0x5555555555555555 */
-		0xcb020021u, /* sub x1,x1,x2 */
-		0xd342fc22u, /* lsr x2,x1,#2 */
-		0x9200e442u, /* and x2,x2,#0x3333333333333333 */
-		0x9200e421u, /* and x1,x1,#0x3333333333333333 */
-		0x8b020021u, /* add x1,x1,x2 */
-		0x8b411021u, /* add x1,x1,x1,lsr #4 */
-		0x9200cc21u, /* and x1,x1,#0x0f0f0f0f0f0f0f0f */
-		0xb200c3e2u, /* mov x2,#0x0101010101010101 */
-		0x9b027c21u, /* mul x1,x1,x2 */
-		0xd378fc20u, /* lsr x0,x1,#56 */
+		0x8b020420, 0x8b020820, 0x8b020c20, 0x8b224020, /* shifted and UXTW ADD */
+		0xd37b7c20, 0x8a220020, 0xaa220020, 0xca220020, /* UBFIZ, BIC, ORN, EON */
+		0xdac00023, 0xdac01060, 0x5ac00023, 0x5ac01060, /* RBIT + CLZ, X and W */
+		0xeb02003f, 0x9a82b020, 0x9a82a020, /* CMP, CSEL LT/GE */
+		0x6b02003f, 0x1a823020, 0x1a822020, /* CMP, CSEL CC/CS */
+		0xcb0203e2, 0x9ac22c20, 0x9ac22423, 0x92400060, /* NEG + ROR, LSRV + AND */
+		0xd2800023, 0x9ac22064, 0xaa040020, 0x8a240020, 0xca040020, /* variable bit masks */
+		0xb2600020, 0x925ff820, 0xd2600020, 0xd3618420, /* single-bit immediates */
+		0x9a820020, 0x9a820420, 0xda820020, 0xda820420, /* CSEL, CSINC, CSINV, CSNEG */
+		/* Parallel popcount, ending in a multiply and shift. */
+		0xd341fc22, 0x9200f042, 0xcb020021, 0xd342fc22, 0x9200e442, 0x9200e421,
+		0x8b020021, 0x8b411021, 0x9200cc21, 0xb200c3e2, 0x9b027c21, 0xd378fc20,
 	};
 	static const struct {
 		unsigned start, length;
@@ -914,52 +849,28 @@ static void vector_across_portable_slow_and_ivau(void) {
 	c64_test_begin("live RVV vectors survive portable slow-path memory and IC IVAU helpers");
 	if (!c64_native_available() || !c64_host_capabilities().vlenb)
 		return;
-	/* 1. Live RVV vector across portable cross-page slow-path load. */
-	{
-		const uint32_t prog[] = {
-			0x4ea18400u, /* add v0.4s, v0.4s, v1.4s */
-			0xf9400002u, /* ldr x2, [x0] (cross-page unaligned -> portable f->slow) */
-			0x4ea18402u, /* add v2.4s, v0.4s, v1.4s */
-			0xd4200000u, /* brk #0 */
-		};
+	for (unsigned ic = 0; ic < 2; ++ic) {
+		/* ADD v0.4s, LDR x2 across a page or IC IVAU, ADD v2.4s, BRK. */
+		const uint32_t prog[] = {0x4ea18400, ic ? 0xd50b7520u : 0xf9400002u, 0x4ea18402, 0xd4200000};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
 		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-		const uint64_t page = 0x50000;
-		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{page}, {2 * C64_PAGE_SIZE}}, 3) == C64_OK);
-		uint64_t val = UINT64_C(0x1122334455667788);
-		C64_REQUIRE(c64_vm_write(ref->vm, page + C64_PAGE_SIZE - 4, &val, sizeof(val), nullptr) == C64_OK);
-		ref->context.x[0] = page + C64_PAGE_SIZE - 4;
-		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000200000001), UINT64_C(0x0000000400000003)};
-		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000001000000010), UINT64_C(0x0000001000000010)};
-		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
+		if (ic) {
+			C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 5) == C64_OK);
+			ref->context.x[0] = 0x52000;
+			ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000500000006), UINT64_C(0x0000000700000008)};
+			ref->context.v[1] = (c64_vector128){UINT64_C(0x0000002000000020), UINT64_C(0x0000002000000020)};
+		} else {
+			C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {8192}}, 3) == C64_OK);
+			uint64_t val = UINT64_C(0x1122334455667788);
+			C64_REQUIRE(c64_vm_write(ref->vm, 0x50ffc, &val, sizeof(val), nullptr) == C64_OK);
+			ref->context.x[0] = 0x50ffc;
+			ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000200000001), UINT64_C(0x0000000400000003)};
+			ref->context.v[1] = (c64_vector128){UINT64_C(0x0000001000000010), UINT64_C(0x0000001000000010)};
+		}
+		C64_REQUIRE(clone_jit(ref, &jit, ic ? C64_VA_BIASED : C64_VA_PORTABLE, C64_PRETRANSLATE_OFF, false));
 		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
-		C64_CHECK(jit->context.x[2] == ref->context.x[2]);
-		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
-		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
-		c64_engine_destroy(ref);
-		c64_engine_destroy(jit);
-	}
-	/* 2. Live RVV vector across IC IVAU helper call in Direct-VA mode. */
-	{
-		const uint32_t prog[] = {
-			0x4ea18400u, /* add v0.4s, v0.4s, v1.4s */
-			0xd50b7520u, /* ic ivau, x0 */
-			0x4ea18402u, /* add v2.4s, v0.4s, v1.4s */
-			0xd4200000u, /* brk #0 */
-		};
-		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
-		C64_REQUIRE(ref);
-		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-		const uint64_t page = 0x52000;
-		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{page}, {C64_PAGE_SIZE}}, 5) == C64_OK);
-		ref->context.x[0] = page;
-		ref->context.v[0] = (c64_vector128){UINT64_C(0x0000000500000006), UINT64_C(0x0000000700000008)};
-		ref->context.v[1] = (c64_vector128){UINT64_C(0x0000002000000020), UINT64_C(0x0000002000000020)};
-		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_BIASED, C64_PRETRANSLATE_OFF, false));
-		C64_CHECK(compare_runs(ref, jit, 16) == C64_EXIT_BREAKPOINT);
-		C64_CHECK(!memcmp(&jit->context.v[0], &ref->context.v[0], sizeof(c64_vector128)));
-		C64_CHECK(!memcmp(&jit->context.v[2], &ref->context.v[2], sizeof(c64_vector128)));
+		C64_CHECK(!memcmp(&jit->context, &ref->context, sizeof(ref->context)));
 		c64_engine_destroy(ref);
 		c64_engine_destroy(jit);
 	}
@@ -1038,25 +949,18 @@ static void edge_flags_dead_select_preserves_operands(void) {
 	c64_guest_pc succ[2];
 	unsigned sc = 0;
 	C64_REQUIRE(c64_jit_compile(&fr, art, succ, &sc) == C64_OK);
-	uint32_t flag_left_off = (uint32_t)offsetof(c64_native_frame, flag_left);
-	uint32_t flag_right_off = (uint32_t)offsetof(c64_native_frame, flag_right);
 	bool saw_left_store = false, saw_right_store = false;
 	for (uint32_t i = 0; i < art->word_count; ++i) {
-		uint32_t w = art->words[i];
-		if ((w & 0x7fu) != 0x23u || ((w >> 12) & 7u) != 3u) /* sd */
+		rv_decoded d;
+		if (!rv_decode_isa(art->words[i], fr.key.flags, &d) || d.opcode != RV_STORE ||
+			d.f3 != 3 || d.rs1 != R_FRAME)
 			continue;
-		unsigned rs1 = (w >> 15) & 31u;
-		unsigned rs2 = (w >> 20) & 31u;
-		uint32_t imm = ((w >> 7) & 31u) | (((w >> 25) & 127u) << 5);
-		if (rs1 != 8u) /* R_FRAME = s0 (x8) */
-			continue;
-		if (imm == flag_left_off) {
-			C64_CHECK(rs2 != 0u);
-			saw_left_store = true;
-		} else if (imm == flag_right_off) {
-			C64_CHECK(rs2 != 0u);
-			saw_right_store = true;
-		}
+		bool left = d.imm == offsetof(c64_native_frame, flag_left);
+		bool right = d.imm == offsetof(c64_native_frame, flag_right);
+		if (left || right)
+			C64_CHECK(d.rs2 != 0);
+		saw_left_store |= left;
+		saw_right_store |= right;
 	}
 	C64_CHECK(saw_left_store && saw_right_store);
 	free(art);
@@ -1090,44 +994,25 @@ static void edge_flags_dead_select_preserves_operands(void) {
 static void rvc_compress_roundtrip(void) {
 	c64_test_begin("rv_try_compress round-trips every compressible RV64GC form and rejects non-C ops");
 	const uint32_t compressible[] = {
-		rv_i(RV_IMM, 0, 0, 0, 0),            /* c.nop */
-		rv_i(RV_IMM, 10, 0, 0, -17),         /* c.li */
-		rv_i(RV_IMM, 10, 0, 10, 15),         /* c.addi */
-		rv_i(RV_IMM, R_SP, 0, R_SP, -64),    /* c.addi16sp */
-		rv_i(RV_IMM, R_SP, 0, R_SP, 12),     /* c.addi sp */
-		rv_i(RV_IMM, 11, 0, R_SP, 128),      /* c.addi4spn */
-		rv_i(RV_IMM, 12, 0, 20, 0),          /* c.mv from addi 0 */
-		rv_i(RV_IMM, 15, 1, 15, 7),          /* c.slli */
-		rv_i(RV_IMM, 10, 5, 10, 9),          /* c.srli */
-		rv_i(RV_IMM, 11, 5, 11, 1024 + 5),   /* c.srai */
-		rv_i(RV_IMM, 12, 7, 12, -16),        /* c.andi */
-		rv_i(RV_IMMW, 14, 0, 14, 0),         /* c.addiw (sext.w) */
-		rv_i(RV_IMMW, 14, 0, 14, -5),        /* c.addiw */
-		rv_u(RV_LUI, 10, 0xfffff),           /* c.lui -1 */
-		rv_u(RV_LUI, 10, 17),                /* c.lui +17 */
-		rv_r(RV_OP, 19, 0, 0, 21, 0),        /* c.mv */
-		rv_r(RV_OP, 19, 0, 19, 21, 0),       /* c.add */
-		rv_r(RV_OP, 19, 0, 21, 19, 0),       /* c.add commuted */
-		rv_r(RV_OP, 10, 0, 10, 11, 32),      /* c.sub */
-		rv_r(RV_OP, 10, 4, 11, 10, 0),       /* c.xor commuted */
-		rv_r(RV_OP, 10, 6, 10, 12, 0),       /* c.or */
-		rv_r(RV_OP, 10, 7, 13, 10, 0),       /* c.and commuted */
-		rv_r(RV_OPW, 10, 0, 10, 11, 0),      /* c.addw */
-		rv_r(RV_OPW, 10, 0, 10, 11, 32),     /* c.subw */
-		rv_i(RV_LOAD, 10, 2, 9, 40),         /* c.lw */
-		rv_i(RV_LOAD, 10, 3, 9, 248),        /* c.ld */
-		rv_i(RV_LOAD, 20, 2, R_SP, 64),      /* c.lwsp */
-		rv_i(RV_LOAD, 20, 3, R_SP, 128),     /* c.ldsp */
-		rv_s(RV_STORE, 2, 9, 10, 40),        /* c.sw */
-		rv_s(RV_STORE, 3, 9, 10, 248),       /* c.sd */
-		rv_s(RV_STORE, 2, R_SP, 20, 64),     /* c.swsp */
-		rv_s(RV_STORE, 3, R_SP, 20, 128),    /* c.sdsp */
-		rv_i(RV_FLOAD, 10, 3, 9, 64),        /* c.fld */
-		rv_i(RV_FLOAD, 20, 3, R_SP, 64),     /* c.fldsp */
-		rv_s(RV_FSTORE, 3, 9, 10, 64),       /* c.fsd */
-		rv_s(RV_FSTORE, 3, R_SP, 20, 64),    /* c.fsdsp */
-		rv_i(RV_JALR, 0, 0, R_RA, 0),        /* c.jr */
-		rv_i(RV_JALR, R_RA, 0, R_T0, 0),     /* c.jalr */
+		rv_i(RV_IMM, 0, 0, 0, 0), rv_i(RV_IMM, 10, 0, 0, -17), /* c.nop, c.li */
+		rv_i(RV_IMM, 10, 0, 10, 15), rv_i(RV_IMM, R_SP, 0, R_SP, -64), /* c.addi, c.addi16sp */
+		rv_i(RV_IMM, R_SP, 0, R_SP, 12), rv_i(RV_IMM, 11, 0, R_SP, 128), /* c.addi sp, c.addi4spn */
+		rv_i(RV_IMM, 12, 0, 20, 0), rv_i(RV_IMM, 15, 1, 15, 7), /* c.mv from addi 0, c.slli */
+		rv_i(RV_IMM, 10, 5, 10, 9), rv_i(RV_IMM, 11, 5, 11, 1024 + 5), /* c.srli, c.srai */
+		rv_i(RV_IMM, 12, 7, 12, -16), rv_i(RV_IMMW, 14, 0, 14, 0), /* c.andi, c.addiw (sext.w) */
+		rv_i(RV_IMMW, 14, 0, 14, -5), rv_u(RV_LUI, 10, 0xfffff), /* c.addiw, c.lui -1 */
+		rv_u(RV_LUI, 10, 17), rv_r(RV_OP, 19, 0, 0, 21, 0), /* c.lui +17, c.mv */
+		rv_r(RV_OP, 19, 0, 19, 21, 0), rv_r(RV_OP, 19, 0, 21, 19, 0), /* c.add, c.add commuted */
+		rv_r(RV_OP, 10, 0, 10, 11, 32), rv_r(RV_OP, 10, 4, 11, 10, 0), /* c.sub, c.xor commuted */
+		rv_r(RV_OP, 10, 6, 10, 12, 0), rv_r(RV_OP, 10, 7, 13, 10, 0), /* c.or, c.and commuted */
+		rv_r(RV_OPW, 10, 0, 10, 11, 0), rv_r(RV_OPW, 10, 0, 10, 11, 32), /* c.addw, c.subw */
+		rv_i(RV_LOAD, 10, 2, 9, 40), rv_i(RV_LOAD, 10, 3, 9, 248), /* c.lw, c.ld */
+		rv_i(RV_LOAD, 20, 2, R_SP, 64), rv_i(RV_LOAD, 20, 3, R_SP, 128), /* c.lwsp, c.ldsp */
+		rv_s(RV_STORE, 2, 9, 10, 40), rv_s(RV_STORE, 3, 9, 10, 248), /* c.sw, c.sd */
+		rv_s(RV_STORE, 2, R_SP, 20, 64), rv_s(RV_STORE, 3, R_SP, 20, 128), /* c.swsp, c.sdsp */
+		rv_i(RV_FLOAD, 10, 3, 9, 64), rv_i(RV_FLOAD, 20, 3, R_SP, 64), /* c.fld, c.fldsp */
+		rv_s(RV_FSTORE, 3, 9, 10, 64), rv_s(RV_FSTORE, 3, R_SP, 20, 64), /* c.fsd, c.fsdsp */
+		rv_i(RV_JALR, 0, 0, R_RA, 0), rv_i(RV_JALR, R_RA, 0, R_T0, 0), /* c.jr, c.jalr */
 	};
 	for (size_t i = 0; i < C64_COUNT(compressible); ++i) {
 		uint16_t h = rv_try_compress(compressible[i]);
@@ -1140,19 +1025,14 @@ static void rvc_compress_roundtrip(void) {
 	}
 	/* Must NOT compress: HINTs, Zbb/Zbs shifts, RVV loads/stores, branches/JAL, AUIPC. */
 	const uint32_t reject[] = {
-		rv_i(RV_IMM, 10, 0, 10, 0),                 /* HINT c.addi rd, 0 */
-		rv_i(RV_IMM, 10, 1, 10, 0),                 /* HINT c.slli rd, 0 */
-		rv_i(RV_IMM, 10, 5, 10, 0),                 /* HINT c.srli rd, 0 */
-		rv_scalar(RV_CLZ, 10, 10, 0),               /* Zbb clz (shares RV_IMM f3=1) */
-		rv_scalar(RV_BEXTI, 10, 10, 3),             /* Zbs bexti (shares RV_IMM f3=5) */
-		rv_scalar(RV_REV8, 10, 10, 0),              /* Zbb rev8 (shares RV_IMM f3=5) */
-		rv_vmem(false, 8, 10, 9),                   /* RVV vle64.v (shares RV_FLOAD) */
-		rv_vmem(true, 8, 10, 9),                    /* RVV vse64.v (shares RV_FSTORE) */
-		rv_u(RV_AUIPC, R_T1, 0),                    /* AUIPC link anchor */
-		rv_b(0, 10, 0, 16),                         /* branch (kept 32-bit for reloc range) */
-		rv_j(0, 16),                                /* jal (kept 32-bit for reloc range) */
-		rv_r(RV_OP, 10, 0, 10, 11, 1),              /* mul (M ext f7=1) */
-		rv_i(RV_LOAD, 10, 6, 9, 8),                 /* lwu (not in RVC) */
+		rv_i(RV_IMM, 10, 0, 10, 0), rv_i(RV_IMM, 10, 1, 10, 0), rv_i(RV_IMM, 10, 5, 10, 0), /* HINTs */
+		rv_scalar(RV_CLZ, 10, 10, 0), /* Zbb clz (shares RV_IMM f3=1) */
+		rv_scalar(RV_BEXTI, 10, 10, 3), /* Zbs bexti (shares RV_IMM f3=5) */
+		rv_scalar(RV_REV8, 10, 10, 0), /* Zbb rev8 (shares RV_IMM f3=5) */
+		rv_vmem(false, 8, 10, 9), rv_vmem(true, 8, 10, 9), /* RVV memory */
+		rv_u(RV_AUIPC, R_T1, 0), /* AUIPC link anchor */
+		rv_b(0, 10, 0, 16), rv_j(0, 16), /* Keep reloc range. */
+		rv_r(RV_OP, 10, 0, 10, 11, 1), rv_i(RV_LOAD, 10, 6, 9, 8), /* mul (M ext f7=1), lwu (not in RVC) */
 	};
 	for (size_t i = 0; i < C64_COUNT(reject); ++i)
 		C64_CHECK(rv_try_compress(reject[i]) == 0u);
@@ -1192,14 +1072,9 @@ static void opt11a_inline_helpers(void) {
 	/* 1. VCLZ & CLS across 8/16/32-bit lanes and 8B/16B, including v0 source/dest aliasing. */
 	{
 		const uint32_t prog[] = {
-			0x2e204801u, /* clz v1.8b, v0.8b */
-			0x6e604802u, /* clz v2.8h, v0.8h */
-			0x6ea04803u, /* clz v3.4s, v0.4s */
-			0x4e204804u, /* cls v4.16b, v0.16b */
-			0x4e604805u, /* cls v5.8h, v0.8h */
-			0x4ea04806u, /* cls v6.4s, v0.4s */
-			0x6e204800u, /* clz v0.16b, v0.16b */
-			0xd4000001u, /* svc #0 */
+			0x2e204801, 0x6e604802, 0x6ea04803, /* CLZ 8B/8H/4S */
+			0x4e204804, 0x4e604805, 0x4ea04806, /* CLS 16B/8H/4S */
+			0x6e204800, 0xd4000001, /* CLZ v0.16b, v0.16b, then SVC */
 		};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
@@ -1218,21 +1093,10 @@ static void opt11a_inline_helpers(void) {
 	{
 		const uint32_t prog[] = {0x1e7e0000u, 0xd4000001u}; /* fjcvtzs w0, d0; svc #0 */
 		const uint64_t vals[] = {
-			UINT64_C(0x0000000000000000), /* +0.0 */
-			UINT64_C(0x8000000000000000), /* -0.0 */
-			UINT64_C(0x0000000000000001), /* +min subnormal */
-			UINT64_C(0x8000000000000001), /* -min subnormal */
-			UINT64_C(0x3fe0000000000000), /* +0.5 */
-			UINT64_C(0xbfe0000000000000), /* -0.5 */
-			UINT64_C(0x4045000000000000), /* +42.0 */
-			UINT64_C(0xc045400000000000), /* -42.5 */
-			UINT64_C(0x41dfffffffc00000), /* +2147483647.0 (INT32_MAX) */
-			UINT64_C(0xc1e0000000000000), /* -2147483648.0 (INT32_MIN) */
-			UINT64_C(0xc1e0000000100000), /* -2147483648.5 (overflow -> cold) */
-			UINT64_C(0x41e0000000000000), /* +2147483648.0 (overflow -> cold) */
-			UINT64_C(0x4340000000000001), /* large > 2^52 */
-			UINT64_C(0x7ff0000000000000), /* +Inf */
-			UINT64_C(0x7ff8000000000000), /* qNaN */
+			0, UINT64_C(1) << 63, 1, (UINT64_C(1) << 63) + 1, /* signed zeros and subnormals */
+			0x3fe0000000000000, 0xbfe0000000000000, 0x4045000000000000, 0xc045400000000000,
+			0xc1e0000000000000, 0x41dfffffffc00000, 0xc1e0000000100000, 0x41e0000000000000,
+			0x4340000000000001, 0x7ff0000000000000, 0x7ff8000000000000, /* >2^52, Inf, qNaN */
 		};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
@@ -1278,18 +1142,9 @@ static void opt11a_inline_helpers(void) {
 	/* 4. 1B and 2B LSE atomics across all subword offsets + carry isolation + CAS match/mismatch. */
 	{
 		const uint32_t ops[] = {
-			0x38e20020u, /* ldaddalb w2, w0, [x1] */
-			0x38e21020u, /* ldclralb w2, w0, [x1] */
-			0x38e22020u, /* ldeoralb w2, w0, [x1] */
-			0x38e23020u, /* ldsetalb w2, w0, [x1] */
-			0x38e28020u, /* swpalb   w2, w0, [x1] */
-			0x08e2fc20u, /* casalb   w2, w0, [x1] */
-			0x78e20020u, /* ldaddalh w2, w0, [x1] */
-			0x78e21020u, /* ldclralh w2, w0, [x1] */
-			0x78e22020u, /* ldeoralh w2, w0, [x1] */
-			0x78e23020u, /* ldsetalh w2, w0, [x1] */
-			0x78e28020u, /* swpalh   w2, w0, [x1] */
-			0x48e2fc20u, /* casalh   w2, w0, [x1] */
+			/* LDADD, LDCLR, LDEOR, LDSET, SWP and CAS for bytes, then halfwords. */
+			0x38e20020, 0x38e21020, 0x38e22020, 0x38e23020, 0x38e28020, 0x08e2fc20,
+			0x78e20020, 0x78e21020, 0x78e22020, 0x78e23020, 0x78e28020, 0x48e2fc20,
 		};
 		for (size_t oi = 0; oi < C64_COUNT(ops); ++oi) {
 			uint32_t prog[2] = {ops[oi], 0xd4000001u};
@@ -1323,6 +1178,168 @@ static void opt11a_inline_helpers(void) {
 	}
 }
 
+static bool fp_compile(c64_artifact *a, const uint32_t *words, unsigned n) {
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.abi = C64_NATIVE_ABI, .pc = {0x4125b0}, .mapping_epoch = 1,
+							.generation = 1, .count = n, .flags = C64_CHAIN | C64_SCALAR_ISA | C64_RVV |
+								C64_DIRECT_VA | C64_OPEN_BUDGET | C64_FAST_STORES | C64_GUARD | C64_INDEX_GUARD}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	memcpy(r.key.source, words, n * sizeof(*words));
+	c64_guest_pc next[2];
+	unsigned count;
+	return c64_profile_identity(&r.profile, &r.key.profile) == C64_OK &&
+			c64_jit_compile(&r, a, next, &count) == C64_OK && c64_artifact_validate(a) == C64_OK;
+}
+
+static void fp_parity(c64_engine *ref, c64_va_mode mode, unsigned fault_pc, bool rejected) {
+	c64_engine *jit;
+	c64_guest_pc pc = ref->context.pc;
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(clone_jit(ref, &jit, mode, C64_PRETRANSLATE_OFF, false));
+	c64_report_view rr = c64_engine_run(ref, (c64_budget){true, 256});
+	c64_report_view jr = c64_engine_run(jit, (c64_budget){0});
+	C64_CHECK(rr.kind == (fault_pc ? C64_EXIT_FAULT : C64_EXIT_SYSCALL) && jr.kind == rr.kind);
+	C64_CHECK(!memcmp(&ref->context, &jit->context, sizeof(ref->context)));
+	if (fault_pc)
+		C64_CHECK(jr.origin_pc.value == fault_pc && rr.origin_pc.value == fault_pc &&
+					jr.encoding == rr.encoding && jr.fault.address.value == rr.fault.address.value &&
+					jr.fault.kind == rr.fault.kind && jr.fault.access == C64_ACCESS_READ);
+	c64_jit_block *b = c64_jit_find(jit, pc, nullptr);
+	C64_CHECK(b && b->rx.base && (b->key.flags & C64_RVV) && (b->key.flags & C64_DIRECT_VA));
+	if (b && pc.value == 0x4125b0) {
+		C64_CHECK(b->key.count == 7 && (b->unguarded || (b->key.flags & C64_INDEX_GUARD)));
+		C64_CHECK((b->unguarded || b->guard_fails) == rejected);
+	} else if (b)
+		C64_CHECK(b->key.count >= 72);
+	c64_engine_destroy(jit);
+	c64_engine_destroy(ref);
+}
+
+static void scalar_fp_pressure(void) {
+	c64_test_begin("24 and 28 live FP registers survive slow memory, faults and NaN replay");
+	for (unsigned live = 24; live <= 28; live += 4) {
+		uint32_t words[3 * 28 + 2];
+		unsigned n = 3 * live;
+		for (unsigned i = 0; i < n; ++i)
+			words[i] = 0x1e602800u + (i % live) * 0x10021u; /* fadd dq, dq, dq */
+		c64_artifact a;
+		C64_REQUIRE(fp_compile(&a, words, n));
+		unsigned loads = 0, stores = 0, regs = 0;
+		for (unsigned i = 0; i < a.cold_offset / 4; ++i) {
+			rv_decoded d;
+			if (!rv_decode_isa(a.words[i], a.key.flags, &d) || d.rs1 != R_T6 || d.f3 != 3)
+				continue;
+			if (d.opcode == RV_FLOAD) {
+				++loads;
+				regs |= rv_v_bit(d.rd);
+			}
+			stores += d.opcode == RV_FSTORE;
+		}
+		/* Previously 44/72 and 68/84. Only the initial reads and final writes remain. */
+		C64_CHECK(loads == live && stores == live && (unsigned)__builtin_popcount(regs) == live);
+		C64_CHECK(!(regs & 0xe0000001u) && (live != 28 || regs == 0x1ffffffeu));
+		if (!c64_native_available() || !c64_host_capabilities().vlenb)
+			continue;
+		words[n++] = 0xd4000001u;
+		for (unsigned pass = 0; pass < 5; ++pass) {
+			if (pass == 2) {
+				memmove(words + live + 1, words + live, (n - live) * sizeof(*words));
+				words[live] = 0xf9400001u; /* ldr x1, [x0] with all accumulators live */
+				++n;
+			} else if (pass == 4)
+				words[live] = 0xd50b7520u; /* IC IVAU cold call rejoins the FP block */
+			c64_engine *ref = c64_test_chain_program(0x40000, words, n);
+			C64_REQUIRE(ref);
+			for (unsigned q = 0; q < live; ++q)
+				ref->context.v[q] = (c64_vector128){UINT64_C(0x3ff0000000000000) + q, UINT64_MAX};
+			if (pass == 1)
+				ref->context.v[live - 1].lo = UINT64_C(0x7ff0000000001234);
+			uint64_t addr = pass == 4 ? 0x50000 : C64_APERTURE + 0x50000, value = UINT64_C(0xabcdef0012345678);
+			ref->context.x[0] = addr;
+			if (pass == 2 || pass == 4) {
+				C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{addr}, {4096}}, 3) == C64_OK);
+				C64_REQUIRE(c64_vm_write(ref->vm, addr, &value, 8, nullptr) == C64_OK);
+			}
+			fp_parity(ref, pass == 4 ? C64_VA_BIASED : C64_VA_NO_GUARD, pass == 3 ? 0x40000 + live * 4 : 0, false);
+		}
+	}
+}
+
+static void indexed_dot_product(void) {
+	c64_test_begin("Marian F32 dot product bounds, wrapped indices and precise load faults");
+	uint32_t words[] = {0xbd400021, 0xbc60db62, 0x11000400, 0x91001021,
+						0x1f010040, 0x6b05001f, 0x54ffff41, 0xd4000001};
+	c64_artifact a;
+	for (unsigned form = 0; form < 2; ++form) {
+		words[1] = form ? 0xbc605b62 : 0xbc60db62; /* UXTW / SXTW #2 */
+		C64_REQUIRE(fp_compile(&a, words, 7));
+		unsigned begin = 0, end = 0, scaled = 0;
+		for (unsigned i = 0; i < a.reloc_count; ++i) {
+			c64_reloc b = a.relocs[i];
+			if (b.kind == C64_RELOC_BRANCH && b.offset < a.cold_offset && b.target < b.offset &&
+				(a.words[b.offset / 4] >> 12 & 7u) == 1) {
+				begin = b.target / 4;
+				end = b.offset / 4 + 1;
+			}
+		}
+		C64_REQUIRE(end > begin && end - begin <= 17);
+		for (unsigned i = begin; i < end; ++i) {
+			uint32_t w = a.words[i];
+			scaled += w == rv_scalar(RV_SH2ADD, R_A0, a.host[0], a.host[27]);
+			C64_CHECK((w & 127) != RV_FSTORE && (w & 127) != RV_STORE);
+		}
+		C64_CHECK(scaled == 1);
+	}
+	if (!c64_native_available() || !c64_host_capabilities().vlenb)
+		return;
+	const uint32_t sx = 0xbc60db62, ux = 0xbc605b62;
+	const struct {
+		uint64_t index, limit;
+		unsigned base, fault;
+		bool reject;
+		uint32_t load, step;
+		c64_condition cond;
+	} cases[] = {
+		{0, 4, 0x50004, 0, false, sx, 1, C64_NE},
+		{0, 3, 0x50ffc, 0x4125b4, true, sx, 1, C64_NE}, /* iteration two */
+		{0, 3, 0x51000, 0x4125b4, true, sx, 1, C64_NE}, /* iteration one */
+		{0, 2, 0x50004, 0x4125b0, true, sx, 1, C64_NE}, /* first load on iteration two */
+		{3, 2, 0x50004, 0, true, sx, 1, C64_CC},
+		{UINT32_MAX, 1, 0x50004, 0, true, sx, 1, C64_NE}, /* W wrap */
+		{INT32_MAX, 1, 0x50004, 0x4125b4, true, sx, 1, C64_NE},
+		{INT32_MAX, INT32_MAX, 0x50004, 0x4125b4, true, sx, 1, C64_NE},
+		{INT32_MAX, 0x80000000u, 0x50004, 0, true, sx, 1, C64_NE},
+		{UINT64_C(1) << 32, 2, 0x50004, 0, true, sx, 1, C64_NE},
+		{0, (UINT64_C(1) << 32) + 2, 0x50004, 0, true, sx, 1, C64_NE},
+		{0, 4, 0x50004, 0, false, ux, 2, C64_NE},
+		{0, 3, 0x50004, 0, false, ux, 1, C64_MI}, /* UXTW without a limit proof */
+		{0, 3, 0x50ffc, 0x4125b4, true, sx, 2, C64_NE}, /* step misses limit */
+		{0, 3, 0x50004, 0, false, sx, 2, C64_LT},
+		{0, 3, 0x50004, 0, false, sx, 2, C64_CC},
+		{0, 2, 0x50010, 0, false, sx, 1, C64_NE}, /* signaling NaN on iteration two */
+	};
+	for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
+		words[1] = cases[i].load;
+		words[2] = 0x11000000u | (cases[i].step << 10);
+		words[6] = 0x54ffff40u | cases[i].cond;
+		c64_engine *ref = c64_test_chain_program(0x4125b0, words, C64_COUNT(words));
+		C64_REQUIRE(ref);
+		const uint32_t data[] = {0x3f800001, 0x40400000, 0x3f000000, 0x40000000, 0x40800000, 0x7f800123};
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {4096}}, 3) == C64_OK);
+		C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{UINT64_C(0x200050000)}, {4096}}, 3) == C64_OK);
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, data, sizeof(data), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50ffc, data, 4, nullptr) == C64_OK); /* inexact before fault */
+		ref->context.x[0] = cases[i].index;
+		ref->context.x[1] = cases[i].fault == 0x4125b0 ? 0x50ffc : 0x50000;
+		ref->context.x[5] = cases[i].limit;
+		ref->context.x[27] = cases[i].base;
+		ref->context.nzcv = 0x90000000u;
+		ref->context.v[0].lo = 0x3f800000u;
+		ref->context.v[2].lo = 0x41200000u;
+		fp_parity(ref, C64_VA_BIASED, cases[i].fault, cases[i].reject);
+	}
+}
+
 static void opt15_fp_and_licm(void) {
 	if (!c64_native_available())
 		return;
@@ -1330,13 +1347,9 @@ static void opt15_fp_and_licm(void) {
 	/* 1. Scalar FP self-loop using v8..v18 (both pinned accumulator d8/d9 and RO invariant d18). */
 	{
 		const uint32_t prog[] = {
-			0xfc408410u, /* ldr d16, [x0], #8 */
-			0xfc408431u, /* ldr d17, [x1], #8 */
-			0x1f512208u, /* fmadd d8, d16, d17, d8 */
-			0x1e722929u, /* fadd d9, d9, d18 */
-			0xf1000442u, /* subs x2, x2, #1 */
-			0x54ffff61u, /* b.ne -20 */
-			0xd4000001u, /* svc #0 */
+			0xfc408410, 0xfc408431, /* post-index LDR d16/d17 */
+			0x1f512208, 0x1e722929, /* FMADD d8, FADD d9 */
+			0xf1000442, 0x54ffff61, 0xd4000001, /* SUBS x2, B.NE, SVC */
 		};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
@@ -1348,26 +1361,16 @@ static void opt15_fp_and_licm(void) {
 		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, a, sizeof(a), nullptr) == C64_OK);
 		C64_REQUIRE(c64_vm_write(ref->vm, 0x50080, b, sizeof(b), nullptr) == C64_OK);
 		C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_ENTRY, false));
-		/* Case A: zero upper 64 bits (fast pinned loop). */
 		for (unsigned tc = 0; tc < 2; ++tc) {
-			c64_guest_context st = {.pc = {0x40000}};
-			st.x[0] = tc ? 0x50ff8u : 0x50000u; /* tc=1 faults on iteration 2 */
-			st.x[1] = 0x50080u;
-			st.x[2] = 8u;
-			double init8 = 10.0, init9 = -3.5, inc18 = 0.75;
-			memcpy(&st.v[8].lo, &init8, 8);
-			memcpy(&st.v[9].lo, &init9, 8);
-			memcpy(&st.v[18].lo, &inc18, 8);
-			if (tc == 1) {
-				/* Non-zero upper 64 bits on entry must be preserved if iteration 1 faults. */
-				st.x[0] = 0x51000u; /* unmapped -> faults on iteration 1 */
+			c64_guest_context st = {.pc = {0x40000}, .x = {tc ? 0x51000u : 0x50000u, 0x50080, 8}};
+			st.v[8].lo = UINT64_C(0x4024000000000000); /* 10.0 */
+			st.v[9].lo = UINT64_C(0xc00c000000000000); /* -3.5 */
+			st.v[18].lo = UINT64_C(0x3fe8000000000000); /* 0.75 */
+			if (tc) /* Preserve nonzero upper bits on a first-iteration fault. */
 				st.v[8].hi = UINT64_C(0x1122334455667788);
-			}
 			ref->context = jit->context = st;
 			compare_runs(ref, jit, 256);
-			for (unsigned v = 8; v <= 18; ++v)
-				C64_CHECK(ref->context.v[v].lo == jit->context.v[v].lo &&
-							ref->context.v[v].hi == jit->context.v[v].hi);
+			C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
 			C64_CHECK(ref->context.fpsr == jit->context.fpsr);
 		}
 		c64_engine_destroy(ref);
@@ -1376,14 +1379,9 @@ static void opt15_fp_and_licm(void) {
 	/* 2. Self-loop LICM hoisting 64-bit constant materialization. */
 	{
 		const uint32_t prog[] = {
-			0xd28acf04u, /* movz x4, #0x5678 */
-			0xf2a24684u, /* movk x4, #0x1234, lsl #16 */
-			0xf2d579a4u, /* movk x4, #0xabcd, lsl #32 */
-			0xca040000u, /* eor x0, x0, x4 */
-			0x8b010000u, /* add x0, x0, x1 */
-			0xf1000442u, /* subs x2, x2, #1 */
-			0x54ffff41u, /* b.ne -24 */
-			0xd4000001u, /* svc #0 */
+			0xd28acf04, 0xf2a24684, 0xf2d579a4, /* materialize 0xabcd12345678 in x4 */
+			0xca040000, 0x8b010000, /* EOR x0,x0,x4 and ADD x0,x0,x1 */
+			0xf1000442, 0x54ffff41, 0xd4000001, /* SUBS x2, B.NE, SVC */
 		};
 		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
 		C64_REQUIRE(ref);
@@ -1490,6 +1488,8 @@ void c64_test_rv64(void) {
 	flag_edges();
 	spill_across_call();
 	integer_pressure();
+	scalar_fp_pressure();
+	indexed_dot_product();
 	inventory();
 	helper_flag_before_edge_flags();
 	vector_across_portable_slow_and_ivau();

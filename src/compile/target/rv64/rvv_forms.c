@@ -2,6 +2,9 @@
 
 bool rv_v_scalar_fp_form(const c64_helper *h) {
 	switch (h->id) {
+	case C64_H_READ_FPCR:
+	case C64_H_READ_FPSR:
+		return true; /* BASE system registers, no scalar FP width. */
 	case C64_H_FMOV:
 	case C64_H_FABS:
 	case C64_H_FNEG:

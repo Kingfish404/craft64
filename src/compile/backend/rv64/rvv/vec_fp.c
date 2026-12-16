@@ -77,31 +77,80 @@ static void min_normal(rv_emitter *e, unsigned rd, unsigned size) {
 	}
 }
 
-static void probe_result(rv_emitter *e, rv_fp_result r, unsigned q, unsigned cmp) {
-	if (r.kind == RV_FP_SCALAR) {
-		bool dbl = r.size == 8;
+static void probe_result(rv_emitter *e, rv_fp_result *r, unsigned cmp) {
+	uint64_t tiny = r->tiny_dsts;
+	unsigned q = (unsigned)__builtin_ctzll(tiny);
+	tiny &= tiny - 1u;
+	if (r->kind == RV_FP_SCALAR) {
+		r->tiny_dsts = (uint32_t)tiny;
+		bool dbl = r->size == 8;
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_T0, q, 0));
 		rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
 	} else {
-		rv_v_op(e, 37, VI, r.tmp, q, 1);         /* vsll.vi */
-		rv_v_op(e, 24, VX, r.mask, r.tmp, cmp); /* vmseq.vx */
-		rv_v_op(e, 16, MVV, R_T0, r.mask, 16);  /* vcpop.m */
+		rv_v_op(e, 37, VI, r->tmp, q, 1);         /* vsll.vi */
+		rv_v_op(e, 24, VX, r->mask, r->tmp, cmp); /* vmseq.vx */
+		/* OR the packed mask bits before crossing to integer registers.
+			Only bits 0..VL-1 are observed by the final vcpop.m. */
+		while (tiny) {
+			q = (unsigned)__builtin_ctzll(tiny);
+			tiny &= tiny - 1u;
+			rv_v_op(e, 37, VI, r->tmp, q, 1);
+			rv_v_op(e, 24, VX, r->tmp, r->tmp, cmp);
+			rv_v_op(e, 10, VV, r->mask, r->mask, r->tmp);
+		}
+		r->tiny_dsts = 0;
+		rv_v_op(e, 16, MVV, R_T0, r->mask, 16);
 	}
 }
 
 static void guard_tiny(rv_emitter *e, struct rv_vec_cold *vc, rv_fp_result r, uint32_t replay) {
 	min_normal(e, R_T1, r.size);
-	uint64_t tiny = r.tiny_dsts;
-	while (tiny) {
-		unsigned q = (unsigned)__builtin_ctzll(tiny);
-		tiny &= tiny - 1u;
-		probe_result(e, r, q, R_T1);
+	while (r.tiny_dsts) {
+		probe_result(e, &r, R_T1);
 		uint32_t branch = rv_edge(e, r.kind == RV_FP_SCALAR ? rv_b(0, R_T0, R_T1, 0)
 															: rv_b(1, R_T0, 0, 0));
 		if (replay == UINT32_MAX)
 			vc->fail[vc->fail_count++] = branch;
 		else
 			rv_bind(e, branch, replay);
+	}
+}
+
+/* Fold a matching lane into the NV bit of t1 without a branch per product. */
+static void cold_tiny(rv_emitter *e, rv_fp_result r) {
+	min_normal(e, R_T2, r.size);
+	while (r.tiny_dsts) {
+		probe_result(e, &r, R_T2);
+		if (r.kind == RV_FP_SCALAR) {
+			rv_alu(e, R_T0, 4, R_T0, R_T2, 0);
+			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1)); /* seqz */
+		}
+		rv_shift_i(e, R_T0, R_T0, 4, C64_SHIFT_LSL);
+		rv_alu(e, R_T1, 6, R_T1, R_T0, 0);
+	}
+}
+
+/* A failed load observes only the products retired before it. Restore VL
+	and clear vstart after a possibly partial vector load. a3 still contains
+	the incoming NX, while a0 holds NX for the ordinary load-PC exit. */
+void rv_v_fp_fault(rv_emitter *e, rv_fp_result r, uint32_t replay) {
+	rv_put(e, rv_csr(R_A0, 2, 0, 1));
+	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_A0, 0x1e));
+	if (r.tiny_dsts) {
+		if (r.kind == RV_FP_VECTOR)
+			rv_put(e, rv_vset(r.size));
+		cold_tiny(e, r);
+		/* A minimum normal alone is exact. Ignore it when fflags == 0. */
+		rv_put(e, rv_i(RV_IMM, R_T2, 3, R_A0, 1));
+		rv_addi(e, R_T2, R_T2, -1);
+		rv_alu(e, R_T1, 7, R_T1, R_T2, 0);
+	}
+	if (!e->art->key.exact && rv_offset(e) - replay <= 4096) {
+		rv_bind(e, rv_edge(e, rv_b(1, R_T1, 0, 0)), replay);
+	} else {
+		uint32_t ok = rv_edge(e, rv_b(0, R_T1, 0, 0));
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), replay);
+		rv_bind(e, ok, rv_offset(e));
 	}
 }
 
@@ -114,20 +163,7 @@ void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub
 			UF already entails UFC and IXC, so it never needs this probe. */
 		rv_put(e, rv_i(RV_IMM, R_T2, 7, R_A0, 2));
 		uint32_t uf = rv_edge(e, rv_b(1, R_T2, 0, 0));
-		min_normal(e, R_T2, r.size);
-		uint64_t tiny = r.tiny_dsts;
-		while (tiny) {
-			unsigned q = (unsigned)__builtin_ctzll(tiny);
-			tiny &= tiny - 1u;
-			probe_result(e, r, q, R_T2);
-			if (r.kind == RV_FP_SCALAR) {
-				rv_alu(e, R_T0, 4, R_T0, R_T2, 0);
-				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1)); /* seqz */
-			}
-			/* A match forces the same replay as NV without another branch. */
-			rv_shift_i(e, R_T0, R_T0, 4, C64_SHIFT_LSL);
-			rv_alu(e, R_T1, 6, R_T1, R_T0, 0);
-		}
+		cold_tiny(e, r);
 		rv_bind(e, uf, rv_offset(e));
 	}
 	rv_bind(e, rv_edge(e, rv_j(R_T0, 0)), stub);
@@ -140,6 +176,14 @@ void rv_v_fp_dispatch(rv_emitter *e, const struct rv_vec_cold *vc, uint32_t stub
 		jumps past this restore, while a successful dispatch resumed above. */
 	if (vc->fp_acc != vc->fp_backup)
 		rv_v_op(e, 23, VV, vc->fp_acc, 0, vc->fp_backup);
+	if (vc->prior_fma.fn) {
+		/* The first store is irrevocable. Recompute only the preceding
+			FMA's NX in its private copy, without touching guest memory. */
+		rv_fp_nx p = vc->prior_fma;
+		rv_put(e, rv_csr(0, 5, 0, 1));
+		rv_put(e, rv_vop(p.fn, FVV, p.acc, p.n, p.m));
+		rv_put(e, rv_csr(R_A3, 2, 0, 1));
+	}
 }
 
 void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_result result) {
@@ -350,46 +394,160 @@ static bool product(c64_helper_id id) {
 	return id == C64_H_VFMUL || id == C64_H_VFMLA || id == C64_H_VFMLS;
 }
 
+/* A store always ends speculation. When two double FMAs are separated
+	by proven indexed transfers, the first can retire with a result range
+	check. Keep its inputs available for reconstructing NX on cold replay. */
+static bool before_store(const rv_emitter *e, unsigned i, uint32_t *reserved, uint32_t *written) {
+	if (e->fflags_pending || e->loop_defers_fflags || !e->fpcr_checked || e->art->key.exact ||
+		!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || !rv_has(e, C64_ZBA) || !rv_has(e, C64_ZBS))
+		return false;
+	uint32_t touched = *reserved;
+	bool store = false, next = false;
+	for (unsigned k = i + 1; k < e->last_simd; ++k) {
+		c64_helper h;
+		if (e->diamond_join[k] || e->unit->origins[k].opcode != C64_OP_SIMD ||
+			!c64_helper_classify(e->unit->origins[k].word, &h))
+			return false;
+		if (e->vec_indexed[k] == 8) {
+			if (k == i + 1 && !h.load)
+				store = true;
+			if (!store)
+				return false;
+		} else if (store && !next && batch_width(&h) == 8 &&
+					(h.id == C64_H_VFMLA || h.id == C64_H_VFMLS))
+			next = true;
+		else
+			return false;
+		touched |= h.effects.read_vec | h.effects.write_vec;
+		*written |= h.effects.write_vec;
+	}
+	if (!next || __builtin_popcount(touched | e->q_loaded | e->loop_q_pin | e->loop_q_ro) > 26)
+		return false;
+	*reserved = touched;
+	return true;
+}
+
+static void retire_fma(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *vc,
+						unsigned fn, unsigned tmp, unsigned mask, uint32_t written) {
+	/* At FPCR=0, exponents 2..2046 exclude invalid, overflow, underflow
+		and rounding up to minimum normal. Shift away the sign and add one
+		exponent unit: infinity and NaN wrap into the low interval too. */
+	min_normal(e, R_T1, 8);
+	rv_put(e, rv_scalar(RV_SH1ADD, R_T2, R_T1, R_T1));
+	rv_v_op(e, 37, VI, tmp, h->rd, 1);
+	rv_v_op(e, 0, VX, tmp, tmp, R_T1);
+	rv_v_op(e, 26, VX, mask, tmp, R_T2);
+	rv_v_op(e, 16, MVV, R_T0, mask, 16);
+	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	vc->fp_saved = rv_v_bit(h->rd);
+	vc->fp_copies = rv_v_bit(vc->fp_backup);
+	rv_fp_nx p = {.fn = (uint8_t)fn, .acc = vc->fp_backup, .n = h->rn, .m = h->rm};
+	if (written & rv_v_bit(h->rn)) {
+		rv_v_op(e, 23, VV, tmp, 0, h->rn);
+		p.n = (uint8_t)tmp;
+	}
+	if (written & rv_v_bit(h->rm)) {
+		rv_v_op(e, 23, VV, mask, 0, h->rm);
+		p.m = (uint8_t)mask;
+	}
+	e->prior_fma = p;
+	e->fflags_pending = true;
+}
+
+/* One scratch mask can also receive a faulting Q load. The shifted
+	result and any saved products must be distinct from every operand. */
 static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 	unsigned width = batch_width(h);
 	if (!width)
 		return;
-	struct rv_fp_batch batch = {.origin = i, .end = i};
+	struct rv_fp_batch batch = {.origin = i, .size = width};
+	uint32_t touched = 0, dsts = 0, fp = 0, tiny = 0, multi = 0;
+	uint32_t reserved = 0, flush = 0;
+	unsigned products = 0, copies = 0, keep = 0;
+	bool loads = false, probe = false;
 	c64_helper next;
-	for (;;) {
-		uint32_t bit = rv_v_bit(h->rd);
-		/* Keep each pending product live until its probe. Leave room for
-			the next instruction's inputs, mask and shifted result scratch. */
-		if ((batch.tiny & bit) || __builtin_popcount(batch.dsts | bit) > 24)
-			break;
-		if (product(h->id)) {
-			if (__builtin_popcount(batch.tiny) == RV_FP_TINY_LIMIT)
+	for (unsigned k = i;;) {
+		uint32_t writes = h->effects.write_vec;
+		touched |= h->effects.read_vec | writes;
+		if (h->count) {
+			if (!rv_v_batch_load(e, h, k, true) || (writes & fp))
 				break;
-			batch.tiny |= bit;
+			/* A multi-register load can partially overwrite several Qs.
+				Only admit it if their initial state is already recoverable. */
+			if (h->count > 1) {
+				if (dsts & writes)
+					break;
+				multi |= writes;
+			}
+			loads = true;
+		} else {
+			if (batch_width(h) != width)
+				break;
+			if (tiny & writes) {
+				if (!loads)
+					break;
+				++copies;
+				tiny &= ~writes;
+			}
+			if (product(h->id)) {
+				if (++products > RV_FP_TINY_LIMIT)
+					break;
+				tiny |= writes;
+			}
+			if ((unsigned)__builtin_popcount(touched) + copies + (products ? 2u : 1u) > 32u)
+				break;
+			fp |= writes;
+			/* Never include trailing loads. Only an FP operation can
+				finish the group and publish its accumulated flags. */
+			batch.end = k + 1;
+			batch.dsts = dsts | writes;
+			batch.sets_nx |= h->id != C64_H_VFP_PRECISION;
+			reserved = touched;
+			flush = multi;
+			keep = copies;
+			probe = products != 0;
 		}
-		batch.dsts |= bit;
-		batch.sets_nx |= h->id != C64_H_VFP_PRECISION;
-		unsigned end = ++batch.end;
-		if (end == e->unit->instructions || e->diamond_join[end] ||
-			e->unit->origins[end].opcode != C64_OP_SIMD ||
-			!c64_helper_classify(e->unit->origins[end].word, &next) ||
-			batch_width(&next) != width || !rv_vector_form(&next))
+		dsts |= writes;
+		if (++k == e->unit->instructions || e->diamond_join[k] ||
+			e->unit->origins[k].opcode != C64_OP_SIMD ||
+			!c64_helper_classify(e->unit->origins[k].word, &next) || !rv_vector_form(&next))
 			break;
 		h = &next;
 	}
-	if (batch.end == i + 1)
+	if (batch.end <= i + 1)
 		return;
-	/* Save old accumulators once. All speculative writes, including FMLA
-		and in-place conversions, can then use their guest Q registers. */
+	batch.mask = rv_v_scratch(e, &reserved);
+	if (probe)
+		batch.tmp = rv_v_scratch(e, &reserved);
+	for (unsigned k = 0; k < keep; ++k)
+		batch.spare |= rv_v_bit(rv_v_scratch(e, &reserved));
+
+	/* Pre-flush each old destination once. With free registers, snapshot
+		dirty Qs there instead so a pinned loop does not spill every iteration. */
 	uint64_t dirty = batch.dsts & (e->q_dirty | e->f_dirty);
+	uint32_t saved = 0, backups = 0;
+	uint64_t free_q = (uint32_t)~(reserved | e->q_loaded | e->loop_q_pin | e->loop_q_ro);
 	while (dirty) {
 		unsigned q = (unsigned)__builtin_ctzll(dirty);
 		dirty &= dirty - 1u;
 		rv_v_flush_scalar_one(e, q);
-		rv_v_flush_one(e, q);
+		if (free_q && (e->q_dirty & ~flush & rv_v_bit(q))) {
+			unsigned copy = (unsigned)__builtin_ctzll(free_q);
+			free_q &= free_q - 1u;
+			rv_v_op(e, 23, VV, copy, 0, q);
+			saved |= rv_v_bit(q);
+			backups |= rv_v_bit(copy);
+		} else
+			rv_v_flush_one(e, q);
 	}
-	if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+	if (batch.sets_nx)
+		rv_v_save_batch_nx(e, i);
+	batch.cold = e->vec_cold_count;
+	struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
+	if (!vc)
 		return;
+	vc->fp_saved = saved;
+	vc->fp_copies = backups;
 	e->fp_batch = batch;
 }
 
@@ -438,34 +596,42 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 	}
 	if (i >= e->fp_batch.end)
 		plan_batch(e, h, i);
-	const struct rv_fp_batch *batch = i < e->fp_batch.end ? &e->fp_batch : nullptr;
+	struct rv_fp_batch *batch = i < e->fp_batch.end ? &e->fp_batch : nullptr;
 	bool finish = !batch || i + 1 == batch->end;
 	bool nx = batch ? batch->sets_nx : !widen && h->id != C64_H_VFP_MINMAXNM && h->id != C64_H_VFP_MINMAX;
-	if (nx && (!batch || i == batch->origin))
+	if (nx && !batch && !e->prior_fma.fn)
 		rv_v_save_batch_nx(e, i);
-	if (batch)
-		reserved |= batch->dsts; /* Never evict a speculative result to context. */
 	bool direct = batch || (!(e->q_dirty & rv_v_bit(h->rd)) &&
 							(h->id != C64_H_VFP_MINMAX || (h->rd != h->rn && h->rd != h->rm)));
-	/* A load between products is a precise fault boundary. Keep the
-		per-product probe, but use the accumulator itself as the result and
-		reserve its old value for replay. Partial vectors need the high half. */
+	/* A standalone FMA can use its accumulator in place if we keep the
+		old value for replay. Partial vectors also need the high half. */
 	bool backup = is_acc && !direct && h->length == 16;
+	uint32_t written = 0;
+	bool range = backup && !elem && h->size == 8 && h->rd != h->rn && h->rd != h->rm &&
+				before_store(e, i, &reserved, &written);
 	unsigned rhs = elem ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
 	unsigned scratch = direct ? 0u : rv_v_scratch(e, &reserved);
 	unsigned result = direct || backup ? h->rd : scratch;
-	unsigned mask = rv_v_scratch(e, &reserved);
+	unsigned mask = batch ? batch->mask : rv_v_scratch(e, &reserved);
+	if (batch && (batch->tiny & rv_v_bit(result))) {
+		/* A chain of FMLAs can round to minimum normal at any step. */
+		uint64_t spare = batch->spare;
+		unsigned copy = (unsigned)__builtin_ctzll(spare);
+		batch->spare = (uint32_t)(spare & (spare - 1u));
+		rv_v_op(e, 23, VV, copy, 0, result);
+		batch->tiny = (batch->tiny & ~rv_v_bit(result)) | rv_v_bit(copy);
+	}
+	if (batch && needs_tiny)
+		batch->tiny |= rv_v_bit(result);
 	uint32_t tiny = batch ? batch->tiny : needs_tiny ? rv_v_bit(result) : 0u;
-	unsigned tmp = finish && tiny ? rv_v_scratch(e, &reserved) : 0u;
+	unsigned tmp = batch ? batch->tmp : tiny ? rv_v_scratch(e, &reserved) : 0u;
 	struct rv_vec_cold *vc = nullptr;
 	if (finish) {
-		/* Scratch spills and scalar input flushes have already committed.
-			Exclude every speculative Q write from the replay snapshot. */
-		vc = rv_v_fp_cold(e, batch ? batch->origin : i);
+		vc = batch ? &e->vec_cold[batch->cold] : rv_v_fp_cold(e, i);
 		if (!vc)
 			return;
-		if (batch)
-			vc->q_dirty &= ~batch->dsts;
+		vc->prior_fma = e->prior_fma;
+		e->prior_fma = (rv_fp_nx){0};
 		if (backup) {
 			vc->fp_acc = h->rd;
 			vc->fp_backup = (uint8_t)scratch;
@@ -481,6 +647,10 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		if (is_acc && !direct)
 			rv_v_op(e, 23, VV, scratch, 0, h->rd);
 		rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
+	}
+	if (range) {
+		retire_fma(e, h, vc, op_fn, tmp, mask, written);
+		return;
 	}
 	if (h->id == C64_H_VFP_MINMAX) {
 		/* FMIN/FMAX can return the numeric operand for a quiet NaN. */

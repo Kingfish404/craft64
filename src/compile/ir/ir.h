@@ -1,11 +1,17 @@
 #ifndef C64_IR_H
 #define C64_IR_H
 #include "isa/aarch64/decode/decode.h"
+#include "core/abi/versions.h"
 #include "core/base/arena.h"
 #include "craft64/memory.h"
 
-typedef enum { C64_I32, C64_I64, C64_ADDRESS } c64_ir_type;
-typedef enum {
+enum { C64_IR_OPS = 16 * C64_BLOCK_INSNS };
+static_assert(C64_IR_OPS <= UINT16_MAX && C64_BLOCK_INSNS <= UINT16_MAX);
+
+typedef uint8_t c64_ir_type;
+enum { C64_I32, C64_I64, C64_ADDRESS };
+typedef uint8_t c64_ir_tag;
+enum {
 	C64_IR_CONST = 1,
 	C64_IR_IMPORT = 2,
 	C64_IR_ADD = 3,
@@ -34,7 +40,7 @@ typedef enum {
 	C64_IR_LOGIC_FLAGS = 26,
 	C64_IR_COND_FLAGS = 27,
 	C64_IR_SIDE_EXIT = 28
-} c64_ir_tag;
+};
 
 typedef enum {
 	C64_FALLTHROUGH = 1,
@@ -46,7 +52,7 @@ typedef enum {
 } c64_term_tag;
 typedef enum { C64_FIELD_UNSIGNED, C64_FIELD_SIGNED, C64_FIELD_INSERT } c64_field_kind;
 typedef enum { C64_REVERSE_BITS, C64_REVERSE16, C64_REVERSE32, C64_REVERSE64, C64_CLZ } c64_unary;
-typedef uint32_t c64_value; /* Zero is an absent operand. */
+typedef uint16_t c64_value; /* Zero is an absent operand. */
 
 typedef struct {
 	c64_guest_pc pc;
@@ -56,20 +62,33 @@ typedef struct {
 typedef struct {
 	c64_ir_tag tag;
 	c64_ir_type type;
+	uint8_t mode, bits;
 	c64_value dst, a, b, c;
+	/* Backend scans compare origin + 1 to unsigned indices. */
+	uint32_t origin;
 	uint64_t imm;
-	uint32_t origin, effect_in, effect_out;
-	uint8_t reg, mode, bits, size, alignment, fallback;
-	c64_condition condition;
-	c64_access access;
+	uint16_t effect_in, effect_out;
+	/* Register transfers, memory accesses and predicates are disjoint tags. */
+	union {
+		uint8_t reg;
+		struct {
+			uint8_t size, alignment, access;
+		};
+		struct {
+			c64_condition condition : 8;
+			uint8_t fallback;
+		};
+	};
 } c64_ir_op;
+static_assert(C64_IR_SIDE_EXIT <= UINT8_MAX && C64_ADDRESS <= UINT8_MAX &&
+			C64_COND_NONE <= UINT8_MAX && C64_ACCESS_WRITE <= UINT8_MAX);
+static_assert(sizeof(c64_ir_op) <= 32);
 typedef struct {
-	c64_term_tag tag;
-	c64_value value;
 	c64_guest_pc target, next;
-	uint32_t origin, effect;
-	c64_condition condition;
-	uint16_t svc;
+	c64_term_tag tag : 8;
+	c64_condition condition : 8;
+	c64_value value;
+	uint16_t origin, effect, svc;
 	bool nonzero;
 } c64_terminator;
 typedef struct {
@@ -78,9 +97,8 @@ typedef struct {
 	c64_origin *origins;
 	c64_ir_op *ops;
 	uint32_t *definitions; /* Map dense value IDs to defining operation indices. */
-	uint32_t capacity, count, values, effects, instructions, origin_capacity;
-	unsigned vector_prefix;
-	uint16_t libc_thunk;
+	uint32_t instructions;
+	uint16_t capacity, count, values, effects, origin_capacity, vector_prefix, libc_thunk;
 	bool libc_thunk_mops;
 	bool trace;
 	c64_terminator term;
@@ -127,7 +145,8 @@ typedef struct {
 bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed_guard,
 							c64_pointer_proof *proof);
 void c64_ir_fold(c64_ir *unit);
-typedef enum { C64_UPPER_UNKNOWN, C64_UPPER_ZERO, C64_UPPER_SIGN, C64_UPPER_DEAD } c64_upper;
+typedef uint8_t c64_upper;
+enum { C64_UPPER_UNKNOWN, C64_UPPER_ZERO, C64_UPPER_SIGN, C64_UPPER_DEAD };
 c64_upper c64_ir_upper(const c64_ir_op *definition);
 /* Marks a wide definition dead above bit 31 when every use consumes at
 	most 32 bits. Observable state, flags, addresses and exits are full uses. */

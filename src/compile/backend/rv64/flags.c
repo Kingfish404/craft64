@@ -1,6 +1,10 @@
 #include "compile/backend/rv64/emitter.h"
 
 static void bit(rv_emitter *e, unsigned dst, unsigned src, unsigned index) {
+	if (index == 63) {
+		rv_shift_i(e, dst, src, 63, C64_SHIFT_LSR);
+		return;
+	}
 	if (rv_has(e, C64_ZBS)) {
 		rv_put(e, rv_scalar(RV_BEXTI, dst, src, index));
 		return;
@@ -15,38 +19,44 @@ static void packed_predicate(rv_emitter *e, c64_condition cond) {
 		rv_li(e, rv_bool(e), 1);
 		return;
 	}
-	rv_put(e, rv_i(RV_LOAD, (e->chain ? R_A3 : R_A7), 6, rv_ctx(e), offsetof(c64_guest_context, nzcv)));
+	unsigned flags = e->chain ? R_A3 : R_A7;
+	unsigned tmp = e->chain ? R_A2 : R_A6;
+	unsigned out = rv_bool(e);
+	rv_put(e, rv_i(RV_LOAD, flags, 6, rv_ctx(e), offsetof(c64_guest_context, nzcv)));
+	bool invert = (cond & 1u) != 0;
 	switch ((unsigned)cond / 2) {
 	case 0:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 30);
+		bit(e, out, flags, 30);
 		break;
 	case 1:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 29);
+		bit(e, out, flags, 29);
 		break;
 	case 2:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 31);
+		rv_shift_i(e, out, flags, 31, C64_SHIFT_LSR);
 		break;
 	case 3:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 28);
+		bit(e, out, flags, 28);
 		break;
 	case 4:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 29);
-		bit(e, (e->chain ? R_A2 : R_A6), (e->chain ? R_A3 : R_A7), 30);
-		rv_alu(e, rv_bool(e), 3, (e->chain ? R_A2 : R_A6), rv_bool(e), 0);
+		bit(e, out, flags, 29);
+		bit(e, tmp, flags, 30);
+		rv_alu(e, out, 3, tmp, out, 0);
 		break;
 	default:
-		bit(e, rv_bool(e), (e->chain ? R_A3 : R_A7), 31);
-		bit(e, (e->chain ? R_A2 : R_A6), (e->chain ? R_A3 : R_A7), 28);
-		rv_alu(e, rv_bool(e), 4, rv_bool(e), (e->chain ? R_A2 : R_A6), 0);
+		/* Form LT (N ^ V) or LE ((N ^ V) | Z) in bit 31. SRLIW discards
+			the other bits, so only GE and GT need a final inversion. */
+		rv_shift_i(e, out, flags, 3, C64_SHIFT_LSL);
+		rv_alu(e, out, 4, out, flags, 0);
 		if (cond == C64_GT || cond == C64_LE) {
-			bit(e, (e->chain ? R_A2 : R_A6), (e->chain ? R_A3 : R_A7), 30);
-			rv_alu(e, rv_bool(e), 6, rv_bool(e), (e->chain ? R_A2 : R_A6), 0);
+			rv_shift_i(e, tmp, flags, 1, C64_SHIFT_LSL);
+			rv_alu(e, out, 6, out, tmp, 0);
 		}
-		rv_put(e, rv_i(RV_IMM, rv_bool(e), 4, rv_bool(e), 1));
+		rv_put(e, rv_i(RV_IMMW, out, 5, out, 31));
+		invert = !invert;
 		break;
 	}
-	if ((unsigned)cond & 1)
-		rv_put(e, rv_i(RV_IMM, rv_bool(e), 4, rv_bool(e), 1));
+	if (invert)
+		rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
 }
 
 static void resolve_call(rv_emitter *e) {
@@ -67,16 +77,24 @@ void rv_predicate(rv_emitter *e, c64_condition cond) {
 		packed_predicate(e, cond);
 		return;
 	}
-	rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
-	rv_move(e, R_T0, R_A4);
-	uint32_t narrow = rv_edge(e, rv_b(5, R_A4, 0, 0));
-	rv_addi(e, R_T0, R_A4, -RV_FLAGS_PACKED);
-	uint32_t known = rv_edge(e, rv_b(0, R_T0, 0, 0));
-	rv_addi(e, R_T0, R_A4, -RV_FLAGS_SUB_X);
-	uint32_t other = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	bool sign = cond >= C64_GE;
+	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
+	uint32_t narrow = rv_edge(e, rv_b(5, R_T0, 0, 0));
+	rv_addi(e, R_A4, R_T0, -RV_FLAGS_PACKED);
+	uint32_t known = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_addi(e, R_A4, R_T0, -RV_FLAGS_SUB_X);
+	uint32_t other = rv_edge(e, rv_b(1, R_A4, 0, 0));
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
-	rv_bind(e, narrow, rv_offset(e));
+	if (!sign)
+		rv_bind(e, narrow, rv_offset(e));
 	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
+	if (sign) {
+		uint32_t wide = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, narrow, rv_offset(e));
+		rv_extend(e, R_T0, R_T0, 32, true);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 2, R_FRAME, offsetof(c64_native_frame, flag_right)));
+		rv_bind(e, wide, rv_offset(e));
+	}
 	unsigned out = rv_bool(e);
 	if (cond <= C64_NE) {
 		rv_alu(e, out, 4, R_T0, R_T1, 0);
@@ -85,14 +103,7 @@ void rv_predicate(rv_emitter *e, c64_condition cond) {
 		else
 			rv_alu(e, out, 3, 0, out, 0);
 	} else {
-		bool sign = cond >= C64_GE;
 		bool swap = cond == C64_GT || cond == C64_LE || cond == C64_HI || cond == C64_LS;
-		if (sign) {
-			uint32_t wide = rv_edge(e, rv_b(4, R_A4, 0, 0));
-			rv_extend(e, R_T0, R_T0, 32, true);
-			rv_extend(e, R_T1, R_T1, 32, true);
-			rv_bind(e, wide, rv_offset(e));
-		}
 		rv_alu(e, out, sign ? 2u : 3u, swap ? R_T1 : R_T0, swap ? R_T0 : R_T1, 0);
 		if (cond == C64_CS || cond == C64_LS || cond == C64_GE || cond == C64_LE)
 			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
@@ -118,10 +129,23 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
 		return;
 	}
-	if ((!fp->mode || !fp->c) && cond <= C64_NE) {
-		c64_value val = fp->c ? fp->c : fp->a;
+	const c64_ir_op *rb = fp->b ? &e->unit->ops[e->unit->definitions[fp->b - 1]] : nullptr;
+	if (cond <= C64_NE) {
+		bool word = fp->type == C64_I32;
+		bool compare = fp->mode && rb && (rb->tag != C64_IR_CONST || rb->imm);
+		c64_value val = !fp->mode && fp->c ? fp->c : fp->a;
 		unsigned v = rv_input(e, val, R_A3);
-		if (fp->type == C64_I32 && v && !rv_is_zero32(e, val) && !rv_is_sign32(e, val)) {
+		if (compare) {
+			/* A word subtraction tests equality independently of both upper halves. */
+			uint64_t neg = word ? c64_sign_extend(0 - rb->imm, 32) : 0 - rb->imm;
+			if (rb->tag == C64_IR_CONST && neg == c64_sign_extend(neg, 12))
+				rv_put(e, rv_i(word ? RV_IMMW : RV_IMM, out, 0, v, (int)(int64_t)neg));
+			else {
+				unsigned r = rv_input(e, fp->b, R_A4);
+				rv_put(e, rv_r(word ? RV_OPW : RV_OP, out, 0, v, r, 32));
+			}
+			v = out;
+		} else if (word && v && !rv_is_zero32(e, val) && !rv_is_sign32(e, val)) {
 			rv_extend(e, R_A3, v, 32, true);
 			v = R_A3;
 		}
@@ -129,48 +153,6 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 			rv_put(e, rv_i(RV_IMM, out, 3, v, 1)); /* seqz */
 		else
 			rv_alu(e, out, 3, 0, v, 0); /* snez */
-		return;
-	}
-	const c64_ir_op *rb = fp->b ? &e->unit->ops[e->unit->definitions[fp->b - 1]] : nullptr;
-	if (cond <= C64_NE) {
-		unsigned l = rv_input(e, fp->a, R_A3);
-		if (fp->type == C64_I32 && l && !rv_is_zero32(e, fp->a)) {
-			rv_extend(e, R_A3, l, 32, false);
-			l = R_A3;
-		}
-		if (!fp->b || (rb && rb->tag == C64_IR_CONST && rb->imm == 0)) {
-			if (cond == C64_EQ)
-				rv_put(e, rv_i(RV_IMM, out, 3, l, 1));
-			else
-				rv_alu(e, out, 3, 0, l, 0);
-		} else if (!fp->mode) {
-			unsigned r = rv_input(e, fp->b, R_A4);
-			if (fp->type == C64_I32)
-				rv_put(e, rv_r(RV_OPW, out, 0, l, r, 0)); /* addw */
-			else
-				rv_alu(e, out, 0, l, r, 0); /* add */
-			if (cond == C64_EQ)
-				rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
-			else
-				rv_alu(e, out, 3, 0, out, 0);
-		} else if (rb && rb->tag == C64_IR_CONST && rb->imm <= 2047) {
-			rv_put(e, rv_i(RV_IMM, out, 4, l, (int)rb->imm)); /* xori */
-			if (cond == C64_EQ)
-				rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
-			else
-				rv_alu(e, out, 3, 0, out, 0);
-		} else {
-			unsigned r = rv_input(e, fp->b, R_A4);
-			if (fp->type == C64_I32 && r && !rv_is_zero32(e, fp->b)) {
-				rv_extend(e, R_A4, r, 32, false);
-				r = R_A4;
-			}
-			rv_alu(e, out, 4, l, r, 0);
-			if (cond == C64_EQ)
-				rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
-			else
-				rv_alu(e, out, 3, 0, out, 0);
-		}
 		return;
 	}
 	bool sign = cond >= C64_GE;
@@ -253,41 +235,63 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 		rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
 }
 
+/* Append a single bit to the unpacked NZCV prefix in a4. */
+static void append_flag(rv_emitter *e, unsigned value) {
+	if (rv_has(e, C64_ZBA))
+		rv_put(e, rv_scalar(RV_SH1ADD, R_A4, R_A4, value));
+	else {
+		rv_shift_i(e, R_A4, R_A4, 1, C64_SHIFT_LSL);
+		rv_alu(e, R_A4, 6, R_A4, value, 0);
+	}
+}
+
 void rv_flags(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b, unsigned result) {
 	uint32_t use_fallback = UINT32_MAX;
-	if (p->tag == C64_IR_COND_FLAGS) {
+	if (p->tag == C64_IR_COND_FLAGS && p->condition < C64_AL) {
 		uint32_t op = (uint32_t)(p - e->unit->ops);
 		if (e->side_flag[op] > 0)
 			rv_compare_predicate(e, &e->unit->ops[e->side_flag[op] - 1], p->condition);
 		else
 			rv_predicate(e, p->condition);
-		rv_li(e, R_A4, (uint64_t)p->fallback << 28);
+		rv_li(e, R_A4, c64_sign_extend((uint64_t)p->fallback << 28, 32));
 		use_fallback = rv_edge(e, rv_b(0, rv_bool(e), 0, 0));
 	}
 	unsigned sign = c64_ir_width(p->type) - 1;
-	if (p->tag == C64_IR_LOGIC_FLAGS)
+	unsigned tmp = e->chain ? R_A2 : R_A6, pred = rv_bool(e);
+	bool logical = p->tag == C64_IR_LOGIC_FLAGS;
+	if (logical)
 		result = a;
 	bit(e, R_A4, result, sign);
-	rv_shift_i(e, R_A4, R_A4, 31, C64_SHIFT_LSL);
-	rv_put(e, rv_i(RV_IMM, rv_bool(e), 3, result, 1)); /* seqz */
-	rv_shift_i(e, rv_bool(e), rv_bool(e), 30, C64_SHIFT_LSL);
-	rv_alu(e, R_A4, 6, R_A4, rv_bool(e), 0);
-	if (p->tag != C64_IR_LOGIC_FLAGS) {
-		if (p->mode) {
-			rv_alu(e, rv_bool(e), 3, a, b, 0);
-			rv_put(e, rv_i(RV_IMM, rv_bool(e), 4, rv_bool(e), 1));
+	rv_put(e, rv_i(RV_IMM, pred, 3, result, 1)); /* seqz */
+	append_flag(e, pred);
+	if (logical || !b) {
+		/* Logical operations and adding zero clear C and V. Subtracting
+			zero always sets C and never overflows. */
+		if (!logical && p->mode) {
+			rv_shift_i(e, R_A4, R_A4, 1, C64_SHIFT_LSL);
+			rv_addi(e, R_A4, R_A4, 1);
+			rv_shift_i(e, R_A4, R_A4, 29, C64_SHIFT_LSL);
 		} else
-			rv_alu(e, rv_bool(e), 3, result, a, 0);
-		rv_shift_i(e, rv_bool(e), rv_bool(e), 29, C64_SHIFT_LSL);
-		rv_alu(e, R_A4, 6, R_A4, rv_bool(e), 0);
-		rv_alu(e, (e->chain ? R_A2 : R_A6), 4, a, b, 0);
-		if (!p->mode)
-			rv_put(e, rv_i(RV_IMM, (e->chain ? R_A2 : R_A6), 4, (e->chain ? R_A2 : R_A6), -1));
-		rv_alu(e, rv_bool(e), 4, a, result, 0);
-		rv_alu(e, rv_bool(e), 7, rv_bool(e), (e->chain ? R_A2 : R_A6), 0);
-		bit(e, rv_bool(e), rv_bool(e), sign);
-		rv_shift_i(e, rv_bool(e), rv_bool(e), 28, C64_SHIFT_LSL);
-		rv_alu(e, R_A4, 6, R_A4, rv_bool(e), 0);
+			rv_shift_i(e, R_A4, R_A4, 30, C64_SHIFT_LSL);
+	} else {
+		if (p->mode) {
+			rv_alu(e, pred, 3, a, b, 0);
+			rv_put(e, rv_i(RV_IMM, pred, 4, pred, 1));
+		} else
+			rv_alu(e, pred, 3, result, a, 0);
+		append_flag(e, pred);
+		rv_alu(e, tmp, 4, a, b, 0);
+		rv_alu(e, pred, 4, a, result, 0);
+		if (!p->mode && rv_has(e, C64_ZBB))
+			rv_put(e, rv_scalar(RV_ANDN, pred, pred, tmp));
+		else {
+			if (!p->mode)
+				rv_put(e, rv_i(RV_IMM, tmp, 4, tmp, -1));
+			rv_alu(e, pred, 7, pred, tmp, 0);
+		}
+		bit(e, pred, pred, sign);
+		append_flag(e, pred);
+		rv_shift_i(e, R_A4, R_A4, 28, C64_SHIFT_LSL);
 	}
 	rv_bind(e, use_fallback, rv_offset(e));
 	if (e->chain) {

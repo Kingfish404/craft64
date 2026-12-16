@@ -64,6 +64,84 @@ static void indexed_q_fault(bool exact, bool store, bool bounded) {
 	c64_engine_destroy(jit);
 }
 
+/* A successful load replaces a dirty register, then a second load into
+	that same register faults. The vector version also overwrites the first
+	product before the fault, so a minimum normal survives only in scratch. */
+static void fp_load_fault(bool vector, bool exact, unsigned sample) {
+	c64_test_begin(vector ? "FMLA chain before a page-straddling LDR Q fault"
+						: "Scalar arithmetic and a dirty D register before an LDR D fault");
+	const uint32_t vec[] = {
+		0x3ce06ac0, 0x3ce06ac4, /* ldr q0/q4, [x22, x0] */
+		0x4e63cc40,             /* fmla v0.2d, v2.2d, v3.2d */
+		0x3ce06b04, 0x4e63cc80, /* ldr q4, [x24, x0], fmla v0.2d, v4.2d, v3.2d */
+		0x3ce06ae4, 0x4e64d406, /* ldr q4, [x23, x0], fadd v6.2d, v0.2d, v4.2d */
+		0x91004000, 0xeb0000bf, 0x54fffee1, /* add, cmp, b.ne -36 */
+		0xd4000001
+	};
+	const uint32_t scalar[] = {
+		0xfd4002c0, 0xfd4002c4, /* ldr d0/d4, [x22] */
+		sample == 2 ? 0x1e632840u : 0x1e630840u, /* fadd/fmul d0, d2, d3 */
+		0xfd400304, 0x1e602886, /* ldr d4, [x24], fadd d6, d4, d0 */
+		0xfd4002e4, 0x1e6428c7, /* ldr d4, [x23], fadd d7, d6, d4 */
+		0xd4000001
+	};
+	const uint64_t one = UINT64_C(0x3ff0000000000000), tiny = UINT64_C(1) << 52;
+	const struct {
+		uint64_t n, m;
+		uint32_t raised;
+	} cases[] = {
+		{one, one, 0}, {one + 1, one + 1, 16},
+		{0xfff800000000a531, one, 0}, {0x7ff000000000beef, one, 1},
+		{vector ? 1u : tiny + 1, vector ? UINT64_C(0xbfc0000000000000) : one - 2, 24},
+		{0x7fefffffffffffff, one + tiny, 20}, {3, one - tiny, 24}
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, vector ? vec : scalar,
+											vector ? C64_COUNT(vec) : C64_COUNT(scalar)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x52000}, {4096}}, 3) == C64_OK);
+	const c64_vector128 data[] = {{sample == 4 ? tiny : 0, one}, {one, one + tiny}};
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x52000, data, sizeof(data), nullptr) == C64_OK);
+	ref->context.x[5] = 16;
+	ref->context.x[22] = 0x52000;
+	ref->context.x[23] = vector ? 0x52ff8 : 0x53000;
+	ref->context.x[24] = 0x52010;
+	ref->context.v[2] = (c64_vector128){cases[sample].n, one};
+	ref->context.v[3] = (c64_vector128){cases[sample].m, one};
+	ref->context.v[4] = (c64_vector128){UINT64_MAX, UINT64_MAX};
+	ref->context.fpsr = 0x08000002;
+	ref->context.nzcv = 0x90000000;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.jit_stats = exact;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view first = c64_engine_run(ref, (c64_budget){true, 16});
+	c64_report_view actual = c64_engine_run(jit, (c64_budget){exact, 16});
+	C64_CHECK(first.kind == C64_EXIT_FAULT && actual.kind == first.kind);
+	C64_CHECK(first.pc.value == 0x40014 && actual.pc.value == first.pc.value);
+	C64_CHECK(actual.fault.address.value == 0x53000 && actual.fault.address.value == first.fault.address.value);
+	C64_CHECK(actual.fault.kind == first.fault.kind && jit->context.nzcv == ref->context.nzcv);
+	C64_CHECK(!memcmp(ref->context.x, jit->context.x, sizeof(ref->context.x)));
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == (0x08000002u | cases[sample].raised));
+	C64_CHECK(jit->context.fpsr == ref->context.fpsr);
+	c64_jit_block *b = c64_jit_find(jit, (c64_guest_pc){0x40000}, nullptr);
+	C64_REQUIRE(b && b->rx.base && b->faults.count == 4 && (b->key.flags & C64_GUARD));
+	if (exact) {
+		C64_CHECK(actual.instructions == first.instructions);
+		C64_CHECK(c64_engine_jit_stats(jit).direct_faults >= 1);
+	} else {
+		/* FP replay must not train the faulting block's pointer guard. */
+		C64_CHECK(b->guard_fails == (sample < 2 ? 1u : 0u));
+	}
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 static void indexed_bounds(void) {
 	const struct {
 		uint64_t base, index;
@@ -195,6 +273,11 @@ static void high_va_vector_memory(bool open_budget) {
 }
 
 void c64_test_rvv_regressions(void) {
+	for (unsigned sample = 0; sample < 7; ++sample) {
+		fp_load_fault(true, false, sample);
+		fp_load_fault(false, false, sample);
+		fp_load_fault(false, true, sample);
+	}
 	indexed_bounds();
 	indexed_q_fault(true, false, true);
 	indexed_q_fault(false, false, false);

@@ -327,6 +327,71 @@ static void compare_edges(void) {
 			dispose_pair(e, ref);
 		}
 }
+static void integer_edges(void) {
+	c64_test_begin("integer selects, word views, division and CCMP exits match the interpreter");
+	static const uint32_t selects[] = {
+		0xeb01001f, 0x9a9fa7e3, 0x5a9fd3e4, 0x9a821445, /* CMP, CSET, CSETM, CINC */
+		0xda82c046, 0xda82b447, 0x9a8217e8, 0x5a8203e9, /* CINV, CNEG, CSINC, CSINV */
+		0xda82b7ea, 0x9a82102b, 0x9a9f004c, 0x6b01001f, /* CSNEG, CSEL, CSEL, CMP W */
+		0x1a82102d, 0x1a9f17ee, 0x7a401849, 0x9a9fa7ef, 0x9a9fd7f0, 0xd4000001};
+	static const uint32_t arithmetic[] = {
+		0x937a4c03, 0xb3607c02, 0xb3483c04, 0xd34a7c05, 0x93497c06, /* signed and inserted fields */
+		0x9ac10807, 0x1ac10c08, 0x9ac10c09, 0x1ac10801, /* DIV X/W, including W1 as divisor and dst */
+		0xdac0000a, 0x5ac0000b, 0xdac0080c, 0x5ac0100d, 0x330f0004, 0xd4000001};
+	static const uint32_t immediates[] = {
+		0xd2800807, 0x9ac70808, 0x52800069, 0x1ac90c09, /* UDIV by 64, SDIV by 3 */
+		0xf100041f, 0x9a82102a, 0xf27d001f, 0x9a9f004b, /* CMP/CSEL, TST/CSEL */
+		0x7100041f, 0x1a82002c, 0xd4000001};
+	static const uint32_t bits[] = {0x71000403, 0x37f80063, 0x35000061, 0x91000484,
+									0x91000884, 0xd4000001}; /* SUBS, TBNZ #31, CBNZ */
+	static const uint32_t reverse[] = {0x9ac12c05, 0xdac00c06, 0x5ac00807, 0x5ac00408, 0xd4000001};
+	static const uint32_t ccmn[] = {0xeb01001f, 0xba431041, 0x9a9f77e4, 0x9a9f97e5, 0xd4000001};
+	static const uint32_t branch[] = {0xeb01001f, 0xfa431044, 0x54000060, 0x91000484,
+									0xd4000001, 0x91000c84, 0xd4000001};
+	static const uint32_t word_branch[] = {0x6b01001f, 0x7a43904f, 0x5400006c, 0x91000484,
+											0xd4000001, 0x91000c84, 0xd4000001};
+	static const struct {
+		const uint32_t *words;
+		unsigned count;
+		uint64_t pc;
+	} programs[] = {
+		{selects, C64_COUNT(selects), 0x40000}, {arithmetic, C64_COUNT(arithmetic), 0x40000},
+		{immediates, C64_COUNT(immediates), 0x40000}, {bits, C64_COUNT(bits), 0x40000},
+		{reverse, C64_COUNT(reverse), 0x40000}, {ccmn, C64_COUNT(ccmn), 0x40000},
+		/* End the page at B.cond or just before it to exercise both entry paths. */
+		{branch, C64_COUNT(branch), 0x40ff4}, {word_branch, C64_COUNT(word_branch), 0x40ff4},
+		{branch, C64_COUNT(branch), 0x40ff8}, {word_branch, C64_COUNT(word_branch), 0x40ff8},
+	};
+	static const uint64_t inputs[][4] = {
+		{0, 0, UINT64_MAX, 0}, {1, 0, 0, 0}, {UINT64_MAX, 1, INT64_MAX, 1},
+		{UINT64_C(0x8000000000000000), UINT64_MAX, 1, UINT64_MAX},
+		{UINT64_C(0x80000000), UINT32_MAX, UINT32_MAX, 1},
+		{UINT64_C(0x100000001), 1, UINT64_C(0xfedcba9876543210), 3},
+		{UINT64_C(0x12345678abcd9876), UINT64_C(0x100000000), 0x80000000, 0x80000000},
+	};
+	for (unsigned i = 0; i < C64_COUNT(programs); ++i) {
+		uint64_t pc = programs[i].pc;
+		c64_engine *ref = c64_test_chain_program(pc, programs[i].words, programs[i].count);
+		C64_REQUIRE(ref);
+		for (unsigned mode = 0; mode < 3; ++mode) {
+			c64_engine *jit;
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK && native(jit, mode == 0, C64_VA_AUTO));
+			jit->jit->keep_async_irq = mode == 2;
+			for (unsigned k = 0; k < C64_COUNT(inputs); ++k) {
+				ref->context = (c64_guest_context){.pc = {pc}, .nzcv = 0xb0000000u};
+				memcpy(ref->context.x, inputs[k], sizeof(inputs[k]));
+				jit->context = ref->context;
+				c64_report_view a = run(ref, 0), b = run(jit, 0);
+				C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == a.kind &&
+							a.origin_pc.value == b.origin_pc.value);
+				C64_CHECK(!memcmp(&ref->context, &jit->context, sizeof(ref->context)));
+				C64_CHECK(!jit->jit->exact || oracle_same_boundary(ref, jit, a, b));
+			}
+			c64_engine_destroy(jit);
+		}
+		c64_engine_destroy(ref);
+	}
+}
 static void indirect_collision(void) {
 	c64_test_begin("BR and RET probe all four ways with distinct budgets and evict the oldest");
 	const uint32_t words[] = {0xd61f0120, 0xd65f0120, 0x97ff7fee}; /* BR/RET x9, BL 0x1ffc0 */
@@ -832,6 +897,7 @@ void c64_test_chain(void) {
 	budget_modes();
 	loop_store_alignment();
 	compare_edges();
+	integer_edges();
 	indirect_collision();
 	deep_calls();
 	virtual_calls();

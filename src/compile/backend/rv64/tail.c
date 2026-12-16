@@ -413,7 +413,7 @@ unsigned rv_tail_test_zero_branch(rv_emitter *e, c64_value v, bool nonzero,
 		uint64_t mask = u->ops[u->definitions[d->b - 1]].imm;
 		unsigned bit = (unsigned)__builtin_ctzll(mask);
 		unsigned src = rv_input(e, d->a, R_T0);
-		if (bit == 63) {
+		if (bit == 63 || (bit == 31 && rv_is_sign32(e, d->a))) {
 			*left = src;
 			return nonzero ? 4u : 5u; /* bltz / bgez */
 		}
@@ -521,10 +521,12 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 				rv_defer_flags(e, cc);
 				uint32_t done = rv_edge(e, rv_j(0, 0));
 				rv_bind(e, fb_path, rv_offset(e));
-				rv_li(e, R_A4, (uint64_t)cc->fallback << 28);
+				if (cc->fallback)
+					rv_li(e, R_A4, c64_sign_extend((uint64_t)cc->fallback << 28, 32));
 				rv_addi(e, R_A3, 0, RV_FLAGS_PACKED);
 				rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
-				rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A4, offsetof(c64_guest_context, nzcv)));
+				rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), cc->fallback ? R_A4 : R_ZERO,
+								offsetof(c64_guest_context, nzcv)));
 				rv_bind(e, done, rv_offset(e));
 			} else {
 				rv_bind(e, fb_path, rv_offset(e));
@@ -581,9 +583,10 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 						!prev_same;
 		f = rv_tail_compare_branch(e, flag_op, p->condition, need_load, &value, &right);
 	} else {
-		rv_predicate(e, p->condition);
+		bool invert = p->condition < C64_AL && ((p->condition & 1u) != (p->condition >= C64_GE));
+		rv_predicate(e, (c64_condition)(p->condition ^ (unsigned)invert));
 		value = rv_bool(e);
-		f = 1u;
+		f = invert ? 0u : 1u;
 	}
 	uint32_t branch = rv_edge(e, rv_b(f, value, right, 0));
 	if (e->diamond_dst[op])

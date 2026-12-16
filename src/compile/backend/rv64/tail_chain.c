@@ -83,6 +83,15 @@ static bool side_has_store(const c64_ir *u, const struct rv_side_exit *se) {
 	return false;
 }
 
+static void fallback_flags(rv_emitter *e, uint8_t fallback) {
+	if (fallback)
+		rv_li(e, R_A4, c64_sign_extend((uint64_t)fallback << 28, 32));
+	rv_addi(e, R_A3, 0, RV_FLAGS_PACKED);
+	rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
+	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), fallback ? R_A4 : R_ZERO,
+					offsetof(c64_guest_context, nzcv)));
+}
+
 void rv_side_stubs(rv_emitter *e) {
 	const c64_ir *u = e->unit;
 	c64_guest_pc succ[2];
@@ -115,10 +124,7 @@ void rv_side_stubs(rv_emitter *e) {
 		uint32_t zext = side_zext_mask(e, se);
 		bool defer_edge = side_can_defer_flags(e, se, zext, my_ext, is_external);
 		if (se->fallback_nzcv) {
-			rv_li(e, R_A4, (uint64_t)u->ops[se->flag_op].fallback << 28);
-			rv_addi(e, R_A3, 0, RV_FLAGS_PACKED);
-			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
-			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A4, offsetof(c64_guest_context, nzcv)));
+			fallback_flags(e, u->ops[se->flag_op].fallback);
 		} else if (se->defer_in_stub) {
 			if (defer_edge) {
 				e->art->deferred_edges |= 1u << index;
@@ -177,10 +183,10 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				rv_move(e, R_A1, R_A0);
 			} else {
 				rv_defer_flags(e, &u->ops[e->flag_op]);
-				rv_move(e, R_A1, rv_input(e, t->value, R_T0));
+				rv_move(e, R_A1, rv_input(e, t->value, R_A1));
 			}
 		} else {
-			rv_move(e, R_A1, rv_input(e, t->value, R_T0));
+			rv_move(e, R_A1, rv_input(e, t->value, R_A1));
 		}
 		if (op == C64_OP_RET) {
 			rv_capsule_transfer(e, false);
@@ -210,6 +216,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 		unsigned value, right = 0, f;
 		bool defer_after_loop = false;
 		uint32_t to_fb = UINT32_MAX;
+		uint32_t fb_edge = UINT32_MAX;
 		bool fb_taken = false;
 		if (t->tag == C64_COMPARE_ZERO) {
 			f = rv_tail_test_zero_branch(e, t->value, t->nonzero, &value, &right);
@@ -239,9 +246,15 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 			}
 			f = rv_tail_compare_branch(e, e->flag_op, t->condition, defer_after_loop, &value, &right);
 		} else {
-			rv_predicate(e, t->condition);
+			/* Use the branch polarity for free inversion. Deferred comparisons
+				produce LT/GT and CC/HI directly, packed flags produce LT/LE. */
+			c64_condition cond = t->condition;
+			bool invert = e->incoming_compare
+							? cond == C64_CS || cond == C64_LS || cond == C64_GE || cond == C64_LE
+							: cond < C64_AL && ((cond & 1u) != (cond >= C64_GE));
+			rv_predicate(e, (c64_condition)(cond ^ (unsigned)invert));
 			value = rv_bool(e);
-			f = 1;
+			f = invert ? 0u : 1u;
 		}
 		if (self) {
 			bool taken = u->entry.value == t->target.value;
@@ -279,7 +292,9 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 										e->fflags_pending || e->loop_defers_fflags,
 										e->vxsat_pending || e->loop_defers_vxsat);
-				rv_tail_edge(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value, false);
+				/* This edge already failed the budget/IRQ check above. */
+				rv_count(e, offsetof(c64_native_frame, chain_misses));
+				rv_tail_leave(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value);
 				rv_bind(e, normal_exit, rv_offset(e));
 				rv_bind(e, exit_br, rv_offset(e));
 			} else {
@@ -306,11 +321,20 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				taken ? t->next.value : t->target.value, false);
 		} else {
 			uint32_t no = rv_edge(e, rv_b(f ^ 1u, value, right, 0));
+			uint32_t yes_edge = rv_offset(e);
 			rv_tail_edge(e, C64_EXIT_BRANCH, true, t->target.value, false);
 			rv_bind(e, no, rv_offset(e));
+			fb_edge = fb_taken ? yes_edge : rv_offset(e);
 			rv_tail_edge(e, C64_EXIT_BLOCK, true, t->next.value, false);
 		}
 		if (to_fb != UINT32_MAX) {
+			bool need_flags = !rv_has(e, fb_taken ? C64_DEAD_TAKEN : C64_DEAD_NEXT);
+			/* CCMP's fallback has a known outcome. Reuse the corresponding
+				dispatch and miss stub after restoring the fallback NZCV. */
+			if (!self && !need_flags) {
+				rv_bind(e, to_fb, fb_edge);
+				return;
+			}
 			rv_bind(e, to_fb, rv_offset(e));
 			if (self) {
 				rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
@@ -328,15 +352,13 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 					zext &= zext - 1u;
 				}
 			}
-			if (!rv_has(e, fb_taken ? C64_DEAD_TAKEN : C64_DEAD_NEXT)) {
-				const c64_ir_op *cc = &u->ops[e->flag_op];
-				rv_li(e, R_A4, (uint64_t)cc->fallback << 28);
-				rv_addi(e, R_A3, 0, RV_FLAGS_PACKED);
-				rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
-				rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A4, offsetof(c64_guest_context, nzcv)));
-			}
-			rv_tail_edge(e, fb_taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true,
-				fb_taken ? t->target.value : t->next.value, false);
+			if (need_flags)
+				fallback_flags(e, u->ops[e->flag_op].fallback);
+			if (self)
+				rv_tail_edge(e, fb_taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true,
+							fb_taken ? t->target.value : t->next.value, false);
+			else
+				rv_bind(e, rv_edge(e, rv_j(0, 0)), fb_edge);
 		}
 	} else if (t->tag == C64_DIRECT)
 		rv_tail_edge(e, C64_EXIT_BRANCH, true, t->target.value, op == C64_OP_BL);
@@ -597,7 +619,11 @@ void rv_link_stubs(rv_emitter *e) {
 			rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
 			rv_count(e, offsetof(c64_native_frame, chain_misses));
 			rv_li(e, R_A1, l->target.value);
-			rv_li(e, R_A2, e->unit->entry.value);
+			int64_t delta = (int64_t)(e->unit->entry.value - l->target.value);
+			if (delta >= -2048 && delta <= 2047)
+				rv_addi(e, R_A2, R_A1, (int)delta);
+			else
+				rv_li(e, R_A2, e->unit->entry.value);
 			rv_li(e, R_A0, e->edge_path[i].kind | (uint64_t)e->edge_path[i].local << 8);
 			rv_chain_return(e);
 			/* Reserve the displaced jump's word so moving the cell into the

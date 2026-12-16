@@ -1,11 +1,71 @@
 #include "compile/backend/rv64/emitter.h"
 
+/* A terminal CMP must use the updated W value and the unchanged limit.
+	The entry guards will prove a strictly increasing, nonnegative sequence,
+	so the saved initial index also identifies first-iteration faults. */
+static bool indexed_word_loop(const rv_emitter *e, const c64_ir *u, uint32_t write,
+								unsigned limit, unsigned step) {
+	if (u->term.target.value != u->entry.value ||
+		u->term.next.value == u->entry.value ||
+		(u->term.condition != C64_NE && u->term.condition != C64_LT && u->term.condition != C64_CC))
+		return false;
+	const c64_ir_op *w = &u->ops[write], *cmp = &u->ops[e->flag_op];
+	const c64_ir_op *bound = &u->ops[u->definitions[cmp->b - 1]];
+	if (w->reg == 31 || w->a != cmp->a || bound->tag != C64_IR_IMPORT || bound->type != C64_I32 ||
+		bound->reg != limit)
+		return false;
+	uint32_t modified = 0, bases = 0;
+	for (uint32_t j = 0; j < u->count; ++j)
+		if (u->ops[j].tag == C64_IR_WRITE)
+			modified |= rv_v_bit(u->ops[j].reg);
+	for (uint32_t i = 0; i < u->instructions; ++i) {
+		if (u->origins[i].opcode != C64_OP_SIMD)
+			continue;
+		c64_helper h;
+		if (!c64_helper_classify(u->origins[i].word, &h) ||
+			((h.effects.read_state | h.effects.write_state) & C64_H_NZCV) ||
+			rv_atomic_form(&h, e->art->key.flags))
+			return false;
+		if (h.effects.write_gpr & (rv_v_bit(w->reg) | rv_v_bit(limit)))
+			return false;
+		modified |= h.effects.write_gpr;
+		unsigned ext = h.word >> 13 & 7u;
+		if (h.id == C64_H_V_INDEXED && h.load && h.rm == w->reg && i < w->origin &&
+			(ext == C64_SXTW || ext == C64_UXTW) && h.size >= 4 && step <= (4096u >> h.shift))
+			bases |= rv_v_bit(h.rn);
+	}
+	return (bases & ~modified) != 0;
+}
+
+/* SIMD can clobber a1 and a2. The other candidates are available only
+	when neither the guest map nor an SSA value owns them. */
+static unsigned loop_flag_temp(const rv_emitter *e, const c64_ir *u) {
+	const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2, R_A1};
+	unsigned sreg = 0;
+	for (unsigned c = 0; c < (u->vector_prefix ? 4u : 6u) && !sreg; ++c) {
+		unsigned cand = cands[c];
+		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
+			continue;
+		bool used = cand == e->generation_reg;
+		for (unsigned g = 0; g < 32 && !used; ++g)
+			used |= e->art->host[g] == cand;
+		for (uint32_t v = 0; v < u->values && !used; ++v)
+			used |= e->locations[v] == (int)cand;
+		if (!used)
+			sreg = cand;
+	}
+	return sreg;
+}
+
 void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
-	if (!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || e->art->key.exact ||
-		!rv_has(e, C64_DIRECT_VA) ||
-		u->vector_prefix || !e->fused || e->edge_flags || u->term.tag != C64_CONDITIONAL ||
-		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value) ||
-		c64_ir_flags_killed(u))
+	if (e->art->key.exact || !rv_has(e, C64_DIRECT_VA) || !e->fused || e->edge_flags ||
+		u->term.tag != C64_CONDITIONAL ||
+		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
+		return;
+	if (u->vector_prefix && !rv_has(e, C64_INDEX_GUARD))
+		return;
+	if (!u->vector_prefix &&
+		(!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || c64_ir_flags_killed(u)))
 		return;
 	const c64_ir_op *fp = &u->ops[e->flag_op];
 	if (fp->tag != C64_IR_FLAGS || fp->mode != 1 ||
@@ -13,7 +73,7 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		return;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_tag tag = u->ops[i].tag;
-		if ((tag == C64_IR_SIDE_EXIT && !u->ops[i].mode) ||
+		if ((tag == C64_IR_SIDE_EXIT && (u->vector_prefix || !u->ops[i].mode)) ||
 			tag == C64_IR_SELECT || tag == C64_IR_COND_FLAGS ||
 			((tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS) && i != e->flag_op))
 			return;
@@ -57,7 +117,7 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		uint32_t w_idx = UINT32_MAX, w_cnt = 0;
 		bool gb_written = false;
 		for (uint32_t i = 0; i < u->count; ++i) {
-			if (u->ops[i].tag == C64_IR_WRITE && !e->dead_write[i]) {
+			if (u->ops[i].tag == C64_IR_WRITE && (!e->dead_write[i] || u->vector_prefix)) {
 				if (!has_imm && u->ops[i].reg == gb)
 					gb_written = true;
 				if (u->ops[i].reg == ga) {
@@ -82,26 +142,22 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		if (op_a->tag != C64_IR_IMPORT || op_a->reg != ga || op_b->tag != C64_IR_CONST)
 			continue;
 		int64_t raw = (int64_t)(wide ? op_b->imm : c64_sign_extend(op_b->imm, 32));
-		if (!raw || raw < -2047 || raw > 2047)
+		if (!raw || raw < -2047 || raw > (u->vector_prefix ? 4096 : 2047))
 			continue;
 		if (step->tag == C64_IR_SUB)
 			raw = -raw;
-		const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2, R_A1};
-		unsigned sreg = 0;
-		bool is_fp = false;
-		for (unsigned c = 0; c < 6 && !sreg; ++c) {
-			unsigned cand = cands[c];
-			if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
+		if (u->vector_prefix) {
+			if (wide || swap || has_imm || raw <= 0 || step->tag != C64_IR_ADD ||
+				op_a->type != C64_I32 || e->dead_write[w_idx] ||
+				!indexed_word_loop(e, u, w_idx, gb, (unsigned)raw))
 				continue;
-			bool used = cand == e->generation_reg;
-			for (unsigned g = 0; g < 32 && !used; ++g)
-				used |= e->art->host[g] == cand;
-			for (uint32_t v = 0; v < u->values && !used; ++v)
-				used |= e->locations[v] == (int)cand;
-			if (!used)
-				sreg = cand;
+			e->nonneg32_guards |= rv_v_bit(gb);
+			e->word_guards &= ~rv_v_bit(ga); /* the unsigned entry comparison covers all 64 bits */
 		}
-		if (!sreg) {
+		/* Cold reconstruction subtracts the step with a single ADDI. */
+		unsigned sreg = raw > 2048 ? 0 : loop_flag_temp(e, u);
+		bool is_fp = false;
+		if (!sreg && !u->vector_prefix) {
 			/* f10 is untouched by scalar blocks and preserved by memory_slow. */
 			sreg = 10u;
 			is_fp = true;
@@ -113,6 +169,11 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 				src = R_T0;
 			}
 			rv_put(e, rv_float(RV_FMOVE_FROM_INT, 1, 0, sreg, src, 0));
+		} else if (u->vector_prefix) {
+			/* SIMD owns a1/a2 and may use f10. With no spare register
+				keep the address proof but defer NZCV on every iteration. */
+			if (sreg)
+				rv_move(e, sreg, ra);
 		} else if (wide)
 			rv_move(e, sreg, ra);
 		else
@@ -129,6 +190,8 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		e->loop_flag_imm = imm;
 		return;
 	}
+	if (u->vector_prefix)
+		return;
 	/* General strict-inequality self-loop (e.g. linked-list search with CBZ
 		before CMP + B.NE): back-edge guarantees ind != inv on every iteration
 		after the first, so initializing sreg = inv before the loop and saving
@@ -140,20 +203,7 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 	if (back_cond != C64_NE && back_cond != C64_LT && back_cond != C64_GT &&
 		back_cond != C64_CC && back_cond != C64_HI)
 		return;
-	const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2, R_A1};
-	unsigned sreg = 0;
-	for (unsigned c = 0; c < 6 && !sreg; ++c) {
-		unsigned cand = cands[c];
-		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
-			continue;
-		bool used = cand == e->generation_reg;
-		for (unsigned g = 0; g < 32 && !used; ++g)
-			used |= e->art->host[g] == cand;
-		for (uint32_t v = 0; v < u->values && !used; ++v)
-			used |= e->locations[v] == (int)cand;
-		if (!used)
-			sreg = cand;
-	}
+	unsigned sreg = loop_flag_temp(e, u);
 	if (!sreg)
 		return;
 	for (unsigned swap = 0; swap < 2; ++swap) {
@@ -214,8 +264,16 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
 	bool reads_fpsr = false, has_vxsat = false;
+	/* For SIMD blocks only indexed_word_loop sets a nonzero delta, even
+		when register pressure prevents hoisting the flag recipe. */
+	bool counted = e->loop_flag_delta != 0;
+	bool defer_fma = counted;
+	/* A scalar memory slow call can return to the loop with a changed FCSR. */
+	for (uint32_t j = 0; defer_fma && j < u->count; ++j)
+		if (u->ops[j].tag == C64_IR_LOAD || u->ops[j].tag == C64_IR_STORE)
+			defer_fma = false;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0, indexed_loads = 0;
-	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_f32 = 0, sfp_f64 = 0,
+	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_loads = 0, sfp_f32 = 0, sfp_f64 = 0,
 			sfp_bad = 0, sfp_no_pin = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
@@ -237,9 +295,10 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			}
 			return;
 		}
-		/* These conversions only accumulate sticky IXC on the hot path.
-			Keep NX across the back edge until loop exit or cold recovery. */
+		/* The scalar FMA guard dispatches all flags except sticky NX.
+			Like the conversions, drain IXC on loop exit or cold recovery. */
 		if ((h.effects.read_state & C64_H_FPSR) && h.id != C64_H_SCVTF && h.id != C64_H_UCVTF &&
+			!(defer_fma && h.id == C64_H_FMADD) &&
 			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF && h.id != C64_H_VFP_PRECISION)
 			reads_fpsr = true;
 		if (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
@@ -270,9 +329,11 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			for (unsigned k = 0; k < h.count; ++k) {
 				unsigned q = c64_transfer_register(&h, k);
 				uint32_t bit = UINT32_C(1) << q;
-				if (h.load)
+				if (h.load) {
 					sfp_written |= bit;
-				else {
+					if (h.count == 1)
+						sfp_loads |= bit;
+				} else {
 					sfp_live_in |= bit & ~sfp_written;
 					sfp_read |= bit;
 				}
@@ -354,8 +415,11 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	for (unsigned q = 0; q < 32; ++q)
 		if (e->f_reg[q])
 			mapped |= UINT32_C(1) << q;
-	/* Pin only live-in accumulators (read before first write) so dead-on-entry
-		load temps never trip the Pass-1 upper-zero entry guard. */
+	/* In counted loops keep consumed scalar loads across the back edge.
+		The entry load and upper-lane guard preserve the old destination
+		on a first-iteration fault, then cold snapshots see the last load. */
+	if (counted)
+		sfp_live_in |= sfp_loads & sfp_read;
 	uint32_t f_pin = sfp_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
 	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
 	if (f_pin || f_ro)

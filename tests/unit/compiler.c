@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "runtime/jit/jit.h"
+#include "runtime/jit/arena.h"
+#include "compile/backend/rv64/rv64.h"
+#include "core/base/endian.h"
 #include "test.h"
 #include "runtime/executor/executor.h"
 #include "core/base/digest.h"
@@ -467,7 +470,95 @@ static void worker_counters(void) {
 				sum.cache.source[C64_SHM].installs == 2 && sum.cache.source[C64_MEMO].installs == 1);
 }
 
+static void integer_artifacts(void) {
+	c64_test_begin("integer hot code stays within word budgets on GC, RVA22 and RVA23");
+	static const struct {
+		uint32_t words[3];
+		unsigned count, max_hot[3], links, max_bytes[3];
+	} cases[] = {
+		{{0xeb01001f, 0x9a9fa7e2}, 2, {8, 8, 8}, 1, {32, 32, 32}}, /* CMP, CSET LT */
+		{{0xf100001f, 0x9a9f1062}, 2, {10, 10, 8}, 1, {40, 40, 32}}, /* CMP #0, CSEL NE */
+		{{0xeb01001f, 0xfa401840, 0x9a9fa7e3}, 3, {21, 20, 20}, 1, {68, 68, 68}}, /* CCMP #0, CSET LT */
+		{{0xeb01001f, 0xfa431040, 0x54000080}, 3, {16, 16, 16}, 2, {60, 60, 60}}, /* CCMP, B.EQ */
+		{{0xb3607c02}, 1, {6, 5, 5}, 1, {24, 20, 20}}, /* BFI X2,X0,#32,#32 */
+		{{0x9ac10802}, 1, {6, 6, 5}, 1, {24, 24, 20}}, /* UDIV X2,X0,X1 */
+		{{0xdac00802}, 1, {21, 5, 5}, 1, {64, 20, 20}}, /* REV32 X2,X0 */
+		{{0xdac00002}, 1, {51, 31, 31}, 1, {152, 96, 96}}, /* RBIT X2,X0 */
+	};
+	const unsigned isa[] = {0, C64_ZBA | C64_ZBB | C64_ZBS, C64_SCALAR_ISA};
+	for (unsigned k = 0; k < C64_COUNT(isa); ++k) {
+		c64_frozen r = example();
+		r.key.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | isa[k];
+		for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
+			r.key.count = cases[i].count;
+			memcpy(r.key.source, cases[i].words, sizeof(cases[i].words));
+			c64_artifact a;
+			C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_artifact_validate(&a) == C64_OK);
+			C64_CHECK(a.cold_offset && a.cold_offset <= 4 * cases[i].max_hot[k]);
+			C64_CHECK(a.link_count == cases[i].links);
+#if C64_NATIVE
+			uint16_t comp[C64_CODE_WORDS], offsets[C64_CODE_WORDS + 1];
+			C64_REQUIRE(c64_rvc_plan_artifact(&a, true, comp, offsets) > 0);
+			C64_CHECK(offsets[a.cold_offset / 4] <= cases[i].max_bytes[k]);
+#endif
+		}
+	}
+}
+
+#if C64_NATIVE
+static void compressed_offsets(void) {
+	c64_test_begin("compressed branch, link and split fault offsets agree with emitted bytes");
+	c64_frozen r = example();
+	r.key.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | C64_SCALAR_ISA;
+	const uint32_t words[] = {0x91000400, 0xf9400064, 0xeb01001f, 0xfa431040, 0x54000080};
+	r.key.count = C64_COUNT(words);
+	memcpy(r.key.source, words, sizeof(words));
+	c64_artifact a;
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && a.cold_offset && a.link_count == 2);
+	uint16_t comp[C64_CODE_WORDS], offsets[C64_CODE_WORDS + 1];
+	uint8_t bytes[4 * C64_CODE_WORDS];
+	uint32_t n = c64_rvc_plan_artifact(&a, true, comp, offsets);
+	uint32_t split = a.cold_offset / 4, cold = offsets[split];
+	C64_REQUIRE(n == offsets[a.word_count] && n <= sizeof(bytes) && !(cold & 3) && cold < n);
+	rv_rvc_emit(a.words, 0, split, comp, offsets, bytes);
+	rv_rvc_emit(a.words, split, a.word_count, comp, offsets, bytes + cold);
+	uint32_t pos = 0;
+	for (uint32_t i = 0; i < a.word_count; ++i) {
+		C64_REQUIRE(offsets[i] == pos);
+		if (comp[i]) {
+			C64_CHECK(c64_load_le16(bytes + pos) == rv_try_compress(a.words[i]));
+			pos += 2;
+		} else {
+			C64_CHECK(c64_load_le32(bytes + pos) == a.words[i]);
+			pos += 4;
+		}
+	}
+	C64_CHECK(n == ((pos + 3u) & ~3u));
+	for (unsigned i = 0; i < a.reloc_count; ++i) {
+		c64_reloc rel = a.relocs[i];
+		C64_CHECK(!comp[rel.offset / 4] && offsets[rel.target / 4] < n);
+	}
+	for (unsigned i = 0; i < a.link_count; ++i) {
+		unsigned jump = a.links[i].jump / 4;
+		C64_CHECK(!comp[jump] && !(offsets[jump] & 3));
+	}
+	c64_fault_map map;
+	C64_REQUIRE(c64_fault_map_build_mapped(&a, 0x10000, 0x30000, cold, offsets, nullptr, false,
+											&map) == C64_OK);
+	C64_REQUIRE(map.count == 1);
+	const c64_deopt *d = &a.deopts[0];
+	const c64_fault_state *point = c64_fault_find(&map, 0x10000u + offsets[d->offset / 4]);
+	C64_REQUIRE(point && point->instruction == 1 && point->encoding == words[1]);
+	C64_CHECK(c64_fault_recovery_pc(&map, point) == 0x30000u + offsets[d->recovery / 4] - cold);
+	c64_fault_map_destroy(&map);
+}
+#endif
+
 void c64_test_compiler(void) {
+	integer_artifacts();
+#if C64_NATIVE
+	compressed_offsets();
+#endif
 	worker_counters();
 	memory_bundle();
 	scheduler();

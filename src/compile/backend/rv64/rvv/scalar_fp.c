@@ -20,6 +20,11 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 					if (q < 32 && score[q] < 60000u)
 						score[q] += 2u;
 				}
+			} else if (h.count == 1 && h.load && h.size < 4 && !h.lane && !is_ldst &&
+						h.id != C64_H_LD1R && !score[h.rd]) {
+				/* A spare F register can hold a zero-extended B/H load
+					speculatively. Give S/D operands first choice. */
+				score[h.rd] = 1;
 			}
 			continue;
 		}
@@ -128,8 +133,24 @@ static void store_scalar_fp(rv_emitter *e, unsigned q, unsigned size, unsigned f
 }
 
 static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned i) {
-	(void)i;
 	switch (h->id) {
+	case C64_H_READ_FPCR:
+	case C64_H_READ_FPSR: {
+		bool status = h->id == C64_H_READ_FPSR;
+		if (status) {
+			e->fflags_pending |= e->loop_defers_fflags;
+			e->vxsat_pending |= e->loop_defers_vxsat;
+			rv_v_flush_fflags_nx(e);
+			rv_v_flush_vxsat(e);
+		} else if (i && e->nx_in_a3_at == i)
+			e->nx_in_a3_at = i + 1;
+		if (h->rd < 31) {
+			int off = status ? (int)offsetof(c64_guest_context, fpsr) : (int)offsetof(c64_guest_context, fpcr);
+			rv_put(e, rv_i(RV_LOAD, R_A0, 6, rv_ctx(e), off));
+			rv_v_write_gpr(e, h->rd, R_A0);
+		}
+		return true;
+	}
 	case C64_H_FMOV:
 	case C64_H_FABS:
 	case C64_H_FNEG: {
@@ -480,42 +501,68 @@ static bool scalar_needs_tiny(c64_helper_id id) {
 			id == C64_H_FCVT_TO_S;
 }
 
-/* Plan one contiguous run, bounded by the block and four live tininess tests.
-	Only the last instruction may use scratch, including when its destination
-	still holds an earlier result that must survive through the guard. */
+static bool scalar_move(c64_helper_id id) {
+	return id == C64_H_FMOV || id == C64_H_FABS || id == C64_H_FNEG || id == C64_H_FIMM;
+}
+
+/* Only the final arithmetic operation may use an uncached destination.
+	Loads and sign moves stay speculative until a later arithmetic guard. */
 static unsigned scalar_batch_end(rv_emitter *e, const c64_helper *h, unsigned i) {
-	uint32_t wrong_width = h->size == 8 ? ~e->f_double : e->f_double;
-	if (!rv_sfp_batchable(h->id) || e->q_dirty || (e->f_loaded & wrong_width))
+	if (!rv_sfp_batchable(h->id))
 		return i + 1;
-	unsigned end = i;
-	uint32_t dsts = 0, tiny = 0;
+	uint32_t doubles = e->f_double;
+	unsigned end = i + 1;
+	uint32_t dsts = 0, tiny = 0, commit = 0;
+	bool loaded = false;
 	c64_helper next;
 	const c64_helper *op = h;
-	for (;;) {
-		++end;
-		uint32_t bit = rv_v_bit(op->rd);
-		dsts |= bit;
-		if (!e->f_reg[op->rd] || (tiny & bit))
+	for (unsigned k = i;;) {
+		uint32_t writes = op->effects.write_vec;
+		/* Reloading a dirty operand at a different width would write
+			through to the pre-batch context. Unrelated widths are safe. */
+		uint32_t wrong = op->size == 8 ? ~doubles : doubles;
+		if ((tiny & writes) || (op->effects.read_vec & (e->f_dirty | dsts) & wrong))
 			break;
-		if (scalar_needs_tiny(op->id)) {
-			tiny |= bit;
-			if (__builtin_popcount(tiny) == 4)
+		if (op->count) {
+			/* The first member of a pair can be overwritten before a
+				fault on the second. Never spill a speculative first member. */
+			if (!rv_v_batch_load(e, op, k, false) ||
+				(op->count == 2 && (dsts & rv_v_bit(op->rd))))
 				break;
-		}
-		if (end == e->unit->instructions || e->diamond_join[end] ||
-			e->unit->origins[end].opcode != C64_OP_SIMD ||
-			!c64_helper_classify(e->unit->origins[end].word, &next) ||
-			!rv_sfp_batchable(next.id) || next.size != h->size)
+			loaded = true;
+		} else if (rv_sfp_batchable(op->id)) {
+			if (op->size != h->size)
+				break;
+			/* Keep a destructive fused update separate when its addend
+				is a live result from before a load. Short chains otherwise
+				repeatedly spill both the accumulator and the load temporary. */
+			if (loaded && end == i + 1 && scalar_fused(op->id) && op->ra == op->rd &&
+				op->rd == h->rd)
+				break;
+			end = k + 1;
+			commit = dsts | writes;
+			if (scalar_needs_tiny(op->id)) {
+				tiny |= writes;
+				if (__builtin_popcount(tiny) == RV_FP_TINY_LIMIT)
+					break;
+			}
+		} else if (!scalar_move(op->id))
+			break;
+		doubles = op->size == 8 ? doubles | writes : doubles & ~writes;
+		dsts |= writes;
+		if (!e->f_reg[op->rd] || ++k == e->unit->instructions || e->diamond_join[k] ||
+			e->unit->origins[k].opcode != C64_OP_SIMD ||
+			!c64_helper_classify(e->unit->origins[k].word, &next))
 			break;
 		op = &next;
 	}
-	/* Save each old accumulator once, including its zero upper lanes. The
-		cold record must never spill a speculative result over this copy. */
 	if (end > i + 1) {
-		uint64_t dirty = e->f_dirty & dsts;
+		uint64_t dirty = (e->f_dirty | e->q_dirty) & commit;
 		while (dirty) {
-			rv_v_flush_scalar_one(e, (unsigned)__builtin_ctzll(dirty));
+			unsigned q = (unsigned)__builtin_ctzll(dirty);
 			dirty &= dirty - 1u;
+			rv_v_flush_scalar_one(e, q);
+			rv_v_flush_one(e, q);
 		}
 	}
 	return end;
@@ -659,8 +706,10 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		if (end > i + 1)
 			rv_v_save_batch_nx(e, i);
 		e->sfp_batch_cold = e->vec_cold_count;
-		if (!rv_v_fp_cold(e, i))
+		struct rv_vec_cold *origin = rv_v_fp_cold(e, i);
+		if (!origin)
 			return;
+		origin->fp_probe.size = out_size;
 		e->sfp_batch_end = end;
 		e->sfp_batch_tiny = 0;
 	}
@@ -670,7 +719,7 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 	unsigned fd = e->f_reg[h->rd];
 	uint32_t bit = rv_v_bit(h->rd);
 	if (!fd || (vc->f_dirty & bit) || (e->sfp_batch_tiny & rv_v_bit(fd)) ||
-		((e->f_loaded & bit) && (bool)(e->f_double & bit) != (out_size == 8)))
+		(is_fcvt && (e->f_loaded & bit) && (bool)(e->f_double & bit) != (out_size == 8)))
 		fd = F0;
 	switch (h->id) {
 	case C64_H_FADD: rv_put(e, rv_float(RV_FADD, out_fmt, 0, fd, fn, fm)); break;
