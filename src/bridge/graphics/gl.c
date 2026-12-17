@@ -3,6 +3,26 @@
 
 /* --- libGLESv2.so.2 Descriptor Table (GLES 2.0–3.2) --- */
 
+static uint64_t thunk_glx_make_current_obs(c64_native_frame *f, void *host_sym) {
+	(void)host_sym;
+	uint64_t ctx = f->ctx->x[2];
+	c64_thunk_set_tls_gl_domain(ctx ? C64_GL_DOMAIN_GUEST_GLX : C64_GL_DOMAIN_NONE);
+	return 0;
+}
+
+static uint64_t thunk_glx_make_ctx_current_obs(c64_native_frame *f, void *host_sym) {
+	(void)host_sym;
+	uint64_t ctx = f->ctx->x[3];
+	c64_thunk_set_tls_gl_domain(ctx ? C64_GL_DOMAIN_GUEST_GLX : C64_GL_DOMAIN_NONE);
+	return 0;
+}
+
+static const c64_host_sym_desc glx_obs_syms[] = {
+	{"glXMakeCurrent", nullptr, thunk_glx_make_current_obs, C64_HOST_OBSERVER | C64_HOST_FULL},
+	{"glXMakeContextCurrent", nullptr, thunk_glx_make_ctx_current_obs,
+		C64_HOST_OBSERVER | C64_HOST_FULL},
+};
+
 static const c64_host_sym_desc gl_syms[] = {
 	/* Queries & State */
 	{"glGetError", "u:", nullptr, false},
@@ -81,6 +101,8 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glBufferStorageEXT", nullptr, c64_thunk_gl_buffer_data, false},
 	{"glBufferSubData", nullptr, c64_thunk_gl_buffer_sub_data, false},
 	{"glCopyBufferSubData", "v:uulll", nullptr, false},
+	{"glMapBuffer", nullptr, c64_thunk_gl_map_buffer, false},
+	{"glMapBufferOES", nullptr, c64_thunk_gl_map_buffer, false},
 	{"glMapBufferRange", nullptr, c64_thunk_gl_map_buffer_range, false},
 	{"glUnmapBuffer", nullptr, c64_thunk_gl_unmap_buffer, false},
 	{"glFlushMappedBufferRange", "v:ull", nullptr, false},
@@ -199,6 +221,7 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glDeleteShader", "v:u", nullptr, false},
 	{"glIsShader", "u:u", nullptr, false},
 	{"glShaderSource", nullptr, c64_thunk_gl_shader_source, false},
+	{"glShaderBinary", nullptr, c64_thunk_gl_shader_binary, false},
 	{"glCompileShader", "v:u", nullptr, false},
 	{"glReleaseShaderCompiler", "v:", nullptr, false},
 	{"glGetShaderiv", nullptr, c64_thunk_gl_get_obj_iv, false},
@@ -221,11 +244,21 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glGetUniformLocation", nullptr, c64_thunk_gl_get_loc, false},
 	{"glGetAttribLocation", nullptr, c64_thunk_gl_get_loc, false},
 	{"glBindAttribLocation", nullptr, c64_thunk_gl_bind_attrib_loc, false},
+	{"glBindFragDataLocation", nullptr, c64_thunk_gl_bind_attrib_loc, false},
 	{"glBindFragDataLocationEXT", nullptr, c64_thunk_gl_bind_attrib_loc, false},
+	{"glBindFragDataLocationIndexed", nullptr, c64_thunk_gl_bind_frag_data_loc_indexed, false},
 	{"glBindFragDataLocationIndexedEXT", nullptr, c64_thunk_gl_bind_frag_data_loc_indexed, false},
 	{"glGetFragDataIndexEXT", nullptr, c64_thunk_gl_get_loc, false},
 	{"glGetProgramResourceLocationIndexEXT", nullptr, c64_thunk_gl_get_prog_res_loc_index, false},
 	{"glClipControlEXT", "v:uu", nullptr, false},
+	{"glPatchParameteri", "v:ui", nullptr, false},
+	{"glDrawBuffer", "v:u", nullptr, false},
+	{"glPolygonMode", "v:uu", nullptr, false},
+	{"glTextureBarrier", "v:", nullptr, false},
+	{"glInvalidateBufferData", "v:u", nullptr, false},
+	{"glInvalidateBufferSubData", "v:ull", nullptr, false},
+	{"glInvalidateTexImage", "v:ui", nullptr, false},
+	{"glInvalidateTexSubImage", "v:uiiiiiii", nullptr, false},
 	{"glGetUniformBlockIndex", nullptr, c64_thunk_gl_get_u32_by_name, false},
 	{"glUniformBlockBinding", "v:uuu", nullptr, false},
 	{"glGetUniformIndices", "v:uipw", nullptr, false},
@@ -309,6 +342,9 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glEndQuery", "v:u", nullptr, false},
 	{"glGetQueryiv", nullptr, c64_thunk_gl_get_obj_iv, false},
 	{"glGetQueryObjectuiv", nullptr, c64_thunk_gl_get_obj_iv, false},
+	{"glGetQueryObjecti64v", nullptr, c64_thunk_gl_get_2u_i64, false},
+	{"glGetQueryObjectui64v", nullptr, c64_thunk_gl_get_2u_i64, false},
+	{"glQueryCounter", "v:uu", nullptr, false},
 	{"glGenTransformFeedbacks", nullptr, c64_thunk_gl_gen_objs, false},
 	{"glDeleteTransformFeedbacks", nullptr, c64_thunk_gl_del_objs, false},
 	{"glBindTransformFeedback", "v:uu", nullptr, false},
@@ -328,10 +364,22 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glDebugMessageCallbackKHR", "v:cp", nullptr, false},
 	{"glDebugMessageControl", "v:uuuipu", nullptr, false},
 	{"glDebugMessageInsert", "v:uuuuip", nullptr, false},
+	{"glGetDebugMessageLog", nullptr, c64_thunk_gl_get_debug_message_log, false},
+	{"glGetDebugMessageLogKHR", nullptr, c64_thunk_gl_get_debug_message_log, false},
+	{"glClearTexImage", nullptr, c64_thunk_gl_clear_tex_image, false},
+	{"glClearTexImageEXT", nullptr, c64_thunk_gl_clear_tex_image, false},
+	{"glClearTexSubImage", nullptr, c64_thunk_gl_clear_tex_sub_image, false},
+	{"glClearTexSubImageEXT", nullptr, c64_thunk_gl_clear_tex_sub_image, false},
 	{"glPushDebugGroup", "v:uuip", nullptr, false},
 	{"glPopDebugGroup", "v:", nullptr, false},
+	{"glPushGroupMarkerEXT", "v:ip", nullptr, false},
+	{"glPopGroupMarkerEXT", "v:", nullptr, false},
+	{"glInsertEventMarkerEXT", "v:ip", nullptr, false},
 	{"glObjectLabel", "v:uuip", nullptr, false},
 	{"glGetObjectLabel", "v:uuiww", nullptr, false},
+	{"glXMakeCurrent", nullptr, thunk_glx_make_current_obs, C64_HOST_OBSERVER | C64_HOST_FULL},
+	{"glXMakeContextCurrent", nullptr, thunk_glx_make_ctx_current_obs,
+		C64_HOST_OBSERVER | C64_HOST_FULL},
 	{"glXGetProcAddress", nullptr, c64_thunk_egl_get_proc_addr, false},
 	{"glXGetProcAddressARB", nullptr, c64_thunk_egl_get_proc_addr, false},
 };
@@ -342,16 +390,27 @@ const c64_host_sym_desc *c64_graphics_gl_syms(size_t *count) {
 	return gl_syms;
 }
 
+const c64_host_sym_desc *c64_graphics_glx_obs_syms(size_t *count) {
+	if (count)
+		*count = sizeof(glx_obs_syms) / sizeof(*glx_obs_syms);
+	return glx_obs_syms;
+}
+
 const c64_host_sym_desc *c64_graphics_find_gl_sym(const char *name) {
 	for (size_t i = 0; i < sizeof(gl_syms) / sizeof(*gl_syms); ++i)
 		if (!strcmp(gl_syms[i].name, name))
 			return &gl_syms[i];
-	/* Resolve ABI-identical EXT/OES/KHR extension aliases of core GLES 3.2
-		entry points (used by guest ANGLE's GLES-over-EGL loader). */
+	/* Resolve ABI-identical EXT/OES/KHR/ANGLE extension aliases of core GLES 3.2
+		entry points (used by guest ANGLE and Flutter Impeller GLES loaders). */
 	size_t len = strlen(name);
+	size_t strip = 0;
 	if (len > 5u && (!strcmp(name + len - 3u, "EXT") || !strcmp(name + len - 3u, "OES") ||
-					!strcmp(name + len - 3u, "KHR"))) {
-		size_t base_len = len - 3u;
+					!strcmp(name + len - 3u, "KHR")))
+		strip = 3u;
+	else if (len > 7u && !strcmp(name + len - 5u, "ANGLE"))
+		strip = 5u;
+	if (strip) {
+		size_t base_len = len - strip;
 		for (size_t i = 0; i < sizeof(gl_syms) / sizeof(*gl_syms); ++i)
 			if (strlen(gl_syms[i].name) == base_len && !memcmp(gl_syms[i].name, name, base_len))
 				return &gl_syms[i];

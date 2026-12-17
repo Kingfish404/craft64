@@ -150,6 +150,7 @@ static uint64_t native_memory_slow(c64_native_frame *f, uint64_t address, uint64
 }
 
 uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value, uint64_t desc) {
+	address = c64_vm_untag(address);
 	unsigned size = (unsigned)desc & 255, alignment = (unsigned)(desc >> 8) & 255;
 	bool store = (desc >> 16) != 0;
 	if (!c64_is_power_of_two(size) || size > 8 || !c64_is_power_of_two(alignment) ||
@@ -184,6 +185,7 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
 }
 
 uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned desc) {
+	addr = c64_vm_untag(addr);
 	unsigned size = desc & 255;
 	bool store = (desc & 256) != 0;
 	bool valid = size && size <= 64 && (size < 16 ? !(size & (size - 1)) : !(size % 16));

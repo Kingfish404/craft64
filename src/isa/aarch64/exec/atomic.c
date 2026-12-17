@@ -423,7 +423,7 @@ c64_exit_kind c64_atomic(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 	}
 	c64_guest_context *c = &e->context;
 	bool unscaled = h->id == C64_H_LDAPUR || h->id == C64_H_LDAPURS || h->id == C64_H_STLUR;
-	uint64_t addr = *c64_base_reg(c, h->rn) + (unscaled ? h->offset : 0);
+	uint64_t addr = c64_vm_untag(*c64_base_reg(c, h->rn) + (unscaled ? h->offset : 0));
 	unsigned size = h->size;
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	if (h->id == C64_H_CASP)

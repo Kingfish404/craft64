@@ -561,3 +561,52 @@ uint64_t c64_thunk_gl_readn_pixels(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 
+uint64_t c64_thunk_gl_clear_tex_image(c64_native_frame *f, void *host_sym) {
+	uint32_t texture = (uint32_t)f->ctx->x[0];
+	int32_t level = (int32_t)f->ctx->x[1];
+	uint32_t format = (uint32_t)f->ctx->x[2];
+	uint32_t type = (uint32_t)f->ctx->x[3];
+	uint64_t data_g = f->ctx->x[4];
+	void *owned = nullptr;
+	const void *data = nullptr;
+	if (data_g) {
+		size_t bpp = gl_bytes_per_pixel(format, type);
+		data = c64_gfx_read_buf(f, data_g, bpp, &owned);
+		if (!data)
+			return 0;
+	}
+	void (*fn)(uint32_t, int32_t, uint32_t, uint32_t, const void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(texture, level, format, type, data);
+	free(owned);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_clear_tex_sub_image(c64_native_frame *f, void *host_sym) {
+	uint32_t texture = (uint32_t)f->ctx->x[0];
+	int32_t level = (int32_t)f->ctx->x[1];
+	int32_t xoff = (int32_t)f->ctx->x[2];
+	int32_t yoff = (int32_t)f->ctx->x[3];
+	int32_t zoff = (int32_t)f->ctx->x[4];
+	int32_t w = (int32_t)f->ctx->x[5];
+	int32_t h = (int32_t)f->ctx->x[6];
+	int32_t d = (int32_t)f->ctx->x[7];
+	uint32_t format = (uint32_t)c64_thunk_read_arg(f, 8);
+	uint32_t type = (uint32_t)c64_thunk_read_arg(f, 9);
+	uint64_t data_g = c64_thunk_read_arg(f, 10);
+	void *owned = nullptr;
+	const void *data = nullptr;
+	if (data_g) {
+		size_t bpp = gl_bytes_per_pixel(format, type);
+		data = c64_gfx_read_buf(f, data_g, bpp, &owned);
+		if (!data)
+			return 0;
+	}
+	void (*fn)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t,
+			uint32_t, const void *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(texture, level, xoff, yoff, zoff, w, h, d, format, type, data);
+	free(owned);
+	return 1;
+}
+

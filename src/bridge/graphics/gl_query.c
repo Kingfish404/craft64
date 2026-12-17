@@ -479,6 +479,34 @@ uint64_t c64_thunk_gl_prog_bin(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 
+uint64_t c64_thunk_gl_shader_binary(c64_native_frame *f, void *host_sym) {
+	int32_t count = (int32_t)f->ctx->x[0];
+	uint64_t shaders_g = f->ctx->x[1];
+	uint32_t fmt = (uint32_t)f->ctx->x[2];
+	uint64_t bin_g = f->ctx->x[3];
+	int32_t len = (int32_t)f->ctx->x[4];
+	if (count < 0 || count > 4096 || len < 0 || (uint32_t)len > C64_GFX_BOUNCE_MAX)
+		return 0;
+	void *s_owned = nullptr, *b_owned = nullptr;
+	const uint32_t *shaders =
+		(shaders_g && count > 0)
+			? c64_gfx_read_buf(f, shaders_g, (size_t)count * sizeof(uint32_t), &s_owned)
+			: nullptr;
+	if (shaders_g && count > 0 && !shaders)
+		return 0;
+	const void *bin = (bin_g && len > 0) ? c64_gfx_read_buf(f, bin_g, (size_t)len, &b_owned) : nullptr;
+	if (bin_g && len > 0 && !bin) {
+		free(s_owned);
+		return 0;
+	}
+	void (*fn)(int32_t, const uint32_t *, uint32_t, const void *, int32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(count, shaders, fmt, bin, len);
+	free(b_owned);
+	free(s_owned);
+	return 1;
+}
+
 uint64_t c64_thunk_gl_info_log(c64_native_frame *f, void *host_sym) {
 	uint32_t obj = (uint32_t)f->ctx->x[0];
 	int32_t max_len = (int32_t)f->ctx->x[1];
@@ -715,4 +743,50 @@ fail:
 	free(gptrs_owned);
 	free(lens_owned);
 	return 0;
+}
+
+uint64_t c64_thunk_gl_get_debug_message_log(c64_native_frame *f, void *host_sym) {
+	uint32_t count = (uint32_t)f->ctx->x[0];
+	int32_t buf_sz = (int32_t)f->ctx->x[1];
+	uint64_t src_g = f->ctx->x[2];
+	uint64_t typ_g = f->ctx->x[3];
+	uint64_t id_g = f->ctx->x[4];
+	uint64_t sev_g = f->ctx->x[5];
+	uint64_t len_g = f->ctx->x[6];
+	uint64_t log_g = f->ctx->x[7];
+	if (count > 65536u || buf_sz < 0 || (uint32_t)buf_sz > C64_GFX_BOUNCE_MAX)
+		return 0;
+	size_t arr_bytes = (size_t)count * sizeof(uint32_t);
+	void *o_src = nullptr, *o_typ = nullptr, *o_id = nullptr, *o_sev = nullptr, *o_len = nullptr,
+		*o_log = nullptr;
+	uint32_t *src = (src_g && arr_bytes) ? c64_gfx_write_begin(f, src_g, arr_bytes, &o_src) : nullptr;
+	uint32_t *typ = (typ_g && arr_bytes) ? c64_gfx_write_begin(f, typ_g, arr_bytes, &o_typ) : nullptr;
+	uint32_t *ids = (id_g && arr_bytes) ? c64_gfx_write_begin(f, id_g, arr_bytes, &o_id) : nullptr;
+	uint32_t *sev = (sev_g && arr_bytes) ? c64_gfx_write_begin(f, sev_g, arr_bytes, &o_sev) : nullptr;
+	int32_t *len = (len_g && arr_bytes) ? c64_gfx_write_begin(f, len_g, arr_bytes, &o_len) : nullptr;
+	char *log = (log_g && buf_sz > 0) ? c64_gfx_write_begin(f, log_g, (size_t)buf_sz, &o_log) : nullptr;
+	if ((src_g && arr_bytes && !src) || (typ_g && arr_bytes && !typ) ||
+		(id_g && arr_bytes && !ids) || (sev_g && arr_bytes && !sev) ||
+		(len_g && arr_bytes && !len) || (log_g && buf_sz > 0 && !log)) {
+		free(o_src);
+		free(o_typ);
+		free(o_id);
+		free(o_sev);
+		free(o_len);
+		free(o_log);
+		return 0;
+	}
+	uint32_t (*fn)(uint32_t, int32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *, int32_t *,
+				char *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	uint32_t ret = fn(count, buf_sz, src, typ, ids, sev, len, log);
+	size_t commit_arr = (size_t)(ret < count ? ret : count) * sizeof(uint32_t);
+	c64_gfx_write_commit(f, src_g, commit_arr, o_src);
+	c64_gfx_write_commit(f, typ_g, commit_arr, o_typ);
+	c64_gfx_write_commit(f, id_g, commit_arr, o_id);
+	c64_gfx_write_commit(f, sev_g, commit_arr, o_sev);
+	c64_gfx_write_commit(f, len_g, commit_arr, o_len);
+	c64_gfx_write_commit(f, log_g, ret > 0 ? (size_t)buf_sz : 0u, o_log);
+	f->ctx->x[0] = ret;
+	return 1;
 }

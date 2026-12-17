@@ -532,6 +532,12 @@ uint64_t c64_thunk_egl_make_current(c64_native_frame *f, void *host_sym) {
 			pthread_mutex_unlock(&c64_gfx_lock);
 		}
 	}
+	if (ok) {
+		if (ctx)
+			c64_thunk_set_tls_gl_domain(C64_GL_DOMAIN_HOST_EGL);
+		else if (c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_HOST_EGL)
+			c64_thunk_set_tls_gl_domain(C64_GL_DOMAIN_NONE);
+	}
 	c64_gl_shadow_invalidate();
 	if (c64_gfx_trace_enabled()) {
 		static thread_local unsigned bind_count[2];

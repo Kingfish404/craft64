@@ -493,10 +493,49 @@ static void end_to_end_dynamic_elf_and_desktop_exec_cache(void) {
 	(void)rmdir(dir);
 }
 
+static void relative_pt_interp_desktop_vs_sandbox(void) {
+	c64_test_begin("c64_root_open_interp resolves relative PT_INTERP in desktop mode and rejects in sandbox");
+	char dir[] = "/tmp/craft64-relinterp-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+
+	char root_dir[192], app_dir[192], app_lib[224], rel_ld[256], saved_cwd[4096];
+	C64_REQUIRE(getcwd(saved_cwd, sizeof(saved_cwd)) != nullptr);
+	C64_REQUIRE(snprintf(root_dir, sizeof(root_dir), "%s/rootfs", dir) > 0);
+	C64_REQUIRE(snprintf(app_dir, sizeof(app_dir), "%s/appdir", dir) > 0);
+	C64_REQUIRE(snprintf(app_lib, sizeof(app_lib), "%s/lib", app_dir) > 0);
+	C64_REQUIRE(snprintf(rel_ld, sizeof(rel_ld), "%s/ld-linux-aarch64.so.1", app_lib) > 0);
+	C64_REQUIRE(mkdir(root_dir, 0700) == 0 && mkdir(app_dir, 0700) == 0 && mkdir(app_lib, 0700) == 0);
+	uint8_t ld_elf[256];
+	build_exit_interp_elf(ld_elf, 55);
+	write_file_bytes(rel_ld, ld_elf, sizeof(ld_elf), 0700);
+
+	int root_fd = c64_root_open(root_dir);
+	C64_REQUIRE(root_fd >= 0);
+	C64_REQUIRE(chdir(app_dir) == 0);
+
+	c64_interp_open_result res;
+	/* Sandbox (allow_host=false) must reject relative PT_INTERP. */
+	C64_CHECK(c64_root_open_interp(root_fd, "lib/ld-linux-aarch64.so.1", false, true, &res) == -1 &&
+				errno == ENOENT);
+	/* Desktop (allow_host=true) resolves relative to cwd and validates AArch64 ET_DYN. */
+	C64_REQUIRE(c64_root_open_interp(root_fd, "lib/ld-linux-aarch64.so.1", true, true, &res) == 0);
+	C64_CHECK(res.fd >= 0 && res.from_host);
+	close(res.fd);
+
+	C64_REQUIRE(chdir(saved_cwd) == 0);
+	close(root_fd);
+	(void)unlink(rel_ld);
+	(void)rmdir(app_lib);
+	(void)rmdir(app_dir);
+	(void)rmdir(root_dir);
+	(void)rmdir(dir);
+}
+
 void c64_test_interp_resolve(void) {
 	path_predicates();
 	cross_root_interp_and_conflicts();
 	shared_symlink_hop_budget();
 	interp_error_semantics_and_permissions();
 	end_to_end_dynamic_elf_and_desktop_exec_cache();
+	relative_pt_interp_desktop_vs_sandbox();
 }

@@ -364,6 +364,7 @@ static void test_dmabuf_and_fence_import(void) {
 	c64_vm_destroy(vm);
 }
 
+
 static const c64_host_sym_desc *find_gbm_sym(const char *name) {
 	size_t count = 0;
 	const c64_host_sym_desc *syms = c64_graphics_gbm_syms(&count);
@@ -526,14 +527,290 @@ static void test_gbm_thunks(void) {
 	c64_vm_destroy(vm);
 }
 
+
+static int mock_plat_dpy_calls;
+static int mock_surfaceless_dpy_token;
+static int mock_choose_cfg_calls;
+static bool mock_choose_cfg_saw_pbuffer;
+static int mock_shader_bin_calls;
+static uint32_t mock_shader_bin_ids[2];
+static uint8_t mock_shader_bin_bytes[4];
+static int mock_egl_ctx_token;
+
+static void *mock_egl_get_platform_display(uint32_t platform, void *native_dpy, const void *attrs) {
+	(void)attrs;
+	++mock_plat_dpy_calls;
+	C64_CHECK(platform == C64_EGL_PLATFORM_SURFACELESS_MESA && native_dpy == nullptr);
+	return &mock_surfaceless_dpy_token;
+}
+
+static const char *mock_egl_query_string(void *dpy, int32_t name) {
+	C64_CHECK(dpy == nullptr && name == C64_EGL_EXTENSIONS);
+	return "EGL_EXT_platform_base EGL_KHR_platform_wayland EGL_KHR_platform_x11 "
+		"EGL_EXT_platform_wayland EGL_MESA_platform_surfaceless";
+}
+
+static uint32_t mock_egl_choose_config(void *dpy, const int32_t *attribs, void **out, int32_t sz,
+									int32_t *num) {
+	++mock_choose_cfg_calls;
+	C64_CHECK(dpy == &mock_surfaceless_dpy_token && attribs != nullptr && sz >= 1);
+	mock_choose_cfg_saw_pbuffer = false;
+	for (size_t i = 0; i + 1 < 128 && attribs[i] != C64_EGL_NONE; i += 2)
+		if (attribs[i] == C64_EGL_SURFACE_TYPE && attribs[i + 1] == C64_EGL_PBUFFER_BIT)
+			mock_choose_cfg_saw_pbuffer = true;
+	if (out && sz > 0)
+		out[0] = &cfg[0];
+	if (num)
+		*num = 1;
+	return 1;
+}
+
+static void mock_gl_shader_binary(int32_t count, const uint32_t *shaders, uint32_t fmt,
+								const void *bin, int32_t len) {
+	++mock_shader_bin_calls;
+	C64_CHECK(count == 2 && fmt == 0x9551u && len == 4 && shaders && bin);
+	memcpy(mock_shader_bin_ids, shaders, sizeof(mock_shader_bin_ids));
+	memcpy(mock_shader_bin_bytes, bin, sizeof(mock_shader_bin_bytes));
+}
+
+static uint32_t mock_egl_make_current_ok(void *dpy, void *draw, void *read, void *ctx) {
+	(void)dpy;
+	(void)draw;
+	(void)read;
+	(void)ctx;
+	return 1;
+}
+
+static void test_wayland_surfaceless_and_gl_domain(void) {
+	c64_test_begin("Wayland EGL rejection, surfaceless config default, glShaderBinary & GL domain");
+	c64_vm *vm;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{C64_THUNK_ARENA_BASE}, {C64_THUNK_ARENA_SIZE}}, 3) ==
+				C64_OK);
+	c64_gfx_host_api saved = c64_gfx_api;
+	c64_gfx_api = (c64_gfx_host_api){.probed = true};
+
+	const c64_host_sym_desc *s_plat = c64_graphics_find_egl_sym("eglGetPlatformDisplay");
+	const c64_host_sym_desc *s_qstr = c64_graphics_find_egl_sym("eglQueryString");
+	const c64_host_sym_desc *s_ccfg = c64_graphics_find_egl_sym("eglChooseConfig");
+	C64_REQUIRE(s_plat && s_plat->custom && s_qstr && s_qstr->custom && s_ccfg && s_ccfg->custom);
+
+	void *hsym = nullptr;
+	void *(*plat_fn)(uint32_t, void *, const void *) = mock_egl_get_platform_display;
+	memcpy(&hsym, &plat_fn, sizeof(hsym));
+	c64_guest_context ctx = {0};
+	c64_native_frame f = {.ctx = &ctx, .vm = vm};
+
+	/* Raw guest wl_display* or unknown non-null display pointer must never reach host EGL. */
+	mock_plat_dpy_calls = 0;
+	ctx = (c64_guest_context){.x = {C64_EGL_PLATFORM_WAYLAND_KHR, 0x40070000u, 0}};
+	C64_CHECK(s_plat->custom(&f, hsym) && ctx.x[0] == 0 && mock_plat_dpy_calls == 0);
+	ctx = (c64_guest_context){.x = {0x3199u, 0x40070000u, 0}};
+	C64_CHECK(s_plat->custom(&f, hsym) && ctx.x[0] == 0 && mock_plat_dpy_calls == 0);
+
+	/* Surfaceless display is accepted and recorded as surfaceless. */
+	ctx = (c64_guest_context){.x = {C64_EGL_PLATFORM_SURFACELESS_MESA, 0, 0}};
+	C64_CHECK(s_plat->custom(&f, hsym) &&
+			ctx.x[0] == (uintptr_t)&mock_surfaceless_dpy_token && mock_plat_dpy_calls == 1);
+
+	/* Client extension query strips Wayland platform tokens while preserving X11/surfaceless. */
+	const char *(*qstr_fn)(void *, int32_t) = mock_egl_query_string;
+	memcpy(&hsym, &qstr_fn, sizeof(hsym));
+	ctx = (c64_guest_context){.x = {0, C64_EGL_EXTENSIONS}};
+	C64_CHECK(s_qstr->custom(&f, hsym) && ctx.x[0] != 0);
+	char ext_out[512] = {0};
+	C64_REQUIRE(c64_vm_read(vm, ctx.x[0], ext_out, sizeof(ext_out) - 1u, nullptr) == C64_OK);
+	C64_CHECK(strstr(ext_out, "EGL_KHR_platform_wayland") == nullptr);
+	C64_CHECK(strstr(ext_out, "EGL_EXT_platform_wayland") == nullptr);
+	C64_CHECK(strstr(ext_out, "EGL_KHR_platform_x11") != nullptr);
+	C64_CHECK(strstr(ext_out, "EGL_MESA_platform_surfaceless") != nullptr);
+
+	/* Surfaceless eglChooseConfig adds EGL_SURFACE_TYPE=EGL_PBUFFER_BIT when omitted. */
+	uint32_t (*ccfg_fn)(void *, const int32_t *, void **, int32_t, int32_t *) =
+		mock_egl_choose_config;
+	memcpy(&hsym, &ccfg_fn, sizeof(hsym));
+	mock_choose_cfg_calls = 0;
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_surfaceless_dpy_token, 0, 4096, 1, 4128}};
+	C64_CHECK(s_ccfg->custom(&f, hsym) && ctx.x[0] == 1 && mock_choose_cfg_calls == 1 &&
+			mock_choose_cfg_saw_pbuffer);
+	int32_t attrs[] = {C64_EGL_ALPHA_SIZE, 8, C64_EGL_NONE};
+	C64_REQUIRE(c64_vm_write(vm, 4200, attrs, sizeof(attrs), nullptr) == C64_OK);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_surfaceless_dpy_token, 4200, 4096, 1, 4128}};
+	C64_CHECK(s_ccfg->custom(&f, hsym) && ctx.x[0] == 1 && mock_choose_cfg_calls == 2 &&
+			mock_choose_cfg_saw_pbuffer);
+
+	/* glShaderBinary marshaller and ANGLE-suffixed GL lookup. */
+	const c64_host_sym_desc *s_sbn = c64_graphics_find_gl_sym("glShaderBinary");
+	const c64_host_sym_desc *s_blit = c64_graphics_find_gl_sym("glBlitFramebufferANGLE");
+	C64_REQUIRE(s_sbn && s_sbn->custom && s_blit && strcmp(s_blit->name, "glBlitFramebuffer") == 0);
+	uint32_t ids[2] = {7u, 11u};
+	uint8_t bin[4] = {0xde, 0xad, 0xbe, 0xef};
+	C64_REQUIRE(c64_vm_write(vm, 4300, ids, sizeof(ids), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, 4320, bin, sizeof(bin), nullptr) == C64_OK);
+	void (*sbn_fn)(int32_t, const uint32_t *, uint32_t, const void *, int32_t) =
+		mock_gl_shader_binary;
+	memcpy(&hsym, &sbn_fn, sizeof(hsym));
+	mock_shader_bin_calls = 0;
+	ctx = (c64_guest_context){.x = {2, 4300, 0x9551u, 4320, 4}};
+	C64_CHECK(s_sbn->custom(&f, hsym) && mock_shader_bin_calls == 1);
+	C64_CHECK(mock_shader_bin_ids[0] == 7u && mock_shader_bin_ids[1] == 11u &&
+			memcmp(mock_shader_bin_bytes, bin, sizeof(bin)) == 0);
+	ctx = (c64_guest_context){.x = {(uint64_t)(int64_t)-1, 4300, 0x9551u, 4320, 4}};
+	C64_CHECK(!s_sbn->custom(&f, hsym));
+
+	/* GLVND TLS domain transitions between host EGL and guest GLX observer hooks. */
+	size_t glx_n = 0;
+	const c64_host_sym_desc *glx = c64_graphics_glx_obs_syms(&glx_n);
+	C64_REQUIRE(glx && glx_n == 2 && glx[0].custom && glx[1].custom);
+	uint32_t (*mc_fn)(void *, void *, void *, void *) = mock_egl_make_current_ok;
+	memcpy(&hsym, &mc_fn, sizeof(hsym));
+	c64_thunk_set_tls_gl_domain(C64_GL_DOMAIN_NONE);
+	ctx = (c64_guest_context){
+		.x = {(uintptr_t)&mock_surfaceless_dpy_token, 0, 0, (uintptr_t)&mock_egl_ctx_token}};
+	C64_CHECK(c64_thunk_egl_make_current(&f, hsym) && ctx.x[0] == 1 &&
+			c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_HOST_EGL);
+	ctx = (c64_guest_context){.x = {0x1000, 0x2000, 0x3000, 0x4000}};
+	C64_CHECK(glx[1].custom(&f, nullptr) == 0 &&
+			c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_GUEST_GLX);
+	ctx = (c64_guest_context){.x = {0x1000, 0x2000, 0}};
+	C64_CHECK(glx[0].custom(&f, nullptr) == 0 &&
+			c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_NONE);
+	ctx = (c64_guest_context){
+		.x = {(uintptr_t)&mock_surfaceless_dpy_token, 0, 0, (uintptr_t)&mock_egl_ctx_token}};
+	C64_CHECK(c64_thunk_egl_make_current(&f, hsym) &&
+			c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_HOST_EGL);
+	ctx = (c64_guest_context){.x = {(uintptr_t)&mock_surfaceless_dpy_token, 0, 0, 0}};
+	C64_CHECK(c64_thunk_egl_make_current(&f, hsym) &&
+			c64_thunk_get_tls_gl_domain() == C64_GL_DOMAIN_NONE);
+
+	c64_gfx_api = saved;
+	c64_vm_destroy(vm);
+}
+
+
+
+static uint32_t mock_clear_tex_id;
+static int32_t mock_clear_tex_level;
+static uint32_t mock_clear_tex_fmt, mock_clear_tex_type;
+static uint32_t mock_clear_tex_pixel[4];
+
+static void mock_gl_clear_tex_image(uint32_t tex, int32_t level, uint32_t fmt, uint32_t type,
+									const void *data) {
+	mock_clear_tex_id = tex;
+	mock_clear_tex_level = level;
+	mock_clear_tex_fmt = fmt;
+	mock_clear_tex_type = type;
+	memset(mock_clear_tex_pixel, 0, sizeof(mock_clear_tex_pixel));
+	if (data)
+		memcpy(mock_clear_tex_pixel, data, sizeof(mock_clear_tex_pixel));
+}
+
+static void mock_gl_clear_tex_sub_image(uint32_t tex, int32_t level, int32_t x, int32_t y,
+										int32_t z, int32_t w, int32_t h, int32_t d, uint32_t fmt,
+										uint32_t type, const void *data) {
+	C64_CHECK(x == 1 && y == 2 && z == 0 && w == 8 && h == 8 && d == 1);
+	mock_gl_clear_tex_image(tex, level, fmt, type, data);
+}
+
+static uint32_t mock_gl_get_debug_log(uint32_t count, int32_t buf_sz, uint32_t *src, uint32_t *typ,
+									uint32_t *ids, uint32_t *sev, int32_t *len, char *log) {
+	C64_CHECK(count == 2u && buf_sz == 32);
+	if (src)
+		src[0] = 0x8246u;
+	if (typ)
+		typ[0] = 0x824cu;
+	if (ids)
+		ids[0] = 7u;
+	if (sev)
+		sev[0] = 0x9146u;
+	if (len)
+		len[0] = 3;
+	if (log)
+		memcpy(log, "ok\0", 3);
+	return 1u;
+}
+
+static void test_skia_gles_ext_thunks(void) {
+	c64_test_begin("Skia GLES extension thunks (glMapBufferOES, glClearTex*EXT, glGetDebugMessageLogKHR)");
+	C64_CHECK(c64_graphics_find_gl_sym("glMapBuffer") != nullptr);
+	C64_CHECK(c64_graphics_find_gl_sym("glMapBufferOES") != nullptr);
+	const c64_host_sym_desc *clear_img = c64_graphics_find_gl_sym("glClearTexImageEXT");
+	const c64_host_sym_desc *clear_sub = c64_graphics_find_gl_sym("glClearTexSubImageEXT");
+	const c64_host_sym_desc *dbg_log = c64_graphics_find_gl_sym("glGetDebugMessageLogKHR");
+	C64_REQUIRE(clear_img && clear_img->custom && clear_sub && clear_sub->custom && dbg_log &&
+				dbg_log->custom);
+
+	c64_vm *vm = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {8192}}, 3) == C64_OK);
+	uint32_t rgba[4] = {0x3f800000u, 0u, 0x3f000000u, 0x3f800000u};
+	C64_REQUIRE(c64_vm_write(vm, 4096, rgba, sizeof(rgba), nullptr) == C64_OK);
+
+	c64_guest_context ctx = {0};
+	c64_native_frame f = {.ctx = &ctx, .vm = vm};
+	ctx.x[0] = 42;
+	ctx.x[1] = 1;
+	ctx.x[2] = C64_GL_RGBA;
+	ctx.x[3] = C64_GL_FLOAT;
+	ctx.x[4] = 4096;
+	void *sym = nullptr;
+	void (*fn_img)(uint32_t, int32_t, uint32_t, uint32_t, const void *) = mock_gl_clear_tex_image;
+	memcpy(&sym, &fn_img, sizeof(sym));
+	C64_CHECK(clear_img->custom(&f, sym) == 1);
+	C64_CHECK(mock_clear_tex_id == 42u && mock_clear_tex_level == 1 &&
+				mock_clear_tex_fmt == C64_GL_RGBA && mock_clear_tex_type == C64_GL_FLOAT &&
+				mock_clear_tex_pixel[0] == 0x3f800000u && mock_clear_tex_pixel[2] == 0x3f000000u);
+
+	uint64_t stack_args[3] = {C64_GL_RGBA, C64_GL_FLOAT, 4096};
+	C64_REQUIRE(c64_vm_write(vm, 8192, stack_args, sizeof(stack_args), nullptr) == C64_OK);
+	ctx.sp = 8192;
+	ctx.x[0] = 99;
+	ctx.x[1] = 0;
+	ctx.x[2] = 1;
+	ctx.x[3] = 2;
+	ctx.x[4] = 0;
+	ctx.x[5] = 8;
+	ctx.x[6] = 8;
+	ctx.x[7] = 1;
+	void (*fn_sub)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+				uint32_t, uint32_t, const void *) = mock_gl_clear_tex_sub_image;
+	memcpy(&sym, &fn_sub, sizeof(sym));
+	C64_CHECK(clear_sub->custom(&f, sym) == 1);
+	C64_CHECK(mock_clear_tex_id == 99u && mock_clear_tex_pixel[3] == 0x3f800000u);
+
+	ctx.x[0] = 2;
+	ctx.x[1] = 32;
+	ctx.x[2] = 4200;
+	ctx.x[3] = 4216;
+	ctx.x[4] = 4232;
+	ctx.x[5] = 4248;
+	ctx.x[6] = 4264;
+	ctx.x[7] = 4280;
+	uint32_t (*fn_dbg)(uint32_t, int32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *, int32_t *,
+					char *) = mock_gl_get_debug_log;
+	memcpy(&sym, &fn_dbg, sizeof(sym));
+	C64_CHECK(dbg_log->custom(&f, sym) == 1 && ctx.x[0] == 1u);
+	uint32_t got_id = 0;
+	char got_msg[4] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4232, &got_id, sizeof(got_id), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_read(vm, 4280, got_msg, 3, nullptr) == C64_OK);
+	C64_CHECK(got_id == 7u && strcmp(got_msg, "ok") == 0);
+	c64_vm_destroy(vm);
+}
+
 void c64_test_graphics(void) {
 	test_fence_export();
 	test_dmabuf_and_fence_import();
 	test_gbm_thunks();
+	test_wayland_surfaceless_and_gl_domain();
+	test_skia_gles_ext_thunks();
 	c64_test_begin("ARGB config matching, bridge damage, exposure, flip, alpha and resize polling");
 	c64_vm *vm;
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
 	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{C64_THUNK_ARENA_BASE}, {C64_THUNK_ARENA_SIZE}}, 3) ==
+				C64_OK);
 	int32_t rects[] = {1, 1, 2, 2, 5, 3, 1, 1};
 	C64_REQUIRE(c64_vm_write(vm, 4096, rects, sizeof(rects), nullptr) == C64_OK);
 	const char *display_name = getenv("DISPLAY");
@@ -608,3 +885,4 @@ void c64_test_graphics(void) {
 		C64_CHECK(unsetenv("DISPLAY") == 0);
 	c64_vm_destroy(vm);
 }
+

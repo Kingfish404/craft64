@@ -331,7 +331,6 @@ static uint64_t egl_get_platform_display_common(c64_native_frame *f, void *host_
 	memcpy(&fn, &host_sym, sizeof(fn));
 
 	void *host_x11 = nullptr;
-	void *native_arg = (void *)(uintptr_t)guest_dpy;
 	bool surfaceless = false;
 	void *edpy = nullptr;
 	pthread_mutex_lock(&c64_gfx_lock);
@@ -364,8 +363,12 @@ static uint64_t egl_get_platform_display_common(c64_native_frame *f, void *host_
 	} else if (platform == C64_EGL_PLATFORM_SURFACELESS_MESA) {
 		surfaceless = true;
 		edpy = fn(platform, nullptr, attrs);
+	} else if (platform == C64_EGL_PLATFORM_WAYLAND_KHR || guest_dpy != 0) {
+		/* Never forward a raw guest native display pointer (e.g., guest wl_display*)
+			to host EGL/libwayland-client, which would dereference guest VA as host VA. */
+		edpy = nullptr;
 	} else {
-		edpy = fn(platform, native_arg, attrs);
+		edpy = fn(platform, nullptr, attrs);
 	}
 
 	if (c64_gfx_trace_enabled())
@@ -434,6 +437,24 @@ static void append_ext_list(char *dst, size_t cap, const char *base, const char 
 	}
 }
 
+static void remove_ext_token(char *buf, const char *tok) {
+	size_t tlen = strlen(tok);
+	char *p = buf;
+	while ((p = strstr(p, tok)) != nullptr) {
+		bool left_ok = (p == buf || p[-1] == ' ');
+		char after = p[tlen];
+		bool right_ok = (after == '\0' || after == ' ');
+		if (!left_ok || !right_ok) {
+			p += tlen;
+			continue;
+		}
+		char *src = after == ' ' ? p + tlen + 1u : p + tlen;
+		if (*src == '\0' && p > buf && p[-1] == ' ')
+			--p;
+		memmove(p, src, strlen(src) + 1u);
+	}
+}
+
 static uint64_t thunk_egl_query_string(c64_native_frame *f, void *host_sym) {
 	void *edpy = (void *)(uintptr_t)f->ctx->x[0];
 	int32_t name = (int32_t)f->ctx->x[1];
@@ -454,6 +475,8 @@ static uint64_t thunk_egl_query_string(c64_native_frame *f, void *host_sym) {
 			};
 			append_ext_list(egl_client_ext_buf, sizeof(egl_client_ext_buf), s, extras,
 							sizeof(extras) / sizeof(*extras));
+			remove_ext_token(egl_client_ext_buf, "EGL_KHR_platform_wayland");
+			remove_ext_token(egl_client_ext_buf, "EGL_EXT_platform_wayland");
 			egl_client_ext_ready = true;
 		}
 		pthread_mutex_unlock(&c64_gfx_lock);
@@ -473,18 +496,28 @@ static uint64_t thunk_egl_choose_config(c64_native_frame *f, void *host_sym) {
 	pthread_mutex_lock(&c64_gfx_lock);
 	bool dpy_surfaceless = c64_gfx_is_surfaceless_dpy_locked(edpy);
 	pthread_mutex_unlock(&c64_gfx_lock);
-	if (dpy_surfaceless && attribs) {
+	if (dpy_surfaceless) {
 		size_t out = 0;
-		for (size_t i = 0; i + 1 < 128 && attribs[i] != C64_EGL_NONE; i += 2) {
-			int32_t k = attribs[i], v = attribs[i + 1];
-			if (k == C64_EGL_NATIVE_VISUAL_ID)
-				continue;
-			if (k == C64_EGL_SURFACE_TYPE && (v & C64_EGL_WINDOW_BIT))
-				v = (v & ~C64_EGL_WINDOW_BIT) | C64_EGL_PBUFFER_BIT;
-			if (out + 2 < 128) {
-				filtered[out++] = k;
-				filtered[out++] = v;
+		bool has_surface_type = false;
+		if (attribs) {
+			for (size_t i = 0; i + 1 < 128 && attribs[i] != C64_EGL_NONE; i += 2) {
+				int32_t k = attribs[i], v = attribs[i + 1];
+				if (k == C64_EGL_NATIVE_VISUAL_ID)
+					continue;
+				if (k == C64_EGL_SURFACE_TYPE) {
+					has_surface_type = true;
+					if (v & C64_EGL_WINDOW_BIT)
+						v = (v & ~C64_EGL_WINDOW_BIT) | C64_EGL_PBUFFER_BIT;
+				}
+				if (out + 2 < 126) {
+					filtered[out++] = k;
+					filtered[out++] = v;
+				}
 			}
+		}
+		if (!has_surface_type && out + 2 < 128) {
+			filtered[out++] = C64_EGL_SURFACE_TYPE;
+			filtered[out++] = C64_EGL_PBUFFER_BIT;
 		}
 		filtered[out] = C64_EGL_NONE;
 		attribs = filtered;

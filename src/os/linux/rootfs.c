@@ -634,10 +634,32 @@ int c64_root_open_interp(int root, const char *interp_path, bool allow_host,
 	if (!out)
 		return fail(EINVAL);
 	*out = (c64_interp_open_result){.fd = -1};
-	if (!interp_path || interp_path[0] != '/')
+	if (!interp_path || interp_path[0] == '\0')
 		return fail(ENOENT);
 	if (strnlen(interp_path, C64_PATH_LIMIT) == C64_PATH_LIMIT)
 		return fail(ENAMETOOLONG);
+
+	char rel_abs[C64_PATH_LIMIT];
+	if (interp_path[0] != '/') {
+		/* Relative PT_INTERP (used by appimage-builder bundles after chdir(APPDIR))
+			is resolved against the host cwd only in desktop mode; sandbox mode
+			remains strictly confined to rootfs-absolute interpreters. */
+		if (!allow_host)
+			return fail(ENOENT);
+		char cwd[C64_PATH_LIMIT];
+		if (!getcwd(cwd, sizeof(cwd)))
+			return -1;
+		size_t clen = strlen(cwd), ilen = strlen(interp_path);
+		bool need_sep = clen > 0 && cwd[clen - 1] != '/';
+		if (clen + (need_sep ? 1u : 0u) + ilen >= sizeof(rel_abs))
+			return fail(ENAMETOOLONG);
+		memcpy(rel_abs, cwd, clen);
+		size_t pos = clen;
+		if (need_sep)
+			rel_abs[pos++] = '/';
+		memcpy(rel_abs + pos, interp_path, ilen + 1u);
+		interp_path = rel_abs;
+	}
 
 	int host_flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
 	int root_err = ENOENT;

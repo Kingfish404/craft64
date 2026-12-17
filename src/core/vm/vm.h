@@ -73,6 +73,11 @@ static_assert(offsetof(c64_vm, mapping_epoch) == offsetof(c64_vm_hot, mapping_ep
 				offsetof(c64_vm, direct.permissions) == offsetof(c64_vm_hot, direct.permissions) &&
 				offsetof(c64_vm, code_epoch) == offsetof(c64_vm_hot, code_epoch));
 
+/* AArch64 EL0 hardware TBI0 (TCR_EL1.TBI0 = 1): ignore bits [63:56] on user VAs (bit 55 == 0). */
+static inline uint64_t c64_vm_untag(uint64_t address) {
+	return (address & (UINT64_C(1) << 55)) ? address : (address & UINT64_C(0x00ffffffffffffff));
+}
+
 void c64_vm_close_ro_files(c64_vm *vm);
 
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);

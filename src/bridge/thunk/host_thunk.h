@@ -22,8 +22,18 @@ typedef uint64_t (*c64_host_thunk_fn)(c64_native_frame *f, void *host_sym);
 
 enum {
 	C64_HOST_EXACT_VA = 1u, /* Nested guest pointers require bias == 0. */
-	C64_HOST_FULL = 2u      /* Sync the full context for callbacks or VM remaps. */
+	C64_HOST_FULL = 2u,     /* Sync the full context for callbacks or VM remaps. */
+	C64_HOST_OBSERVER = 4u  /* Custom observer hook: no host symbol needed, falls back on 0. */
 };
+
+enum {
+	C64_GL_DOMAIN_NONE = 0,
+	C64_GL_DOMAIN_HOST_EGL = 1,
+	C64_GL_DOMAIN_GUEST_GLX = 2
+};
+
+void c64_thunk_set_tls_gl_domain(int domain);
+int c64_thunk_get_tls_gl_domain(void);
 
 typedef struct {
 	const char *name;

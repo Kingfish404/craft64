@@ -66,6 +66,67 @@ static uint32_t gl_target_to_binding(uint32_t target) {
 	}
 }
 
+uint64_t c64_thunk_gl_map_buffer(c64_native_frame *f, void *host_sym) {
+	uint32_t target = (uint32_t)f->ctx->x[0];
+	uint32_t access = (uint32_t)f->ctx->x[1];
+	pthread_mutex_lock(&c64_gfx_lock);
+	c64_gfx_api_init_locked();
+	void *gbp = c64_gfx_gles_dlsym("glGetBufferParameteriv");
+	pthread_mutex_unlock(&c64_gfx_lock);
+	int32_t length = 0;
+	if (gbp) {
+		void (*gbp_fn)(uint32_t, uint32_t, int32_t *);
+		memcpy(&gbp_fn, &gbp, sizeof(gbp_fn));
+		gbp_fn(target, C64_GL_BUFFER_SIZE, &length);
+	}
+	if (length <= 0) {
+		f->ctx->x[0] = 0;
+		return 1;
+	}
+	void *(*fn)(uint32_t, uint32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	void *hptr = fn(target, access);
+	if (!hptr) {
+		f->ctx->x[0] = 0;
+		return 1;
+	}
+	unsigned perm = C64_PERM_READ | (access != C64_GL_READ_ONLY ? C64_PERM_WRITE : 0u);
+	uint64_t gva = 0;
+	size_t mapped_sz = 0;
+	if (c64_thunk_vm_map_host(f->vm, hptr, (size_t)length, perm, &gva, &mapped_sz) != C64_OK) {
+		pthread_mutex_lock(&c64_gfx_lock);
+		c64_gfx_api_init_locked();
+		void *u = c64_gfx_gles_dlsym("glUnmapBuffer");
+		pthread_mutex_unlock(&c64_gfx_lock);
+		if (u) {
+			uint8_t (*ufn)(uint32_t);
+			memcpy(&ufn, &u, sizeof(ufn));
+			(void)ufn(target);
+		}
+		f->ctx->x[0] = 0;
+		return 1;
+	}
+	uint32_t binding_enum = gl_target_to_binding(target);
+	uint32_t buf_id = binding_enum ? (uint32_t)c64_gfx_host_gl_get_int(binding_enum, 0) : 0u;
+	pthread_mutex_lock(&c64_gfx_lock);
+	for (unsigned i = 0; i < C64_GL_MAP_MAX; ++i) {
+		if (!gl_mapped_bufs[i].in_use) {
+			gl_mapped_bufs[i] = (gl_mapped_buf){
+				.in_use = true,
+				.vm = f->vm,
+				.buffer_id = buf_id,
+				.target = target,
+				.guest_va = gva,
+				.mapped_size = mapped_sz,
+			};
+			break;
+		}
+	}
+	pthread_mutex_unlock(&c64_gfx_lock);
+	f->ctx->x[0] = gva;
+	return 1;
+}
+
 uint64_t c64_thunk_gl_map_buffer_range(c64_native_frame *f, void *host_sym) {
 	uint32_t target = (uint32_t)f->ctx->x[0];
 	intptr_t offset = (intptr_t)f->ctx->x[1];

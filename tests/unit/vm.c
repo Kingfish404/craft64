@@ -367,4 +367,28 @@ void c64_test_vm(void) {
 	C64_CHECK(cba != nullptr && cbb != nullptr && cba != cbb);
 	c64_vm_destroy(va);
 	c64_vm_destroy(vb);
+
+	c64_test_begin("vm-tbi0-top-byte-ignore");
+	c64_vm *tv = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &tv) == C64_OK);
+	C64_REQUIRE(c64_vm_map(tv, (c64_guest_range){{0x20000u}, {4096u}},
+							C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC) == C64_OK);
+	uint64_t tagged_scudo = (UINT64_C(0x02) << 56) | 0x20040u;
+	uint64_t tagged_bionic = (UINT64_C(0xb4) << 56) | 0x20040u;
+	uint64_t kernel_addr = (UINT64_C(0xff) << 56) | (UINT64_C(1) << 55) | 0x20040u;
+	uint32_t insn_in = 0xd503201fu, insn_out = 0;
+	C64_CHECK(c64_vm_write(tv, tagged_scudo, &insn_in, sizeof(insn_in), nullptr) == C64_OK);
+	C64_CHECK(c64_vm_read(tv, tagged_bionic, &insn_out, sizeof(insn_out), nullptr) == C64_OK &&
+				insn_out == insn_in);
+	insn_out = 0;
+	C64_CHECK(c64_vm_read(tv, 0x20040u, &insn_out, sizeof(insn_out), nullptr) == C64_OK &&
+				insn_out == insn_in);
+	insn_out = 0;
+	C64_CHECK(c64_vm_fetch(tv, tagged_scudo, &insn_out, nullptr) == C64_OK &&
+				insn_out == insn_in);
+	C64_CHECK(c64_vm_probe(tv, tagged_scudo, 4, C64_ACCESS_WRITE, 4, nullptr) == C64_OK);
+	C64_CHECK(c64_vm_host_ptr(tv, tagged_bionic, 4, C64_ACCESS_READ) != nullptr);
+	/* Bit 55 == 1 (kernel space) must NOT be untagged by TBI0. */
+	C64_CHECK(c64_vm_probe(tv, kernel_addr, 4, C64_ACCESS_READ, 4, nullptr) == C64_ERR_NOT_FOUND);
+	c64_vm_destroy(tv);
 }

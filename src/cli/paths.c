@@ -197,8 +197,7 @@ void c64_cli_probe_binary(const c64_image_config *image, c64_guest_probe *out) {
 			out->interp[0] = '\0';
 			break;
 		}
-		if (out->interp[0] != '/' || out->interp[p_filesz - 1u] != '\0' ||
-			memchr(out->interp, '\0', (size_t)p_filesz - 1u) != nullptr) {
+		if (out->interp[0] == '\0' || out->interp[p_filesz - 1u] != '\0') {
 			detected = C64_GUEST_UNKNOWN;
 			out->interp[0] = '\0';
 			break;

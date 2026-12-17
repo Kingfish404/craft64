@@ -183,11 +183,20 @@ static void dynamic(void) {
 	raw[306] = 'x';
 	C64_CHECK(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_ERR_FORMAT);
 	raw[306] = 0;
+	raw[300] = 0;
+	C64_CHECK(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_ERR_FORMAT);
+	raw[300] = '/';
+	/* patchelf --set-interpreter leaves trailing bytes after the first NUL. */
 	raw[302] = 0;
-	C64_CHECK(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_ERR_FORMAT);
+	C64_REQUIRE(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_OK);
+	C64_CHECK(strcmp(exe.interpreter, "/l") == 0);
+	c64_elf_destroy(&exe);
 	raw[302] = 'd';
+	/* appimage-builder uses a relative PT_INTERP resolved against cwd in desktop mode. */
 	raw[300] = 'r';
-	C64_CHECK(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_ERR_FORMAT);
+	C64_REQUIRE(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_OK);
+	C64_CHECK(strcmp(exe.interpreter, "rld.so") == 0);
+	c64_elf_destroy(&exe);
 	raw[300] = '/';
 	c64_store_le64(raw + 128, UINT64_MAX - 2);
 	C64_CHECK(c64_elf_parse(file, C64_PIE_BASE, &exe) == C64_ERR_FORMAT);

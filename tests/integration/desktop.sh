@@ -27,6 +27,86 @@ if [ "${CRAFT64_ENGINE:-}" = jit ]; then
 	grep -Eq 'desktop_child=[0-9]+ compile_requests=[0-9]+ pack_hits=[0-9]+ reactivated=[0-9]+ cold=[0-9]+ source=[0-9]+ epoch=[0-9]+ exec_dispatch_ns=[0-9]+' "$work/timing"
 fi
 sh "$base/tests/integration/x86-dispatch.sh" "$cli" "$@"
+cat >"$work/envcheck.c" <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "exec-appimg")) {
+		char *a[] = {"./appimg", "appimg", NULL};
+		execv("./appimg", a);
+		return 99;
+	}
+	if (argc == 3 && !strcmp(argv[1], "no-foreign-elf")) {
+		int fd = open(argv[2], O_RDONLY);
+		if (fd >= 0) {
+			close(fd);
+			return 17;
+		}
+		return errno == ENOENT ? 0 : 18;
+	}
+	const char *gdk = getenv("GDK_BACKEND");
+	const char *wl = getenv("WAYLAND_DISPLAY");
+	const char *sdl = getenv("SDL_VIDEODRIVER");
+	const char *sdl3 = getenv("SDL_VIDEO_DRIVER");
+	const char *kopper = getenv("LIBGL_KOPPER_DISABLE");
+	const char *ai = getenv("APPIMAGE_EXTRACT_AND_RUN");
+	if (argc == 2 && !strcmp(argv[1], "x11"))
+		return (gdk && !strcmp(gdk, "x11") && !wl &&
+				sdl && !strcmp(sdl, "x11") && sdl3 && !strcmp(sdl3, "x11") &&
+				kopper && !strcmp(kopper, "1")) ? 0 : 11;
+	if (argc == 2 && !strcmp(argv[1], "wayland"))
+		return (wl && !strcmp(wl, "wayland-0")) ? 0 : 12;
+	if (argc == 2 && !strcmp(argv[1], "appimg"))
+		return (ai && !strcmp(ai, "1")) ? 0 : 13;
+	if (argc == 2 && !strcmp(argv[1], "appimg-off"))
+		return (ai && !strcmp(ai, "0")) ? 0 : 14;
+	if (argc == 2 && !strcmp(argv[1], "tbi0")) {
+		volatile unsigned long buf[4] = {0, 0, 0, 0};
+		unsigned long raw = (unsigned long)&buf[2];
+		unsigned long tagged = raw | (0x02UL << 56);
+		unsigned long out = 0;
+		__asm__ volatile(
+			"mov x8, #0x5a5a\n\t"
+			"stur x8, [%1, #-16]\n\t"
+			"ldur %0, [%1, #-16]\n\t"
+			: "=r"(out)
+			: "r"(tagged)
+			: "x8", "memory");
+		return (out == 0x5a5aUL && buf[0] == 0x5a5aUL) ? 0 : 16;
+	}
+	return 15;
+}
+EOF
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -static \
+	"$work/envcheck.c" -o "$work/envcheck"
+cp "$work/envcheck" "$work/appimg"
+perl -e 'open my $f, "+<", $ARGV[0] or die $!; seek $f, 8, 0; print $f "AI\x02"; close $f' "$work/appimg"
+chmod +x "$work/appimg"
+timeout 30 env -u GDK_BACKEND -u CRAFT64_WAYLAND -u QT_QPA_PLATFORM -u LIBGL_KOPPER_DISABLE \
+	DISPLAY=:99 WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
+	SDL_VIDEODRIVER=wayland SDL_VIDEO_DRIVER=wayland CRAFT64_GRAPHICS_THUNKS=0 \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" x11
+timeout 30 env -u GDK_BACKEND -u QT_QPA_PLATFORM CRAFT64_WAYLAND=1 \
+	DISPLAY=:99 WAYLAND_DISPLAY=wayland-0 \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" wayland
+timeout 30 env -u APPIMAGE_EXTRACT_AND_RUN \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/appimg" appimg
+timeout 30 env APPIMAGE_EXTRACT_AND_RUN=0 \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/appimg" appimg-off
+timeout 30 env -u APPIMAGE_EXTRACT_AND_RUN \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" exec-appimg
+timeout 30 "$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" tbi0
+for host_so in /lib/x86_64-linux-gnu/libc.so.6 /lib/riscv64-linux-gnu/libc.so.6 /usr/lib/libc.so.6; do
+	if [ -f "$host_so" ]; then
+		timeout 30 "$@" "$cli" --desktop --artifact-cache off --rootfs "$work/root" -- \
+			"$work/envcheck" no-foreign-elf "$host_so"
+		break
+	fi
+done
 image="$base/build/weixin/WeChatLinux_arm64.AppImage"
 if [ "$#" -eq 0 ] && [ -f "$image" ]; then
 	timeout 180 "$cli" --desktop --artifact-cache off -- "$image" --appimage-extract wechat-payload.sha256

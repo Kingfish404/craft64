@@ -56,6 +56,34 @@ static bool rootfs_fallback_allowed(const char *path) {
 	return true;
 }
 
+static bool overlay_lib_path(const char *path) {
+	static const char *const roots[] = {"/lib", "/lib64", "/usr/lib"};
+	for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i) {
+		size_t n = strlen(roots[i]);
+		if (!strncmp(path, roots[i], n) && (!path[n] || path[n] == '/'))
+			return true;
+	}
+	return false;
+}
+
+static bool host_path_is_foreign_elf(const char *path) {
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return false;
+	struct stat st;
+	unsigned char hdr[20];
+	bool foreign = false;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr) && hdr[0] == 0x7fu &&
+		hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') {
+		uint16_t machine = (uint16_t)((uint16_t)hdr[18] | ((uint16_t)hdr[19] << 8));
+		if (hdr[4] != 2u || hdr[5] != 1u || machine != 183u)
+			foreign = true;
+	}
+	close(fd);
+	return foreign;
+}
+
 static bool overlay(const char *path) {
 	/* Fonts and fontconfig rules are architecture-independent; prefer the host
 		desktop installation (CJK/emoji/locale rules and /var/cache/fontconfig)
@@ -622,7 +650,8 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 		if (n < 0 || n >= (int)sizeof(candidate))
 			return -ENAMETOOLONG;
 		struct stat st;
-		if (lstat(candidate, &st) == 0)
+		if (lstat(candidate, &st) == 0 || !strncmp(path, "/etc/ld.so", 10) ||
+			(overlay_lib_path(path) && host_path_is_foreign_elf(path)))
 			memcpy(path, candidate, (size_t)n + 1);
 	}
 	return 0;

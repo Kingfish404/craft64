@@ -294,10 +294,11 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		break;
 	}
 	case C64_H_IVAU: {
-		if (c64_vm_probe(e->vm, value, 1, C64_ACCESS_READ, 1, fault) != C64_OK)
+		uint64_t uval = c64_vm_untag(value);
+		if (c64_vm_probe(e->vm, uval, 1, C64_ACCESS_READ, 1, fault) != C64_OK)
 			return C64_EXIT_FAULT;
 		++c->invalidation_epoch;
-		uint64_t pg = value / C64_PAGE_SIZE;
+		uint64_t pg = uval / C64_PAGE_SIZE;
 		c64_page *p = c64_translate_page(e->vm, pg);
 		if (p && __atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST))
 			c64_vm_bump_code_epoch(e->vm, pg, pg);

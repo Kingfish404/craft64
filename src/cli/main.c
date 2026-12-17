@@ -189,6 +189,28 @@ static bool desktop_route1_gpu_active(void) {
 	return access("/dev/dri/renderD128", R_OK | W_OK) == 0;
 }
 
+static bool is_appimage_elf(const c64_cli_options *options) {
+	unsigned char hdr[16] = {0};
+	ssize_t n = -1;
+	if (options->image.use_program_fd && options->image.program_fd >= 0) {
+		n = pread(options->image.program_fd, hdr, sizeof(hdr), 0);
+	} else {
+		const char *path =
+			options->image.program
+				? options->image.program
+				: (options->image.argc > 0 && options->image.argv ? options->image.argv[0] : nullptr);
+		if (path && *path) {
+			int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+			if (fd >= 0) {
+				n = pread(fd, hdr, sizeof(hdr), 0);
+				close(fd);
+			}
+		}
+	}
+	return n >= 11 && hdr[0] == 0x7fu && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+			hdr[8] == 'A' && hdr[9] == 'I' && (hdr[10] == 1u || hdr[10] == 2u);
+}
+
 static void apply_desktop_env_defaults(c64_cli_options *options) {
 	if (!options || !options->run.desktop)
 		return;
@@ -204,7 +226,8 @@ static void apply_desktop_env_defaults(c64_cli_options *options) {
 			setenv("GSETTINGS_SCHEMA_DIR", dir, 0) == 0)
 			changed = true;
 	}
-	if (getenv("DISPLAY") && !getenv("XAUTHORITY")) {
+	const char *dpy = getenv("DISPLAY");
+	if (dpy && *dpy && !getenv("XAUTHORITY")) {
 		const char *home = getenv("HOME");
 		char xauth[4096];
 		if (home && home[0] == '/' &&
@@ -212,6 +235,36 @@ static void apply_desktop_env_defaults(c64_cli_options *options) {
 			access(xauth, R_OK) == 0 && setenv("XAUTHORITY", xauth, 0) == 0)
 			changed = true;
 	}
+	const char *wl = getenv("WAYLAND_DISPLAY");
+	const char *gdk_be = getenv("GDK_BACKEND");
+	const char *qt_qpa = getenv("QT_QPA_PLATFORM");
+	if (dpy && *dpy && !getenv("CRAFT64_WAYLAND") &&
+		(!gdk_be || strcmp(gdk_be, "wayland") != 0) &&
+		(!qt_qpa || strncmp(qt_qpa, "wayland", 7) != 0)) {
+		if (wl && *wl && unsetenv("WAYLAND_DISPLAY") == 0)
+			changed = true;
+		const char *st = getenv("XDG_SESSION_TYPE");
+		if (st && strcmp(st, "wayland") == 0 && setenv("XDG_SESSION_TYPE", "x11", 1) == 0)
+			changed = true;
+		if (!gdk_be && setenv("GDK_BACKEND", "x11", 0) == 0)
+			changed = true;
+		static const char *const wl_vars[] = {
+			"SDL_VIDEODRIVER",
+			"SDL_VIDEO_DRIVER",
+			"WINIT_UNIX_BACKEND",
+			"CLUTTER_BACKEND",
+		};
+		for (size_t i = 0; i < sizeof(wl_vars) / sizeof(wl_vars[0]); ++i) {
+			const char *v = getenv(wl_vars[i]);
+			if (v && strcmp(v, "wayland") == 0 && setenv(wl_vars[i], "x11", 1) == 0)
+				changed = true;
+		}
+	}
+	if (!getenv("LIBGL_KOPPER_DISABLE") && setenv("LIBGL_KOPPER_DISABLE", "1", 0) == 0)
+		changed = true;
+	if (!getenv("APPIMAGE_EXTRACT_AND_RUN") && is_appimage_elf(options) &&
+		setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 0) == 0)
+		changed = true;
 	if (desktop_route1_gpu_active()) {
 		if (!getenv("QT_XCB_GL_INTEGRATION") &&
 			setenv("QT_XCB_GL_INTEGRATION", "xcb_egl", 0) == 0)

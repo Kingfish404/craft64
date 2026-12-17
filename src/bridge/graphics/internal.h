@@ -30,6 +30,7 @@ enum {
 	C64_EGL_BUFFER_AGE_KHR = 0x313D,
 	C64_EGL_BAD_MATCH = 0x3009,
 	C64_EGL_PLATFORM_X11_EXT = 0x31D5,
+	C64_EGL_PLATFORM_WAYLAND_KHR = 0x31D8,
 	C64_EGL_PLATFORM_SURFACELESS_MESA = 0x31DD,
 	C64_EGL_PLATFORM_ANGLE_ANGLE = 0x3202,
 
@@ -106,6 +107,8 @@ enum {
 
 	C64_GL_MAP_READ_BIT = 0x0001,
 	C64_GL_MAP_WRITE_BIT = 0x0002,
+	C64_GL_BUFFER_SIZE = 0x8764,
+	C64_GL_READ_ONLY = 0x88B8,
 	C64_GL_BUFFER_MAP_POINTER = 0x88BD,
 	C64_GL_READ_FRAMEBUFFER = 0x8CA8,
 	C64_GL_READ_FRAMEBUFFER_BINDING = 0x8CAA,
@@ -312,6 +315,8 @@ uint64_t c64_thunk_gl_umat12(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_umat16(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_clear_buffer_v(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_shader_source(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_shader_binary(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_debug_message_log(c64_native_frame *f, void *host_sym);
 
 extern pthread_mutex_t c64_gfx_lock;
 extern c64_gfx_host_api c64_gfx_api;
@@ -340,6 +345,9 @@ uint64_t c64_thunk_gl_compressed_tex_3d(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_compressed_tex_sub_3d(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_read_pixels(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_readn_pixels(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_clear_tex_image(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_clear_tex_sub_image(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_map_buffer(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_map_buffer_range(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_unmap_buffer(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_buffer_pointerv(c64_native_frame *f, void *host_sym);
@@ -355,6 +363,7 @@ uint64_t c64_thunk_gl_draw_range_elements_bv(c64_native_frame *f, void *host_sym
 uint64_t c64_thunk_gl_draw_elements_inst_bv(c64_native_frame *f, void *host_sym);
 const c64_host_sym_desc *c64_graphics_egl_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_gl_syms(size_t *count);
+const c64_host_sym_desc *c64_graphics_glx_obs_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_vk_syms(size_t *count);
 const c64_host_sym_desc *c64_graphics_gbm_syms(size_t *count);
 const c64_host_lib_desc *c64_vaapi_lib_descs(size_t *count);

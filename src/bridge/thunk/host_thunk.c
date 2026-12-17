@@ -57,6 +57,7 @@ typedef struct {
 	sig_plan plan;
 	uint64_t stub_vm_id;
 	uint64_t stub_pc;
+	uint8_t gl_gate; /* 0=always, 1=skip when guest GLX active, 2=only when host EGL active */
 } host_slot;
 
 typedef struct {
@@ -73,6 +74,15 @@ typedef struct {
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 static host_slot host_slots[HOST_SLOT_MAX];
 static unsigned host_slot_count;
+static thread_local int tls_gl_domain;
+
+void c64_thunk_set_tls_gl_domain(int domain) {
+	tls_gl_domain = domain;
+}
+
+int c64_thunk_get_tls_gl_domain(void) {
+	return tls_gl_domain;
+}
 
 static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static cb_slot cb_slots[CB_SLOT_MAX];
@@ -410,11 +420,13 @@ static sig_plan compile_sig_plan(const char *sig) {
 	return p;
 }
 
-static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, bool is_leaf) {
+static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, bool is_leaf,
+								uint8_t gl_gate) {
 	uint16_t leaf_bit = is_leaf ? (uint16_t)C64_THUNK_HOST_LEAF : 0u;
 	pthread_mutex_lock(&host_lock);
 	for (unsigned i = 0; i < host_slot_count; ++i) {
-		if (host_slots[i].host_sym == host_sym && host_slots[i].desc == desc) {
+		if (host_slots[i].host_sym == host_sym && host_slots[i].desc == desc &&
+			host_slots[i].gl_gate == gl_gate) {
 			uint16_t id = (uint16_t)((C64_THUNK_HOST_BASE + i) | leaf_bit);
 			pthread_mutex_unlock(&host_lock);
 			return id;
@@ -426,7 +438,8 @@ static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, b
 	}
 	unsigned idx = host_slot_count;
 	sig_plan plan = (!desc->custom && desc->sig) ? compile_sig_plan(desc->sig) : (sig_plan){0};
-	host_slots[idx] = (host_slot){.host_sym = host_sym, .desc = desc, .plan = plan};
+	host_slots[idx] =
+		(host_slot){.host_sym = host_sym, .desc = desc, .plan = plan, .gl_gate = gl_gate};
 	__atomic_store_n(&host_slot_count, idx + 1, __ATOMIC_RELEASE);
 	uint16_t id = (uint16_t)((C64_THUNK_HOST_BASE + idx) | leaf_bit);
 	pthread_mutex_unlock(&host_lock);
@@ -436,7 +449,7 @@ static uint16_t alloc_host_slot(void *host_sym, const c64_host_sym_desc *desc, b
 uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host_sym_desc *desc) {
 	if (!vm || !host_sym || !desc)
 		return 0;
-	uint16_t id = alloc_host_slot(host_sym, desc, desc_is_leaf_host(desc, false));
+	uint16_t id = alloc_host_slot(host_sym, desc, desc_is_leaf_host(desc, false), 0u);
 	if (!id)
 		return 0;
 	unsigned idx = (unsigned)((id & ~(uint16_t)C64_THUNK_HOST_LEAF) - C64_THUNK_HOST_BASE);
@@ -1080,9 +1093,15 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		if (!vk_env || strcmp(vk_env, "1") != 0)
 			return false;
 	}
-	void *handle = open_host_lib(lib);
-	if (!handle)
+	void *handle = lib->host_names ? open_host_lib(lib) : nullptr;
+	if (lib->host_names && !handle)
 		return false;
+	uint8_t lib_gl_gate = 0u;
+	if (!strncmp(lib->soname_prefix, "libGLESv2.so", 12) ||
+		!strncmp(lib->soname_prefix, "libGLESv3.so", 12))
+		lib_gl_gate = 1u;
+	else if (!strcmp(lib->soname_prefix, "libGL.so"))
+		lib_gl_gate = 2u;
 	if (gbm) {
 		for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
 			const uint8_t *sym = symbuf + off;
@@ -1108,7 +1127,8 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		never lands in unthunked ANGLE code with a host EGLDisplay handle. */
 	void *(*egl_gpa)(const char *) = nullptr;
 	if (!strncmp(lib->soname_prefix, "libEGL.so", 9) ||
-		!strncmp(lib->soname_prefix, "libGLESv2.so", 12)) {
+		!strncmp(lib->soname_prefix, "libGLESv2.so", 12) ||
+		!strcmp(lib->soname_prefix, "libGL.so")) {
 		void *egl_h = !strncmp(lib->soname_prefix, "libEGL.so", 9) ? handle : nullptr;
 		if (!egl_h) {
 			const c64_host_lib_desc *egl_desc = match_lib_desc("libEGL.so", nullptr);
@@ -1137,13 +1157,17 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		const char *name = strbuf + st_name;
 		for (size_t i = 0; i < lib->sym_count; ++i) {
 			if (!strcmp(lib->syms[i].name, name)) {
-				void *hsym = c64_dlsym(handle, name);
+				bool obs = (lib->syms[i].flags & C64_HOST_OBSERVER) != 0;
+				if (lib_gl_gate == 2u && !obs && !strncmp(name, "glX", 3))
+					break;
+				void *hsym = obs ? (void *)(uintptr_t)1 : (handle ? c64_dlsym(handle, name) : nullptr);
 				if (!hsym && egl_gpa)
 					hsym = egl_gpa(name);
 				if (!hsym)
 					break;
-				uint16_t id = alloc_host_slot(hsym, &lib->syms[i],
-											desc_is_leaf_host(&lib->syms[i], from_cpu));
+				uint8_t gate = obs ? 0u : lib_gl_gate;
+				uint16_t id = alloc_host_slot(
+					hsym, &lib->syms[i], !obs && desc_is_leaf_host(&lib->syms[i], from_cpu), gate);
 				if (id) {
 					c64_vm_register_thunk_pc(vm, pc, id, type == 10u);
 					any = true;
@@ -1165,6 +1189,9 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 	const host_slot *slot = &host_slots[idx];
 	if (!slot->host_sym || !slot->desc)
 		return 0;
+	if ((slot->gl_gate == 1u && tls_gl_domain == C64_GL_DOMAIN_GUEST_GLX) ||
+		(slot->gl_gate == 2u && tls_gl_domain != C64_GL_DOMAIN_HOST_EGL))
+		return 0;
 	c64_engine *prev_eng = active_thunk_engine;
 	active_thunk_engine = (c64_engine *)(void *)((char *)f->ctx - offsetof(c64_engine, context));
 	uint64_t ok;
@@ -1173,7 +1200,7 @@ uint64_t c64_host_thunk_dispatch(c64_native_frame *f, uint16_t kind) {
 	else
 		ok = c64_thunk_call_plan(f, slot->host_sym, &slot->plan,
 								(slot->desc->flags & C64_HOST_EXACT_VA) != 0);
-	if (!ok && slot->desc->name) {
+	if (!ok && slot->desc->name && !(slot->desc->flags & C64_HOST_OBSERVER)) {
 		static thread_local int trace_fb = -1;
 		if (trace_fb < 0) {
 			const char *e = getenv("CRAFT64_GFX_TRACE");

@@ -532,6 +532,13 @@ static void maybe_inject_gpu_process_args(c64_exec_strings *args, const c64_exec
 				args->count);
 }
 
+static bool exec_fd_is_appimage(int fd) {
+	unsigned char hdr[16] = {0};
+	ssize_t n = pread(fd, hdr, sizeof(hdr), 0);
+	return n >= 11 && hdr[0] == 0x7fu && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+			hdr[8] == 'A' && hdr[9] == 'I' && (hdr[10] == 1u || hdr[10] == 2u);
+}
+
 static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	c64_process *p = c->p;
 	unsigned i = at ? 1 : 0;
@@ -708,8 +715,11 @@ static int64_t exec_call(c64_desktop_call *c, const uint64_t a[6], bool at) {
 	}
 	if (interp_fd >= 0)
 		close(interp_fd);
-	if (!err && arm && !shebang_arm)
+	if (!err && arm && !shebang_arm) {
 		maybe_inject_gpu_process_args(&args, &env);
+		if (!env_find_val(&env, "APPIMAGE_EXTRACT_AND_RUN") && exec_fd_is_appimage(fd))
+			strings_append_literal(&env, "APPIMAGE_EXTRACT_AND_RUN=1");
+	}
 	if (!err && arm && !shebang_arm) {
 		int inproc = exec_arm64_in_process(p, fd, path, &args, &env);
 		if (inproc <= 0) {

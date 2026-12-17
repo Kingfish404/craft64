@@ -10,6 +10,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdio.h>
+#if defined(__riscv) && __has_include(<asm/hwprobe.h>)
+#include <asm/hwprobe.h>
+#include <sys/syscall.h>
+#endif
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -17,6 +21,28 @@
 enum { HEAD = C64_APERTURE_HEAD };
 static pthread_once_t low_hole_once = PTHREAD_ONCE_INIT;
 static bool low_hole_cached;
+#if defined(__riscv) && defined(SYS_riscv_hwprobe) && defined(RISCV_HWPROBE_KEY_CPUPERF_0)
+static pthread_once_t misalign_once = PTHREAD_ONCE_INIT;
+static bool misalign_traps_cached;
+
+static void probe_misalign_traps(void) {
+	struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_CPUPERF_0};
+	if (syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) == 0 && p.key >= 0) {
+		uint64_t mode = p.value & RISCV_HWPROBE_MISALIGNED_MASK;
+		misalign_traps_cached =
+			mode == RISCV_HWPROBE_MISALIGNED_EMULATED || mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
+	}
+}
+
+static bool host_traps_misaligned(void) {
+	pthread_once(&misalign_once, probe_misalign_traps);
+	return misalign_traps_cached;
+}
+#else
+static bool host_traps_misaligned(void) {
+	return false;
+}
+#endif
 
 static void probe_low_hole(void) {
 	unsigned long minimum = 0;
@@ -401,6 +427,8 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 			if (!strcmp(value, names[i]))
 				mode = (c64_va_mode)i;
 	}
+	if (mode == C64_VA_AUTO && host_traps_misaligned())
+		return;
 	if (vm->direct.mapping || mode == C64_VA_PORTABLE || sysconf(_SC_PAGESIZE) != C64_PAGE_SIZE)
 		return;
 	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {

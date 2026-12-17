@@ -52,8 +52,11 @@ static bool program_header(c64_elf *elf, uint32_t type, const uint8_t *p, bool *
 		}
 		return false;
 	case PT_INTERP:
-		if (elf->interpreter || data.size < 2 || data.size > 4096 || data.data[0] != '/' ||
-			memchr(data.data, 0, data.size) != data.data + data.size - 1)
+		/* Match Linux fs/binfmt_elf.c: require a non-empty NUL-terminated path
+			within p_filesz; allow relative paths (appimage-builder) and trailing
+			bytes after the first NUL (patchelf --set-interpreter). */
+		if (elf->interpreter || data.size < 2 || data.size > 4096 || data.data[0] == '\0' ||
+			data.data[data.size - 1u] != 0)
 			return false;
 		elf->interpreter = (const char *)data.data;
 		break;

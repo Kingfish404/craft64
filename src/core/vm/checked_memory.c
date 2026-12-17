@@ -21,6 +21,7 @@ static c64_status resolve_span(c64_vm *vm, uint64_t address, size_t size, c64_ac
 	static const unsigned permissions[] = {C64_PERM_EXEC, C64_PERM_READ, C64_PERM_WRITE};
 	if (!vm || (unsigned)access > C64_ACCESS_WRITE || !c64_is_power_of_two(alignment))
 		return C64_ERR_ARGUMENT;
+	address = c64_vm_untag(address);
 	uint64_t addr = address;
 	c64_fault_kind kind = C64_FAULT_ALIGNMENT;
 	if (addr % alignment)
@@ -81,6 +82,7 @@ c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access ac
 }
 
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access) {
+	address = c64_vm_untag(address);
 	page_span span;
 	if (!size || size > C64_PAGE_SIZE - address % C64_PAGE_SIZE ||
 		resolve_span(vm, address, size, access, 1, nullptr, &span) != C64_OK)
@@ -147,6 +149,7 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 							unsigned alignment, c64_fault *fault) {
 	if (!vm || (size && !out))
 		return C64_ERR_ARGUMENT;
+	address = c64_vm_untag(address);
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	c64_vm_rdlock(vm);
 	if (!vm->remote && vm->direct.mapping && vm->direct.permissions && size &&
@@ -195,6 +198,7 @@ c64_status c64_vm_read(c64_vm *vm, uint64_t address, void *out, size_t size, c64
 c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault) {
 	if (!vm || (size && !data))
 		return C64_ERR_ARGUMENT;
+	address = c64_vm_untag(address);
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	/* A data write does not change the page array. Concurrent writers to the
 		same bytes are a guest data race. Versions are published atomically. */
@@ -272,6 +276,7 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 c64_status c64_vm_fetch(c64_vm *vm, uint64_t address, uint32_t *word, c64_fault *fault) {
 	if (!word)
 		return C64_ERR_ARGUMENT;
+	address = c64_vm_untag(address);
 	/* Aligned instructions occupy exactly one page. While the execution
 		gate holds the mapping stable, check the same Direct-VA permissions
 		as read_bytes without the variable-length probe and lock round trip. */
