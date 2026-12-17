@@ -171,7 +171,7 @@ static bool marshal_cstr_array(c64_native_frame *f, uint64_t arr_g, uint32_t cou
 			continue;
 		}
 		const char *direct = c64_thunk_g2h(f, sp, 0, false);
-		if (direct && sp < C64_APERTURE) {
+		if (direct && sp < c64_vm_aperture(f->vm)) {
 			out_ptrs[i] = direct;
 			continue;
 		}
@@ -197,7 +197,8 @@ static uint64_t thunk_vk_create_instance(c64_native_frame *f, void *host_sym) {
 	if (!f->ctx->x[0] || !f->ctx->x[2] ||
 		c64_vm_read(f->vm, f->ctx->x[0], &ci, sizeof(ci), nullptr) != C64_OK)
 		return 0;
-	if (ci.pNext >= C64_APERTURE || ci.pApplicationInfo >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(f->vm);
+	if (ci.pNext >= ap || ci.pApplicationInfo >= ap)
 		return 0;
 	const char *layers[256], *exts[256];
 	char pool[8192];

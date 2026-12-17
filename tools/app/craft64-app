@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CRaft64 unified application validator, registry, launcher and lifecycle manager."""
-import argparse, hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 _SELF_DIR = Path(__file__).resolve().parent

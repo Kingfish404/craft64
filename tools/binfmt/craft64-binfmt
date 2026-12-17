@@ -16,12 +16,21 @@ BINFMT_DIR="${CRAFT64_BINFMT_PROC:-/proc/sys/fs/binfmt_misc}"
 SYSTEMD_DIR="${CRAFT64_BINFMT_D:-/etc/binfmt.d}"
 
 # Little-endian ELF64, ET_EXEC (2) or ET_DYN (3), EM_AARCH64 (0x00b7).
+# Byte 7 (EI_OSABI) uses mask 0xfc (matches SYSV 0x00 and GNU/Linux 0x03) so ELF_MASK
+# contains zero \x00 bytes: if any external tool accidentally unescapes \x00 to a raw
+# NUL byte, magic truncates to 7 bytes while mask stays 20 bytes and the kernel rejects
+# the registration with -EINVAL instead of installing a 7-byte catch-all ELF64 rule.
 ELF_MAGIC='\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00'
-ELF_MASK='\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+ELF_MASK='\xff\xff\xff\xff\xff\xff\xff\xfc\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+ELF_EXPECT_MAGIC='7f454c460201010000000000000000000200b700'
+ELF_EXPECT_MASK='fffffffffffffffcfffffffffffffffffeffffff'
+ELF_LEGACY_MASK='ffffffffffffff00fffffffffffffffffeffffff'
 
 # Little-endian Mach-O 64-bit (MH_MAGIC_64 = 0xfeedfacf), CPU_TYPE_ARM64 (0x0100000c).
 MACHO_MAGIC='\xcf\xfa\xed\xfe\x0c\x00\x00\x01'
 MACHO_MASK='\xff\xff\xff\xff\xff\xff\xff\xff'
+MACHO_EXPECT_MAGIC='cffaedfe0c000001'
+MACHO_EXPECT_MASK='ffffffffffffffff'
 
 usage() {
 	cat <<'EOF'
@@ -140,10 +149,30 @@ validate_name() {
 	esac
 }
 
-validate_options() {
+normalize_target_name() {
 	if [ "$TARGET" = "darwin" ] && [ "$NAME_EXPLICIT" -eq 0 ]; then
 		NAME=$DARWIN_NAME
 	fi
+}
+
+for_each_target() {
+	fn=$1
+	sep=${2:-0}
+	rc=0
+	case "$TARGET" in
+		elf) "$fn" "$NAME" elf || rc=1 ;;
+		darwin) "$fn" "$NAME" darwin || rc=1 ;;
+		all)
+			"$fn" "$NAME" elf || rc=1
+			[ "$sep" -eq 1 ] && printf '\n'
+			"$fn" "$DARWIN_NAME" darwin || rc=1
+			;;
+	esac
+	return "$rc"
+}
+
+validate_options() {
+	normalize_target_name
 	validate_name "$NAME"
 	validate_name "$DARWIN_NAME"
 	case "$FLAGS" in
@@ -174,45 +203,24 @@ registration_line_for() {
 
 cmd_print() {
 	validate_options
-	case "$TARGET" in
-		elf) registration_line_for "$NAME" elf ;;
-		darwin) registration_line_for "$NAME" darwin ;;
-		all)
-			registration_line_for "$NAME" elf
-			registration_line_for "$DARWIN_NAME" darwin
-			;;
-	esac
+	for_each_target registration_line_for
 }
 
 systemd_conf_for() {
 	entry_name=$1
 	kind=$2
-	if [ "$kind" = "darwin" ]; then
-		cat <<EOF
-# Register craft64 as the Linux binfmt_misc handler for little-endian ARM64 Mach-O.
+	desc="little-endian AArch64 ELFs"
+	[ "$kind" = "darwin" ] && desc="little-endian ARM64 Mach-O"
+	cat <<EOF
+# Register craft64 as the Linux binfmt_misc handler for $desc.
 # Flags: P (preserve argv[0]), O (open binary FD), C (credentials), F (fix-binary).
-$(registration_line_for "$entry_name" darwin)
+$(registration_line_for "$entry_name" "$kind")
 EOF
-	else
-		cat <<EOF
-# Register craft64 as the Linux binfmt_misc handler for little-endian AArch64 ELFs.
-# Flags: P (preserve argv[0]), O (open binary FD), C (credentials), F (fix-binary).
-$(registration_line_for "$entry_name" elf)
-EOF
-	fi
 }
 
 cmd_systemd_conf() {
 	validate_options
-	case "$TARGET" in
-		elf) systemd_conf_for "$NAME" elf ;;
-		darwin) systemd_conf_for "$NAME" darwin ;;
-		all)
-			systemd_conf_for "$NAME" elf
-			printf '\n'
-			systemd_conf_for "$DARWIN_NAME" darwin
-			;;
-	esac
+	for_each_target systemd_conf_for 1
 }
 
 warn_deleted_procs() {
@@ -236,13 +244,88 @@ warn_deleted_procs() {
 	fi
 }
 
+verify_registration_line() {
+	reg_line=$1
+	entry_name=$2
+	kind=$3
+	if [ "$kind" = "darwin" ]; then
+		expected_line=":$entry_name:M:0:$MACHO_MAGIC:$MACHO_MASK:$INTERPRETER:$FLAGS"
+	else
+		expected_line=":$entry_name:M:0:$ELF_MAGIC:$ELF_MASK:$INTERPRETER:$FLAGS"
+	fi
+	if [ "$reg_line" != "$expected_line" ]; then
+		die "refusing to write malformed registration line for $entry_name"
+	fi
+}
+
+# Verify a registered kernel binfmt_misc entry against the exact expected offset, magic and mask.
+# mode=strict requires exact current mask (used immediately after register/reload).
+# mode=status also accepts the legacy 20-byte mask with a stderr warning recommending reload.
+verify_kernel_entry() {
+	entry_name=$1
+	kind=$2
+	mode=$3
+	expect_interp=${4:-}
+	entry_file="$BINFMT_DIR/$entry_name"
+	if [ ! -f "$entry_file" ]; then
+		printf 'craft64-binfmt: verification failed: %s does not exist after registration\n' "$entry_file" >&2
+		return 1
+	fi
+	if [ "$kind" = "darwin" ]; then
+		expect_magic=$MACHO_EXPECT_MAGIC
+		expect_mask=$MACHO_EXPECT_MASK
+		legacy_mask=""
+	else
+		expect_magic=$ELF_EXPECT_MAGIC
+		expect_mask=$ELF_EXPECT_MASK
+		legacy_mask=$ELF_LEGACY_MASK
+	fi
+	reg_state=$(head -n 1 "$entry_file" 2>/dev/null || true)
+	reg_offset=$(awk '/^offset / {print $2; exit}' "$entry_file" 2>/dev/null || true)
+	reg_magic=$(awk '/^magic / {print tolower($2); exit}' "$entry_file" 2>/dev/null || true)
+	reg_mask=$(awk '/^mask / {print tolower($2); exit}' "$entry_file" 2>/dev/null || true)
+	reg_interp=$(awk '/^interpreter / {print $2; exit}' "$entry_file" 2>/dev/null || true)
+
+	if [ "$mode" = "strict" ] && [ "$reg_state" != "enabled" ]; then
+		printf 'craft64-binfmt: verification failed: %s state is "%s" (expected "enabled")\n' \
+			"$entry_name" "$reg_state" >&2
+		return 1
+	fi
+	if [ -n "$expect_interp" ] && [ "$reg_interp" != "$expect_interp" ]; then
+		printf 'craft64-binfmt: verification failed: %s interpreter is "%s" (expected "%s")\n' \
+			"$entry_name" "$reg_interp" "$expect_interp" >&2
+		return 1
+	fi
+	if [ "$reg_offset" != "0" ]; then
+		printf 'craft64-binfmt: DANGER: %s offset is "%s" (expected "0")\n' \
+			"$entry_name" "$reg_offset" >&2
+		return 1
+	fi
+	if [ "$reg_magic" != "$expect_magic" ]; then
+		printf 'craft64-binfmt: DANGER: %s magic mismatch (got "%s", expected "%s"); unregister immediately with: printf -- "-1\\n" > %s\n' \
+			"$entry_name" "$reg_magic" "$expect_magic" "$entry_file" >&2
+		return 1
+	fi
+	if [ "$reg_mask" = "$expect_mask" ]; then
+		return 0
+	fi
+	if [ "$mode" = "status" ] && [ -n "$legacy_mask" ] && [ "$reg_mask" = "$legacy_mask" ]; then
+		printf 'warning: entry %s uses legacy mask (%s); run "sudo craft64-binfmt reload" to upgrade to fail-closed mask\n' \
+			"$entry_name" "$reg_mask" >&2
+		return 0
+	fi
+	printf 'craft64-binfmt: DANGER: %s mask mismatch (got "%s", expected "%s"); unregister immediately with: printf -- "-1\\n" > %s\n' \
+		"$entry_name" "$reg_mask" "$expect_mask" "$entry_file" >&2
+	return 1
+}
+
 disable_competing_handlers() {
 	for entry in "$BINFMT_DIR"/*; do
 		base=$(basename "$entry")
 		case "$base" in
 			register|status|"$NAME"|"$DARWIN_NAME"|"*") continue ;;
 		esac
-		if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qi '7f454c46020101.*b700' "$entry"; then
+		if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qiE '^magic 7f454c46020101[0-9a-f]{22}b700$' "$entry"; then
 			printf '0\n' > "$entry"
 			printf 'craft64-binfmt: disabled competing handler %s\n' "$base"
 			if [ "$SYSTEMD" -eq 1 ]; then
@@ -259,9 +342,13 @@ status_one_entry() {
 	kind=$2
 	entry_file="$BINFMT_DIR/$entry_name"
 	reg_interp=""
+	entry_ok=0
 	if [ -f "$entry_file" ]; then
 		printf 'entry %s: registered\n' "$entry_name"
 		sed 's/^/  /' "$entry_file"
+		if ! verify_kernel_entry "$entry_name" "$kind" status; then
+			entry_ok=1
+		fi
 		reg_interp=$(awk '/^interpreter / {print $2; exit}' "$entry_file")
 		if [ -n "$reg_interp" ] && [ -x "$reg_interp" ]; then
 			lrc=0
@@ -286,16 +373,17 @@ status_one_entry() {
 			case "$base" in
 				register|status|"$entry_name"|"$DARWIN_NAME"|"*") continue ;;
 			esac
-			if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qi '7f454c46020101.*b700' "$entry"; then
+			if [ -f "$entry" ] && grep -q '^enabled$' "$entry" && grep -qiE '^magic 7f454c46020101[0-9a-f]{22}b700$' "$entry"; then
 				printf 'warning: competing AArch64 handler active: %s\n' "$base" >&2
 			fi
 		done
 	fi
-	return 0
+	return "$entry_ok"
 }
 
 check_container_ready() {
 	entry_name=$1
+	kind=${2:-elf}
 	entry_file="$BINFMT_DIR/$entry_name"
 	global_state=$(cat "$BINFMT_DIR/status" 2>/dev/null || true)
 	if [ "$global_state" != "enabled" ]; then
@@ -308,6 +396,9 @@ check_container_ready() {
 	fi
 	if ! grep -q '^enabled$' "$entry_file"; then
 		printf 'craft64-binfmt: container check failed: entry %s is disabled\n' "$entry_name" >&2
+		return 1
+	fi
+	if ! verify_kernel_entry "$entry_name" "$kind" status; then
 		return 1
 	fi
 	reg_flags=$(awk '/^flags:/ {print $2; exit}' "$entry_file")
@@ -336,41 +427,31 @@ check_container_ready() {
 }
 
 cmd_status() {
-	if [ "$TARGET" = "darwin" ] && [ "$NAME_EXPLICIT" -eq 0 ]; then
-		NAME=$DARWIN_NAME
-	fi
+	normalize_target_name
 	if [ ! -d "$BINFMT_DIR" ] || [ ! -e "$BINFMT_DIR/status" ]; then
 		printf 'binfmt_misc: not mounted at %s\n' "$BINFMT_DIR"
 		exit 3
 	fi
 	printf 'binfmt_misc: %s\n' "$(cat "$BINFMT_DIR/status")"
 	rc=0
-	case "$TARGET" in
-		elf)
-			status_one_entry "$NAME" elf || rc=1
-			if [ "$CONTAINER_CHECK" -eq 1 ]; then
-				check_container_ready "$NAME" || rc=1
-			fi
-			;;
-		darwin)
-			status_one_entry "$NAME" darwin || rc=1
-			if [ "$CONTAINER_CHECK" -eq 1 ]; then
-				check_container_ready "$NAME" || rc=1
-			fi
-			;;
-		all)
-			status_one_entry "$NAME" elf || rc=1
-			status_one_entry "$DARWIN_NAME" darwin || rc=1
-			if [ "$CONTAINER_CHECK" -eq 1 ]; then
-				check_container_ready "$NAME" || rc=1
-			fi
-			;;
-	esac
+	for_each_target status_one_entry || rc=1
+	if [ "$CONTAINER_CHECK" -eq 1 ]; then
+		ck_kind=elf
+		[ "$TARGET" = "darwin" ] && ck_kind=darwin
+		check_container_ready "$NAME" "$ck_kind" || rc=1
+	fi
 	exit "$rc"
 }
 
 ensure_root() {
-	if [ "$(id -u)" -ne 0 ]; then
+	need_root=0
+	if [ "$BINFMT_DIR" = "/proc/sys/fs/binfmt_misc" ]; then
+		need_root=1
+	fi
+	if [ "$SYSTEMD" -eq 1 ] && [ "$SYSTEMD_DIR" = "/etc/binfmt.d" ]; then
+		need_root=1
+	fi
+	if [ "$need_root" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
 		die "root privileges required (re-run with sudo)"
 	fi
 }
@@ -378,15 +459,25 @@ ensure_root() {
 register_one_entry() {
 	entry_name=$1
 	kind=$2
+	reg_line=$(registration_line_for "$entry_name" "$kind")
+	verify_registration_line "$reg_line" "$entry_name" "$kind"
 	if [ -f "$BINFMT_DIR/$entry_name" ]; then
 		printf -- '-1\n' > "$BINFMT_DIR/$entry_name"
 	fi
-	registration_line_for "$entry_name" "$kind" > "$BINFMT_DIR/register"
+	printf '%s\n' "$reg_line" > "$BINFMT_DIR/register"
+	if ! verify_kernel_entry "$entry_name" "$kind" strict "$INTERPRETER"; then
+		if [ -w "$BINFMT_DIR/$entry_name" ]; then
+			printf -- '-1\n' > "$BINFMT_DIR/$entry_name" 2>/dev/null || true
+		fi
+		die "rolled back invalid kernel binfmt_misc entry $entry_name"
+	fi
 	if [ "$SYSTEMD" -eq 1 ]; then
 		mkdir -p "$SYSTEMD_DIR"
 		rm -f "$SYSTEMD_DIR/$entry_name.conf"
-		systemd_conf_for "$entry_name" "$kind" > "$SYSTEMD_DIR/zz-$entry_name.conf"
-		chmod 644 "$SYSTEMD_DIR/zz-$entry_name.conf"
+		tmp_conf="$SYSTEMD_DIR/.zz-$entry_name.conf.tmp.$$"
+		systemd_conf_for "$entry_name" "$kind" > "$tmp_conf"
+		chmod 644 "$tmp_conf"
+		mv -f "$tmp_conf" "$SYSTEMD_DIR/zz-$entry_name.conf"
 	fi
 	printf 'craft64-binfmt: registered %s -> %s (flags=%s)\n' "$entry_name" "$INTERPRETER" "$FLAGS"
 }
@@ -402,14 +493,7 @@ cmd_register() {
 		mkdir -p "$BINFMT_DIR"
 		mount -t binfmt_misc none "$BINFMT_DIR" || die "failed to mount binfmt_misc at $BINFMT_DIR"
 	fi
-	case "$TARGET" in
-		elf) register_one_entry "$NAME" elf ;;
-		darwin) register_one_entry "$NAME" darwin ;;
-		all)
-			register_one_entry "$NAME" elf
-			register_one_entry "$DARWIN_NAME" darwin
-			;;
-	esac
+	for_each_target register_one_entry
 	if [ "$DISABLE_COMPETING" -eq 1 ] && [ "$TARGET" != "darwin" ]; then
 		disable_competing_handlers
 	fi
@@ -418,23 +502,17 @@ cmd_register() {
 
 cmd_reload() {
 	ensure_root
-	if [ "$TARGET" = "darwin" ] && [ "$NAME_EXPLICIT" -eq 0 ]; then
-		NAME=$DARWIN_NAME
-	fi
+	normalize_target_name
 	if [ -f "$BINFMT_DIR/$NAME" ]; then
 		if [ -z "$INTERPRETER" ]; then
 			INTERPRETER=$(awk '/^interpreter / {print $2; exit}' "$BINFMT_DIR/$NAME")
 		fi
 		if [ -z "${FLAGS_EXPLICIT:-}" ]; then
 			reg_flags=$(awk '/^flags:/ {print $2; exit}' "$BINFMT_DIR/$NAME")
-			if [ -n "$reg_flags" ]; then
-				FLAGS=$reg_flags
-			fi
+			[ -n "$reg_flags" ] && FLAGS=$reg_flags
 		fi
 	fi
-	if [ "$SYSTEMD" -eq 0 ] && [ -f "$SYSTEMD_DIR/zz-$NAME.conf" ]; then
-		SYSTEMD=1
-	fi
+	[ "$SYSTEMD" -eq 0 ] && [ -f "$SYSTEMD_DIR/zz-$NAME.conf" ] && SYSTEMD=1
 	cmd_register
 }
 
@@ -458,17 +536,8 @@ unregister_one_entry() {
 
 cmd_unregister() {
 	ensure_root
-	if [ "$TARGET" = "darwin" ] && [ "$NAME_EXPLICIT" -eq 0 ]; then
-		NAME=$DARWIN_NAME
-	fi
-	case "$TARGET" in
-		elf) unregister_one_entry "$NAME" ;;
-		darwin) unregister_one_entry "$NAME" ;;
-		all)
-			unregister_one_entry "$NAME"
-			unregister_one_entry "$DARWIN_NAME"
-			;;
-	esac
+	normalize_target_name
+	for_each_target unregister_one_entry
 }
 
 cmd_verify() {

@@ -7,6 +7,7 @@
 static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 	if (!rv_has(e, C64_GUARD))
 		return;
+	bool strict_align = rv_has(e, C64_STRICT_ALIGN);
 	bool skip_gen =
 		(rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
 	c64_guest_pc targets[2];
@@ -14,9 +15,9 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 	bool self = false;
 	for (size_t i = 0; i < n; ++i)
 		self |= targets[i].value == u->entry.value;
-	if (skip_gen && !self)
+	if (skip_gen && !self && !strict_align)
 		return;
-	unsigned sp_stores = 0;
+	unsigned sp_accesses = 0;
 	uint32_t vec_writes = 0;
 	if (u->vector_prefix) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
@@ -25,35 +26,38 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 				vec_writes |= h.effects.write_gpr;
 		}
 	}
-	if (!skip_gen) {
+	if (!skip_gen || strict_align) {
 		for (uint32_t i = 0; i < u->count; ++i) {
 			const c64_ir_op *p = &u->ops[i];
 			c64_pointer_proof proof;
-			if (p->tag != C64_IR_STORE || p->size <= 1 || p->alignment > p->size ||
-				!c64_ir_pointer_proof(u, p, false, &proof) || proof.constant ||
+			bool ok_tag = p->tag == C64_IR_STORE || (strict_align && p->tag == C64_IR_LOAD);
+			if (!ok_tag || p->size <= 1 || p->alignment > p->size ||
+				!c64_ir_pointer_proof(u, p, false, rv_aperture(e), &proof) || proof.constant ||
 				(proof.offset & (p->size - 1)))
 				continue;
 			unsigned g = u->ops[u->definitions[proof.base - 1]].reg;
 			if (vec_writes & (UINT32_C(1) << g))
 				continue;
 			if (g == 31)
-				++sp_stores;
+				++sp_accesses;
 		}
 	}
 	for (uint32_t i = 0; i < u->count; ++i) {
 		const c64_ir_op *p = &u->ops[i];
 		c64_pointer_proof proof;
-		if (p->tag != C64_IR_STORE || p->size <= 1 || p->alignment > p->size ||
-			!c64_ir_pointer_proof(u, p, false, &proof) || proof.constant ||
+		bool ok_tag = p->tag == C64_IR_STORE || (strict_align && p->tag == C64_IR_LOAD);
+		if (!ok_tag || p->size <= 1 || p->alignment > p->size ||
+			!c64_ir_pointer_proof(u, p, false, rv_aperture(e), &proof) || proof.constant ||
 			(proof.offset & (p->size - 1)))
 			continue;
 		unsigned g = u->ops[u->definitions[proof.base - 1]].reg;
 		if (vec_writes & (UINT32_C(1) << g))
 			continue;
 		/* In skip_gen mode scalar stores never need page-crossing checks, so only
-			hoist explicit alignment requirements (p->alignment > 1). */
-		bool hoist_sp = !skip_gen && g == 31 && (self || sp_stores >= 2);
-		bool hoist_aligned = self && p->alignment >= p->size;
+			hoist explicit alignment requirements (p->alignment > 1) unless strict_align
+			needs natural-alignment hoisting on SP loads/stores. */
+		bool hoist_sp = (!skip_gen || strict_align) && g == 31 && (self || sp_accesses >= 2);
+		bool hoist_aligned = self && p->tag == C64_IR_STORE && p->alignment >= p->size;
 		if (!hoist_sp && !hoist_aligned)
 			continue;
 		e->aligned[i] = true;
@@ -61,17 +65,20 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 		if (p->size > e->alignment)
 			e->alignment = p->size;
 	}
-	if (self && u->vector_prefix && !(vec_writes & (UINT32_C(1) << 31))) {
+	if ((self || strict_align) && u->vector_prefix && !(vec_writes & (UINT32_C(1) << 31))) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&
-				c64_helper_classify(u->origins[i].word, &h) && h.count > 1 && !h.load &&
+				c64_helper_classify(u->origins[i].word, &h) &&
+				((!h.load && h.count > 1) || (strict_align && h.count && h.size > 1)) &&
 				h.rn == 31 && !h.register_post && h.address_mode != C64_ADDR_REGISTER) {
-				unsigned total = (unsigned)h.count * h.size;
-				if (total <= 16 && (h.offset & ((uint64_t)total - 1)) == 0) {
+				unsigned req = (!h.load && h.count > 1)
+									? (unsigned)h.count * h.size
+									: (h.size == 16 ? 8u : (unsigned)h.size);
+				if (req <= 16 && (h.offset & ((uint64_t)req - 1)) == 0) {
 					e->aligned_bases |= UINT32_C(1) << 31;
-					if (total > e->alignment)
-						e->alignment = total;
+					if (req > e->alignment)
+						e->alignment = req;
 				}
 			}
 		}
@@ -176,7 +183,7 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 				}
 				c64_pointer_proof proof;
 				if ((p->tag != C64_IR_LOAD && p->tag != C64_IR_STORE) ||
-					!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), &proof))
+					!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), rv_aperture(e), &proof))
 					continue;
 				if (defer_post_side && past_side && !proof.constant && !proof.indexed &&
 					p->origin > 0) {
@@ -375,7 +382,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 							break;
 						}
 					if (is_consumer &&
-						(is_ext ? (my_ext < 10 &&
+						(is_ext ? (my_ext < C64_DEAD_SIDE_MAX &&
 									(e->art->key.flags &
 									(UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + my_ext))) != 0)
 								: rv_has(e, C64_DEAD_INT_SIDES))) {

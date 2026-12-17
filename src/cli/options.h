@@ -57,6 +57,7 @@ typedef enum {
 
 typedef struct {
 	c64_guest_abi abi;
+	uint16_t elf_machine;
 	char interp[C64_PATH_LIMIT];
 } c64_guest_probe;
 

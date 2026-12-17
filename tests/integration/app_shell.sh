@@ -668,7 +668,7 @@ interpreter $WORK/mock-static-interp
 flags: POCF
 offset 0
 magic 7f454c460201010000000000000000000200b700
-mask ffffffffffffff00fffffffffffffffffeffffff
+mask fffffffffffffffcfffffffffffffffffeffffff
 EOF
 cat >"$WORK/bin/podman" <<'EOF'
 #!/usr/bin/env bash

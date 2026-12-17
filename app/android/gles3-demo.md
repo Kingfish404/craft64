@@ -4,14 +4,14 @@ Launches an ARM64 Android Bionic graphical application linked against genuine An
 
 ## 1. Binary Acquisition
 
-Source lives in [gles3_demo.c](../../tools/android/apps/gles3_demo.c). Compile with Android NDK (`aarch64-linux-android30-clang`) and deploy to an RV64 board via [setup-apps.sh](../../tools/android/setup-apps.sh):
+Source lives in [gles3_demo.c](../../tools/android/apps/gles3_demo.c). Compile with Android NDK (`aarch64-linux-android30-clang`) and deploy to an RV64 board via [setup.sh](../../tools/android/setup.sh):
 
 ```sh
 # Ensure Android rootfs is provisioned first:
-RV64_HOST=<user@rv64-host> ./tools/android/setup-rootfs.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh rootfs
 
 # Build with Android NDK and deploy binary, wrapper, icon, and .desktop entry:
-RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh apps
 ```
 
 ## 2. Dependencies & Rootfs Requirements
@@ -34,7 +34,7 @@ craft64 shell android --gui -- gles3 --frames 30 --ppm /tmp/android-gles3.ppm
 
 ## 4. Desktop Registration
 
-`setup-apps.sh` installs:
+`setup.sh apps` installs:
 
 - Icon: `$HOME/Applications/icons/craft64-android-gles3.png` and `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-android-gles3.png`
 - Entry: `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-gles3.desktop`

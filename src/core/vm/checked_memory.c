@@ -152,9 +152,10 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 	address = c64_vm_untag(address);
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	c64_vm_rdlock(vm);
+	uint64_t ap = c64_vm_aperture(vm);
 	if (!vm->remote && vm->direct.mapping && vm->direct.permissions && size &&
 		(unsigned)access <= C64_ACCESS_READ && c64_is_power_of_two(alignment) &&
-		address % alignment == 0 && address < C64_APERTURE && size <= C64_APERTURE - address) {
+		address % alignment == 0 && address < ap && size <= ap - address) {
 		const uint8_t *perm = vm->direct.permissions;
 		uint8_t mask = (uint8_t)(access == C64_ACCESS_FETCH ? (C64_PERM_EXEC | C64_PERM_READ)
 															: C64_PERM_READ);
@@ -203,8 +204,9 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 	/* A data write does not change the page array. Concurrent writers to the
 		same bytes are a guest data race. Versions are published atomically. */
 	c64_vm_rdlock(vm);
+	uint64_t ap = c64_vm_aperture(vm);
 	if (!vm->remote && vm->direct.mapping && vm->direct.permissions && size &&
-		address < C64_APERTURE && size <= C64_APERTURE - address) {
+		address < ap && size <= ap - address) {
 		const uint8_t *perm = vm->direct.permissions;
 		uint64_t first = address >> 12, last = (address + size - 1) >> 12;
 		bool ok = true;
@@ -282,7 +284,7 @@ c64_status c64_vm_fetch(c64_vm *vm, uint64_t address, uint32_t *word, c64_fault 
 		as read_bytes without the variable-length probe and lock round trip. */
 	const unsigned mask = C64_PERM_READ | C64_PERM_EXEC;
 	if (vm && c64_vm_gate_held && !vm->remote && vm->direct.mapping && vm->direct.permissions &&
-		!(address & 3u) && address < C64_APERTURE &&
+		!(address & 3u) && address < c64_vm_aperture(vm) &&
 		(vm->direct.permissions[address / C64_PAGE_SIZE] & mask) == mask) {
 		*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
 		return C64_OK;

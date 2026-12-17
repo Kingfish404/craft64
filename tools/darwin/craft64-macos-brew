@@ -20,7 +20,7 @@ RUNTIME="${CRAFT64_MACOS_BREW_RUNTIME:-auto}"
 
 if [[ ! -x "$PREFIX/bin/brew" ]]; then
 	echo "Error: macOS Homebrew prefix not provisioned at $PREFIX" >&2
-	echo "Run ./tools/darwin/setup-homebrew.sh first." >&2
+	echo "Run ./tools/darwin/setup.sh homebrew first." >&2
 	exit 1
 fi
 

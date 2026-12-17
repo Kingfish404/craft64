@@ -207,40 +207,41 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 	bool reserve = p->desktop && anon && !a[2];
 	bool high_shared = p->desktop && shared_ro && !a[0] && size > (UINT64_C(1) << 28);
 	bool placed = false;
+	const uint64_t ap = c64_vm_aperture(p->vm);
 	if (!fixed) {
-		/* Advisory non-MAP_FIXED hints above C64_APERTURE (e.g. Chromium V8 and
-			PartitionAlloc random 40-bit hints) should still land inside Direct-VA
-			whenever they fit, eliminating memory_slow trampolines on heap/DOM/Skia.
-			For large power-of-2 PROT_NONE reservations (such as PartitionAlloc's
-			32 GiB aligned GigaCage or V8's 4 GiB pointer-compression cage), honor
-			natural size alignment inside [0, C64_APERTURE) on the first try so the
-			allocator does not reject an unaligned slot and spill above 64 GiB. */
+		/* Advisory non-MAP_FIXED hints above the Direct-VA aperture (e.g. Chromium
+			V8 and PartitionAlloc random 40-bit hints) should still land inside
+			Direct-VA whenever they fit, eliminating memory_slow trampolines on
+			heap/DOM/Skia. For large power-of-2 PROT_NONE reservations (such as
+			PartitionAlloc's 32 GiB aligned GigaCage or V8's 4 GiB/1 TiB cages),
+			honor natural size alignment inside [0, ap) on the first try so the
+			allocator does not reject an unaligned slot and spill above it. */
 		if (p->desktop && reserve && size >= (UINT64_C(1) << 20) &&
-			(size & (size - 1)) == 0 && size <= (C64_APERTURE >> 1)) {
+			(size & (size - 1)) == 0 && size <= (ap >> 1)) {
 			uint64_t aligned_addr;
 			if (free_range_aligned(p, p->mmap_floor, size, size, &aligned_addr) &&
-				aligned_addr <= C64_APERTURE - size) {
+				aligned_addr <= ap - size) {
 				addr = aligned_addr;
 				placed = true;
 			}
 		}
 		if (!placed) {
-			if (p->desktop && addr >= C64_APERTURE && !high_shared && size <= C64_APERTURE)
+			if (p->desktop && addr >= ap && !high_shared && size <= ap)
 				addr = 0;
-			if ((high_shared || (reserve && !addr && size > C64_APERTURE))) {
-				if (!c64_free_range(p, C64_APERTURE, size, &addr))
+			if ((high_shared || (reserve && !addr && size > ap))) {
+				if (!c64_free_range(p, ap, size, &addr))
 					return -C64_ENOMEM;
 			} else if (!addr || !round_page(addr, &addr) || !c64_free_range(p, addr, size, &addr)) {
 				uint64_t start = p->mmap_cursor;
 				if (!c64_free_range(p, start, size, &addr))
 					return -C64_ENOMEM;
-				/* Keep desktop mappings (including V8/PartitionAlloc cages up to 32 GiB
-					and shared compositor/Mojo buffers) inside the Direct-VA aperture by
-					reclaiming freed gaps in [mmap_floor, C64_APERTURE) before spilling above it. */
-				if (p->desktop && size < C64_APERTURE && addr >= C64_APERTURE) {
+				/* Keep desktop mappings (including V8/PartitionAlloc cages and shared
+					compositor/Mojo buffers) inside the Direct-VA aperture by reclaiming
+					freed gaps in [mmap_floor, ap) before spilling above it. */
+				if (p->desktop && size < ap && addr >= ap) {
 					uint64_t low;
 					if (c64_free_range(p, p->mmap_floor, size, &low) &&
-						low <= C64_APERTURE - size)
+						low <= ap - size)
 						addr = low;
 				}
 			}
@@ -260,7 +261,7 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 			sparse_shared = false;
 	}
 	if (!reserve && p->desktop && anon && size >= (UINT64_C(1) << 22) &&
-		(addr >= C64_APERTURE || !c64_backing_fits(p->vm, size, replaced)))
+		(addr >= ap || !c64_backing_fits(p->vm, size, replaced)))
 		reserve = true;
 	if ((reserve || sparse_shared || (fixed && p->sparse_count)) && !c64_sparse_room(p))
 		return -C64_ENOMEM;
@@ -340,7 +341,7 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 	if (file && (perm & C64_PERM_EXEC) && !reserve)
 		c64_vm_register_libc_elf(p->vm, file->host, addr, a[5], size);
 	if (!fixed && !placed && (!p->desktop || !a[0]) && addr + size > p->mmap_cursor &&
-		(!p->desktop || addr + size <= C64_APERTURE))
+		(!p->desktop || addr + size <= ap))
 		p->mmap_cursor = addr + size;
 	return (int64_t)addr;
 }
@@ -391,7 +392,8 @@ int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect) {
 				if (!c64_sparse_set_shared_file(p, addr, next, (uint8_t)perm, ffd, foff))
 					return -C64_ENOMEM;
 			} else if (!perm || (p->desktop && next - addr >= (UINT64_C(1) << 20) &&
-								(addr >= C64_APERTURE || !c64_backing_fits(p->vm, next - addr, 0)))) {
+								(addr >= c64_vm_aperture(p->vm) ||
+								!c64_backing_fits(p->vm, next - addr, 0)))) {
 				if (!c64_sparse_room(p))
 					return -C64_ENOMEM;
 				c64_sparse_set(p, addr, next, (uint8_t)perm);

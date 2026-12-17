@@ -88,11 +88,21 @@ EOF
 #!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
-    if command -v update-binfmts >/dev/null 2>&1 && [ -f /usr/share/binfmts/craft64-aarch64 ]; then
-        update-binfmts --import craft64-aarch64 >/dev/null 2>&1 || true
-    elif [ -x /usr/lib/systemd/systemd-binfmt ] && [ -e /proc/sys/fs/binfmt_misc/register ]; then
-        /usr/lib/systemd/systemd-binfmt /usr/lib/binfmt.d/craft64-aarch64.conf >/dev/null 2>&1 || true
-    fi
+	if command -v update-binfmts >/dev/null 2>&1 && [ -f /usr/share/binfmts/craft64-aarch64 ]; then
+		update-binfmts --import craft64-aarch64 >/dev/null 2>&1 || true
+	elif [ -x /usr/lib/systemd/systemd-binfmt ] && [ -e /proc/sys/fs/binfmt_misc/register ]; then
+		/usr/lib/systemd/systemd-binfmt /usr/lib/binfmt.d/craft64-aarch64.conf >/dev/null 2>&1 || true
+	fi
+	entry=/proc/sys/fs/binfmt_misc/craft64-aarch64
+	if [ -f "$entry" ]; then
+		off=$(awk '/^offset / {print $2; exit}' "$entry" 2>/dev/null || true)
+		magic=$(awk '/^magic / {print tolower($2); exit}' "$entry" 2>/dev/null || true)
+		mask=$(awk '/^mask / {print tolower($2); exit}' "$entry" 2>/dev/null || true)
+		if [ "$off" != "0" ] || [ "$magic" != "7f454c460201010000000000000000000200b700" ] || [ "$mask" != "fffffffffffffffcfffffffffffffffffeffffff" ]; then
+			printf -- '-1\n' > "$entry" 2>/dev/null || true
+			printf 'craft64: rolled back malformed binfmt_misc entry (offset=%s magic=%s mask=%s)\n' "$off" "$magic" "$mask" >&2
+		fi
+	fi
 fi
 EOF
 	chmod 755 "$root/DEBIAN/postinst"
@@ -101,13 +111,13 @@ EOF
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
-    if command -v update-binfmts >/dev/null 2>&1; then
-        update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64 >/dev/null 2>&1 || true
-        update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64-static >/dev/null 2>&1 || true
-    fi
-    if [ -w /proc/sys/fs/binfmt_misc/craft64-aarch64 ]; then
-        printf -- '-1\n' > /proc/sys/fs/binfmt_misc/craft64-aarch64 2>/dev/null || true
-    fi
+	if command -v update-binfmts >/dev/null 2>&1; then
+		update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64 >/dev/null 2>&1 || true
+		update-binfmts --package craft64 --remove craft64-aarch64 /usr/bin/craft64-static >/dev/null 2>&1 || true
+	fi
+	if [ -w /proc/sys/fs/binfmt_misc/craft64-aarch64 ]; then
+		printf -- '-1\n' > /proc/sys/fs/binfmt_misc/craft64-aarch64 2>/dev/null || true
+	fi
 fi
 EOF
 	chmod 755 "$root/DEBIAN/prerm"

@@ -17,16 +17,16 @@
 
 ## Setup
 
-Install locally (requires `$HOME/Applications/android-rootfs` from `./tools/android/setup-rootfs.sh`):
+Install locally (requires `$HOME/Applications/android-rootfs` from `./tools/android/setup.sh rootfs`):
 
 ```sh
-./tools/android/setup-termux.sh
+./tools/android/setup.sh termux
 ```
 
 Or deploy directly to a remote RV64 host:
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-termux.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh termux
 ```
 
 ## Launch & Verification
@@ -45,7 +45,7 @@ craft64 shell android -- cmatrix -b -u 4
 
 ## Desktop Integration
 
-`setup-termux.sh` generates a `128x128` Termux PNG icon (`$HOME/Applications/icons/craft64-android-termux.png` and `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-android-termux.png`), installs `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-termux.desktop`, and copies a desktop shortcut to `$HOME/Desktop/Android-Termux.desktop` (when `$HOME/Desktop` exists). Double-clicking the icon opens a terminal running live `jq`/`lua`/`sqlite3` checks and enters `craft64 shell android`.
+`setup.sh termux` generates a `128x128` Termux PNG icon (`$HOME/Applications/icons/craft64-android-termux.png` and `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-android-termux.png`), installs `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-termux.desktop`, and copies a desktop shortcut to `$HOME/Desktop/Android-Termux.desktop` (when `$HOME/Desktop` exists). Double-clicking the icon opens a terminal running live `jq`/`lua`/`sqlite3` checks and enters `craft64 shell android`.
 
 ## Cleanup
 

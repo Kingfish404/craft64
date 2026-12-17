@@ -309,8 +309,8 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 		rv_alu(e, R_T0, 0, rv_core[0], rv_core[1], 32); /* sub t0, dst, src */
 		fail[nfail++] = rv_edge(e, rv_b(6, R_T0, nreg, 0)); /* bltu (dst-src), n, fail */
 	}
-	/* x0 < C64_APERTURE and (x0 & 4095) + n <= 4096 */
-	rv_shift_i(e, R_T0, rv_core[0], C64_APERTURE_BITS, C64_SHIFT_LSR);
+	/* x0 < aperture and (x0 & 4095) + n <= 4096 */
+	rv_shift_i(e, R_T0, rv_core[0], rv_aperture_bits(e), C64_SHIFT_LSR);
 	fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	rv_shift_i(e, R_T0, rv_core[0], 52, C64_SHIFT_LSL);
 	rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
@@ -329,7 +329,7 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 		fail[nfail++] = rv_edge(e, rv_b(1, R_T1, 0, 0)); /* needs RW, !EXEC, !aliased */
 	}
 	if (two_src) {
-		rv_shift_i(e, R_T0, rv_core[1], C64_APERTURE_BITS, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T0, rv_core[1], rv_aperture_bits(e), C64_SHIFT_LSR);
 		fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		rv_shift_i(e, R_T0, rv_core[1], 52, C64_SHIFT_LSL);
 		rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);

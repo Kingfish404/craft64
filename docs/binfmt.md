@@ -43,3 +43,13 @@ sudo craft64-binfmt unregister --all --systemd
 ```
 
 If another handler such as `qemu-aarch64` is already enabled for AArch64 ELFs, `craft64-binfmt status` prints a warning to stderr; `craft64-binfmt register --systemd` installs `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 after `/usr/lib/binfmt.d/qemu-aarch64.conf` across reboots (Linux `binfmt_misc` matches LIFO), or disable the competing entry before relying on transparent dispatch.
+
+## Fail-closed 20-byte mask and readback verification
+
+Linux `fs/binfmt_misc.c` decodes the `magic` and `mask` fields with C-string hex unescaping (`string_unescape_inplace`) and accepts an entry whenever both decoded lengths are equal. If a shell or script accidentally unescapes `\x00` into a raw NUL byte before writing `/proc/sys/fs/binfmt_misc/register` (for example via `zsh` built-in `echo`, `bash` `echo -e`, or `printf "$line"`), a mask that also has `\x00` at byte 7 (`EI_OSABI`) truncates at the exact same offset as `magic` (7 bytes, `7f454c46020101` / `ffffffffffffff`), dropping `e_machine` (`0x00b7`) and hijacking native RV64 ELF64 executables.
+
+To prevent this permanently:
+
+- **NUL-free 20-byte mask**: `ELF_MASK` uses `\xfc` at byte 7 (`EI_OSABI`), which matches both SYSV (`0x00`) and GNU/Linux (`0x03`) AArch64 ELFs while containing zero `\x00` bytes. If any external command unescapes `\x00`, `magic` truncates to 7 bytes while `mask` stays 20 bytes, so the kernel rejects registration with `-EINVAL`.
+- **Automatic readback and rollback**: `craft64-binfmt register` / `reload` and the `.deb` `postinst` hook immediately read back `/proc/sys/fs/binfmt_misc/craft64-aarch64` to verify `offset 0`, the exact 20-byte AArch64 `magic`, and the exact 20-byte `mask`. Any mismatch triggers an immediate `-1` unregister rollback and aborts before installing a systemd drop-in.
+- **Strict status auditing**: `craft64-binfmt status` (and `status --container`) validates `offset`, `magic`, and `mask` on every check and fails loudly if an entry is truncated or targets the wrong architecture. Always register via `craft64-binfmt register` or `systemd-binfmt` rather than ad-hoc shell `echo` / `printf` redirection.

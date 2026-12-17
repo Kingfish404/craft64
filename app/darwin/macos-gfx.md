@@ -4,10 +4,10 @@ Runs an Apple Silicon `arm64e` macOS Mach-O graphical binary (compiled with `--t
 
 ## 1. Binary Acquisition
 
-Source lives in [darwin_gfx.c](../../tools/darwin/apps/darwin_gfx.c). Build and deploy with [setup-env.sh](../../tools/darwin/setup-env.sh):
+Source lives in [darwin_gfx.c](../../tools/darwin/apps/darwin_gfx.c). Build and deploy with [setup.sh](../../tools/darwin/setup.sh):
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/darwin/setup-env.sh
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh env
 ```
 
 ## 2. Dependencies & Requirements
@@ -17,7 +17,7 @@ RV64_HOST=<user@rv64-host> ./tools/darwin/setup-env.sh
 
 ## 3. Running via `craft64 shell darwin`
 
-`setup-env.sh` installs `$HOME/Applications/darwin/macos-gfx` directly with zero wrapper scripts. Launch it via `craft64 shell darwin --gui`:
+`setup.sh env` installs `$HOME/Applications/darwin/macos-gfx` directly with zero wrapper scripts. Launch it via `craft64 shell darwin --gui`:
 
 ```sh
 craft64 shell darwin --gui -- macos-gfx
@@ -25,7 +25,7 @@ craft64 shell darwin --gui -- macos-gfx
 
 ## 4. Desktop Registration
 
-`setup-env.sh` installs:
+`setup.sh env` installs:
 
 - Icon: `$HOME/Applications/icons/craft64-darwin-gfx.png` and `${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/craft64-darwin-gfx.png`
 - Entry: `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-darwin-gfx.desktop` (`Exec=$HOME/.local/bin/craft64 shell darwin --gui -- macos-gfx`)

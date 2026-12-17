@@ -4,14 +4,14 @@ Builds and runs standalone Apple Silicon macOS (`arm64` and `arm64e`), iOS 17 (`
 
 ## 1. Binary Acquisition
 
-Source lives in [darwin_probe.c](../../tools/darwin/apps/darwin_probe.c). Compile and deploy using [setup-env.sh](../../tools/darwin/setup-env.sh):
+Source lives in [darwin_probe.c](../../tools/darwin/apps/darwin_probe.c). Compile and deploy using [setup.sh](../../tools/darwin/setup.sh):
 
 ```sh
 # Deploy to an RV64 board:
-RV64_HOST=<user@rv64-host> ./tools/darwin/setup-env.sh
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh env
 
 # Or build and install locally:
-./tools/darwin/setup-env.sh
+./tools/darwin/setup.sh env
 ```
 
 Manual cross-build commands (no macOS host required):
@@ -30,7 +30,7 @@ ld64.lld -arch arm64 -platform_version macos 14.0 14.0 -e __start \
 
 ## 3. Running via `craft64 shell darwin`
 
-`setup-env.sh` installs the standalone Mach-O binaries (`macos-probe`, `macos-arm64e-probe`, `ios-probe`, `universal-probe`) directly into `$HOME/Applications/darwin/` with zero wrapper scripts. Run them directly through `craft64 shell darwin`:
+`setup.sh env` installs the standalone Mach-O binaries (`macos-probe`, `macos-arm64e-probe`, `ios-probe`, `universal-probe`) directly into `$HOME/Applications/darwin/` with zero wrapper scripts. Run them directly through `craft64 shell darwin`:
 
 ```sh
 for bin in macos-probe macos-arm64e-probe ios-probe universal-probe; do

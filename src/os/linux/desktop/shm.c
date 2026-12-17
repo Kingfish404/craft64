@@ -23,6 +23,7 @@ static int64_t attach(c64_process *p, int id, uint64_t hint, int flags) {
 	uint64_t size = (ds.shm_segsz + C64_PAGE_SIZE - 1) & ~(uint64_t)(C64_PAGE_SIZE - 1);
 	if (!size || size < ds.shm_segsz || size > p->vm->limit)
 		return -ENOMEM;
+	uint64_t ap = c64_vm_aperture(p->vm);
 	uint64_t addr = hint;
 	bool replace = (flags & SHM_REMAP) != 0;
 	if (replace) {
@@ -30,7 +31,7 @@ static int64_t attach(c64_process *p, int id, uint64_t hint, int flags) {
 			return -EINVAL;
 		if (p->sparse_count && !c64_sparse_room(p))
 			return -ENOMEM;
-	} else if (!c64_free_range(p, hint ? hint : C64_APERTURE, size, &addr) || (hint && addr != hint))
+	} else if (!c64_free_range(p, hint ? hint : ap, size, &addr) || (hint && addr != hint))
 		return hint ? -EINVAL : -ENOMEM;
 	size_t replaced = c64_page_position(p->vm, (addr + size) / C64_PAGE_SIZE) -
 						c64_page_position(p->vm, addr / C64_PAGE_SIZE);
@@ -54,7 +55,7 @@ static int64_t attach(c64_process *p, int id, uint64_t hint, int flags) {
 			stage->pages[i]->shared_writable = (perm & C64_PERM_WRITE) != 0;
 			stage->pages[i]->shm_base = addr;
 		}
-		if (addr < C64_APERTURE) {
+		if (addr < ap) {
 			c64_vm_wrlock(p->vm);
 			c64_direct_close(p->vm, true);
 			c64_vm_unlock(p->vm);
@@ -67,7 +68,7 @@ static int64_t attach(c64_process *p, int id, uint64_t hint, int flags) {
 		return -ENOMEM;
 	if (replace)
 		c64_sparse_edit(p, addr, addr + size, false);
-	if (!hint && addr + size <= C64_APERTURE)
+	if (!hint && addr + size <= ap)
 		p->mmap_cursor = addr + size;
 	return (int64_t)addr;
 }

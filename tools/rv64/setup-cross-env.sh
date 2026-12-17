@@ -56,21 +56,21 @@ fi
 
 if [[ "$DO_ANDROID" == 1 ]]; then
 	echo "==> [2/6] Provisioning Android ARM64 rootfs on $RV64_HOST"
-	"$ROOT/tools/android/setup-rootfs.sh"
+	"$ROOT/tools/android/setup.sh" rootfs
 	echo "==> [3/6] Deploying Android NDK apps & GLES3 3D benchmark on $RV64_HOST"
-	"$ROOT/tools/android/setup-apps.sh"
+	"$ROOT/tools/android/setup.sh" apps
 	echo "==> [4/6] Deploying Termux official aarch64 packages on $RV64_HOST"
-	"$ROOT/tools/android/setup-termux.sh" --no-test
+	"$ROOT/tools/android/setup.sh" termux --no-test
 	if [[ "$DO_LLAMA" == 1 ]]; then
 		echo "==> [5/6] Deploying Android NDK llama.cpp + GGUF model on $RV64_HOST"
-		"$ROOT/tools/android/setup-llama.sh"
+		"$ROOT/tools/android/setup.sh" llama
 	fi
 fi
 
 if [[ "$DO_DARWIN" == 1 ]]; then
 	echo "==> [6/6] Deploying Darwin Mach-O & Homebrew Apple Silicon apps on $RV64_HOST"
-	"$ROOT/tools/darwin/setup-env.sh"
-	"$ROOT/tools/darwin/setup-homebrew.sh" --no-test
+	"$ROOT/tools/darwin/setup.sh" env
+	"$ROOT/tools/darwin/setup.sh" homebrew --no-test
 fi
 
 if [[ "$DO_VERIFY" == 1 ]]; then

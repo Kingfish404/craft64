@@ -15,7 +15,7 @@ typedef struct {
 
 static inline const uint8_t *readable_page_ptr(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
 												uint64_t addr) {
-	if (addr < C64_APERTURE)
+	if (addr < c64_vm_aperture(vm))
 		return (perm[addr >> 12] & C64_PERM_READ) ? (const uint8_t *)(bias + addr) : nullptr;
 	c64_page *p = c64_translate_page(vm, addr >> 12);
 	if (!p || !(p->permissions & C64_PERM_READ))

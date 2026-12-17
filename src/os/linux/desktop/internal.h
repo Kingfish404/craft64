@@ -46,8 +46,9 @@ static inline void c64_desktop_futex_wait_unregister(c64_process *p, c64_thread 
 
 /* Direct-VA fast-path helpers shared between fast_syscall.c and fast_io.c. */
 static inline void *c64_fast_direct_ptr(c64_vm *vm, uint64_t addr, size_t len, bool write) {
+	uint64_t ap = c64_vm_aperture(vm);
 	if (!addr || !vm->direct.mapping || !vm->direct.permissions ||
-		addr >= C64_APERTURE || len > C64_APERTURE - addr)
+		addr >= ap || len > ap - addr)
 		return nullptr;
 	/* Aliased shared pages already have C64_PERM_WRITE cleared in
 		vm->direct.permissions[], so checking perm[pg] is exact per page. */

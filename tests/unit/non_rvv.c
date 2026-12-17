@@ -4,6 +4,7 @@
 #include "compile/backend/rv64/emitter.h"
 #include "core/host/linux/host.h"
 #include "core/vm/vm.h"
+#include <stdlib.h>
 #include <string.h>
 
 static bool is_vector_csr(uint32_t w) {
@@ -36,7 +37,6 @@ static void non_rvv_classifier_and_purity(void) {
 		0x4eb0a820u, /* smaxv s0, v1.4s (bit29=0) */
 		0x6e22d420u, /* faddp v0.4s, v1.4s, v2.4s (VFADD bit29=1) */
 		0x6ea2d420u, /* fabd v0.4s, v1.4s, v2.4s (VFSUB bit29=1) */
-		0x4d40c020u, /* ld1r {v0.16b}, [x1] */
 		0x4c408020u, /* ld2 {v0.16b, v1.16b}, [x1] */
 	};
 	for (size_t i = 0; i < C64_COUNT(rejected); ++i) {
@@ -60,6 +60,7 @@ static void non_rvv_classifier_and_purity(void) {
 		0x4c007020u, /* st1 {v0.16b}, [x1] */
 		0x4d408020u, /* ld1 {v0.s}[0], [x1] */
 		0x4d008020u, /* st1 {v0.s}[0], [x1] */
+		0x4d40c020u, /* ld1r {v0.16b}, [x1] */
 		0xfd400020u, /* ldr d0, [x1] */
 		0xfd000020u, /* str d0, [x1] */
 		0x1e612800u, /* fadd d0, d0, d1 */
@@ -364,11 +365,198 @@ static void non_rvv_scalar_neon_exec(void) {
 	}
 }
 
+static void non_rvv_scalar_neon_ext_exec(void) {
+	c64_test_begin("non-RVV extended scalarized NEON permutes/shifts/widening/int/FP match interpreter");
+	const uint32_t prog[] = {
+		0x4e021823u, /* uzp1 v3.16b, v1.16b, v2.16b */
+		0x4e425824u, /* uzp2 v4.8h, v1.8h, v2.8h */
+		0x4e023825u, /* zip1 v5.16b, v1.16b, v2.16b */
+		0x4e427826u, /* zip2 v6.8h, v1.8h, v2.8h */
+		0x4e822827u, /* trn1 v7.4s, v1.4s, v2.4s */
+		0x4e026828u, /* trn2 v8.16b, v1.16b, v2.16b */
+		0x4e020c29u, /* dup v9.8h, w1 */
+		0x4e20182au, /* rev16 v10.16b, v1.16b */
+		0x4f03f40bu, /* fmov v11.4s, #1.0 */
+		0x6f03f40cu, /* fmov v12.2d, #1.0 */
+		0x5ee2842du, /* add d13, d1, d2 */
+		0x7ee2842eu, /* sub d14, d1, d2 */
+		0x5f43542fu, /* shl d15, d1, #3 */
+		0x4e228430u, /* add v16.16b, v1.16b, v2.16b */
+		0x6e628431u, /* sub v17.8h, v1.8h, v2.8h */
+		0x6e60b832u, /* neg v18.8h, v1.8h */
+		0x4e60b833u, /* abs v19.8h, v1.8h */
+		0x4e629c34u, /* mul v20.8h, v1.8h, v2.8h */
+		0x4ea29434u, /* mla v20.4s, v1.4s, v2.4s */
+		0x6ea29434u, /* mls v20.4s, v1.4s, v2.4s */
+		0x4e205835u, /* cnt v21.16b, v1.16b */
+		0x4e31b836u, /* addv b22, v1.16b */
+		0x4e71b837u, /* addv h23, v1.8h */
+		0x4e626c38u, /* smin v24.8h, v1.8h, v2.8h */
+		0x4e626439u, /* smax v25.8h, v1.8h, v2.8h */
+		0x6e226c3au, /* umin v26.16b, v1.16b, v2.16b */
+		0x6e22643bu, /* umax v27.16b, v1.16b, v2.16b */
+		0x4f13543cu, /* shl v28.8h, v1.8h, #3 */
+		0x6f1b043du, /* ushr v29.8h, v1.8h, #5 */
+		0x4f1c043eu, /* sshr v30.8h, v1.8h, #4 */
+		0x0f08a43fu, /* sxtl v31.8h, v1.8b */
+		0x6f10a423u, /* uxtl2 v3.4s, v1.8h */
+		0x0e221064u, /* saddw v4.8h, v3.8h, v2.8b */
+		0x6e621085u, /* uaddw2 v5.4s, v4.4s, v2.8h */
+		0x0e62c026u, /* smull v6.4s, v1.4h, v2.4h */
+		0x4e628026u, /* smlal2 v6.4s, v1.8h, v2.8h */
+		0x0e212827u, /* xtn v7.8b, v1.8h */
+		0x4f1c8427u, /* shrn2 v7.8h, v1.4s, #4 */
+		0x4f148c28u, /* rshrn2 v8.8h, v1.4s, #12 */
+		0x6ea28c29u, /* cmeq v9.4s, v1.4s, v2.4s */
+		0x4e62342au, /* cmgt v10.8h, v1.8h, v2.8h */
+		0x6e223c2bu, /* cmhs v11.16b, v1.16b, v2.16b */
+		0x4ea28c2cu, /* cmtst v12.4s, v1.4s, v2.4s */
+		0x4ea0a82du, /* cmlt v13.4s, v1.4s, #0 */
+		0x4d40c80eu, /* ld1r {v14.4s}, [x0] */
+		0x4e82942fu, /* sdot v15.4s, v1.16b, v2.16b */
+		0x2e829430u, /* udot v16.2s, v1.8b, v2.8b */
+		0x4f82e831u, /* sdot v17.4s, v1.16b, v2.4b[2] */
+		0x2fa2e832u, /* udot v18.2s, v1.8b, v2.4b[3] */
+		0x4e819421u, /* sdot v1.4s, v1.16b, v1.16b */
+		0xd4000001u, /* svc #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {4096}}, 3) == C64_OK);
+	uint32_t sample = 0x13579bdfu;
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, &sample, sizeof(sample), nullptr) == C64_OK);
+	ref->context.x[0] = 0x50000;
+	ref->context.x[1] = 0x12345678u;
+	ref->context.v[1] = (c64_vector128){UINT64_C(0x8001fffe7fff0003), UINT64_C(0x123456789abcdef0)};
+	ref->context.v[2] = (c64_vector128){UINT64_C(0x7fff00028000fffd), UINT64_C(0xfedcba9876543210)};
+	ref->context.v[15] = (c64_vector128){UINT64_C(0x0000001100000022), UINT64_C(0x0000003300000044)};
+	ref->context.v[16] = (c64_vector128){UINT64_C(0x0000005500000066), UINT64_C(0xdeadbeefcafebabe)};
+	ref->context.v[17] = (c64_vector128){UINT64_C(0xfffffff00000000f), UINT64_C(0x1111111122222222)};
+	ref->context.v[18] = (c64_vector128){UINT64_C(0x0000100000002000), UINT64_C(0x3333333344444444)};
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.jit_stats = true;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view a = c64_engine_run(ref, (c64_budget){true, 128});
+	c64_report_view b = c64_engine_run(jit, (c64_budget){true, 128});
+	C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == C64_EXIT_SYSCALL);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	if (!(jit->jit->flags & C64_RVV))
+		C64_CHECK(c64_engine_jit_stats(jit).fallbacks == 0);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+
+	/* Vector FP extensions: elem mul/fma/fms, fdiv, fcvtl/fcvtn, scvtf/ucvtf/fcvtzs/fcvtzu, fcmp. */
+	const uint32_t fp_ext[] = {
+		0x4f829023u, /* fmul v3.4s, v1.4s, v2.s[0] */
+		0x4fa21023u, /* fmla v3.4s, v1.4s, v2.s[1] */
+		0x4f825823u, /* fmls v3.4s, v1.4s, v2.s[2] */
+		0x6e22fc24u, /* fdiv v4.4s, v1.4s, v2.4s */
+		0x0e617825u, /* fcvtl v5.2d, v1.2s */
+		0x4e617826u, /* fcvtl2 v6.2d, v1.4s */
+		0x0e6168a7u, /* fcvtn v7.2s, v5.2d */
+		0x4e6168c7u, /* fcvtn2 v7.4s, v6.2d */
+		0x4e21d908u, /* scvtf v8.4s, v8.4s */
+		0x6e21d929u, /* ucvtf v9.4s, v9.4s */
+		0x4ea1b82au, /* fcvtzs v10.4s, v1.4s */
+		0x6ea1b82bu, /* fcvtzu v11.4s, v1.4s */
+		0x4e22e42cu, /* fcmeq v12.4s, v1.4s, v2.4s */
+		0x6ea2e42du, /* fcmgt v13.4s, v1.4s, v2.4s */
+		0x6e22e42eu, /* fcmge v14.4s, v1.4s, v2.4s */
+		0x4ea0e82fu, /* fcmlt v15.4s, v1.4s, #0.0 */
+		0xd4000001u,
+	};
+	ref = c64_test_chain_program(0x40000, fp_ext, C64_COUNT(fp_ext));
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	ref->context.v[1] = (c64_vector128){UINT64_C(0x404000003fc00000), UINT64_C(0x4120000040a00000)};
+	ref->context.v[2] = (c64_vector128){UINT64_C(0x400000003f800000), UINT64_C(0x408000003f000000)};
+	ref->context.v[8] = (c64_vector128){UINT64_C(0xfffffff600000005), UINT64_C(0x0000002affffff9c)};
+	ref->context.v[9] = (c64_vector128){UINT64_C(0x0000000300000007), UINT64_C(0x0000010000000000)};
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	a = c64_engine_run(ref, (c64_budget){true, 64});
+	b = c64_engine_run(jit, (c64_budget){true, 64});
+	C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == C64_EXIT_SYSCALL);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr);
+	C64_CHECK(c64_engine_jit_stats(jit).fallbacks == 0);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
+static void strict_align_direct_va_exec(void) {
+	c64_test_begin("C64_STRICT_ALIGN Direct-VA unaligned scalar & Q loads/stores match interpreter");
+	const uint32_t prog[] = {
+		0xf8401002u, /* ldur x2, [x0, #1] */
+		0xb8403003u, /* ldur w3, [x0, #3] */
+		0xb8805004u, /* ldursw x4, [x0, #5] */
+		0x78401005u, /* ldurh w5, [x0, #1] */
+		0x78803006u, /* ldursh x6, [x0, #3] */
+		0xf8001022u, /* stur x2, [x1, #1] */
+		0xb8009023u, /* stur w3, [x1, #9] */
+		0x7800d025u, /* sturh w5, [x1, #13] */
+		0x3cc01000u, /* ldur q0, [x0, #1] */
+		0x3c811020u, /* stur q0, [x1, #17] */
+		0xf9400607u, /* ldr x7, [x16, #8] (aligned, spilled base -> R_T0) */
+		0xf9000627u, /* str x7, [x17, #8] */
+		0xb8726a08u, /* ldr w8, [x16, x18] (aligned computed base) */
+		0xb8326a28u, /* str w8, [x17, x18] */
+		0xd4000001u, /* svc #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_vm_map(ref->vm, (c64_guest_range){{0x50000}, {8192}}, 3) == C64_OK);
+	uint8_t src[64];
+	for (unsigned i = 0; i < sizeof(src); ++i)
+		src[i] = (uint8_t)(0x80u + i * 13u);
+	C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, src, sizeof(src), nullptr) == C64_OK);
+	ref->context.x[0] = 0x50000;
+	ref->context.x[1] = 0x51000;
+	ref->context.x[16] = 0x50000;
+	ref->context.x[17] = 0x51020;
+	ref->context.x[18] = 16;
+	for (int exact = 0; exact < 2; ++exact) {
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		setenv("CRAFT64_TEST_STRICT_ALIGN", "1", 1);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.cache_mode = C64_CACHE_OFF;
+		cfg.jit_stats = exact != 0;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		unsetenv("CRAFT64_TEST_STRICT_ALIGN");
+		c64_engine *ref_run = nullptr;
+		C64_REQUIRE(c64_engine_clone(ref, &ref_run) == C64_OK);
+		c64_report_view a = c64_engine_run(ref_run, (c64_budget){true, 32});
+		c64_report_view b = c64_engine_run(jit, (c64_budget){exact != 0, 32});
+		C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == C64_EXIT_SYSCALL);
+		if (exact)
+			C64_CHECK(c64_engine_jit_stats(jit).direct_faults == 0);
+		C64_CHECK(!memcmp(ref_run->context.x, jit->context.x, sizeof(ref_run->context.x)));
+		C64_CHECK(!memcmp(ref_run->context.v, jit->context.v, sizeof(ref_run->context.v)));
+		uint8_t want[64], got[64];
+		C64_REQUIRE(c64_vm_read(ref_run->vm, 0x51000, want, sizeof(want), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_read(jit->vm, 0x51000, got, sizeof(got), nullptr) == C64_OK);
+		C64_CHECK(!memcmp(want, got, sizeof(want)));
+		c64_engine_destroy(ref_run);
+		c64_engine_destroy(jit);
+	}
+	c64_engine_destroy(ref);
+}
+
 void c64_test_non_rvv(void) {
 	non_rvv_classifier_and_purity();
 	vm_unmap_reclaim_prot_none();
 	if (c64_native_available()) {
 		non_rvv_q_fault_atomicity();
 		non_rvv_scalar_neon_exec();
+		non_rvv_scalar_neon_ext_exec();
+		strict_align_direct_va_exec();
 	}
 }

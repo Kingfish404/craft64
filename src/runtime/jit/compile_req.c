@@ -333,7 +333,7 @@ static uint32_t compute_dead_flags(c64_engine *e, c64_cfg_node *node, const c64_
 					all_int_dead = false;
 				continue;
 			}
-			if (ext_idx < 10 && kills)
+			if (ext_idx < C64_DEAD_SIDE_MAX && kills)
 				dead_side |= UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + ext_idx);
 			++ext_idx;
 		}

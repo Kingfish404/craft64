@@ -552,7 +552,7 @@ void c64_chain_sync(c64_engine *e) {
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
 		((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 		((j->flags & C64_HI_VA) != 0) == hi_va &&
-		(j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) == e->vm->direct.flags;
+		(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags;
 	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
 	uint64_t srx_inval = c64_shared_rx_inval_epoch(j->shared);
 	if (mode_match && j->mapping_epoch == e->vm->mapping_epoch && j->code_epoch == vm_code &&

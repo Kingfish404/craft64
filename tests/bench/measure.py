@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Measure validated release workloads. All durations are monotonic nanoseconds."""
 import argparse
 from datetime import datetime, timezone

@@ -5,7 +5,7 @@
 /* Clang cannot match the two conditional lock operations on threaded. */
 static void warm_atomic_page(c64_exec_state *e, uint64_t addr, unsigned size, bool threaded)
 		C64_NO_THREAD_SAFETY_ANALYSIS {
-	if (!e->on_hi_tlb_fill || addr < C64_APERTURE ||
+	if (!e->on_hi_tlb_fill || addr < c64_vm_aperture(e->vm) ||
 		(addr & (C64_PAGE_SIZE - 1)) + size > C64_PAGE_SIZE)
 		return;
 	if (threaded)
@@ -166,7 +166,7 @@ static c64_exit_kind atomic_threaded(c64_exec_state *e, const c64_helper *h, uin
 		c64_vm_rdunlock(vm);
 		return c64_memory_exit(C64_ERR_NOMEM);
 	}
-	if (addr >= C64_APERTURE && e->on_hi_tlb_fill)
+	if (addr >= c64_vm_aperture(vm) && e->on_hi_tlb_fill)
 		e->on_hi_tlb_fill(e->hook_opaque, page, true);
 	uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 	uint64_t old = 0;

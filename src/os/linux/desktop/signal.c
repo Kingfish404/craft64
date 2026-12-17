@@ -34,8 +34,9 @@ enum {
 };
 
 static inline uint8_t *sig_direct_ptr(c64_vm *vm, uint64_t addr, size_t len, bool write) {
+	uint64_t ap = c64_vm_aperture(vm);
 	if (!addr || !vm->direct.mapping || !vm->direct.permissions ||
-		addr >= C64_APERTURE || len > C64_APERTURE - addr)
+		addr >= ap || len > ap - addr)
 		return nullptr;
 	const uint8_t *perm = vm->direct.permissions;
 	uint64_t first = addr >> 12, last = (addr + len - 1) >> 12;

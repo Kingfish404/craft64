@@ -79,7 +79,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
 					!( (h.id == C64_H_LDR_LITERAL || h.id == C64_H_VLDR_LITERAL) && !a->key.exact &&
-					(pc.value + h.offset) >= C64_APERTURE)) {
+					(pc.value + h.offset) >= c64_aperture_from_flags(a->key.flags))) {
 					bool is_cache = h.id == C64_H_CVAU || h.id == C64_H_CVAC ||
 									h.id == C64_H_CIVAC || h.id == C64_H_IVAU;
 					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDAPR ||

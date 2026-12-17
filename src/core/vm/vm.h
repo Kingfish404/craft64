@@ -55,6 +55,7 @@ struct c64_vm {
 	bool has_aliased C64_MEMBER_GUARDED_BY(lock);
 	bool has_high_va;
 	bool async_signals;
+	bool prefer_wide_aperture;
 	uint32_t shared_ino_counts[2048] C64_MEMBER_GUARDED_BY(lock);
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
@@ -101,15 +102,28 @@ static inline bool c64_page_can_promote(const c64_page *p) {
 static inline bool c64_page_aliased(const c64_page *p) {
 	return p->alias_next && p->alias_next != p;
 }
+static inline unsigned c64_vm_aperture_bits(const c64_vm *vm) {
+	return vm ? c64_direct_aperture_bits(&vm->direct) : C64_APERTURE_BITS;
+}
+static inline uint64_t c64_vm_aperture(const c64_vm *vm) {
+	return vm ? c64_direct_aperture(&vm->direct) : C64_APERTURE;
+}
+static inline uint64_t c64_vm_aperture_pages(const c64_vm *vm) {
+	return vm ? c64_direct_aperture_pages(&vm->direct) : (C64_APERTURE / C64_PAGE_SIZE);
+}
+static inline bool c64_vm_in_aperture(const c64_vm *vm, uint64_t page_number) {
+	return page_number < c64_vm_aperture_pages(vm);
+}
 static inline void c64_vm_note_page_num(c64_vm *vm, uint64_t last_page_num) {
-	if (!c64_in_aperture(last_page_num) && !__atomic_load_n(&vm->has_high_va, __ATOMIC_RELAXED))
+	if (!c64_vm_in_aperture(vm, last_page_num) &&
+		!__atomic_load_n(&vm->has_high_va, __ATOMIC_RELAXED))
 		__atomic_store_n(&vm->has_high_va, true, __ATOMIC_RELEASE);
 }
 extern const uint8_t c64_zero_page[C64_PAGE_SIZE];
 /* Slim pages outside the aperture have no inline storage. Readers can use
 	the shared zero page, but writers and futex waiters need a stable address. */
 static inline bool c64_page_needs_backing(const c64_vm *vm, const c64_page *p) {
-	return p->direct_only && !(vm->direct.alias && c64_in_aperture(p->number)) &&
+	return p->direct_only && !(vm->direct.alias && c64_vm_in_aperture(vm, p->number)) &&
 			!__atomic_load_n(&p->shared_host, __ATOMIC_ACQUIRE);
 }
 static inline void c64_page_mark_dirty(c64_page *p) {
@@ -117,13 +131,13 @@ static inline void c64_page_mark_dirty(c64_page *p) {
 		__atomic_store_n(&p->zero_clean, false, __ATOMIC_RELAXED);
 }
 static inline uint8_t *c64_page_data(const c64_vm *vm, c64_page *p) {
-	if (p->direct_only && !(vm->direct.alias && c64_in_aperture(p->number))) {
+	if (p->direct_only && !(vm->direct.alias && c64_vm_in_aperture(vm, p->number))) {
 		uint8_t *data = __atomic_load_n(&p->shared_host, __ATOMIC_ACQUIRE);
 		return data ? data : (uint8_t *)(uintptr_t)c64_zero_page;
 	}
 	if (p->shared_host)
 		return p->shared_host;
-	if (vm->direct.alias && c64_in_aperture(p->number))
+	if (vm->direct.alias && c64_vm_in_aperture(vm, p->number))
 		return vm->direct.alias + p->number * C64_PAGE_SIZE;
 	return p->data;
 }
@@ -133,7 +147,7 @@ c64_status c64_vm_map_zero_slim(c64_vm *vm, c64_guest_range range, unsigned perm
 /* A direct store updates the dense generation map without chasing a page
 	descriptor. Mapping changes copy the current generations back to pages. */
 static inline uint64_t c64_page_version(const c64_vm *vm, const c64_page *p) {
-	return (vm->direct.generations && c64_in_aperture(p->number))
+	return (vm->direct.generations && c64_vm_in_aperture(vm, p->number))
 				? vm->direct.generations[p->number]
 				: p->generation;
 }

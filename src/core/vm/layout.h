@@ -2,12 +2,9 @@
 #define C64_VM_LAYOUT_H
 
 #include "core/abi/exec_state.h"
+#include "core/abi/va.h"
 #include <stddef.h>
 #include <stdint.h>
-
-#define C64_APERTURE_BITS 35u
-#define C64_APERTURE (UINT64_C(1) << C64_APERTURE_BITS)
-#define C64_APERTURE_HEAD 65536u
 
 typedef struct c64_page {
 	uint64_t number, generation;

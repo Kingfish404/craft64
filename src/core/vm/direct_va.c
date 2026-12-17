@@ -21,6 +21,8 @@
 enum { HEAD = C64_APERTURE_HEAD };
 static pthread_once_t low_hole_once = PTHREAD_ONCE_INIT;
 static bool low_hole_cached;
+static pthread_once_t wide_va_once = PTHREAD_ONCE_INIT;
+static bool wide_va_supported_cached;
 #if defined(__riscv) && defined(SYS_riscv_hwprobe) && defined(RISCV_HWPROBE_KEY_CPUPERF_0)
 static pthread_once_t misalign_once = PTHREAD_ONCE_INIT;
 static bool misalign_traps_cached;
@@ -66,26 +68,84 @@ static bool low_hole(void) {
 	return low_hole_cached;
 }
 
-static bool reserve(c64_direct_va *d, bool exact, uint64_t tail) {
+static void probe_wide_va(void) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+	wide_va_supported_cached = false;
+#else
+	/* Probe whether user VA reaches at least 47-bit (sv48 / x86_64) without
+		relying on /proc/cpuinfo. On sv39 (256 GiB user VA), hints at 16-32 TiB
+		are clamped below 256 GiB. */
+	static const uintptr_t probes[] = {(uintptr_t)(UINT64_C(1) << 45),
+										(uintptr_t)(UINT64_C(1) << 44)};
+	for (unsigned i = 0; i < sizeof(probes) / sizeof(*probes); ++i) {
+		void *p = mmap((void *)probes[i], C64_PAGE_SIZE, PROT_NONE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (p != MAP_FAILED) {
+			bool ok = (uintptr_t)p >= probes[i];
+			munmap(p, C64_PAGE_SIZE);
+			if (ok) {
+				wide_va_supported_cached = true;
+				return;
+			}
+		}
+	}
+#endif
+}
+
+static bool host_supports_wide_va(void) {
+	pthread_once(&wide_va_once, probe_wide_va);
+	return wide_va_supported_cached;
+}
+
+static bool want_wide_aperture(const c64_vm *vm) {
+	const char *env = secure_getenv("CRAFT64_TEST_WIDE_VA");
+	if (env && env[0]) {
+		if (env[0] == '0' || !strcmp(env, "off") || !strcmp(env, "false"))
+			return false;
+		if (env[0] == '1' || !strcmp(env, "on") || !strcmp(env, "true") || !strcmp(env, "42"))
+			return host_supports_wide_va();
+	}
+	return vm && vm->prefer_wide_aperture && host_supports_wide_va();
+}
+
+static bool reserve(c64_direct_va *d, bool exact, uint64_t aperture, uint64_t tail,
+					unsigned extra_flags) {
 	size_t head = exact || tail ? HEAD : 0;
-	size_t length = C64_APERTURE + tail + (exact ? 0 : head) - (exact ? head : 0);
+	size_t length = (size_t)aperture + (size_t)tail + (exact ? 0 : head) - (exact ? head : 0);
 	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-	void *hint = exact ? (void *)(uintptr_t)HEAD : nullptr;
-	void *p = mmap(hint, length, PROT_NONE, flags | (exact ? MAP_FIXED_NOREPLACE : 0), -1, 0);
-	if (p == MAP_FAILED)
-		return false;
-	if (exact && p != hint) {
-		munmap(p, length);
-		return false;
+	void *p = nullptr;
+	if (exact) {
+		/* Reserve in 128 GiB chunks to stay within Linux 6.6 sv48's 256 GiB
+			single-mmap non-zero hint cap while strictly verifying placement. */
+		const size_t chunk = (size_t)128u << 30;
+		size_t done = 0;
+		while (done < length) {
+			size_t step = length - done > chunk ? chunk : length - done;
+			void *want = (void *)((uintptr_t)HEAD + done);
+			void *q = mmap(want, step, PROT_NONE, flags | MAP_FIXED_NOREPLACE, -1, 0);
+			if (q == MAP_FAILED || q != want) {
+				if (q != MAP_FAILED)
+					munmap(q, step);
+				if (done)
+					munmap((void *)(uintptr_t)HEAD, done);
+				return false;
+			}
+			done += step;
+		}
+		p = (void *)(uintptr_t)HEAD;
+	} else {
+		p = mmap(nullptr, length, PROT_NONE, flags, -1, 0);
+		if (p == MAP_FAILED)
+			return false;
 	}
 	d->mapping = p;
 	d->length = length;
 	d->bias = exact ? 0 : (uintptr_t)p + head;
-	d->flags = C64_DIRECT_VA | (exact ? 0u : C64_BIASED);
+	d->flags = (unsigned)C64_DIRECT_VA | extra_flags | (exact ? 0u : (unsigned)C64_BIASED);
 	d->fd = -1;
 	if (tail) {
 		d->flags |= C64_GUARD;
-		if (tail > HEAD)
+		if (tail > HEAD && !(extra_flags & (unsigned)C64_WIDE_APERTURE))
 			d->flags |= C64_INDEX_GUARD;
 	}
 	return true;
@@ -95,9 +155,11 @@ void c64_direct_close(c64_vm *vm, bool preserve) {
 	c64_direct_va *d = &vm->direct;
 	if (!d->mapping)
 		return;
+	const uint64_t ap = c64_vm_aperture(vm);
+	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
 	if (d->alias) {
 		if (preserve)
-			for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+			for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages; ++i) {
 				c64_page *p = vm->pages[i];
 				p->generation = c64_page_version(vm, p);
 				if (!p->shared_host) {
@@ -121,16 +183,16 @@ void c64_direct_close(c64_vm *vm, bool preserve) {
 			orphaned once pages migrate to heap-backed p->data. */
 		if (preserve && vm->before_direct_unmap)
 			vm->before_direct_unmap(vm->before_direct_unmap_ctx, (uintptr_t)d->alias,
-									(uintptr_t)d->alias + C64_APERTURE);
-		munmap(d->alias, C64_APERTURE);
+									(uintptr_t)d->alias + (uintptr_t)ap);
+		munmap(d->alias, (size_t)ap);
 	}
 	if (d->fd >= 0)
 		close(d->fd);
 	munmap(d->mapping, d->length);
 	if (d->generations)
-		munmap(d->generations, (C64_APERTURE / C64_PAGE_SIZE) * sizeof(*d->generations));
+		munmap(d->generations, (size_t)ap_pages * sizeof(*d->generations));
 	if (d->permissions)
-		munmap(d->permissions, C64_APERTURE / C64_PAGE_SIZE);
+		munmap(d->permissions, (size_t)ap_pages);
 	*d = (c64_direct_va){0};
 	++vm->mapping_epoch;
 }
@@ -146,18 +208,20 @@ static int host_protection(unsigned permissions) {
 
 void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (range.size.value > C64_APERTURE - range.start.value ||
+	if (range.size.value > ap - range.start.value ||
 		mprotect((void *)(d->bias + range.start.value), range.size.value, host_protection(permissions)))
 		c64_direct_close(vm, true);
 }
 
 static void direct_map_impl(c64_vm *vm, c64_guest_range range, unsigned permissions, bool zero) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (d->fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
+	if (d->fd < 0 || range.size.value > ap - range.start.value ||
 		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
@@ -181,11 +245,12 @@ void c64_direct_map_nozero(c64_vm *vm, c64_guest_range range, unsigned permissio
 
 void c64_direct_zero(c64_vm *vm, c64_guest_range range) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || d->fd < 0 || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || d->fd < 0 || range.start.value >= ap)
 		return;
 	uint64_t len = range.size.value;
-	if (len > C64_APERTURE - range.start.value)
-		len = C64_APERTURE - range.start.value;
+	if (len > ap - range.start.value)
+		len = ap - range.start.value;
 	if (fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)range.start.value,
 					(off_t)len) != 0 &&
 		d->alias)
@@ -195,9 +260,10 @@ void c64_direct_zero(c64_vm *vm, c64_guest_range range) {
 void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
+	if (fd < 0 || range.size.value > ap - range.start.value ||
 		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
@@ -211,9 +277,10 @@ void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissio
 void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (fd < 0 || range.size.value > C64_APERTURE - range.start.value ||
+	if (fd < 0 || range.size.value > ap - range.start.value ||
 		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
@@ -244,25 +311,27 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 	c64_direct_va *d = &vm->direct;
 	if (!d->mapping || d->fd < 0 || !d->alias)
 		return false;
+	const uint64_t ap = c64_vm_aperture(vm);
+	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
 	int new_fd = memfd_create("craft64-data", MFD_CLOEXEC);
 	if (new_fd < 0)
 		return false;
-	if (ftruncate(new_fd, (off_t)C64_APERTURE) != 0) {
+	if (ftruncate(new_fd, (off_t)ap) != 0) {
 		close(new_fd);
 		return false;
 	}
 	/* Copy only anonymous memfd-backed pages into the child's private memfd via
-		pwrite so peak host VA never maps two C64_APERTURE aliases at once (critical
+		pwrite so peak host VA never maps two aperture aliases at once (critical
 		on 256 GiB sv39 hosts). Demand-paged MAP_PRIVATE file pages and MAP_SHARED
 		pages stay mapped in d->bias untouched without faulting unread pages. */
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number);) {
+	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages;) {
 		c64_page *p = vm->pages[i];
 		if (p->shared_host) {
 			++i;
 			continue;
 		}
 		size_t j = i + 1;
-		while (j < vm->count && c64_in_aperture(vm->pages[j]->number) &&
+		while (j < vm->count && vm->pages[j]->number < ap_pages &&
 				!vm->pages[j]->shared_host && vm->pages[j]->number == p->number + (j - i) &&
 				vm->pages[j]->permissions == p->permissions)
 			++j;
@@ -306,15 +375,11 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 			++copy->remaps;
 		i = j;
 	}
-	void *old_alias = d->alias;
-	munmap(old_alias, C64_APERTURE);
-	void *new_alias =
-		mmap(old_alias, C64_APERTURE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, new_fd, 0);
-	if (new_alias == MAP_FAILED)
-		new_alias =
-			mmap(nullptr, C64_APERTURE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, new_fd, 0);
+	/* Replace d->alias atomically in place so failure never leaves d->alias
+		unmapped before c64_direct_close(vm, true) can preserve backing. */
+	void *new_alias = mmap(d->alias, (size_t)ap, PROT_READ | PROT_WRITE,
+							MAP_SHARED | MAP_NORESERVE | MAP_FIXED, new_fd, 0);
 	if (new_alias == MAP_FAILED) {
-		d->alias = nullptr;
 		close(new_fd);
 		return false;
 	}
@@ -327,9 +392,10 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || range.start.value >= C64_APERTURE)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (range.size.value > C64_APERTURE - range.start.value) {
+	if (range.size.value > ap - range.start.value) {
 		c64_direct_close(vm, true);
 		return;
 	}
@@ -348,7 +414,7 @@ void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {
 
 static void shrink_direct_pages(c64_vm *vm) {
 	size_t count = 0;
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+	for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
 		c64_page *p = vm->pages[i];
 		p->zero_clean = false;
 		if (p->heap_data) {
@@ -371,7 +437,7 @@ static void shrink_direct_pages(c64_vm *vm) {
 						: MAP_FAILED;
 	if (old != MAP_FAILED) {
 		size_t n = 0;
-		for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+		for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
 			c64_page *p = vm->pages[i];
 			if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
 				c64_page *slim = malloc(sizeof(*slim));
@@ -392,7 +458,7 @@ static void shrink_direct_pages(c64_vm *vm) {
 #endif
 		return;
 	}
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+	for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
 		c64_page *p = vm->pages[i];
 		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
 			c64_page *slim = malloc(sizeof(*slim));
@@ -419,62 +485,82 @@ static int find_ro_file(const c64_vm *vm, uint64_t page_num, uint64_t *file_off_
 	return -1;
 }
 
-void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
-	if (mode == C64_VA_AUTO) {
-		const char *value = secure_getenv("CRAFT64_TEST_VA");
-		static const char *const names[] = {"auto", "exact", "biased", "no-guard", "portable"};
-		for (unsigned i = 1; value && i < sizeof(names) / sizeof(*names); ++i)
-			if (!strcmp(value, names[i]))
-				mode = (c64_va_mode)i;
-	}
-	if (mode == C64_VA_AUTO && host_traps_misaligned())
-		return;
-	if (vm->direct.mapping || mode == C64_VA_PORTABLE || sysconf(_SC_PAGESIZE) != C64_PAGE_SIZE)
-		return;
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number); ++i) {
+static bool direct_strict_align(void) {
+	const char *env = secure_getenv("CRAFT64_TEST_STRICT_ALIGN");
+	if (env && env[0])
+		return env[0] == '1' || !strcmp(env, "on") || !strcmp(env, "true");
+	return host_traps_misaligned();
+}
+
+static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
+	const uint64_t ap = wide ? C64_WIDE_APERTURE_SIZE : C64_APERTURE;
+	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
+	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages; ++i) {
 		c64_page *p = vm->pages[i];
 		if (!p->private_file && !c64_page_can_promote(p))
-			return;
+			return false;
 	}
 	c64_direct_va *d = &vm->direct;
 	uint64_t saved_epoch = vm->mapping_epoch;
-	const uint64_t tails[] = {(UINT64_C(1) << 35) + HEAD, HEAD, 0};
-	for (unsigned biased = 0; biased < 2 && !d->mapping; ++biased) {
-		if ((!biased && (mode == C64_VA_BIASED || mode == C64_VA_NO_GUARD ||
-						(vm->count && vm->pages[0]->number < HEAD / C64_PAGE_SIZE) || !low_hole())) ||
-			(biased && mode == C64_VA_EXACT))
-			continue;
-		for (unsigned i = mode == C64_VA_NO_GUARD ? 2u : 0u; i < 3; ++i)
-			if (reserve(d, !biased, tails[i]))
+	if (wide) {
+		if (mode == C64_VA_BIASED || mode == C64_VA_NO_GUARD ||
+			(vm->count && vm->pages[0]->number < HEAD / C64_PAGE_SIZE) || !low_hole())
+			return false;
+		/* Wide 42-bit aperture intentionally omits C64_INDEX_GUARD (only keeps
+			C64_GUARD HEAD tail) so indexed pointer proofs remain sound. */
+		const uint64_t wide_tails[] = {HEAD, 0};
+		for (unsigned i = 0; i < 2; ++i)
+			if (reserve(d, true, ap, wide_tails[i], (unsigned)C64_WIDE_APERTURE))
 				break;
+	} else {
+		const uint64_t tails[] = {(UINT64_C(1) << 35) + HEAD, HEAD, 0};
+		for (unsigned biased = 0; biased < 2 && !d->mapping; ++biased) {
+			if ((!biased && (mode == C64_VA_BIASED || mode == C64_VA_NO_GUARD ||
+							(vm->count && vm->pages[0]->number < HEAD / C64_PAGE_SIZE) ||
+							!low_hole())) ||
+				(biased && mode == C64_VA_EXACT))
+				continue;
+			for (unsigned i = mode == C64_VA_NO_GUARD ? 2u : 0u; i < 3; ++i)
+				if (reserve(d, !biased, ap, tails[i], 0u))
+					break;
+		}
 	}
 	if (!d->mapping)
-		return;
+		return false;
+	if (direct_strict_align())
+		d->flags |= C64_STRICT_ALIGN;
 	int fd = memfd_create("craft64-data", MFD_CLOEXEC);
 	if (fd < 0)
 		goto fail;
-	if (ftruncate(fd, (off_t)C64_APERTURE))
+	if (ftruncate(fd, (off_t)ap))
 		goto fail;
 	void *alias =
-		mmap(nullptr, C64_APERTURE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+		mmap(nullptr, (size_t)ap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
 	if (alias == MAP_FAILED)
 		goto fail;
 	d->alias = alias;
-	void *gens = mmap(nullptr, (C64_APERTURE / C64_PAGE_SIZE) * sizeof(*d->generations),
+	void *gens = mmap(nullptr, (size_t)ap_pages * sizeof(*d->generations),
 						PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (gens == MAP_FAILED)
 		goto fail;
 	d->generations = gens;
 	/* Vector memory checks permissions densely. Allocating the map with the
 		aperture keeps it a structural change, made only under the VM lock. */
-	void *perms = mmap(nullptr, C64_APERTURE / C64_PAGE_SIZE, PROT_READ | PROT_WRITE,
+	void *perms = mmap(nullptr, (size_t)ap_pages, PROT_READ | PROT_WRITE,
 						MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (perms != MAP_FAILED)
 		d->permissions = perms;
+#ifdef MADV_NOHUGEPAGE
+	/* Prevent THP=[always] hosts (e.g. Titan) from inflating sparse metadata
+		pages by 512x or triggering 2 MiB STLB regressions on metadata lookups. */
+	(void)madvise(gens, (size_t)ap_pages * sizeof(*d->generations), MADV_NOHUGEPAGE);
+	if (perms != MAP_FAILED)
+		(void)madvise(perms, (size_t)ap_pages, MADV_NOHUGEPAGE);
+#endif
 	/* Install consecutive equally protected pages with a single mapping. Read-only
 		file-backed ELF segments map directly via MAP_PRIVATE to share kernel page
 		cache across processes without dirtying craft64-data memfd. */
-	for (size_t i = 0; i < vm->count && c64_in_aperture(vm->pages[i]->number);) {
+	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages;) {
 		c64_page *p = vm->pages[i];
 		uint64_t ro_off = 0, ro_end = 0;
 		int ro_fd = p->private_file ? find_ro_file(vm, p->number, &ro_off, &ro_end) : -1;
@@ -489,7 +575,7 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 						q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
 			}
 			++j;
-			if (j >= vm->count || !c64_in_aperture(vm->pages[j]->number) ||
+			if (j >= vm->count || vm->pages[j]->number >= ap_pages ||
 				vm->pages[j]->number != p->number + j - i ||
 				vm->pages[j]->permissions != p->permissions)
 				break;
@@ -525,12 +611,28 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 	d->fd = fd;
 	c64_vm_close_ro_files(vm);
 	shrink_direct_pages(vm);
-	return;
+	return true;
 fail:
 	if (fd >= 0)
 		close(fd);
 	c64_direct_close(vm, false);
 	vm->mapping_epoch = saved_epoch;
+	return false;
+}
+
+void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
+	if (mode == C64_VA_AUTO) {
+		const char *value = secure_getenv("CRAFT64_TEST_VA");
+		static const char *const names[] = {"auto", "exact", "biased", "no-guard", "portable"};
+		for (unsigned i = 1; value && i < sizeof(names) / sizeof(*names); ++i)
+			if (!strcmp(value, names[i]))
+				mode = (c64_va_mode)i;
+	}
+	if (vm->direct.mapping || mode == C64_VA_PORTABLE || sysconf(_SC_PAGESIZE) != C64_PAGE_SIZE)
+		return;
+	if (want_wide_aperture(vm) && open_aperture(vm, mode, true))
+		return;
+	(void)open_aperture(vm, mode, false);
 }
 
 /* Reuse old_vm's Direct-VA aperture, memfd, alias, generations and permissions
@@ -549,17 +651,20 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 		!old_vm->direct.alias || !old_vm->direct.generations || !old_vm->direct.permissions ||
 		new_vm->direct.mapping)
 		return false;
+	if ((old_vm->direct.flags & C64_WIDE_APERTURE) && !want_wide_aperture(new_vm))
+		return false;
 	if (!(old_vm->direct.flags & C64_BIASED) && new_vm->count &&
 		new_vm->pages[0]->number < HEAD / C64_PAGE_SIZE)
 		return false;
-	for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number); ++i) {
+	const uint64_t ap_pages = c64_vm_aperture_pages(old_vm);
+	for (size_t i = 0; i < new_vm->count && new_vm->pages[i]->number < ap_pages; ++i) {
 		c64_page *p = new_vm->pages[i];
 		if (!p->private_file && !c64_page_can_promote(p))
 			return false;
 	}
 	c64_direct_va *d = &old_vm->direct;
 	size_t ni = 0;
-	for (size_t i = 0; i < old_vm->count && c64_in_aperture(old_vm->pages[i]->number);) {
+	for (size_t i = 0; i < old_vm->count && old_vm->pages[i]->number < ap_pages;) {
 		c64_page *p = old_vm->pages[i];
 		while (ni < new_vm->count && new_vm->pages[ni]->number < p->number)
 			++ni;
@@ -569,7 +674,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 			continue;
 		}
 		size_t j = i + 1;
-		while (j < old_vm->count && c64_in_aperture(old_vm->pages[j]->number) &&
+		while (j < old_vm->count && old_vm->pages[j]->number < ap_pages &&
 				old_vm->pages[j]->number == p->number + (j - i)) {
 			while (ni < new_vm->count && new_vm->pages[ni]->number < old_vm->pages[j]->number)
 				++ni;
@@ -594,7 +699,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 	new_vm->direct = *d;
 	*d = (c64_direct_va){0};
 	c64_direct_va *nd = &new_vm->direct;
-	for (size_t i = 0; i < new_vm->count && c64_in_aperture(new_vm->pages[i]->number);) {
+	for (size_t i = 0; i < new_vm->count && new_vm->pages[i]->number < ap_pages;) {
 		c64_page *p = new_vm->pages[i];
 		int want_prot = host_protection(p->permissions);
 		uint64_t ro_off = 0, ro_end = 0;
@@ -616,7 +721,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 					memcpy(dst, src, C64_PAGE_SIZE);
 			}
 			++j;
-			if (j >= new_vm->count || !c64_in_aperture(new_vm->pages[j]->number) ||
+			if (j >= new_vm->count || new_vm->pages[j]->number >= ap_pages ||
 				new_vm->pages[j]->number != p->number + j - i ||
 				host_protection(new_vm->pages[j]->permissions) != want_prot)
 				break;

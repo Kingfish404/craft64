@@ -24,7 +24,7 @@ static inline unsigned c64_hi_tlb_access(c64_jit *j, const c64_vm *vm, c64_page 
 		flags |= C64_HI_FAST_WRITE;
 		c64_page_mark_dirty(p);
 	}
-	if (flags && !c64_in_aperture(p->number) && j && !j->exact)
+	if (flags && !c64_vm_in_aperture(vm, p->number) && j && !j->exact)
 		c64_hi_tlb_fill(j, vm, p, fast, flags);
 	return flags;
 }

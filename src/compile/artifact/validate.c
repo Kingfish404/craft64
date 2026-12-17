@@ -54,7 +54,9 @@ c64_status c64_artifact_check_layout(const c64_artifact *a) {
 		(!(k->flags & C64_CHAIN) || (k->flags & C64_OPEN_BUDGET) || k->exact)) ||
 		((k->flags & C64_FAST_STORES) && !(k->flags & C64_CHAIN)) ||
 		((k->flags & C64_HI_VA) && (!(k->flags & C64_CHAIN) || k->exact)) ||
-		((k->flags & (C64_BIASED | C64_GUARD)) && !(k->flags & C64_DIRECT_VA)) ||
+		((k->flags & (C64_BIASED | C64_GUARD | C64_WIDE_APERTURE | C64_STRICT_ALIGN)) &&
+		!(k->flags & C64_DIRECT_VA)) ||
+		((k->flags & C64_WIDE_APERTURE) && (k->flags & C64_INDEX_GUARD)) ||
 		((k->flags & C64_INDEX_GUARD) && !(k->flags & C64_GUARD)) ||
 		((k->flags & C64_DIRECT_VA) && !(k->flags & C64_CHAIN)) || !k->mapping_epoch ||
 		!k->generation || !a->word_count || a->word_count > C64_CODE_WORDS ||

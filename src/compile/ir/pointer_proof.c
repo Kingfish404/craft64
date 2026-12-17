@@ -87,7 +87,7 @@ static uint64_t value_bound(const c64_ir *u, const c64_ir_op *p, unsigned depth)
 /* Only an entry import or low constant can discharge an entry guard. An SSA
 	definition derived after a guest write needs a fresh effective-address check. */
 bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed_guard,
-							c64_pointer_proof *proof) {
+							uint64_t aperture, c64_pointer_proof *proof) {
 	const c64_ir_op *p = def(u, access->a);
 	uint64_t offset = 0;
 	c64_value index_reg = 0;
@@ -153,7 +153,7 @@ bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed
 					cand_index = idx->dst;
 				}
 			}
-			if ((base_op->tag == C64_IR_CONST && base_op->imm < C64_APERTURE) ||
+			if ((base_op->tag == C64_IR_CONST && base_op->imm < aperture) ||
 				unmodified_import(u, base_op)) {
 				index_reg = cand_index;
 				index_shift = cand_shift;
@@ -170,7 +170,7 @@ bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed
 	}
 	if (offset > 16384 && offset < (uint64_t)-INT64_C(16384))
 		return false;
-	if (p->tag == C64_IR_CONST && p->imm < C64_APERTURE) {
+	if (p->tag == C64_IR_CONST && p->imm < aperture) {
 		*proof = (c64_pointer_proof){p->dst, index_reg, (int64_t)offset, index_shift, indexed, true, index_sxtw};
 		return true;
 	}

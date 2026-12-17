@@ -12,10 +12,13 @@ From a workstation with `clang`, `ld64.lld`, and `llvm-lipo` installed:
 
 ```sh
 # Deploy standalone Darwin Mach-O environment & graphical demo:
-RV64_HOST=<user@rv64-host> ./tools/darwin/setup-env.sh
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh env
 
 # Provision upstream Homebrew for Apple Silicon (arm64_sequoia) bottles:
-RV64_HOST=<user@rv64-host> ./tools/darwin/setup-homebrew.sh
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh homebrew
+
+# Or run both together:
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh all
 
 # Or provision CRaft64 + Android + Darwin together and verify on hardware:
 RV64_HOST=<user@rv64-host> ./tools/rv64/setup-cross-env.sh --verify

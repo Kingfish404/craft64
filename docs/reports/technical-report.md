@@ -144,7 +144,7 @@ flowchart TD
 
 ### 4.1 实验平台与评估方法
 
-[五引擎基准](../testing/benchmarks.md#native-rv64-performance)使用[同一套启动脚本](../../tests/bench/rv64-suite.sh)和[统计程序](../../tests/bench/rv64-suite.py)。以下两个平台均有 8 个核心，RVV 向量寄存器长度为 256 位。表中的摘要是受测 `craft64` 可执行文件 SHA-256 的前 16 位十六进制字符。
+[五引擎基准](../testing/benchmarks.md#native-rv64-performance)使用同一套[基准启动与统计程序](../../tests/bench/rv64-suite.py)。以下两个平台均有 8 个核心，RVV 向量寄存器长度为 256 位。表中的摘要是受测 `craft64` 可执行文件 SHA-256 的前 16 位十六进制字符。
 
 | 平台 | 记录频率 | Linux | QEMU | CRaft64 摘要 |
 | --- | ---: | --- | --- | --- |

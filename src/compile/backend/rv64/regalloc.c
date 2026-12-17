@@ -41,6 +41,7 @@ static void build_scratch_info(const rv_emitter *e, const c64_ir *u, rv_scratch_
 					n0 = n1 = n2 = n3 = n4 = (uint16_t)i;
 				} else if (a4_always || !e->guarded[i] ||
 							(p->alignment > 1 && !e->aligned[i]) ||
+							(rv_has(e, C64_STRICT_ALIGN) && p->size > 1 && !e->aligned[i]) ||
 							(p->tag == C64_IR_STORE && !skip_gen)) {
 					n4 = (uint16_t)i;
 				}
@@ -686,7 +687,8 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 					(q->tag == C64_IR_ROR && rv_has(e, C64_ZBB)) ||
 					q->tag == C64_IR_EXTEND ||
 					(q->tag == C64_IR_LOAD && rv_has(e, C64_DIRECT_VA) && !u->vector_prefix &&
-						!e->art->key.exact && e->guarded[nxt] && !e->displacement[nxt]));
+						!e->art->key.exact && e->guarded[nxt] && !e->displacement[nxt] &&
+						!(rv_has(e, C64_STRICT_ALIGN) && q->size > 1 && !e->aligned[nxt])));
 				if (a0_safe) {
 					e->locations[v - 1] = R_A0;
 					continue;

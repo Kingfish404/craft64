@@ -24,9 +24,9 @@ From a development workstation with SSH access to the RV64 board (or locally on 
 RV64_HOST=<user@rv64-host> ./tools/rv64/setup-cross-env.sh --verify
 
 # Or provision Android components independently:
-RV64_HOST=<user@rv64-host> ./tools/android/setup-rootfs.sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-atl.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh rootfs
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh apps
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh atl
 ```
 
 ## Runtime Tuning Variables

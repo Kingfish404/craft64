@@ -23,13 +23,13 @@
 Install locally:
 
 ```sh
-./tools/darwin/setup-homebrew.sh
+./tools/darwin/setup.sh homebrew
 ```
 
 Or deploy directly to a remote RV64 host:
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/darwin/setup-homebrew.sh
+RV64_HOST=<user@rv64-host> ./tools/darwin/setup.sh homebrew
 ```
 
 ## Usage & Verification
@@ -57,7 +57,7 @@ craft64 shell darwin tty-clock -c -s -C 6
 
 ## Desktop Integration
 
-`setup-homebrew.sh` installs `Homebrew macOS` (`$HOME/Desktop/macOS-Homebrew.desktop`) and `Tetris` (`$HOME/Desktop/Tetris.desktop`). Both launch via `craft64 shell darwin`, which puts `brew` and every installed Apple Silicon command shim in `$HOME/.brew-macos/shims/` onto `PATH` without polluting `$HOME/.local/bin/`.
+`setup.sh homebrew` installs `Homebrew macOS` (`$HOME/Desktop/macOS-Homebrew.desktop`) and `Tetris` (`$HOME/Desktop/Tetris.desktop`). Both launch via `craft64 shell darwin`, which puts `brew` and every installed Apple Silicon command shim in `$HOME/.brew-macos/shims/` onto `PATH` without polluting `$HOME/.local/bin/`.
 
 ## Cleanup
 

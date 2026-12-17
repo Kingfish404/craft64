@@ -302,7 +302,8 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			!(defer_fma && h.id == C64_H_FMADD) &&
 			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF && h.id != C64_H_VFP_PRECISION)
 			reads_fpsr = true;
-		if (!has_rvv && ((h.id >= C64_H_VFADD && h.id <= C64_H_VFMLS) || h.id == C64_H_UQADD_SUB))
+		if (!has_rvv && ((h.id >= C64_H_VFADD && h.id <= C64_H_VFMLS) || h.id == C64_H_UQADD_SUB ||
+						h.id == C64_H_VFP_PRECISION))
 			reads_fpsr = true;
 		if (has_rvv && (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
 						h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM))

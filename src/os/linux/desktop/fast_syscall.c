@@ -161,7 +161,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			cmd != FUTEX_CMP_REQUEUE && cmd != FUTEX_WAKE_OP)
 			return false;
 		if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
-			if (vm->direct.mapping && vm->direct.permissions && a[0] < C64_APERTURE &&
+			if (vm->direct.mapping && vm->direct.permissions && a[0] < c64_vm_aperture(vm) &&
 				(vm->direct.permissions[a[0] >> 12] & C64_PERM_READ)) {
 				const uint32_t *du = (const uint32_t *)(vm->direct.bias + a[0]);
 				if (__atomic_load_n(du, __ATOMIC_ACQUIRE) != (uint32_t)a[2]) {
@@ -218,7 +218,8 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		int64_t rc = 0;
 		for (;;) {
 			bool had_direct = vm->direct.alias != nullptr;
-			bool pin_page = !had_direct || pg->shared_host != nullptr || !c64_in_aperture(pg->number);
+			bool pin_page = !had_direct || pg->shared_host != nullptr ||
+							!c64_vm_in_aperture(vm, pg->number);
 			if (pin_page)
 				__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 			if (had_direct)
@@ -654,7 +655,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 					return true;
 				}
 				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
-				if (!vm->direct.alias || !c64_in_aperture(pg->number) ||
+				if (!vm->direct.alias || !c64_vm_in_aperture(vm, pg->number) ||
 					__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
 					__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 					held[pinned++] = pg;

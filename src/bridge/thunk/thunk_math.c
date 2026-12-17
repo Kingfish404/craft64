@@ -321,7 +321,7 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 		if (!vm->wall_clock || !x1)
 			return 0;
 		uint8_t *dst = nullptr;
-		if (x1 < C64_APERTURE - sizeof(struct timespec) &&
+		if (x1 < c64_vm_aperture(vm) - sizeof(struct timespec) &&
 			(x1 >> 12) == ((x1 + sizeof(struct timespec) - 1) >> 12) &&
 			(perm[x1 >> 12] & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE) {
 			dst = (uint8_t *)(bias + x1);

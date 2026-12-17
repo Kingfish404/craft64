@@ -46,7 +46,7 @@ bench: rv64-release-rva23 bench-inputs ## Record standalone RVA23 release benchm
 		RESULTS_DIR="$(RESULTS_DIR)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" \
 		BENCH_RV64_CC="$(RV64_CC)" BENCH_AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
 		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" EMBENCH_GSF="$(EMBENCH_GSF)" \
-		BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" tests/bench/record.sh
+		BENCH_FLAGS="$(RELEASE_FLAGS) $(RVA23_CFLAGS)" python3 tests/bench/measure.py all
 
 ##@ Install & Packaging
 # End-user runtime tarballs (no tests, fixtures, benchmarks or source trees).

@@ -2,6 +2,7 @@
 #define C64_RV64_EMITTER_H
 #include "compile/backend/rv64/rv64.h"
 #include "core/abi/rv64_abi.h"
+#include "core/abi/va.h"
 
 /* Private state for lowering one already lifted unit. */
 enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128, RV_SPARSE_FAULT_OPS = 32 };
@@ -121,7 +122,7 @@ typedef struct {
 	uint16_t dead_const_end[RV_VALUES];
 	uint8_t flag_mode[RV_VALUES];
 	struct rv_cold_access {
-		uint32_t op, point, fault, resume, commit, bail, pair_second, slow[4];
+		uint32_t op, point, fault, resume, commit, bail, misalign, pair_second, slow[4];
 		uint32_t q_dirty, q_loaded;
 		uint32_t f_dirty, f_double;
 		unsigned count;
@@ -270,5 +271,11 @@ void rv_select(rv_emitter *e, const c64_ir *u);
 static inline void rv_f_mark_used(rv_emitter *e, unsigned fr) {
 	if (fr >= 10u && fr < 18u)
 		e->f_ever_used = true;
+}
+static inline unsigned rv_aperture_bits(const rv_emitter *e) {
+	return c64_aperture_bits_from_flags(e->art->key.flags);
+}
+static inline uint64_t rv_aperture(const rv_emitter *e) {
+	return c64_aperture_from_flags(e->art->key.flags);
 }
 #endif

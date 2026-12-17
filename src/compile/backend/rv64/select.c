@@ -162,8 +162,9 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 			if (!e->locations[av - 1]) {
 				const c64_ir_op *ad = &e->unit->ops[e->unit->definitions[av - 1]];
 				uint64_t addr = ad->imm + (uint64_t)(int64_t)e->displacement[op_idx];
-				if (ad->tag == C64_IR_CONST && addr < C64_APERTURE &&
-					(p->alignment <= 1 || (addr & (p->alignment - 1)) == 0)) {
+				if (ad->tag == C64_IR_CONST && addr < rv_aperture(e) &&
+					(p->alignment <= 1 || (addr & (p->alignment - 1)) == 0) &&
+					(!rv_has(e, C64_STRICT_ALIGN) || p->size <= 1 || (addr & (p->size - 1)) == 0)) {
 					uint64_t hi = (addr + 0x800u) & ~UINT64_C(0xfff);
 					int64_t lo = (int64_t)(addr - hi);
 					if ((int64_t)(int32_t)hi == (int64_t)hi && lo >= -2048 && lo <= 2047) {

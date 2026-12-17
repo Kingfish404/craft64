@@ -24,7 +24,7 @@ CRaft64 treats translation correctness, signal-safe fault recovery, W^X integrit
 | `tests/integration/` | End-to-end runners for packaged RV64 smoke (`rv64-smoke.sh`) and wire-artifact cross-version verification (`wire.sh`) |
 | `tests/formal/` | Dual-solver Z3 + cvc5 SMT-LIB2 theorem prover (`prove.py`) and exhaustive C23 implementation invariant checker (`check_impl.c`) |
 | `tests/fuzz/` | Five Clang libFuzzer harnesses, shared structured AArch64/CFG generator (`fuzz_gen.h`), native RV64 differential/MT fuzzer (`rv64_diff_fuzz.c`), and fleet orchestrator (`fleet.sh`) |
-| `tests/bench/` | Reproducible benchmark runners (`rv64-suite.sh`, `coremark.sh`, `embench.sh`, `neon.sh`, `startup.sh`, `ab.sh`, `measure.py`, `record.sh`, `scalar-pairs.py`) |
+| `tests/bench/` | Reproducible benchmark runners (`rv64-suite.py`, `measure.py`, `scalar-pairs.py`) |
 | `tests/concurrency/` | Multi-threaded desktop concurrency, futex, signal, and `fork`/`exec` stress tests |
 | `tests/apps/`, `tests/games/`, `tests/weixin/` | Desktop application, FEX/game, and runtime compatibility smoke scripts |
 | `tests/coremark/`, `tests/embench/`, `tests/neon/`, `tests/sysperf/` | Guest AArch64 benchmark workloads (CPU, vector, and syscall/IPC latency) |

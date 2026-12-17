@@ -127,7 +127,8 @@ void c64_media_clear(c64_vm *vm, media_kind kind) {
 }
 
 bool c64_media_map(c64_vm *vm, media_buffer *buf, size_t size, bool writable) {
-	if (!size || vm->limit <= C64_APERTURE || size > vm->limit - C64_APERTURE ||
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!size || vm->limit <= ap || size > vm->limit - ap ||
 		size > SIZE_MAX - (C64_PAGE_SIZE - 1))
 		return false;
 	size = (size + C64_PAGE_SIZE - 1) & ~(size_t)(C64_PAGE_SIZE - 1);

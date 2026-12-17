@@ -21,7 +21,7 @@ Reports per-scene FPS, average frame time (ms), hardware `GL_RENDERER`/`GL_VERSI
 ## Setup
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh apps
 ```
 
 ## Launch & Verification
@@ -36,7 +36,7 @@ CRAFT64_EGL_SURFACELESS=1 craft64 shell android --gui -- gles3-bench --frames 12
 
 ## Desktop Integration
 
-`setup-apps.sh` installs a `128x128` icon (`craft64-android-gles3-bench.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-gles3-bench.desktop`, and `$HOME/Desktop/Android-GLES3-Bench.desktop` (alongside `$HOME/Desktop/Android-GLES3.desktop`).
+`setup.sh apps` installs a `128x128` icon (`craft64-android-gles3-bench.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-gles3-bench.desktop`, and `$HOME/Desktop/Android-GLES3-Bench.desktop` (alongside `$HOME/Desktop/Android-GLES3.desktop`).
 
 ## Cleanup
 

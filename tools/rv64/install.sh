@@ -3,7 +3,10 @@
 # Auto-detects the target board's ISA tier (rv64gc, rva22, or rva23) via /proc/cpuinfo so
 # the same script works across SpacemiT K1/K3, SiFive P550, XuanTie C920, and generic RV64 hosts.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+# shellcheck source=tools/lib/common.sh
+source "$ROOT/tools/lib/common.sh"
 
 RV64_HOST=${RV64_HOST:-}
 if [[ -z $RV64_HOST ]]; then
@@ -14,16 +17,9 @@ RV64_REMOTE_DIR=${RV64_REMOTE_DIR:-${K3_REMOTE_DIR:-'~/craft64-install-src'}}
 RV64_PREFIX=${RV64_PREFIX:-${K3_PREFIX:-'~/.local'}}
 RV64_CROSS=${RV64_CROSS:-${K3_CROSS:-1}}
 RV64_CROSS_CC=${RV64_CROSS_CC:-${K3_CROSS_CC:-}}
-if [[ -z $RV64_CROSS_CC ]]; then
-	for cand in riscv64-linux-gnu-gcc-16 riscv64-linux-gnu-gcc-15 riscv64-linux-gnu-gcc-14 riscv64-linux-gnu-gcc; do
-		if command -v "$cand" >/dev/null 2>&1; then
-			RV64_CROSS_CC=$cand
-			break
-		fi
-	done
-	RV64_CROSS_CC=${RV64_CROSS_CC:-riscv64-linux-gnu-gcc}
-fi
-RV64_CROSS_AR=${RV64_CROSS_AR:-${K3_CROSS_AR:-$(command -v riscv64-linux-gnu-gcc-ar >/dev/null 2>&1 && echo riscv64-linux-gnu-gcc-ar || echo riscv64-linux-gnu-ar)}}
+RV64_CROSS_AR=${RV64_CROSS_AR:-${K3_CROSS_AR:-}}
+c64_resolve_cross_cc
+c64_resolve_cross_ar
 RV64_CC=${RV64_CC:-${K3_CC:-}}
 RV64_PROFILE=${RV64_PROFILE:-auto}
 RV64_CFLAGS=${RV64_CFLAGS:-${K3_CFLAGS:-}}
@@ -36,19 +32,12 @@ RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
 
 # Resolve the target ISA flags from the remote host when not explicitly overridden.
 if [[ -z $RV64_CFLAGS ]]; then
-	if [[ $RV64_PROFILE == auto ]]; then
-		remote_isa=$(ssh -- "$RV64_HOST" "awk -F: '/^isa[[:space:]]*:/ {gsub(/[[:space:]]/, \"\", \$2); print tolower(\$2); exit}' /proc/cpuinfo" 2>/dev/null || true)
-		resolved_profile=$(RV64_PROFILE=auto tools/rv64/detect-isa.sh --profile --isa "$remote_isa")
-		RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
-	else
-		resolved_profile=$(RV64_PROFILE="$RV64_PROFILE" tools/rv64/detect-isa.sh --profile)
-		RV64_CFLAGS=$(RV64_PROFILE="$resolved_profile" tools/rv64/detect-isa.sh --cflags)
-	fi
+	c64_resolve_rv64_tier "$ROOT" "$RV64_PROFILE" "$RV64_HOST"
+	resolved_profile=$C64_RV64_PROFILE
+	RV64_CFLAGS=$C64_RV64_CFLAGS
 else
 	resolved_profile=${RV64_PROFILE}
-	if [[ $resolved_profile == auto ]]; then
-		resolved_profile=custom
-	fi
+	[[ $resolved_profile == auto ]] && resolved_profile=custom
 fi
 printf 'Target %s: profile=%s flags="%s"\n' "$RV64_HOST" "$resolved_profile" "$RV64_CFLAGS"
 

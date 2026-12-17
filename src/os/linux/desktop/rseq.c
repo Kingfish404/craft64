@@ -70,8 +70,9 @@ bool c64_rseq_interrupt(c64_thread *t) {
 	uint64_t ptr = 0;
 	uint64_t field = t->rseq_area + offsetof(guest_rseq, cs);
 	c64_vm *vm = t->process->vm;
+	uint64_t ap = c64_vm_aperture(vm);
 	if (!vm->remote && vm->direct.mapping && vm->direct.permissions &&
-		field < C64_APERTURE && sizeof(ptr) <= C64_APERTURE - field &&
+		field < ap && sizeof(ptr) <= ap - field &&
 		(vm->direct.permissions[field >> 12] & C64_PERM_READ)) {
 		memcpy(&ptr, (const void *)(vm->direct.bias + field), sizeof(ptr));
 	} else if (!c64_desktop_read(t->process, field, &ptr, sizeof(ptr))) {

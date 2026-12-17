@@ -208,10 +208,10 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 		uint64_t version = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
 		f->mutation = version;
 		__atomic_store_n(&p->generation, version, __ATOMIC_RELAXED);
-		if (vm->direct.generations && c64_in_aperture(p->number))
+		if (vm->direct.generations && c64_vm_in_aperture(vm, p->number))
 			__atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELAXED);
 	}
-	if (!(f->exact & 1u) && f->jit && !c64_in_aperture(p->number)) {
+	if (!(f->exact & 1u) && f->jit && !c64_vm_in_aperture(vm, p->number)) {
 		c64_hi_tlb_access(f->jit, vm, p, threaded);
 		f->hi_tlb = f->jit->hi_tlb;
 	}

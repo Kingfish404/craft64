@@ -47,7 +47,7 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 	uint64_t first = UINT64_MAX, last = 0;
 	do {
 		__atomic_store_n(&p->generation, version, __ATOMIC_SEQ_CST);
-		if (vm->direct.generations && c64_in_aperture(p->number))
+		if (vm->direct.generations && c64_vm_in_aperture(vm, p->number))
 			__atomic_store_n(&vm->direct.generations[p->number], version, __ATOMIC_RELEASE);
 		if ((p->permissions & C64_PERM_EXEC) &&
 			__atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST)) {
@@ -206,6 +206,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	copy->code_epoch = source->code_epoch;
 	copy->exec_map_epoch = source->exec_map_epoch;
 	copy->has_high_va = __atomic_load_n(&source->has_high_va, __ATOMIC_ACQUIRE);
+	copy->prefer_wide_aperture = source->prefer_wide_aperture;
 	copy->thunk_hooks = __atomic_load_n(&source->thunk_hooks, __ATOMIC_ACQUIRE);
 	copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
 	if (source->count) {
@@ -217,7 +218,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	while (copy->count < source->count) {
 		c64_page *src = source->pages[copy->count];
 		bool zero = src->zero_clean && !source->direct.mapping &&
-					!(source->direct.alias && c64_in_aperture(src->number));
+					!(source->direct.alias && c64_vm_in_aperture(source, src->number));
 		bool slim = zero && src->direct_only;
 		c64_page *p = slim   ? calloc(1, sizeof(*p))
 						: zero ? calloc(1, C64_PAGE_FULL_SIZE)
@@ -252,7 +253,7 @@ uint64_t c64_vm_mapping_epoch(const c64_vm *vm) {
 uint64_t c64_vm_page_generation(c64_vm *vm, uint64_t address) {
 	c64_vm_rdlock(vm);
 	uint64_t num = address / C64_PAGE_SIZE;
-	if (vm->direct.generations && vm->direct.permissions && c64_in_aperture(num) &&
+	if (vm->direct.generations && vm->direct.permissions && c64_vm_in_aperture(vm, num) &&
 		vm->direct.permissions[num]) {
 		uint64_t generation = __atomic_load_n(&vm->direct.generations[num], __ATOMIC_ACQUIRE);
 		c64_vm_rdunlock(vm);

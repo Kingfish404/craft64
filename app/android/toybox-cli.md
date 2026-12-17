@@ -4,20 +4,20 @@ Runs genuine ARM64 Android 13 (API 33) Bionic dynamic binaries (`linker64`, `lib
 
 ## 1. Binary & Rootfs Acquisition
 
-Provision `$HOME/Applications/android-rootfs` without `root` privileges using [setup-rootfs.sh](../../tools/android/setup-rootfs.sh):
+Provision `$HOME/Applications/android-rootfs` without `root` privileges using [setup.sh](../../tools/android/setup.sh):
 
 ```sh
 # Locally:
-./tools/android/setup-rootfs.sh
+./tools/android/setup.sh rootfs
 
 # Or deploy from a workstation to an RV64 board:
-RV64_HOST=<user@rv64-host> ./tools/android/setup-rootfs.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh rootfs
 ```
 
 To also install the NDK threading, TLS, `dlopen`/`dlclose` reload, and C++ exception verification utility (`ndk-check`), run:
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh apps
 ```
 
 ## 2. Dependencies & Rootfs Requirements
@@ -31,7 +31,7 @@ RV64_HOST=<user@rv64-host> ./tools/android/setup-apps.sh
 
 ## 3. Running via `craft64 shell android`
 
-`tools/android/setup-apps.sh` installs `ndk-check` alongside `/system/bin/toybox` inside `$HOME/Applications/android-rootfs/system/bin/`. Both are invoked directly through `craft64 shell android`:
+`tools/android/setup.sh apps` installs `ndk-check` alongside `/system/bin/toybox` inside `$HOME/Applications/android-rootfs/system/bin/`. Both are invoked directly through `craft64 shell android`:
 
 ```sh
 # 1. Verify Bionic dynamic linking (with and without host libc/libm thunks):

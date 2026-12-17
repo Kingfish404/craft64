@@ -10,10 +10,10 @@
 
 static_assert(sizeof(wchar_t) == 4);
 
-static bool pages_readable(const uint8_t *perm, uint64_t addr, uint64_t n) {
+static bool pages_readable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint64_t n) {
 	if (!n)
 		return true;
-	if (addr >= C64_APERTURE || n > C64_APERTURE - addr)
+	if (addr >= ap || n > ap - addr)
 		return false;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
 	for (uint64_t p = first; p <= last; ++p)
@@ -22,10 +22,10 @@ static bool pages_readable(const uint8_t *perm, uint64_t addr, uint64_t n) {
 	return true;
 }
 
-static bool pages_writable(const uint8_t *perm, uint64_t addr, uint64_t n) {
+static bool pages_writable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint64_t n) {
 	if (!n)
 		return true;
-	if (addr >= C64_APERTURE || n > C64_APERTURE - addr)
+	if (addr >= ap || n > ap - addr)
 		return false;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
 	for (uint64_t p = first; p <= last; ++p)
@@ -43,8 +43,9 @@ bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 		return true;
 	if (n - 1 > UINT64_MAX - addr)
 		return false;
-	if (addr < C64_APERTURE && n <= C64_APERTURE - addr) {
-		if (write ? !pages_writable(perm, addr, n) : !pages_readable(perm, addr, n))
+	uint64_t ap = c64_vm_aperture(vm);
+	if (addr < ap && n <= ap - addr) {
+		if (write ? !pages_writable(perm, ap, addr, n) : !pages_readable(perm, ap, addr, n))
 			return false;
 		out->host = (uint8_t *)(bias + addr);
 		return true;
@@ -112,7 +113,7 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 			return 0;
 		uintptr_t bias = f->bias;
 		uint8_t *dst = nullptr;
-		if (x1 < C64_APERTURE - sizeof(struct timespec) &&
+		if (x1 < c64_vm_aperture(vm) - sizeof(struct timespec) &&
 			(x1 >> 12) == ((x1 + sizeof(struct timespec) - 1) >> 12) &&
 			(perm[x1 >> 12] & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE) {
 			dst = (uint8_t *)(bias + x1);

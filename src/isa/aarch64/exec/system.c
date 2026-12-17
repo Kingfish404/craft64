@@ -33,8 +33,9 @@ static inline uint64_t pac_strip_inst(uint64_t ptr) {
 
 static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n)
 		C64_REQUIRES_SHARED(vm->lock) {
-	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= C64_APERTURE ||
-		n > C64_APERTURE - addr)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= ap ||
+		n > ap - addr)
 		return false;
 	const uint8_t *perm = vm->direct.permissions;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
@@ -52,8 +53,9 @@ static bool mops_direct_write_ok(c64_vm *vm, uint64_t addr, uint64_t n)
 }
 
 static bool mops_direct_read_ok(const c64_vm *vm, uint64_t addr, uint64_t n) {
-	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= C64_APERTURE ||
-		n > C64_APERTURE - addr)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (vm->remote || !vm->direct.mapping || !vm->direct.permissions || addr >= ap ||
+		n > ap - addr)
 		return false;
 	const uint8_t *perm = vm->direct.permissions;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
@@ -166,9 +168,9 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		if (!n)
 			break;
 		bool backward = !fwd_only && dst > src && (dst - src) < n;
+		uint64_t ap = c64_vm_aperture(e->vm);
 		if (!e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions &&
-			dst < C64_APERTURE && src < C64_APERTURE && n <= C64_APERTURE - dst &&
-			n <= C64_APERTURE - src) {
+			dst < ap && src < ap && n <= ap - dst && n <= ap - src) {
 			c64_vm_rdlock(e->vm);
 			if (mops_direct_write_ok(e->vm, dst, n) && mops_direct_read_ok(e->vm, src, n)) {
 				if (__atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX) {
@@ -235,8 +237,9 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 			c->nzcv = 0;
 		if (!n)
 			break;
+		uint64_t ap = c64_vm_aperture(e->vm);
 		if (!e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions &&
-			dst < C64_APERTURE && n <= C64_APERTURE - dst) {
+			dst < ap && n <= ap - dst) {
 			c64_vm_rdlock(e->vm);
 			if (mops_direct_write_ok(e->vm, dst, n)) {
 				if (__atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX) {

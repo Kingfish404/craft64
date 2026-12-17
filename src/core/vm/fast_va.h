@@ -22,8 +22,16 @@ static inline uint8_t c64_direct_perm_bits(unsigned perm, bool aliased) {
 	return (uint8_t)perm;
 }
 
-static inline bool c64_in_aperture(uint64_t page_number) {
-	return page_number < C64_APERTURE / C64_PAGE_SIZE;
+static inline unsigned c64_direct_aperture_bits(const c64_direct_va *d) {
+	return d ? c64_aperture_bits_from_flags(d->flags) : C64_APERTURE_BITS;
+}
+
+static inline uint64_t c64_direct_aperture(const c64_direct_va *d) {
+	return d ? c64_aperture_from_flags(d->flags) : C64_APERTURE;
+}
+
+static inline uint64_t c64_direct_aperture_pages(const c64_direct_va *d) {
+	return c64_direct_aperture(d) / C64_PAGE_SIZE;
 }
 
 #endif

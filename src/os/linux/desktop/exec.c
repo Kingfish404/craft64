@@ -295,6 +295,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		(void)c64_arena_pool_trim(0);
 	}
 	c64_jit *j = cur->engine->jit;
+	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;
 	bool try_rebind = j && !j->exact && p->vm->direct.mapping;

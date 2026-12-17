@@ -3,6 +3,8 @@
 # with host workspace 9p sharing, SSH forwarding, and VNC forwarding.
 set -euo pipefail
 REPO_ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+# shellcheck source=tools/lib/common.sh
+source "$REPO_ROOT/tools/lib/common.sh"
 
 VM_DIR=${RV64_VM_DIR:-$REPO_ROOT/build/rv64-vm}
 BASE_IMG="$VM_DIR/noble-server-cloudimg-riscv64.img"
@@ -42,18 +44,7 @@ EOF
 }
 
 resolve_cpu() {
-	local tier=$1 vlen=$2
-	case "$tier" in
-		gc|rv64gc)
-			if [[ $vlen != 0 ]]; then echo "rv64,v=true,vext_spec=v1.0,vlen=$vlen"; else echo "rv64"; fi ;;
-		rva22)
-			if [[ $vlen != 0 ]]; then echo "rv64,zba=true,zbb=true,zbs=true,v=true,vext_spec=v1.0,vlen=$vlen"
-			else echo "rv64,zba=true,zbb=true,zbs=true"; fi ;;
-		rva23)
-			if [[ $vlen != 0 ]]; then echo "rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=$vlen"
-			else echo "rv64,zba=true,zbb=true,zbs=true,zicond=true"; fi ;;
-		*) echo "qemu-vm.sh: unsupported --tier '$tier'" >&2; exit 2 ;;
-	esac
+	c64_qemu_cpu "$1" "$2" rv64
 }
 
 ssh_opts() {

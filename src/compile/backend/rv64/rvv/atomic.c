@@ -207,7 +207,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	/* Load base address into R_A1. */
 	if (h->id == C64_H_LDR_LITERAL || h->id == C64_H_VLDR_LITERAL) {
 		uint64_t lit_addr = e->unit->origins[i].pc.value + h->offset;
-		if (lit_addr >= C64_APERTURE && !e->art->key.exact) {
+		if (lit_addr >= rv_aperture(e) && !e->art->key.exact) {
 			/* High-VA literal pool load (e.g. FEX/V8 JIT code above 64 GiB): use
 				memory_slow (which hits hi_tlb inline) instead of deopting. */
 			if (h->id == C64_H_VLDR_LITERAL) {
@@ -280,7 +280,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 		if (!skip_gen)
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T4, 0, 0));
 
-		rv_shift_i(e, R_T1, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T1, R_A1, rv_aperture_bits(e), C64_SHIFT_LSR);
 		if (!e->art->key.exact) {
 			vc->hi_tlb_br = rv_edge(e, rv_b(1, R_T1, 0, 0));
 			vc->has_hi_tlb = true;
@@ -378,7 +378,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	if (ptr_checked) {
 		rv_move(e, R_A2, R_A1);
 	} else {
-		rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T0, R_A1, rv_aperture_bits(e), C64_SHIFT_LSR);
 		if (!e->art->key.exact) {
 			vc->hi_tlb_br = rv_edge(e, rv_b(1, R_T0, 0, 0));
 			vc->has_hi_tlb = true;
@@ -660,7 +660,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 		/* Even when old != expected, AArch64 CAS still requires write permission
 			on the target page. For high-VA hits, hi_tlb already verified FAST_WRITE
 			above; only low-VA direct-aperture hits probe direct.permissions[]. */
-		rv_shift_i(e, R_T0, R_A1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T0, R_A1, rv_aperture_bits(e), C64_SHIFT_LSR);
 		uint32_t hi_verified = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		rv_shift_i(e, R_A3, R_A1, 12, C64_SHIFT_LSR);
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, permissions)));

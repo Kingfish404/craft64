@@ -260,7 +260,8 @@ void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool w
 	if (check - 1 > UINT64_MAX - guest_addr)
 		return nullptr;
 	const uint8_t *perm = vm->direct.permissions;
-	if (perm && guest_addr < C64_APERTURE && check <= C64_APERTURE - guest_addr) {
+	uint64_t ap = c64_vm_aperture(vm);
+	if (perm && guest_addr < ap && check <= ap - guest_addr) {
 		uint64_t first = guest_addr >> 12, last = (guest_addr + check - 1) >> 12;
 		for (uint64_t p = first; p <= last; ++p) {
 			if (write) {
@@ -311,7 +312,7 @@ static uint64_t c64_thunk_h2g(c64_native_frame *f, const void *host_ptr) {
 	if (!host_ptr)
 		return 0;
 	uintptr_t p = (uintptr_t)host_ptr;
-	if (p >= f->bias && p - f->bias < C64_APERTURE)
+	if (p >= f->bias && p - f->bias < c64_vm_aperture(f->vm))
 		return (uint64_t)(p - f->bias);
 	return (uint64_t)p;
 }
@@ -339,7 +340,7 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 		arena_cursor = 0;
 	uint64_t gaddr = C64_THUNK_ARENA_BASE + arena_cursor;
 	bool copied = false;
-	if (vm->direct.permissions && gaddr < C64_APERTURE &&
+	if (vm->direct.permissions && gaddr < c64_vm_aperture(vm) &&
 		(vm->direct.permissions[gaddr >> 12] & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
 			(C64_PERM_READ | C64_PERM_WRITE)) {
 		memcpy((void *)(vm->direct.bias + gaddr), host_str, len);

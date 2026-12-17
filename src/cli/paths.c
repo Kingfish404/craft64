@@ -151,6 +151,7 @@ void c64_cli_probe_binary(const c64_image_config *image, c64_guest_probe *out) {
 		goto done;
 	uint16_t e_type = c64_load_le16(hdr + 16);
 	uint16_t e_machine = c64_load_le16(hdr + 18);
+	out->elf_machine = e_machine;
 	uint32_t e_version = c64_load_le32(hdr + 20);
 	uint64_t e_phoff = c64_load_le64(hdr + 32);
 	uint16_t e_ehsize = c64_load_le16(hdr + 52);

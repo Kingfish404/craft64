@@ -33,7 +33,7 @@ static uint32_t side_zext_mask(const rv_emitter *e, const struct rv_side_exit *s
 static bool side_can_defer_flags(const rv_emitter *e, const struct rv_side_exit *se, uint32_t zext,
 								unsigned ext_idx, bool is_external) {
 	bool hint_ok = is_external
-						? (ext_idx < 10 &&
+						? (ext_idx < C64_DEAD_SIDE_MAX &&
 							(e->art->key.flags & (UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + ext_idx))) != 0)
 						: rv_has(e, C64_DEAD_INT_SIDES);
 	if (se->fallback_nzcv || !se->defer_in_stub || e->art->key.exact || !hint_ok ||

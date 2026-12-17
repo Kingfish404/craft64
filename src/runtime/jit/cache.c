@@ -119,8 +119,7 @@ void c64_jit_fork_child(c64_jit *j) {
 bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 	if (!j || !vm || !vm->direct.mapping)
 		return false;
-	if ((j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) !=
-		vm->direct.flags)
+	if ((j->flags & C64_DIRECT_FLAGS) != vm->direct.flags)
 		return false;
 	c64_shared_rx_fork_child_keep(j->shared);
 	j->mapping_epoch = vm->mapping_epoch;
@@ -145,7 +144,7 @@ void c64_jit_reset_exec(c64_jit *j) {
 	j->mapping_epoch = 0;
 	j->code_epoch = 0;
 	j->exec_map_epoch = 0;
-	j->flags &= ~(unsigned)(C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD);
+	j->flags &= ~C64_DIRECT_FLAGS;
 }
 
 static bool current(const c64_engine *e, const c64_jit_block *b, uint64_t generation) {
@@ -160,7 +159,7 @@ static bool current(const c64_engine *e, const c64_jit_block *b, uint64_t genera
 static inline uint64_t fast_page_generation(c64_vm *vm, uint64_t address) {
 	uint64_t num = address / C64_PAGE_SIZE;
 	if (c64_vm_gate_held) {
-		if (vm->direct.generations && vm->direct.permissions && c64_in_aperture(num) &&
+		if (vm->direct.generations && vm->direct.permissions && c64_vm_in_aperture(vm, num) &&
 			vm->direct.permissions[num])
 			return __atomic_load_n(&vm->direct.generations[num], __ATOMIC_ACQUIRE);
 		c64_page *p = c64_translate_page(vm, num);
@@ -589,6 +588,8 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
 	bool hi_va = !j->exact && ((j->desktop && threaded) ||
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
+	if (j->desktop)
+		e->vm->prefer_wide_aperture = true;
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |

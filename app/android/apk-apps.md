@@ -40,13 +40,13 @@ Each Android APK lives in its own version-free directory while sharing `$HOME/Ap
 Provision locally (provisions `atl-rootfs`, downloads RAR and Vector Pinball, writes `app.json`, and calls `craft64 app register`):
 
 ```sh
-./tools/android/setup-atl.sh
+./tools/android/setup.sh atl
 ```
 
 Or deploy directly to a remote RV64 host:
 
 ```sh
-RV64_HOST=<user@rv64-host> ./tools/android/setup-atl.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh atl
 ```
 
 Or install any local `.apk` file directly:

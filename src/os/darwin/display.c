@@ -209,8 +209,9 @@ static bool ensure_shm(darwin_display *d, unsigned int w, unsigned int h) {
 }
 
 static const uint8_t *direct_read_ptr(const c64_vm *vm, uint64_t gaddr, size_t bytes) {
-	if (!vm || !vm->direct.permissions || !bytes || gaddr >= C64_APERTURE ||
-		bytes > C64_APERTURE - gaddr)
+	uint64_t ap = c64_vm_aperture(vm);
+	if (!vm || !vm->direct.permissions || !bytes || gaddr >= ap ||
+		bytes > ap - gaddr)
 		return nullptr;
 	uint64_t first = gaddr >> 12, last = (gaddr + bytes - 1u) >> 12;
 	for (uint64_t pg = first; pg <= last; ++pg)

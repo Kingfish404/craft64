@@ -871,6 +871,66 @@ static void rootfs_cross_host_symlink_discovery(void) {
 	(void)rmdir(dir);
 }
 
+static bool binfmt_pattern_matches(const uint8_t hdr[20], const uint8_t magic[20],
+								const uint8_t mask[20]) {
+	for (size_t i = 0; i < 20u; ++i)
+		if ((hdr[i] & mask[i]) != (magic[i] & mask[i]))
+			return false;
+	return true;
+}
+
+static void binfmt_mask_and_wrong_arch_probe(void) {
+	c64_test_begin("fail-closed 20-byte binfmt_misc mask and wrong-arch ELF machine probe");
+	static const uint8_t elf_magic[20] = {
+		0x7fu, 'E', 'L', 'F', 0x02u, 0x01u, 0x01u, 0x00u, 0x00u, 0x00u,
+		0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0x00u, 0xb7u, 0x00u,
+	};
+	static const uint8_t elf_mask[20] = {
+		0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xfcu, 0xffu, 0xffu,
+		0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xfeu, 0xffu, 0xffu, 0xffu,
+	};
+
+	/* Mask must contain zero NUL bytes so accidental NUL-unescaping fails closed in the kernel
+		(strlen(magic)=7 != strlen(mask)=20 -> -EINVAL). */
+	size_t magic_nul_len = 0, mask_nul_len = 0;
+	while (magic_nul_len < sizeof(elf_magic) && elf_magic[magic_nul_len] != 0u)
+		++magic_nul_len;
+	while (mask_nul_len < sizeof(elf_mask) && elf_mask[mask_nul_len] != 0u)
+		++mask_nul_len;
+	C64_CHECK(magic_nul_len == 7u && mask_nul_len == 20u && magic_nul_len != mask_nul_len);
+
+	/* Matches AArch64 ET_EXEC/ET_DYN for both SYSV (0) and GNU/Linux (3) EI_OSABI. */
+	uint8_t hdr[20] = {0};
+	memcpy(hdr, elf_magic, sizeof(hdr));
+	C64_CHECK(binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+	hdr[7] = 3u; /* ELFOSABI_GNU */
+	C64_CHECK(binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+	hdr[16] = 3u; /* ET_DYN */
+	C64_CHECK(binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+
+	/* Must reject RV64 (EM_RISCV=243), x86_64 (EM_X86_64=62), and relocatable ET_REL (1). */
+	hdr[18] = 0xf3u;
+	C64_CHECK(!binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+	hdr[18] = 0x3eu;
+	C64_CHECK(!binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+	hdr[18] = 0xb7u;
+	hdr[16] = 1u; /* ET_REL */
+	C64_CHECK(!binfmt_pattern_matches(hdr, elf_magic, elf_mask));
+
+	/* c64_cli_probe_binary records non-AArch64 e_machine for binfmt misconfiguration hints. */
+	char dir[] = "/tmp/craft64-arch-XXXXXX";
+	C64_REQUIRE(mkdtemp(dir) != nullptr);
+	char rv_elf[192];
+	C64_REQUIRE(snprintf(rv_elf, sizeof(rv_elf), "%s/rv64.elf", dir) > 0);
+	write_minimal_elf_dyn(rv_elf, 243u);
+	c64_image_config img = {.program = rv_elf};
+	c64_guest_probe probe;
+	c64_cli_probe_binary(&img, &probe);
+	C64_CHECK(probe.abi == C64_GUEST_UNKNOWN && probe.elf_machine == 243u);
+	(void)unlink(rv_elf);
+	(void)rmdir(dir);
+}
+
 void c64_test_binfmt(void) {
 	binfmt_cli_modes();
 	binfmt_program_fd_exec();
@@ -880,6 +940,7 @@ void c64_test_binfmt(void) {
 	binfmt_profile_ini_unit();
 	probe_pt_interp_edge_cases();
 	rootfs_cross_host_symlink_discovery();
+	binfmt_mask_and_wrong_arch_probe();
 #ifdef __linux__
 	x86_runner_dispatch_unit();
 #endif

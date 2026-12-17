@@ -143,7 +143,7 @@ typedef struct {
 	bool indexed, constant, index_sxtw;
 } c64_pointer_proof;
 bool c64_ir_pointer_proof(const c64_ir *u, const c64_ir_op *access, bool indexed_guard,
-							c64_pointer_proof *proof);
+							uint64_t aperture, c64_pointer_proof *proof);
 void c64_ir_fold(c64_ir *unit);
 typedef uint8_t c64_upper;
 enum { C64_UPPER_UNKNOWN, C64_UPPER_ZERO, C64_UPPER_SIGN, C64_UPPER_DEAD };

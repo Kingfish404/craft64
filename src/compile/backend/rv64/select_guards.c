@@ -164,7 +164,7 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 	if (!check)
 		return 0;
 	unsigned n = 0;
-	const unsigned bits = C64_APERTURE_BITS;
+	const unsigned bits = rv_aperture_bits(e);
 	if (words) {
 		pointer_guard(e, words, 0, 31);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
@@ -251,7 +251,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			if (!u->vector_prefix && !e->guarded[i])
 				continue;
 			c64_pointer_proof proof;
-			if (!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), &proof))
+			if (!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), rv_aperture(e), &proof))
 				continue;
 			if (!proof.constant &&
 				(vec_writes & (UINT32_C(1) << u->ops[u->definitions[proof.base - 1]].reg)))
@@ -337,7 +337,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 							!e->guarded[j])
 							continue;
 						c64_pointer_proof proof;
-						if (!c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), &proof) ||
+						if (!c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), rv_aperture(e), &proof) ||
 							proof.constant || proof.offset < -4096 || proof.offset > 4096)
 							continue;
 						bool ok_ptr =
@@ -372,7 +372,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 						if ((q->tag != C64_IR_LOAD && q->tag != C64_IR_STORE) || !e->guarded[j])
 							continue;
 						c64_pointer_proof proof;
-						if (c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), &proof) &&
+						if (c64_ir_pointer_proof(u, q, rv_has(e, C64_INDEX_GUARD), rv_aperture(e), &proof) &&
 							!proof.constant && !proof.indexed && proof.offset >= -4096 &&
 							proof.offset <= 4096 &&
 							u->ops[u->definitions[proof.base - 1]].reg == g) {
@@ -487,7 +487,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 													: (~written | loop_proven)));
 		uint32_t natural = check & e->aligned_bases;
 		if (natural) {
-			rv_li(e, R_T2, (UINT64_MAX << C64_APERTURE_BITS) | (e->alignment - 1u));
+			rv_li(e, R_T2, (UINT64_MAX << rv_aperture_bits(e)) | (e->alignment - 1u));
 			pointer_guard(e, natural, R_T2, 0);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
@@ -509,7 +509,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 		check &= ~scaled;
 		if (check) {
-			pointer_guard(e, check, 0, C64_APERTURE_BITS);
+			pointer_guard(e, check, 0, rv_aperture_bits(e));
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 	}
@@ -540,7 +540,7 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 			continue;
 		const c64_ir_op *ad = &u->ops[u->definitions[av - 1]];
 		uint64_t addr = ad->imm + (uint64_t)(int64_t)e->displacement[i];
-		if (ad->tag != C64_IR_CONST || addr >= C64_APERTURE ||
+		if (ad->tag != C64_IR_CONST || addr >= rv_aperture(e) ||
 			(p->alignment > 1 && (addr & (p->alignment - 1)) != 0))
 			continue;
 		uint64_t hi = (addr + 0x800u) & ~UINT64_C(0xfff);

@@ -735,6 +735,7 @@ static bool emit_scalar_neon_arith(rv_emitter *e, const c64_helper *h) {
 
 void rv_v_scalar_neon_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	if (emit_scalar_neon_bitwise(e, h) || emit_scalar_neon_move_perm(e, h) ||
+		rv_v_scalar_neon_ext_emit(e, h) || rv_v_scalar_neon_fp_ext_emit(e, h, i) ||
 		emit_scalar_neon_arith(e, h))
 		return;
 	if (h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS) {

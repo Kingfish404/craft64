@@ -339,4 +339,49 @@ void c64_test_artifact(void) {
 	C64_CHECK(c64_artifact_validate(&a) == C64_OK);
 	r.key.flags = C64_CHAIN;
 	C64_CHECK(c64_jit_compile(&r, &a, targets, &count) == C64_ERR_FORMAT);
+
+	c64_test_begin("wide direct-VA flags validate, reject index-guard, and emit 42-bit checks");
+	c64_frozen wr = {.profile = c64_profile_default(),
+					.key = {.abi = C64_NATIVE_ABI, .pc = {0x2000}, .generation = 1,
+							.mapping_epoch = 1,
+							.flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_WIDE_APERTURE,
+							.count = 2,
+							.source = {0xf9400001, 0xd65f03c0}}}; /* ldr x1, [x0]; ret */
+	C64_REQUIRE(c64_profile_identity(&wr.profile, &wr.key.profile) == C64_OK);
+	c64_artifact wa, wdec;
+	uint8_t wwire[C64_ART_WIRE_MAX];
+	size_t wused = 0;
+	C64_REQUIRE(c64_jit_compile(&wr, &wa, targets, &count) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&wa) == C64_OK);
+	bool saw_srli42 = false, saw_srli35 = false;
+	for (uint32_t i = 0; i < wa.word_count; ++i) {
+		rv_decoded d;
+		if (rv_decode_isa(wa.words[i], wa.key.flags, &d) && d.opcode == RV_IMM && d.f3 == 5 &&
+			(d.imm & ~63) == 0) {
+			if (d.imm == (int)C64_WIDE_APERTURE_BITS)
+				saw_srli42 = true;
+			if (d.imm == (int)C64_APERTURE_BITS)
+				saw_srli35 = true;
+		}
+	}
+	C64_CHECK(saw_srli42 && !saw_srli35);
+	C64_REQUIRE(c64_artifact_encode(&wa, wwire, sizeof(wwire), &wused) == C64_OK);
+	C64_REQUIRE(c64_artifact_decode((c64_byte_span){wwire, wused}, &wdec) == C64_OK);
+	C64_CHECK(wdec.key.flags == wa.key.flags);
+	/* Reject C64_WIDE_APERTURE | C64_INDEX_GUARD and C64_WIDE_APERTURE without C64_DIRECT_VA. */
+	c64_artifact bad_idx = wa;
+	bad_idx.key.flags |= C64_INDEX_GUARD;
+	C64_REQUIRE(c64_artifact_seal(&bad_idx) == C64_OK);
+	C64_CHECK(c64_artifact_validate(&bad_idx) == C64_ERR_FORMAT);
+	c64_artifact bad_nodir = wa;
+	bad_nodir.key.flags = C64_CHAIN | C64_WIDE_APERTURE;
+	C64_REQUIRE(c64_artifact_seal(&bad_nodir) == C64_OK);
+	C64_CHECK(c64_artifact_validate(&bad_nodir) == C64_ERR_FORMAT);
+	/* Memo must isolate 35-bit and 42-bit artifacts at the same PC. */
+	c64_memo_put(&wr.key, &wa);
+	c64_frozen nr = wr;
+	nr.key.flags &= ~(unsigned)C64_WIDE_APERTURE;
+	c64_artifact hit;
+	C64_CHECK(!c64_memo_get(&nr, &hit));
+	C64_CHECK(c64_memo_get(&wr, &hit) && (hit.key.flags & C64_WIDE_APERTURE) != 0);
 }

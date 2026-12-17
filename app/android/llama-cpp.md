@@ -21,10 +21,10 @@ Cross-compile `llama-simple` and `llama-bench` with the Android NDK, fetch `Smol
 
 ```sh
 # Local workstation:
-./tools/android/setup-llama.sh
+./tools/android/setup.sh llama
 
 # Or deploy directly to an RV64 host:
-RV64_HOST=<user@rv64-host> ./tools/android/setup-llama.sh
+RV64_HOST=<user@rv64-host> ./tools/android/setup.sh llama
 ```
 
 ## Launch & Verification
@@ -43,7 +43,7 @@ craft64 shell android -- llama-bench \
 
 ## Desktop Integration
 
-`setup-llama.sh` installs a `128x128` icon (`craft64-android-llama.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-llama.desktop`, and `$HOME/Desktop/Android-Llama.desktop` to launch an interactive prompt / benchmark session from the desktop.
+`setup.sh llama` installs a `128x128` icon (`craft64-android-llama.png`), `${XDG_DATA_HOME:-$HOME/.local/share}/applications/craft64-android-llama.desktop`, and `$HOME/Desktop/Android-Llama.desktop` to launch an interactive prompt / benchmark session from the desktop.
 
 ## Cleanup
 

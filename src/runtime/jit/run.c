@@ -141,6 +141,8 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	bool want_open = image && !run->budget.present;
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	j->desktop = run->desktop;
+	if (run->desktop)
+		e->vm->prefer_wide_aperture = true;
 	j->async_irq = want_open && !j->exact && threaded;
 	j->open_budget = want_open && !j->async_irq;
 	j->use_memo = run->cache_mode != C64_CACHE_OFF;
@@ -479,8 +481,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
 			((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
-			(j->flags & (C64_DIRECT_VA | C64_BIASED | C64_GUARD | C64_INDEX_GUARD)) ==
-				e->vm->direct.flags &&
+			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
 			uint64_t pc = e->context.pc.value;
@@ -701,7 +702,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		if (kind == C64_EXIT_SYSCALL && !exact && e->fast_syscall && !c64_interrupt_pending() &&
 			!(async_irq && f.remaining == 0)) {
 			uint64_t svc_pc = e->context.pc.value - 4;
-			if (e->vm->direct.mapping && e->vm->direct.permissions && svc_pc < C64_APERTURE &&
+			if (e->vm->direct.mapping && e->vm->direct.permissions &&
+				svc_pc < c64_vm_aperture(e->vm) &&
 				(svc_pc & 3) == 0 && (e->vm->direct.permissions[svc_pc >> 12] & C64_PERM_READ)) {
 				uint32_t svc_word;
 				memcpy(&svc_word, (const void *)(e->vm->direct.bias + svc_pc), sizeof(svc_word));

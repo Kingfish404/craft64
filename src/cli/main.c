@@ -425,6 +425,12 @@ int main(int argc, char **argv) {
 		code =
 			st == C64_ERR_NOMEM || st == C64_ERR_INTERNAL || st == C64_ERR_UNSUPPORTED ? 125 : 126;
 		c64_diagnostic("error=%s detail=%s", code == 126 ? "load" : "launch", c64_status_string(st));
+		if (st == C64_ERR_FORMAT && options.binfmt_active && probe.elf_machine != 0u &&
+			probe.elf_machine != 183u) {
+			c64_diagnostic(
+				"hint=binfmt_wrong_arch e_machine=%u expected=183 action=check_/proc/sys/fs/binfmt_misc/craft64-aarch64",
+				(unsigned)probe.elf_machine);
+		}
 		if (st == C64_ERR_INTERNAL && c64_icache_syscall_blocked() && c64_icache_syscall_errno()) {
 			c64_diagnostic(
 				"hint=riscv_flush_icache_blocked errno=%d action=allow_riscv_flush_icache_and_riscv_hwprobe_in_seccomp",

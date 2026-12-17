@@ -30,6 +30,7 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 	struct rv_cold_access *c = &e->cold[e->cold_count++];
 	*c = (struct rv_cold_access){.op = op,
 								.bail = UINT32_MAX,
+								.misalign = UINT32_MAX,
 								.q_dirty = e->q_dirty,
 								.q_loaded = e->q_loaded,
 								.f_dirty = e->f_dirty,
@@ -49,15 +50,19 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 	bool guard_window = rv_has(e, C64_GUARD);
 	c64_value addr_val = e->address_base[op] ? e->address_base[op] : p->a;
 	bool explicit_align = p->alignment > 1 && !e->aligned[op] && !e->const_mem_active;
+	bool strict_align =
+		rv_has(e, C64_STRICT_ALIGN) && p->size > 1 && !e->aligned[op] && !e->const_mem_active &&
+		!explicit_align;
+	bool need_eff_align = strict_align && ((disp & ((int)p->size - 1)) != 0);
 	bool page_cross = store && !skip_gen && !explicit_align && p->size > 1 && !e->aligned[op];
-	bool need_effective = (!e->guarded[op] && !guard_window) || explicit_align || page_cross ||
-							(store && !skip_gen);
+	bool need_effective = (!e->guarded[op] && !guard_window) || explicit_align || need_eff_align ||
+							page_cross || (store && !skip_gen);
 	if (disp && need_effective) {
 		rv_addi(e, R_A0, a, disp);
 		effective = R_A0;
 	}
 	if (!e->guarded[op] && !(guard_window && e->checked_val[addr_val - 1])) {
-		rv_shift_i(e, R_A4, guard_window ? a : effective, C64_APERTURE_BITS, C64_SHIFT_LSR);
+		rv_shift_i(e, R_A4, guard_window ? a : effective, rv_aperture_bits(e), C64_SHIFT_LSR);
 		bool bail_on_high = guard_window && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) &&
 							!art->key.exact && p->origin > 0;
 		if (bail_on_high) {
@@ -113,7 +118,7 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 		}
 		if (p->size > 1 && !rv_has(e, C64_GUARD)) {
 			rv_addi(e, R_A4, effective, p->size - 1);
-			rv_shift_i(e, R_A4, R_A4, C64_APERTURE_BITS, C64_SHIFT_LSR);
+			rv_shift_i(e, R_A4, R_A4, rv_aperture_bits(e), C64_SHIFT_LSR);
 			c->slow[c->count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
 		}
 	}
@@ -133,6 +138,11 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 	}
 	if (store && rv_has(e, C64_OPEN_BUDGET) && !skip_gen)
 		c->slow[c->count++] = rv_edge(e, rv_b(0, R_T4, 0, 0));
+	if (strict_align) {
+		unsigned chk = need_eff_align ? effective : a;
+		rv_put(e, rv_i(RV_IMM, R_A4, 7, chk, (int)p->size - 1));
+		c->misalign = rv_edge(e, rv_b(1, R_A4, 0, 0));
+	}
 	unsigned base = a;
 	if (rv_has(e, C64_BIASED)) {
 		load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, bias));
@@ -219,6 +229,10 @@ static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bo
 	uint32_t miss[8];
 	unsigned nm = 0;
 	if (p->size > 1 && !e->aligned[c->op]) {
+		if (rv_has(e, C64_STRICT_ALIGN)) {
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, addr_reg, (int)p->size - 1));
+			miss[nm++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
 		rv_addi(e, R_T0, addr_reg, (int)p->size - 1);
 		rv_alu(e, R_T0, 4, R_T0, addr_reg, 0);
 		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
@@ -300,12 +314,90 @@ static void emit_slow_call(rv_emitter *e, uint32_t op_idx) {
 	load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 }
 
+/* Out-of-line byte-wise Direct-VA handler for unaligned accesses on hosts where
+	hardware misaligned loads/stores trap to M-mode firmware. Verifies aperture,
+	single-page containment, and direct.permissions[] before touching memory so
+	the byte sequence cannot fault and needs no extra deopt points. */
+static void emit_inline_strict_align(rv_emitter *e, const struct rv_cold_access *c,
+									uint32_t *miss_out, unsigned *miss_count_out) {
+	*miss_count_out = 0;
+	const c64_ir_op *p = &e->unit->ops[c->op];
+	bool store = p->tag == C64_IR_STORE;
+	bool skip_gen = (rv_has(e, C64_OPEN_BUDGET) || rv_has(e, C64_FAST_STORES)) && !e->art->key.exact;
+	if (e->art->key.exact || (store && !skip_gen) || p->alignment > 1 ||
+		e->art->word_count >= C64_CODE_WORDS - 80 || e->art->reloc_count >= C64_RELOCS - 16) {
+		miss_out[(*miss_count_out)++] = c->misalign;
+		return;
+	}
+	rv_bind(e, c->misalign, rv_offset(e));
+	c64_value base = e->address_base[c->op];
+	unsigned a = rv_input(e, base ? base : p->a, R_T1);
+	if (a != R_T1 || e->displacement[c->op])
+		rv_addi(e, R_T1, a, e->displacement[c->op]);
+	/* Verify in-aperture and single-page containment. */
+	rv_shift_i(e, R_T0, R_T1, rv_aperture_bits(e), C64_SHIFT_LSR);
+	miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	rv_addi(e, R_T0, R_T1, (int)p->size - 1);
+	rv_alu(e, R_T0, 4, R_T0, R_T1, 0);
+	if (rv_has(e, C64_ZBS))
+		rv_put(e, rv_scalar(RV_BEXTI, R_T0, R_T0, 12));
+	else
+		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+	miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	/* Verify page permission in direct.permissions[] before byte-wise access. */
+	load64(e, R_A0, R_FRAME, offsetof(c64_native_frame, vm));
+	load64(e, R_A0, R_A0, offsetof(c64_vm_hot, direct.permissions));
+	miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(0, R_A0, 0, 0));
+	rv_shift_i(e, R_T0, R_T1, 12, C64_SHIFT_LSR);
+	rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
+	rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A0, 0));
+	if (store) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_WRITE | C64_PERM_EXEC));
+		rv_addi(e, R_A0, 0, C64_PERM_WRITE);
+		miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(1, R_T0, R_A0, 0));
+	} else {
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_READ));
+		miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+	}
+	if (rv_has(e, C64_BIASED)) {
+		load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, bias));
+		rv_alu(e, R_T1, 0, R_T1, R_T0, 0);
+	}
+	if (store) {
+		unsigned val = rv_input(e, p->b, R_A0);
+		rv_put(e, rv_s(RV_STORE, 0, R_T1, val, 0));
+		for (unsigned k = 1; k < p->size; ++k) {
+			rv_shift_i(e, R_T0, val, k * 8u, C64_SHIFT_LSR);
+			rv_put(e, rv_s(RV_STORE, 0, R_T1, R_T0, (int)k));
+		}
+		if (!e->defer_mutation)
+			rv_addi(e, R_T4, R_T4, 1);
+	} else {
+		rv_put(e, rv_i(RV_LOAD, R_A0, 4, R_T1, 0));
+		for (unsigned k = 1; k < p->size; ++k) {
+			bool sign_top = (k == p->size - 1u) && p->size < 8u && e->signed_load[c->op];
+			rv_put(e, rv_i(RV_LOAD, R_T0, sign_top ? 0u : 4u, R_T1, (int)k));
+			rv_shift_i(e, R_T0, R_T0, k * 8u, C64_SHIFT_LSL);
+			rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
+		}
+		unsigned rd = e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;
+		rv_move(e, rd, R_A0);
+	}
+	rv_bind(e, rv_edge(e, rv_j(0, 0)), c->resume);
+}
+
 void rv_memory_cold(rv_emitter *e) {
 	for (uint32_t i = 0; i < e->cold_count; ++i) {
 		const struct rv_cold_access *c = &e->cold[i];
 		const c64_ir_op *p = &e->unit->ops[c->op];
 		c64_deopt *point = &e->art->deopts[c->point];
+		uint32_t misalign_miss[6];
+		unsigned misalign_miss_count = 0;
+		if (c->misalign != UINT32_MAX)
+			emit_inline_strict_align(e, c, misalign_miss, &misalign_miss_count);
 		point->slow = rv_offset(e);
+		for (unsigned j = 0; j < misalign_miss_count; ++j)
+			rv_bind(e, misalign_miss[j], point->slow);
 		for (unsigned j = 0; j < c->count; ++j)
 			rv_bind(e, c->slow[j], point->slow);
 		bool save_a4 = !e->unit->vector_prefix && reg_live_at(e, c->op, R_A4);
@@ -319,7 +411,7 @@ void rv_memory_cold(rv_emitter *e) {
 			unsigned a = rv_input(e, base ? base : p->a, R_A0);
 			if (a != R_A0 || e->displacement[c->op])
 				rv_addi(e, R_A0, a, e->displacement[c->op]);
-			rv_shift_i(e, R_T0, R_A0, C64_APERTURE_BITS, C64_SHIFT_LSR);
+			rv_shift_i(e, R_T0, R_A0, rv_aperture_bits(e), C64_SHIFT_LSR);
 			out_of_aperture = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		if (c->q_dirty)

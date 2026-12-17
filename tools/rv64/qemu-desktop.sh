@@ -3,6 +3,8 @@
 # applications through qemu-riscv64 -> craft64 (nested RV64 JIT on x86-64).
 set -euo pipefail
 REPO_ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+# shellcheck source=tools/lib/common.sh
+source "$REPO_ROOT/tools/lib/common.sh"
 
 STATE_BASE=${RV64_QEMU_DESKTOP_STATE:-$REPO_ROOT/build/rv64-qemu-desktop}
 
@@ -11,6 +13,7 @@ usage() {
 Usage: tools/rv64/qemu-desktop.sh <command> [options] [-- PROGRAM [ARGS...]]
 
 Commands:
+  sysroot     Build a rootless Ubuntu 24.04 RV64 user-mode sysroot (build/rv64-sysroot)
   start       Start an isolated Xvnc (default) or Xvfb display + xfwm4 WM
   stop        Stop the virtual display and WM
   status      Show running display, VNC port, sysroot, and rootfs status
@@ -40,34 +43,7 @@ EOF
 }
 
 resolve_cpu() {
-	local tier=$1 vlen=$2
-	case "$tier" in
-		gc|rv64gc)
-			if [[ $vlen != 0 ]]; then
-				echo "rv64,v=true,vext_spec=v1.0,vlen=$vlen"
-			else
-				echo "sifive-u54"
-			fi
-			;;
-		rva22)
-			if [[ $vlen != 0 ]]; then
-				echo "rv64,zba=true,zbb=true,zbs=true,v=true,vext_spec=v1.0,vlen=$vlen"
-			else
-				echo "rv64,zba=true,zbb=true,zbs=true"
-			fi
-			;;
-		rva23)
-			if [[ $vlen != 0 ]]; then
-				echo "rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=$vlen"
-			else
-				echo "rv64,zba=true,zbb=true,zbs=true,zicond=true"
-			fi
-			;;
-		*)
-			echo "qemu-desktop.sh: unsupported --tier '$tier' (use gc|rva22|rva23)" >&2
-			exit 2
-			;;
-	esac
+	c64_qemu_cpu "$1" "$2" sifive-u54
 }
 
 resolve_sysroot() {
@@ -340,9 +316,62 @@ cmd_run() {
 		"$bin" "${c64_args[@]}" -- "$@"
 }
 
+cmd_sysroot() {
+	local sysroot=${RV64_SYSROOT:-$REPO_ROOT/build/rv64-sysroot}
+	local mirror=${UBUNTU_PORTS_MIRROR:-http://ports.ubuntu.com/ubuntu-ports}
+	local suite=${RV64_SYSROOT_SUITE:-noble}
+	local force=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--out) sysroot=${2:?missing --out}; shift 2 ;;
+			--mirror) mirror=${2:?missing --mirror}; shift 2 ;;
+			--force) force=1; shift ;;
+			-h|--help) usage; exit 0 ;;
+			*) echo "qemu-desktop.sh sysroot: unknown option: $1" >&2; exit 2 ;;
+		esac
+	done
+	if [[ $force == 0 && -f "$sysroot/.craft64-sysroot-ready" ]]; then
+		echo "RV64 sysroot already ready at $sysroot (use --force to rebuild)"
+		return 0
+	fi
+	c64_require_cmds curl dpkg-deb python3
+	local stage="${sysroot}.tmp.$$"
+	local work
+	work=$(mktemp -d)
+	trap 'rm -rf -- "$stage" "$work"' RETURN
+	mkdir -p "$stage/usr/lib/riscv64-linux-gnu" "$stage/usr/bin" "$stage/etc" "$work/debs"
+	ln -s usr/lib "$stage/lib"
+	ln -s usr/bin "$stage/bin"
+	local pkgs=(
+		libc6 libstdc++6 libgcc-s1 libatomic1
+		zlib1g libzstd1 liblz4-1 libbrotli1 liblzma5 libbz2-1.0 libwebp7 libxxhash0 libssl3t64 libpixman-1-0
+		libx11-6 libx11-xcb1 libxcb1 libxext6 libxrender1 libxfixes3
+		libegl1 libgles2 libgl1 libglx-mesa0 libegl-mesa0 libgbm1 libdrm2
+		libvulkan1 mesa-vulkan-drivers libwayland-client0 libwayland-egl1
+	)
+	local skip="debconf,dpkg,perl-base,sensible-utils,ucf,adduser,base-files,base-passwd,coreutils,dash,bash,init-system-helpers,systemd,udev,dbus,fontconfig-config,fonts-dejavu-core,x11-common,xkb-data,iso-codes,shared-mime-info,libglib2.0-data,ca-certificates,openssl,locales,tzdata"
+	python3 -B "$REPO_ROOT/tools/lib/apt_fetch.py" \
+		--base-url "$mirror" \
+		--index "dists/$suite/main/binary-riscv64/Packages.gz" \
+		--index "dists/$suite/universe/binary-riscv64/Packages.gz" \
+		--index "dists/$suite-updates/main/binary-riscv64/Packages.gz" \
+		--index "dists/$suite-updates/universe/binary-riscv64/Packages.gz" \
+		--out "$stage" --cache-dir "$work/debs" --extractor dpkg \
+		--skip "$skip" --normalize-symlinks "usr/lib,etc/alternatives" "${pkgs[@]}"
+	if [[ ! -e "$stage/lib/ld-linux-riscv64-lp64d.so.1" && -e "$stage/usr/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1" ]]; then
+		ln -sf riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1 "$stage/usr/lib/ld-linux-riscv64-lp64d.so.1"
+	fi
+	printf '/usr/lib/riscv64-linux-gnu\n/lib/riscv64-linux-gnu\n/usr/lib\n/lib\n' > "$stage/etc/ld.so.conf"
+	date -u +"%Y-%m-%dT%H:%M:%SZ" > "$stage/.craft64-sysroot-ready"
+	rm -rf -- "$sysroot"
+	mv "$stage" "$sysroot"
+	echo "RV64 sysroot ready at $sysroot ($(du -sh "$sysroot" | awk '{print $1}'))"
+}
+
 cmd=${1:-}
 shift || true
 case "$cmd" in
+	sysroot) cmd_sysroot "$@" ;;
 	start) cmd_start "$@" ;;
 	stop) cmd_stop "$@" ;;
 	status) cmd_status "$@" ;;

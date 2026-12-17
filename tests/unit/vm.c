@@ -391,4 +391,62 @@ void c64_test_vm(void) {
 	/* Bit 55 == 1 (kernel space) must NOT be untagged by TBI0. */
 	C64_CHECK(c64_vm_probe(tv, kernel_addr, 4, C64_ACCESS_READ, 4, nullptr) == C64_ERR_NOT_FOUND);
 	c64_vm_destroy(tv);
+
+	c64_test_begin("vm-wide-direct-va-lifecycle");
+	c64_vm *wv = nullptr;
+	C64_REQUIRE(c64_vm_create(48, &wv) == C64_OK);
+	wv->prefer_wide_aperture = true;
+	c64_guest_range wlo = {{0x100000u}, {4096u}};
+	C64_REQUIRE(c64_vm_map(wv, wlo, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	c64_direct_open(wv, C64_VA_EXACT);
+	if (wv->direct.mapping && (wv->direct.flags & C64_WIDE_APERTURE)) {
+		C64_CHECK(!(wv->direct.flags & C64_INDEX_GUARD));
+		C64_CHECK(c64_vm_aperture(wv) == C64_WIDE_APERTURE_SIZE);
+		c64_guest_range at_1t = {{UINT64_C(1) << 40}, {4096u}};
+		c64_guest_range at_top = {{C64_WIDE_APERTURE_SIZE - 4096u}, {4096u}};
+		c64_guest_range above_4t = {{C64_WIDE_APERTURE_SIZE + 0x10000u}, {4096u}};
+		C64_REQUIRE(c64_vm_map(wv, at_1t, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_REQUIRE(c64_vm_map(wv, at_top, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_REQUIRE(c64_vm_map(wv, above_4t, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_CHECK(c64_vm_write(wv, at_1t.start.value, bytes, 8, nullptr) == C64_OK);
+		C64_CHECK(c64_vm_write(wv, at_top.start.value, bytes, 8, nullptr) == C64_OK);
+		C64_CHECK(c64_vm_write(wv, above_4t.start.value, bytes, 8, nullptr) == C64_OK);
+		memset(out, 0, sizeof(out));
+		C64_CHECK(c64_vm_read(wv, at_1t.start.value, out, 8, nullptr) == C64_OK &&
+					!memcmp(out, bytes, 8));
+		memset(out, 0, sizeof(out));
+		C64_CHECK(c64_vm_read(wv, at_top.start.value, out, 8, nullptr) == C64_OK &&
+					!memcmp(out, bytes, 8));
+		memset(out, 0, sizeof(out));
+		C64_CHECK(c64_vm_read(wv, above_4t.start.value, out, 8, nullptr) == C64_OK &&
+					!memcmp(out, bytes, 8));
+		/* External host buffers must map above the 4 TiB wide Direct-VA aperture. */
+		alignas(4096) uint8_t whost[4096];
+		memset(whost, 0x3c, sizeof(whost));
+		uint64_t wgva = 0;
+		size_t wmsz = 0;
+		C64_REQUIRE(c64_vm_map_host_buffer(wv, whost, sizeof(whost), C64_PERM_READ | C64_PERM_WRITE,
+											&wgva, &wmsz) == C64_OK);
+		C64_CHECK(wgva >= C64_WIDE_APERTURE_SIZE && wmsz == sizeof(whost));
+		C64_CHECK(c64_vm_write(wv, wgva, bytes, 8, nullptr) == C64_OK && !memcmp(whost, bytes, 8));
+		C64_REQUIRE(c64_vm_unmap(wv, (c64_guest_range){{wgva}, {wmsz}}) == C64_OK);
+		/* Fork child must isolate memfd and keep wide Direct-VA intact. */
+		c64_fork_copy fcopy = {0};
+		C64_REQUIRE(c64_direct_fork_child(wv, &fcopy));
+		memset(out, 0, sizeof(out));
+		C64_CHECK(c64_vm_read(wv, at_1t.start.value, out, 8, nullptr) == C64_OK &&
+					!memcmp(out, bytes, 8));
+		C64_REQUIRE(c64_vm_unmap(wv, at_1t) == C64_OK);
+		C64_REQUIRE(c64_vm_unmap(wv, at_top) == C64_OK);
+		C64_REQUIRE(c64_vm_unmap(wv, above_4t) == C64_OK);
+		/* Exec transfer preserves wide Direct-VA when new_vm opts in. */
+		c64_vm *wv2 = nullptr;
+		C64_REQUIRE(c64_vm_create(48, &wv2) == C64_OK);
+		wv2->prefer_wide_aperture = true;
+		C64_REQUIRE(c64_vm_map(wv2, wlo, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_REQUIRE(c64_direct_transfer_exec(wv, wv2));
+		C64_CHECK((wv2->direct.flags & C64_WIDE_APERTURE) != 0 && !wv->direct.mapping);
+		c64_vm_destroy(wv2);
+	}
+	c64_vm_destroy(wv);
 }
