@@ -538,6 +538,60 @@ static void demand_private_and_vdso(void) {
 	close(mfd);
 	assert(mn > 0 && strstr(mbuf, "[vdso]") != NULL);
 
+	/* Verify /proc/cpuinfo reports AArch64 CPU identity & features rather than host ISA. */
+	int cfd = open("/proc/cpuinfo", O_RDONLY);
+	assert(cfd >= 0);
+	char cbuf[4096] = {0};
+	ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
+	close(cfd);
+	assert(cn > 0 && strstr(cbuf, "CPU implementer\t: 0x41") != NULL);
+	assert(strstr(cbuf, "CPU architecture: 8") != NULL);
+	assert(strstr(cbuf, "CPU part\t: 0xd40") != NULL);
+	assert(strstr(cbuf, "Features\t: fp asimd") != NULL);
+	assert(strstr(cbuf, "rv64") == NULL);
+	int pdir = open("/proc", O_RDONLY | O_DIRECTORY);
+	assert(pdir >= 0);
+	int cfd2 = openat(pdir, "cpuinfo", O_RDONLY);
+	assert(cfd2 >= 0);
+	char cbuf2[512] = {0};
+	ssize_t cn2 = read(cfd2, cbuf2, sizeof(cbuf2) - 1);
+	close(cfd2);
+	close(pdir);
+	assert(cn2 > 0 && strstr(cbuf2, "CPU implementer\t: 0x41") != NULL);
+
+	/* Verify DCZID_EL0 advertises 64-byte DC ZVA (BS=4, DZP=0) and DC ZVA zeroes 64 bytes. */
+	uint64_t dczid = 0;
+	__asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+	assert((dczid & 0x1fu) == 4u);
+	_Alignas(64) uint8_t zva_buf[192];
+	memset(zva_buf, 0xa5, sizeof(zva_buf));
+	__asm__ volatile("dc zva, %0" :: "r"(zva_buf + 64) : "memory");
+	for (size_t i = 0; i < 64; ++i)
+		assert(zva_buf[i] == 0xa5 && zva_buf[128 + i] == 0xa5);
+	for (size_t i = 0; i < 64; ++i)
+		assert(zva_buf[64 + i] == 0);
+
+	/* Verify waitid(P_PIDFD, guest_pidfd, ...) translates the guest pidfd to its host fd. */
+	pid_t wchild = fork();
+	assert(wchild >= 0);
+	if (!wchild)
+		_exit(53);
+	int pfd = (int)syscall(SYS_pidfd_open, wchild, 0);
+	if (pfd >= 0) {
+		/* Move pidfd to a high guest fd unlikely to collide with the host fd number. */
+		int hpfd = dup2(pfd, 47);
+		assert(hpfd == 47);
+		close(pfd);
+		siginfo_t si;
+		memset(&si, 0, sizeof(si));
+		int wrc = (int)syscall(SYS_waitid, 3 /* P_PIDFD */, hpfd, &si, WEXITED, NULL);
+		assert(wrc == 0 && si.si_pid == wchild && si.si_status == 53);
+		close(hpfd);
+	} else {
+		int wst = 0;
+		assert(waitpid(wchild, &wst, 0) == wchild && WIFEXITED(wst) && WEXITSTATUS(wst) == 53);
+	}
+
 	/* Demand-paged MAP_PRIVATE file mapping + fork() preservation + mprotect(PROT_WRITE) COW. */
 	int fd = memfd_create("priv-file", MFD_CLOEXEC);
 	assert(fd >= 0);

@@ -177,6 +177,79 @@ static int guest_maps(c64_process *p) {
 	return fd;
 }
 
+static bool proc_cpuinfo_path(c64_desktop_call *c, uint64_t dir, const char *path) {
+	if (!strcmp(path, "/proc/cpuinfo"))
+		return true;
+	if (strcmp(path, "cpuinfo") != 0 || (int)dir == AT_FDCWD)
+		return false;
+	int dfd = c64_desktop_fd(c, dir);
+	if (dfd < 0)
+		return false;
+	char proc[64], target[C64_PATH_LIMIT];
+	snprintf(proc, sizeof(proc), "/proc/self/fd/%d", dfd);
+	ssize_t n = readlink(proc, target, sizeof(target) - 1);
+	if (n <= 0)
+		return false;
+	target[n] = 0;
+	return !strcmp(target, "/proc");
+}
+
+/* Synthesize an AArch64 Linux /proc/cpuinfo matching CRaft64's advertised
+	MIDR_EL1 (0x410fd400) and AT_HWCAP/AT_HWCAP2. Without this, host RISC-V
+	/proc/cpuinfo leaks to AArch64 guests (e.g. pytorch/cpuinfo in Chromium/
+	Electron/VS Code, ONNX Runtime, TFLite), leaving MIDR=0 and crashing on
+	sysfs L2 cache topology mismatches. */
+static int guest_cpuinfo(void) {
+	int fd = memfd_create("cpuinfo", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	int dup_fd = dup(fd);
+	if (dup_fd < 0) {
+		close(fd);
+		return -errno;
+	}
+	FILE *f = fdopen(dup_fd, "w");
+	if (!f) {
+		close(dup_fd);
+		close(fd);
+		return -ENOMEM;
+	}
+	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+	if (ncpu < 1)
+		ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	if (ncpu < 1)
+		ncpu = 1;
+	if (ncpu > 256)
+		ncpu = 256;
+	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
+	bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
+								!strcmp(base_env, "true"));
+	const char *features = baseline
+		? "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp"
+		: "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
+		"sve dit uscat ilrcpc flagm sb sve2 flagm2 frint svei8mm svebf16 i8mm bf16 rng mops hbc";
+	for (long i = 0; i < ncpu; ++i) {
+		fprintf(f,
+				"processor\t: %ld\n"
+				"BogoMIPS\t: 2000.00\n"
+				"Features\t: %s\n"
+				"CPU implementer\t: 0x41\n"
+				"CPU architecture: 8\n"
+				"CPU variant\t: 0x0\n"
+				"CPU part\t: 0xd40\n"
+				"CPU revision\t: 0\n\n",
+				i, features);
+	}
+	bool ok = fflush(f) == 0;
+	fclose(f);
+	if (!ok) {
+		close(fd);
+		return -EIO;
+	}
+	(void)lseek(fd, 0, SEEK_SET);
+	return fd;
+}
+
 static bool parse_decimal_pid(const char *s, size_t len, pid_t *out) {
 	if (!len || len > 10 || *s < '1' || *s > '9')
 		return false;
@@ -605,6 +678,14 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 	}
 	if (self_maps(path) && c->scratch_fd < 0) {
 		int fd = guest_maps(p);
+		if (fd < 0)
+			return fd;
+		c->scratch_fd = fd;
+		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+		return 0;
+	}
+	if (follow && c->scratch_fd < 0 && proc_cpuinfo_path(c, dir, path)) {
+		int fd = guest_cpuinfo();
 		if (fd < 0)
 			return fd;
 		c->scratch_fd = fd;

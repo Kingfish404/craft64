@@ -832,9 +832,21 @@ int64_t c64_desktop_exec(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		return pid;
 	}
 	case 95: {
+		uint64_t id = a[1];
+#ifdef P_PIDFD
+		const unsigned p_pidfd = (unsigned)P_PIDFD;
+#else
+		const unsigned p_pidfd = 3u;
+#endif
+		if ((unsigned)a[0] == p_pidfd) {
+			int pfd = c64_desktop_fd(c, a[1]);
+			if (pfd < 0)
+				return -EBADF;
+			id = (uint64_t)(unsigned)pfd;
+		}
 		siginfo_t si = {0};
 		int64_t ret;
-		C64_RETRY_INTR(ret, c->p, syscall(SYS_waitid, a[0], a[1], &si, a[3], &usage));
+		C64_RETRY_INTR(ret, c->p, syscall(SYS_waitid, a[0], id, &si, a[3], &usage));
 		if (ret < 0)
 			return ret;
 		if ((a[2] && c64_copyout(c->p, a[2], &si, sizeof(si))) ||

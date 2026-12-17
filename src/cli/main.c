@@ -355,6 +355,8 @@ int main(int argc, char **argv) {
 		c64_status mst = c64_engine_create(&profile, &eng);
 		c64_macho_info minfo = {0};
 		if (mst == C64_OK)
+			mst = c64_engine_set_zva(eng, 64u);
+		if (mst == C64_OK)
 			mst = c64_engine_configure(eng, &options.run);
 		if (mst == C64_OK) {
 			c64_darwin_register_macho_hooks();

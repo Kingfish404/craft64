@@ -394,6 +394,8 @@ c64_status c64_loader_prepare(const c64_image_config *image, const c64_run_confi
 	if (st == C64_OK)
 		st = c64_engine_create(&profile, &loader->initial);
 	if (st == C64_OK)
+		st = c64_engine_set_zva(loader->initial, 64u);
+	if (st == C64_OK)
 		st = load(loader, image, path);
 	if (st == C64_OK)
 		st = stack(loader, image);

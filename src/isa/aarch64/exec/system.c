@@ -287,7 +287,7 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		if (!e->zva_bytes)
 			return C64_EXIT_EXCEPTION;
 		static const uint8_t zeros[2048] = {0};
-		uint64_t block = value & -(uint64_t)e->zva_bytes;
+		uint64_t block = c64_vm_untag(value) & -(uint64_t)e->zva_bytes;
 		c64_status status = c64_vm_write(e->vm, block, zeros, e->zva_bytes, fault);
 		if (status != C64_OK)
 			return c64_memory_exit(status);
