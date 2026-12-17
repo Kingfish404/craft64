@@ -118,6 +118,105 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	}
 }
 
+bool rv_v_scalar_mem_form(const c64_helper *h) {
+	if (!h->count)
+		return false;
+	if (h->lane)
+		return h->id == C64_H_LD1_LANE && h->count >= 1 && h->count <= 4 &&
+				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
+	if (h->id >= C64_H_LD1_ONE && h->id <= C64_H_LD1_FOUR)
+		return h->size == 8 || (h->size == 16 && h->count <= 2);
+	return (h->id >= C64_H_V_SCALED && h->id <= C64_H_V_PAIR) &&
+			(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8 || h->size == 16);
+}
+
+bool rv_v_scalar_neon_form(const c64_helper *h) {
+	if (h->count)
+		return false;
+	switch (h->id) {
+	case C64_H_VAND:
+	case C64_H_VEOR:
+	case C64_H_VBIC:
+	case C64_H_VNOT:
+	case C64_H_BIT:
+	case C64_H_BIF:
+	case C64_H_BSL:
+	case C64_H_MOVI_BYTE:
+	case C64_H_MOVI_H:
+	case C64_H_MOVI_WORD:
+	case C64_H_MOVI_D:
+	case C64_H_EXT:
+		return h->length == 8 || h->length == 16;
+	case C64_H_VORR:
+		return !(h->word & (1u << 22)) && (h->length == 8 || h->length == 16);
+	case C64_H_DUP_SCALAR:
+		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
+	case C64_H_DUP_ELEMENT:
+		return (h->length == 8 || h->length == 16) &&
+				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8) &&
+				h->size < h->length;
+	case C64_H_UMOV:
+		return (h->word & (1u << 12)) != 0 &&
+				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
+	case C64_H_USHR_D:
+		return h->size == 8 && h->length == 8 && h->shift >= 1 && h->shift <= 64;
+	case C64_H_REV32:
+		return (h->length == 8 || h->length == 16) && (h->size == 1 || h->size == 2);
+	case C64_H_REV64:
+		return (h->length == 8 || h->length == 16) &&
+				(h->size == 1 || h->size == 2 || h->size == 4);
+	case C64_H_VADD:
+	case C64_H_VSUB:
+		return (h->length == 16 && (h->size == 4 || h->size == 8)) ||
+				(h->length == 8 && h->size == 4);
+	case C64_H_VMUL:
+	case C64_H_ADDP:
+	case C64_H_ADDV:
+		return (h->length == 8 || h->length == 16) && h->size == 4;
+	case C64_H_ADDP_SCALAR:
+		return h->length == 16;
+	case C64_H_UMAXV:
+	case C64_H_UMINV:
+		return (h->word & (1u << 29)) != 0 && (h->length == 8 || h->length == 16) && h->size == 4;
+	case C64_H_UQADD_SUB:
+		return !(h->word & (1u << 28)) && (h->word & (1u << 29)) != 0 &&
+				(h->word & (1u << 13)) != 0 && h->size == 2 &&
+				(h->length == 8 || h->length == 16);
+	case C64_H_VFP_SIGN:
+		return (h->length == 16 && (h->size == 4 || h->size == 8)) ||
+				(h->length == 8 && h->size == 4);
+	case C64_H_VFADD:
+	case C64_H_VFSUB:
+		if (h->word & (1u << 29))
+			return false;
+		[[fallthrough]];
+	case C64_H_VFMUL:
+	case C64_H_VFMLA:
+	case C64_H_VFMLS:
+		return (h->length == 16 && (h->size == 4 || h->size == 8)) ||
+				(h->length == 8 && h->size == 4);
+	default:
+		return false;
+	}
+}
+
+rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags) {
+	if (rv_atomic_form(h, flags))
+		return RV_HL_ATOMIC_SYS;
+	if (!(flags & C64_CHAIN))
+		return RV_HL_UNSUPPORTED;
+	if (h->count) {
+		if (flags & C64_RVV)
+			return rv_vector_form(h) ? RV_HL_RVV : RV_HL_UNSUPPORTED;
+		return rv_v_scalar_mem_form(h) ? RV_HL_SCALAR_MEM : RV_HL_UNSUPPORTED;
+	}
+	if (rv_v_scalar_fp_form(h))
+		return RV_HL_SCALAR_FP;
+	if (flags & C64_RVV)
+		return rv_vector_form(h) ? RV_HL_RVV : RV_HL_UNSUPPORTED;
+	return rv_v_scalar_neon_form(h) ? RV_HL_SCALAR_NEON : RV_HL_UNSUPPORTED;
+}
+
 bool rv_vector_form(const c64_helper *h) {
 	if (h->count) {
 		if (h->id == C64_H_LD1R)

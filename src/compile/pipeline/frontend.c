@@ -10,9 +10,8 @@ bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *pro
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, unsigned flags,
 						c64_decoded *d, c64_helper *h) {
 	if (c64_helper_classify(word, h) && h->id != C64_H_HINT && h->id != C64_H_BC_COND) {
-		bool atomic_ok = rv_atomic_form(h, flags);
-		bool vector_ok = (flags & (C64_CHAIN | C64_RVV)) == (C64_CHAIN | C64_RVV) && rv_vector_form(h);
-		if ((!atomic_ok && !vector_ok) || !c64_profile_supports(profile, h->features))
+		if (rv_helper_lowering(h, flags) == RV_HL_UNSUPPORTED ||
+			!c64_profile_supports(profile, h->features))
 			return false;
 		*d = (c64_decoded){.pc = pc, .word = word, .info = c64_opcode_metadata(C64_OP_SIMD)};
 		return true;
@@ -299,10 +298,8 @@ bool c64_baseline_matches(const c64_artifact *a) {
 	c64_frozen request = {.key = a->key, .profile = c64_profile_default()};
 	c64_guest_pc successors[2];
 	unsigned count;
-	if (a->key.flags & C64_RVV)
+	if (a->key.flags & (C64_RVV | C64_CHAIN))
 		request.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-	else if (a->key.flags & C64_CHAIN)
-		request.profile.features |= C64_FEATURE_NEON; /* register-only crypto calls */
 	c64_artifact expected;
 	return c64_jit_compile(&request, &expected, successors, &count) == C64_OK &&
 			!memcmp(expected.digest.bytes, a->digest.bytes, sizeof(a->digest.bytes));

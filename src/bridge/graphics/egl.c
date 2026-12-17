@@ -16,6 +16,7 @@ typedef struct {
 	void *host_x11;
 	void *egl_dpy;
 	bool surfaceless;
+	bool is_xlib;
 	bool vis32_probed;
 	int32_t vis32[16];
 	unsigned vis32_count;
@@ -121,7 +122,7 @@ static void *get_or_open_host_x11_locked(uint64_t guest_native) {
 }
 
 static void record_egl_dpy_locked(uint64_t guest_native, void *host_x11, void *egl_dpy,
-									bool surfaceless) {
+									bool surfaceless, bool is_xlib) {
 	if (!egl_dpy)
 		return;
 	for (unsigned i = 0; i < egl_dpy_count; ++i) {
@@ -130,6 +131,10 @@ static void record_egl_dpy_locked(uint64_t guest_native, void *host_x11, void *e
 				egl_dpys[i].host_x11 = host_x11;
 			if (surfaceless)
 				egl_dpys[i].surfaceless = true;
+			if (is_xlib && guest_native) {
+				egl_dpys[i].guest_native = guest_native;
+				egl_dpys[i].is_xlib = true;
+			}
 			return;
 		}
 	}
@@ -139,7 +144,15 @@ static void record_egl_dpy_locked(uint64_t guest_native, void *host_x11, void *e
 			.host_x11 = host_x11,
 			.egl_dpy = egl_dpy,
 			.surfaceless = surfaceless,
+			.is_xlib = is_xlib,
 		};
+}
+
+uint64_t c64_gfx_find_guest_xlib_locked(void *egl_dpy) {
+	for (unsigned i = 0; i < egl_dpy_count; ++i)
+		if (egl_dpys[i].egl_dpy == egl_dpy && egl_dpys[i].is_xlib)
+			return egl_dpys[i].guest_native;
+	return 0;
 }
 
 bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy) {
@@ -302,7 +315,7 @@ static uint64_t thunk_egl_get_display(c64_native_frame *f, void *host_sym) {
 		fprintf(stderr, "[c64-gfx] eglGetDisplay(guest=0x%lx) -> dpy=%p surfaceless=%d x11=%p\n",
 				(unsigned long)guest_dpy, edpy, (int)surfaceless, host_x11);
 	pthread_mutex_lock(&c64_gfx_lock);
-	record_egl_dpy_locked(guest_dpy, host_x11, edpy, surfaceless);
+	record_egl_dpy_locked(guest_dpy, host_x11, edpy, surfaceless, guest_dpy != 0);
 	pthread_mutex_unlock(&c64_gfx_lock);
 	f->ctx->x[0] = (uint64_t)(uintptr_t)edpy;
 	return 1;
@@ -375,7 +388,8 @@ static uint64_t egl_get_platform_display_common(c64_native_frame *f, void *host_
 		fprintf(stderr, "[c64-gfx] eglGetPlatformDisplay(0x%x, guest=0x%lx) -> dpy=%p sl=%d\n",
 				platform, (unsigned long)guest_dpy, edpy, (int)surfaceless);
 	pthread_mutex_lock(&c64_gfx_lock);
-	record_egl_dpy_locked(guest_dpy, host_x11, edpy, surfaceless);
+	record_egl_dpy_locked(guest_dpy, host_x11, edpy, surfaceless,
+							platform == C64_EGL_PLATFORM_X11_EXT && guest_dpy != 0);
 	pthread_mutex_unlock(&c64_gfx_lock);
 	f->ctx->x[0] = (uint64_t)(uintptr_t)edpy;
 	return 1;
@@ -1046,10 +1060,11 @@ static const c64_host_sym_desc egl_syms[] = {
 	{"eglGetConfigs", nullptr, thunk_egl_get_configs, false},
 	{"eglChooseConfig", nullptr, thunk_egl_choose_config, false},
 	{"eglGetConfigAttrib", nullptr, thunk_egl_get_attrib_i32, false},
-	{"eglCreateWindowSurface", nullptr, c64_thunk_egl_create_window_surface, false},
-	{"eglCreatePlatformWindowSurface", nullptr, c64_thunk_egl_create_platform_window_surface, false},
+	{"eglCreateWindowSurface", nullptr, c64_thunk_egl_create_window_surface, C64_HOST_FULL},
+	{"eglCreatePlatformWindowSurface", nullptr, c64_thunk_egl_create_platform_window_surface,
+	C64_HOST_FULL},
 	{"eglCreatePlatformWindowSurfaceEXT", nullptr, c64_thunk_egl_create_platform_window_surface_ext,
-	false},
+	C64_HOST_FULL},
 	{"eglCreatePbufferSurface", nullptr, thunk_egl_create_pbuffer_surface, false},
 	{"eglCreatePixmapSurface", "l:lllp", nullptr, false},
 	{"eglCreatePlatformPixmapSurface", "l:lllp", nullptr, false},

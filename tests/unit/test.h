@@ -15,6 +15,7 @@ void c64_test_rvv_fp_forms(void);
 void c64_test_rvv_fp_exec(void);
 void c64_test_rvv_lowerings(void);
 void c64_test_rvv_regressions(void);
+void c64_test_non_rvv(void);
 void c64_test_base(void);
 void c64_test_decode(void);
 uint32_t c64_scalar_fixture(unsigned id);

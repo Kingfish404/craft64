@@ -195,8 +195,19 @@ uint32_t rv_scalar(rv_scalar_op op, unsigned rd, unsigned rs, unsigned operand);
 bool rv_decode_isa(uint32_t word, unsigned isa, rv_decoded *d);
 bool rv_scalar_eval(uint32_t word, uint64_t a, uint64_t b, uint64_t *result);
 
+typedef enum {
+	RV_HL_UNSUPPORTED = 0,
+	RV_HL_ATOMIC_SYS,
+	RV_HL_SCALAR_FP,
+	RV_HL_SCALAR_MEM,
+	RV_HL_SCALAR_NEON,
+	RV_HL_RVV
+} rv_helper_kind;
 bool rv_vector_form(const c64_helper *h);
 bool rv_v_scalar_fp_form(const c64_helper *h);
+bool rv_v_scalar_mem_form(const c64_helper *h);
+bool rv_v_scalar_neon_form(const c64_helper *h);
+rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags);
 static inline bool rv_crypto_form(c64_helper_id id) {
 	return id == C64_H_AES_ED || id == C64_H_AES_MC || id == C64_H_PMULL_64 ||
 			id == C64_H_SHA256_3 || id == C64_H_SHA1_3 || id == C64_H_SHA_2;

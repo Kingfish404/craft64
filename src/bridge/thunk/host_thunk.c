@@ -498,9 +498,9 @@ c64_status c64_thunk_vm_unmap_host(c64_vm *vm, uint64_t guest_va, size_t mapped_
 
 /* --- Reverse-Callback Bridge (Host -> Guest Re-entrant Execution) --- */
 
-static uint64_t c64_thunk_invoke_guest(uint64_t expected_vm_id, uint64_t guest_pc, uint64_t a0,
-										uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-										uint64_t a5, uint64_t a6, uint64_t a7) {
+uint64_t c64_thunk_invoke_guest(uint64_t expected_vm_id, uint64_t guest_pc, uint64_t a0,
+								uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+								uint64_t a5, uint64_t a6, uint64_t a7) {
 	const c64_thunk_os_hooks *os = __atomic_load_n(&thunk_os_hooks, __ATOMIC_ACQUIRE);
 	c64_engine *prev_engine = active_thunk_engine;
 	c64_engine *e = prev_engine;
@@ -608,6 +608,54 @@ void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc) {
 	return nullptr;
 }
 
+typedef struct {
+	uint64_t vm_id;
+	uint64_t xsync_pc;
+	uint64_t xflush_pc;
+} guest_x11_sync_slot;
+
+enum { C64_GUEST_X11_SYNC_MAX = 16 };
+static guest_x11_sync_slot guest_x11_syncs[C64_GUEST_X11_SYNC_MAX];
+
+static void record_guest_x11_sync(uint64_t vm_id, uint64_t xsync_pc, uint64_t xflush_pc) {
+	if (!vm_id || (!xsync_pc && !xflush_pc))
+		return;
+	pthread_mutex_lock(&cb_lock);
+	for (unsigned i = 0; i < C64_GUEST_X11_SYNC_MAX; ++i) {
+		if (guest_x11_syncs[i].vm_id == vm_id) {
+			if (xsync_pc)
+				guest_x11_syncs[i].xsync_pc = xsync_pc;
+			if (xflush_pc)
+				guest_x11_syncs[i].xflush_pc = xflush_pc;
+			pthread_mutex_unlock(&cb_lock);
+			return;
+		}
+	}
+	for (unsigned i = 0; i < C64_GUEST_X11_SYNC_MAX; ++i) {
+		if (!guest_x11_syncs[i].vm_id) {
+			guest_x11_syncs[i] = (guest_x11_sync_slot){vm_id, xsync_pc, xflush_pc};
+			break;
+		}
+	}
+	pthread_mutex_unlock(&cb_lock);
+}
+
+uint64_t c64_thunk_guest_x11_sync_pc(c64_vm *vm) {
+	if (!vm || !vm->id)
+		return 0;
+	uint64_t pc = 0;
+	pthread_mutex_lock(&cb_lock);
+	for (unsigned i = 0; i < C64_GUEST_X11_SYNC_MAX; ++i) {
+		if (guest_x11_syncs[i].vm_id == vm->id) {
+			pc = guest_x11_syncs[i].xsync_pc ? guest_x11_syncs[i].xsync_pc
+											: guest_x11_syncs[i].xflush_pc;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&cb_lock);
+	return pc;
+}
+
 void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 	if (!vm)
 		return;
@@ -616,6 +664,9 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 	for (unsigned i = 0; i < CB_SLOT_MAX; ++i)
 		if (cb_slots[i].in_use && cb_slots[i].vm_id == vm_id)
 			cb_slots[i] = (cb_slot){0};
+	for (unsigned i = 0; i < C64_GUEST_X11_SYNC_MAX; ++i)
+		if (guest_x11_syncs[i].vm_id == vm_id)
+			guest_x11_syncs[i] = (guest_x11_sync_slot){0};
 	pthread_mutex_unlock(&cb_lock);
 
 	pthread_mutex_lock(&arena_lock);
@@ -1018,7 +1069,11 @@ static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cp
 }
 
 bool c64_host_thunk_matches_soname(const char *soname) {
-	return soname && *soname && match_lib_desc(soname, nullptr) != nullptr;
+	if (!soname || !*soname)
+		return false;
+	if (!strncmp(soname, "libX11.so", 9))
+		return true;
+	return match_lib_desc(soname, nullptr) != nullptr;
 }
 
 void *c64_host_thunk_cpu_handle(const char *soname) {
@@ -1067,6 +1122,29 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 								uint64_t str_sz) {
 	if (!host_thunks_enabled(vm) || !soname || !*soname)
 		return false;
+	if (!strncmp(soname, "libX11.so", 9)) {
+		uint64_t xsync_pc = 0, xflush_pc = 0;
+		for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
+			const uint8_t *s = symbuf + off;
+			uint32_t st_name = rd32_ht(s);
+			uint8_t st_info = s[4];
+			uint16_t st_shndx = rd16_ht(s + 6);
+			uint64_t st_value = rd64_ht(s + 8);
+			unsigned type = st_info & 15u;
+			if (!st_shndx || !st_value || st_name >= str_sz || type != 2u)
+				continue;
+			uint64_t pc = load_bias + st_value;
+			if (pc < map_addr || pc >= map_addr + map_size)
+				continue;
+			const char *name = strbuf + st_name;
+			if (!strcmp(name, "XSync"))
+				xsync_pc = pc;
+			else if (!strcmp(name, "XFlush"))
+				xflush_pc = pc;
+		}
+		record_guest_x11_sync(vm ? vm->id : 0, xsync_pc, xflush_pc);
+		return false;
+	}
 	bool from_cpu = false;
 	const c64_host_lib_desc *lib = match_lib_desc(soname, &from_cpu);
 	if (!lib)

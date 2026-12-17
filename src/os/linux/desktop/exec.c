@@ -443,7 +443,7 @@ static void strings_append_literal(c64_exec_strings *s, const char *lit) {
 	them transparently onto ANGLE OpenGL ES over EGL while respecting explicit
 	--disable-gpu / --use-gl=disabled / software / virpipe selections. */
 static void maybe_inject_gpu_process_args(c64_exec_strings *args, const c64_exec_strings *env) {
-	bool is_gpu = false, has_use_gl = false, has_use_angle = false;
+	bool is_gpu = false, is_chromium_child = false, has_use_gl = false, has_use_angle = false;
 	bool has_ignore_bl = false, has_no_sandbox = false;
 	bool has_disable_gpu_sb = false, has_disable_seccomp = false;
 	bool skip_gpu = false;
@@ -452,9 +452,13 @@ static void maybe_inject_gpu_process_args(c64_exec_strings *args, const c64_exec
 		const char *a = args->v[i];
 		if (!a)
 			continue;
-		if (!strcmp(a, "--type=gpu-process"))
+		if (!strcmp(a, "--type=gpu-process")) {
 			is_gpu = true;
-		else if (!strcmp(a, "--disable-gpu") || !strcmp(a, "--use-gl=disabled") ||
+			is_chromium_child = true;
+		} else if (!strcmp(a, "--type=utility") || !strcmp(a, "--type=renderer") ||
+					!strcmp(a, "--type=zygote")) {
+			is_chromium_child = true;
+		} else if (!strcmp(a, "--disable-gpu") || !strcmp(a, "--use-gl=disabled") ||
 				!strcmp(a, "--use-gl=swiftshader") || !strcmp(a, "--use-angle=swiftshader") ||
 				!strcmp(a, "--use-angle=swiftshader-webgl") || !strcmp(a, "--use-angle=vulkan"))
 			skip_gpu = true;
@@ -476,6 +480,15 @@ static void maybe_inject_gpu_process_args(c64_exec_strings *args, const c64_exec
 		else if (!strcmp(a, "--disable-seccomp-filter-sandbox"))
 			has_disable_seccomp = true;
 	}
+	if (!is_chromium_child)
+		return;
+	const char *el_sb = env_find_val(env, "ELECTRON_DISABLE_SANDBOX");
+	if (!has_no_sandbox && el_sb && !strcmp(el_sb, "1"))
+		has_no_sandbox = true;
+	if (has_no_sandbox && !has_disable_seccomp)
+		strings_append_literal(args, "--disable-seccomp-filter-sandbox");
+	if (is_gpu && has_no_sandbox && !has_disable_gpu_sb)
+		strings_append_literal(args, "--disable-gpu-sandbox");
 	if (!is_gpu)
 		return;
 	const char *tr = env_find_val(env, "CRAFT64_GFX_TRACE");
@@ -523,10 +536,6 @@ static void maybe_inject_gpu_process_args(c64_exec_strings *args, const c64_exec
 	}
 	if (!has_ignore_bl)
 		strings_append_literal(args, "--ignore-gpu-blocklist");
-	if (has_no_sandbox && !has_disable_gpu_sb)
-		strings_append_literal(args, "--disable-gpu-sandbox");
-	if (has_no_sandbox && !has_disable_seccomp)
-		strings_append_literal(args, "--disable-seccomp-filter-sandbox");
 	if (trace)
 		fprintf(stderr, "[c64-gfx] gpu-process steered to --use-gl=angle --use-angle=gles-egl (argc=%zu)\n",
 				args->count);
@@ -810,6 +819,8 @@ int64_t c64_desktop_exec(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 	case 281:
 		return exec_call(c, a, nr == 281);
 	case 129:
+		if ((pid_t)a[0] == -1 && (int)a[1] != 0)
+			return -EPERM;
 		return c64_host_result(kill((pid_t)a[0], (int)a[1]));
 	case 260: {
 		int status = 0;

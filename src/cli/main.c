@@ -11,6 +11,7 @@
 #include "os/loader/warm.h"
 #include "compile/artifact/artifact.h"
 #include "core/host/linux/host.h"
+#include "core/host/linux/rx_mem.h"
 #include <inttypes.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -262,6 +263,12 @@ static void apply_desktop_env_defaults(c64_cli_options *options) {
 	}
 	if (!getenv("LIBGL_KOPPER_DISABLE") && setenv("LIBGL_KOPPER_DISABLE", "1", 0) == 0)
 		changed = true;
+	if (!getenv("QTWEBENGINE_DISABLE_SANDBOX") &&
+		setenv("QTWEBENGINE_DISABLE_SANDBOX", "1", 0) == 0)
+		changed = true;
+	if (!getenv("ELECTRON_DISABLE_SANDBOX") &&
+		setenv("ELECTRON_DISABLE_SANDBOX", "1", 0) == 0)
+		changed = true;
 	if (!getenv("APPIMAGE_EXTRACT_AND_RUN") && is_appimage_elf(options) &&
 		setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 0) == 0)
 		changed = true;
@@ -416,6 +423,11 @@ int main(int argc, char **argv) {
 		code =
 			st == C64_ERR_NOMEM || st == C64_ERR_INTERNAL || st == C64_ERR_UNSUPPORTED ? 125 : 126;
 		c64_diagnostic("error=%s detail=%s", code == 126 ? "load" : "launch", c64_status_string(st));
+		if (st == C64_ERR_INTERNAL && c64_icache_syscall_blocked() && c64_icache_syscall_errno()) {
+			c64_diagnostic(
+				"hint=riscv_flush_icache_blocked errno=%d action=allow_riscv_flush_icache_and_riscv_hwprobe_in_seccomp",
+				c64_icache_syscall_errno());
+		}
 	} else {
 		if (options.run.loader_timing)
 			c64_diagnostic("loader_prepare_ns=%" PRIu64, c64_monotonic_ns() - started);
@@ -425,6 +437,12 @@ int main(int argc, char **argv) {
 			st = remaining == 1 ? c64_loader_finish(&loader, &report) : c64_loader_run(loader, &report);
 			if (st != C64_OK) {
 				c64_diagnostic("error=run detail=%s", c64_status_string(st));
+				if (st == C64_ERR_INTERNAL && c64_icache_syscall_blocked() &&
+					c64_icache_syscall_errno()) {
+					c64_diagnostic(
+						"hint=riscv_flush_icache_blocked errno=%d action=allow_riscv_flush_icache_and_riscv_hwprobe_in_seccomp",
+						c64_icache_syscall_errno());
+				}
 				code = 125;
 				break;
 			}

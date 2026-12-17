@@ -610,6 +610,34 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 	return C64_OK;
 }
 
+#ifdef __linux__
+static void reclaim_direct_span(c64_vm *vm, void *base, size_t entry_bytes,
+								uint64_t first_page, uint64_t end_page) {
+	if (!base || first_page >= end_page)
+		return;
+	uint64_t per_host_page = C64_PAGE_SIZE / entry_bytes;
+	uint64_t c0 = first_page / per_host_page;
+	uint64_t c1 = (end_page - 1u) / per_host_page + 1u;
+	uint64_t run_start = UINT64_MAX;
+	for (uint64_t c = c0; c < c1; ++c) {
+		uint64_t lo = c * per_host_page;
+		uint64_t hi = lo + per_host_page;
+		bool empty = c64_page_position(vm, lo) == c64_page_position(vm, hi);
+		if (empty) {
+			if (run_start == UINT64_MAX)
+				run_start = c;
+		} else if (run_start != UINT64_MAX) {
+			(void)madvise((uint8_t *)base + run_start * C64_PAGE_SIZE,
+						(size_t)(c - run_start) * C64_PAGE_SIZE, MADV_DONTNEED);
+			run_start = UINT64_MAX;
+		}
+	}
+	if (run_start != UINT64_MAX)
+		(void)madvise((uint8_t *)base + run_start * C64_PAGE_SIZE,
+					(size_t)(c1 - run_start) * C64_PAGE_SIZE, MADV_DONTNEED);
+}
+#endif
+
 c64_status c64_vm_unmap(c64_vm *vm, c64_guest_range range) {
 	if (!vm) return C64_ERR_ARGUMENT;
 	c64_vm_wrlock(vm);
@@ -641,6 +669,18 @@ c64_status c64_vm_unmap(c64_vm *vm, c64_guest_range range) {
 	c64_pages_free(vm->pages + r.first, r.end - r.first);
 	memmove(vm->pages + r.first, vm->pages + r.end, (vm->count - r.end) * sizeof(*vm->pages));
 	vm->count -= r.end - r.first;
+#ifdef __linux__
+	const uint64_t ap_pages = C64_APERTURE / C64_PAGE_SIZE;
+	if (r.number < ap_pages && (vm->direct.generations || vm->direct.permissions)) {
+		uint64_t end_page = r.number + r.pages;
+		if (end_page > ap_pages)
+			end_page = ap_pages;
+		reclaim_direct_span(vm, vm->direct.generations, sizeof(*vm->direct.generations),
+							r.number, end_page);
+		reclaim_direct_span(vm, vm->direct.permissions, sizeof(*vm->direct.permissions),
+							r.number, end_page);
+	}
+#endif
 	if (exec_changed)
 		c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);
 	c64_vm_unlock(vm);

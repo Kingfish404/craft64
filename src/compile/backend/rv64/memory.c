@@ -22,7 +22,7 @@ static void store64(rv_emitter *e, unsigned value, unsigned base, int off) {
 	Keep the helper and recovery sequences off the fall-through load/store path. */
 static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b) {
 	c64_artifact *art = e->art;
-	if (e->cold_count == C64_FAULTS || art->deopt_count == C64_DEOPTS) {
+	if (e->cold_count == C64_FAULTS || e->faults == C64_FAULTS || art->deopt_count == C64_DEOPTS) {
 		e->status = C64_ERR_CAPACITY;
 		return;
 	}

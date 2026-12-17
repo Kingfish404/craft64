@@ -186,7 +186,7 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 	e->stride_proven |= advancing != 0;
 	/* Only full .2D arithmetic and proven Q transfers can reach this
 		back edge. All of them preserve VL=2, e64, m1, including FP resumes. */
-	if (uniform) {
+	if (uniform && rv_has(e, C64_RVV)) {
 		e->vset_word = rv_vset(8);
 		e->q_size = 8;
 		rv_put(e, e->vset_word);

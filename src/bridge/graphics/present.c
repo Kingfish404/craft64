@@ -146,18 +146,56 @@ static void surf_free_buffers_locked(egl_surf_entry *s) {
 	s->buf_cap = 0;
 }
 
+static int gfx_xerr_seen;
+
+static int gfx_xerr_trap(void *dpy, void *ev) {
+	(void)dpy;
+	(void)ev;
+	gfx_xerr_seen = 1;
+	return 0;
+}
+
+static bool safe_xget_geometry_locked(void *host_x11, unsigned long xid, unsigned long *root,
+										int *gx, int *gy, unsigned int *gw, unsigned int *gh,
+										unsigned int *bw, unsigned int *depth) {
+	if (!host_x11 || !xid || !c64_gfx_api.x_get_geometry)
+		return false;
+	int (*prev)(void *, void *) = nullptr;
+	if (c64_gfx_api.x_set_error_handler) {
+		gfx_xerr_seen = 0;
+		prev = c64_gfx_api.x_set_error_handler(gfx_xerr_trap);
+	}
+	int ok = c64_gfx_api.x_get_geometry(host_x11, xid, root, gx, gy, gw, gh, bw, depth);
+	if (c64_gfx_api.x_set_error_handler)
+		(void)c64_gfx_api.x_set_error_handler(prev);
+	return ok != 0 && !gfx_xerr_seen;
+}
+
+static bool safe_xget_window_attrs_locked(void *host_x11, unsigned long xid,
+											c64_host_xwin_attrs *wa) {
+	if (!host_x11 || !xid || !c64_gfx_api.x_get_window_attributes)
+		return false;
+	int (*prev)(void *, void *) = nullptr;
+	if (c64_gfx_api.x_set_error_handler) {
+		gfx_xerr_seen = 0;
+		prev = c64_gfx_api.x_set_error_handler(gfx_xerr_trap);
+	}
+	int ok = c64_gfx_api.x_get_window_attributes(host_x11, xid, wa);
+	if (c64_gfx_api.x_set_error_handler)
+		(void)c64_gfx_api.x_set_error_handler(prev);
+	return ok != 0 && !gfx_xerr_seen;
+}
+
 static bool query_x11_geom_locked(void *host_x11, unsigned long xid, unsigned int *w,
 									unsigned int *h, unsigned int *depth_out) {
 	*w = 256;
 	*h = 256;
 	if (depth_out)
 		*depth_out = 0;
-	if (!host_x11 || !xid || !c64_gfx_api.x_get_geometry)
-		return false;
 	unsigned long root = 0;
 	int gx = 0, gy = 0;
 	unsigned int gw = 0, gh = 0, bw = 0, depth = 0;
-	if (!c64_gfx_api.x_get_geometry(host_x11, xid, &root, &gx, &gy, &gw, &gh, &bw, &depth))
+	if (!safe_xget_geometry_locked(host_x11, xid, &root, &gx, &gy, &gw, &gh, &bw, &depth))
 		return false;
 	*w = gw ? gw : 1u;
 	*h = gh ? gh : 1u;
@@ -169,14 +207,11 @@ static bool query_x11_geom_locked(void *host_x11, unsigned long xid, unsigned in
 static void surf_cache_visual_locked(egl_surf_entry *s) {
 	if (!s->host_x11 || !s->xid)
 		return;
-	if (c64_gfx_api.x_get_window_attributes) {
-		c64_host_xwin_attrs wa = {0};
-		if (c64_gfx_api.x_get_window_attributes(s->host_x11, s->xid, &wa) && wa.visual &&
-			wa.depth > 0) {
-			s->win_visual = wa.visual;
-			s->win_depth = (unsigned int)wa.depth;
-			return;
-		}
+	c64_host_xwin_attrs wa = {0};
+	if (safe_xget_window_attrs_locked(s->host_x11, s->xid, &wa) && wa.visual && wa.depth > 0) {
+		s->win_visual = wa.visual;
+		s->win_depth = (unsigned int)wa.depth;
+		return;
 	}
 	int scr = c64_gfx_api.x_default_screen ? c64_gfx_api.x_default_screen(s->host_x11) : 0;
 	unsigned int dw = 0, dh = 0, d = 0;
@@ -389,11 +424,21 @@ static uint64_t egl_create_win_surf_common(c64_native_frame *f, void *host_sym, 
 			owned_xid = xid != 0;
 		}
 	}
+	uint64_t guest_xlib = c64_gfx_find_guest_xlib_locked(edpy);
+	if (!dpy_surfaceless && !owned_xid && xid && guest_xlib && f->vm) {
+		uint64_t sync_pc = c64_thunk_guest_x11_sync_pc(f->vm);
+		if (sync_pc) {
+			pthread_mutex_unlock(&c64_gfx_lock);
+			(void)c64_thunk_invoke_guest(f->vm->id, sync_pc, guest_xlib, 0, 0, 0, 0, 0, 0, 0);
+			pthread_mutex_lock(&c64_gfx_lock);
+			host_x11_pre = c64_gfx_find_host_x11_locked(edpy);
+		}
+	}
 	unsigned int pre_depth = 0;
 	void *window_cfg = cfg;
-	if (!dpy_surfaceless && host_x11_pre && xid && c64_gfx_api.x_get_window_attributes) {
+	if (!dpy_surfaceless && host_x11_pre && xid) {
 		c64_host_xwin_attrs wa = {0};
-		if (c64_gfx_api.x_get_window_attributes(host_x11_pre, xid, &wa) && wa.depth > 0) {
+		if (safe_xget_window_attrs_locked(host_x11_pre, xid, &wa) && wa.depth > 0) {
 			pre_depth = (unsigned int)wa.depth;
 			if (pre_depth == 32u && wa.visual && c64_gfx_api.x_visual_id_from_visual)
 				window_cfg = c64_gfx_argb_config_locked(edpy, cfg,

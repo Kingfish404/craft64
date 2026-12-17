@@ -726,6 +726,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 	if (trace_crash() && (sig == SIGKILL || sig == SIGABRT || sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP))
 		c64_crash_log("craft64-crash: pid=%d send_sig nr=%" PRIu64 " target=%d sig=%u\n",
 						(int)getpid(), nr, (int)a[0], sig);
+	if ((nr == 129 || nr == 138) && (pid_t)a[0] == -1 && sig != 0)
+		return -EPERM;
 	if (nr == 138)
 		return c64_host_result(syscall(SYS_rt_sigqueueinfo, a[0], sig, &info));
 	if (nr == 240)

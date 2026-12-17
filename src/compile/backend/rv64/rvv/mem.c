@@ -14,7 +14,8 @@ bool rv_v_batch_load(const rv_emitter *e, const c64_helper *h, unsigned i, bool 
 		h->id == C64_H_LDST4 || !rv_has(e, C64_DIRECT_VA) || !rv_has(e, C64_GUARD))
 		return false;
 	if (vector)
-		return h->size == 16 && (e->vec_indexed[i] || (simple_offset(h) && !rv_has(e, C64_BIASED)));
+		return rv_has(e, C64_RVV) && h->size == 16 &&
+				(e->vec_indexed[i] || (simple_offset(h) && !rv_has(e, C64_BIASED)));
 	/* A batch must keep every speculative load in the scalar cache. */
 	return h->size <= 8 && e->f_reg[h->rd] &&
 			(h->count == 1 || (h->count == 2 && h->rd != h->second && e->f_reg[h->second]));
@@ -227,7 +228,7 @@ static void checked_address(rv_emitter *e, const c64_helper *h, unsigned i) {
 static void vec_deopt(rv_emitter *e, struct rv_vec_cold *vc, const c64_helper *h, unsigned i, unsigned k) {
 	if (!vc)
 		return;
-	if (e->art->deopt_count == C64_DEOPTS || e->faults == C64_FAULTS) {
+	if (e->art->deopt_count == C64_DEOPTS || e->faults == C64_FAULTS || vc->deopt_count == 8) {
 		e->status = C64_ERR_CAPACITY;
 		return;
 	}
@@ -242,6 +243,26 @@ static void vec_deopt(rv_emitter *e, struct rv_vec_cold *vc, const c64_helper *h
 										.size = acc_size,
 										.reason = C64_DEOPT_MEMORY,
 										.frontier = k ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION,
+										.resume = C64_RESUME_GUEST_FAULT};
+	vc->deopt[vc->deopt_count++] = idx;
+}
+
+static void vec_deopt_q_load(rv_emitter *e, struct rv_vec_cold *vc, unsigned i) {
+	if (!vc)
+		return;
+	if (e->art->deopt_count == C64_DEOPTS || e->faults == C64_FAULTS || vc->deopt_count == 8) {
+		e->status = C64_ERR_CAPACITY;
+		return;
+	}
+	uint32_t idx = e->art->deopt_count++;
+	++e->faults;
+	e->art->deopts[idx] = (c64_deopt){.offset = rv_offset(e),
+										.instruction = i,
+										.element = 0,
+										.access = C64_ACCESS_READ,
+										.size = 8,
+										.reason = C64_DEOPT_MEMORY,
+										.frontier = C64_BEFORE_INSTRUCTION,
 										.resume = C64_RESUME_GUEST_FAULT};
 	vc->deopt[vc->deopt_count++] = idx;
 }
@@ -376,9 +397,11 @@ static bool load_cached(rv_emitter *e, struct rv_vec_cold *vc, const c64_helper 
 }
 
 void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
+	bool non_rvv_q_store = !rv_has(e, C64_RVV) && !h->load && h->size == 16;
 	bool direct = rv_has(e, C64_DIRECT_VA) &&
-				(rv_has(e, C64_GUARD) || e->art->key.exact || !rv_has(e, C64_HI_VA));
-	bool fast_guard = direct && rv_has(e, C64_GUARD);
+				((rv_has(e, C64_GUARD) && !non_rvv_q_store) || e->art->key.exact ||
+				!rv_has(e, C64_HI_VA));
+	bool fast_guard = direct && rv_has(e, C64_GUARD) && !non_rvv_q_store;
 	bool is_ldst = h->id == C64_H_LDST2 || h->id == C64_H_LDST3 || h->id == C64_H_LDST4;
 	unsigned load_tmp = 32, q_addr = R_A0;
 	unsigned q_elem = e->vec_indexed[i] ? e->vec_indexed[i] : 1u;
@@ -394,7 +417,11 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_v_flush_one(e, q);
 			}
 		} else if (is_ldst || h->size == 16) {
-			if (h->load) {
+			if (!rv_has(e, C64_RVV)) {
+				/* Non-RVV Q loads stage all 64-bit halves before committing ctx->v[]. */
+				for (unsigned k = 0; k < h->count; ++k)
+					rv_v_flush_scalar_one(e, c64_transfer_register(h, k));
+			} else if (h->load) {
 				/* A fault may leave a prefix of vd overwritten. Load into a
 					clean scratch when possible and keep the original dirty Q
 					in the cold snapshot until the whole transfer succeeds. */
@@ -758,6 +785,55 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 					vec_deopt(e, vc, h, i, k);
 					rv_put(e, rv_s(RV_STORE, w, R_A0, R_T0, (int)(k * h->size)));
 				}
+			}
+		}
+	} else if (!rv_has(e, C64_RVV)) {
+		if (h->load) {
+			if (h->count == 1) {
+				unsigned q = c64_transfer_register(h, 0);
+				int voff = rv_v_vec_offset(q);
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 0));
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 8));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff + 8));
+				e->f_loaded &= ~rv_v_bit(q);
+				e->f_dirty &= ~rv_v_bit(q);
+			} else {
+				unsigned q0 = c64_transfer_register(h, 0);
+				unsigned q1 = c64_transfer_register(h, 1);
+				int voff0 = rv_v_vec_offset(q0);
+				int voff1 = rv_v_vec_offset(q1);
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 0));
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 8));
+				rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF));
+				rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T1, (int)(RV_NEON_SCRATCH_OFF + 8)));
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 16));
+				vec_deopt_q_load(e, vc, i);
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 24));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T2, voff0));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, (int)(RV_NEON_SCRATCH_OFF + 8)));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T2, voff0 + 8));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff1));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff1 + 8));
+				uint32_t wmask = rv_v_bit(q0) | rv_v_bit(q1);
+				e->f_loaded &= ~wmask;
+				e->f_dirty &= ~wmask;
+			}
+		} else {
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				rv_v_flush_scalar_one(e, q);
+				int voff = rv_v_vec_offset(q);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff));
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff + 8));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T0, (int)(k * 16u)));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T1, (int)(k * 16u + 8u)));
 			}
 		}
 	} else {

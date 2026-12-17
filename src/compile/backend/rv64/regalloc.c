@@ -731,7 +731,7 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 			e->generation_reg = pool[e->registers];
 	}
 	e->frame_bytes = ((4 + e->registers + e->spills) * 8 + 15) & ~15u;
-	if ((e->chain && e->spills > 184) || e->frame_bytes > 2032 ||
+	if ((e->chain && e->spills > 183) || e->frame_bytes > 2032 ||
 		(e->chain && u->instructions > 96 && e->spills > RV_FLOAT_SCRATCH))
 		e->status = C64_ERR_CAPACITY;
 }

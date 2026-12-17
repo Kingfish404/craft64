@@ -137,6 +137,13 @@ static_assert(offsetof(c64_native_frame, ctx) == 0 && offsetof(c64_native_frame,
 typedef uint64_t (*c64_native_fn)(c64_native_frame *, uint64_t);
 
 enum { RV_FLOAT_CALLEE = 12, RV_FLOAT_SCRATCH = 21 };
+/* Frame slots[0..11] are unused by regalloc because fs0..fs11 live on the host
+	stack; reserve slots[0..1] (16 bytes) for scalarized NEON scratch staging. */
+enum { RV_NEON_SCRATCH_FIRST = 0, RV_NEON_SCRATCH_SLOTS = 2 };
+#define RV_NEON_SCRATCH_OFF \
+	(offsetof(c64_native_frame, slots) + (size_t)RV_NEON_SCRATCH_FIRST * sizeof(uint64_t))
+static_assert(RV_NEON_SCRATCH_FIRST + RV_NEON_SCRATCH_SLOTS <= RV_FLOAT_CALLEE);
+static_assert(RV_NEON_SCRATCH_OFF + (size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint64_t) <= 2048);
 /* LP64D callee-saved fs0..fs11 (0..11) and caller-saved ft0..ft8 (12..20)
 	keep raw 64-bit SSA values without touching L1D slots. */
 static inline unsigned rv_float_scratch(unsigned slot) {

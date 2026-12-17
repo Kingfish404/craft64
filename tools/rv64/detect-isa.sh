@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Detect or resolve the safe RV64 host C compiler profile and -march flags.
-# Supports RV64GC (C920/JH7110/generic), RVA22 (K1/P550), and RVA23 (K3+).
+# Supports RV64GC (C920/JH7110/generic), rv64gc_zba_zbb (P550), RVA22 (K1/Titan), and RVA23 (K3+).
 # Host C builds omit 'v' so auto-vectorization cannot emit unaligned vle*.v
 # on strict-alignment RVV cores; generated JIT code probes RVV 1.0 dynamically.
 set -eu
@@ -15,7 +15,7 @@ while [ "$#" -gt 0 ]; do
 		--isa) shift; isa_override=${1:?--isa requires a value} ;;
 		-h|--help)
 			printf 'Usage: %s [--cflags|--profile] [--isa <cpuinfo-isa>]\n' "$0"
-			printf 'Environment: RV64_PROFILE=auto|rv64gc|rva22|rva23\n'
+			printf 'Environment: RV64_PROFILE=auto|rv64gc|rv64gc_zba_zbb|rva22|rva23\n'
 			exit 0
 			;;
 		*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
@@ -31,6 +31,7 @@ if [ "$profile" = auto ]; then
 	base=${isa%%_*}
 	exts="_${isa}_"
 	has_b=0
+	has_zba_zbb=0
 	case "$base" in
 		*b*) has_b=1 ;;
 	esac
@@ -38,6 +39,7 @@ if [ "$profile" = auto ]; then
 		*_zba_*)
 			case "$exts" in
 				*_zbb_*)
+					has_zba_zbb=1
 					case "$exts" in
 						*_zbs_*) has_b=1 ;;
 					esac
@@ -53,6 +55,8 @@ if [ "$profile" = auto ]; then
 		profile=rva23
 	elif [ "$has_b" = 1 ]; then
 		profile=rva22
+	elif [ "$has_zba_zbb" = 1 ]; then
+		profile=rv64gc_zba_zbb
 	else
 		profile=rv64gc
 	fi
@@ -63,6 +67,10 @@ case "$profile" in
 		profile=rv64gc
 		cflags='-march=rv64gc -mabi=lp64d'
 		;;
+	rv64gc_zba_zbb|p550)
+		profile=rv64gc_zba_zbb
+		cflags='-march=rv64gc_zba_zbb -mabi=lp64d'
+		;;
 	rva22)
 		cflags='-march=rv64gc_zba_zbb_zbs -mabi=lp64d'
 		;;
@@ -70,7 +78,7 @@ case "$profile" in
 		cflags='-march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d'
 		;;
 	*)
-		printf 'Unsupported RV64_PROFILE: %s (expected auto, rv64gc, rva22, or rva23)\n' "$profile" >&2
+		printf 'Unsupported RV64_PROFILE: %s (expected auto, rv64gc, rv64gc_zba_zbb, rva22, or rva23)\n' "$profile" >&2
 		exit 2
 		;;
 esac

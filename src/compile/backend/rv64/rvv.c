@@ -469,30 +469,38 @@ void rv_vector_emit(rv_emitter *e, unsigned i) {
 		e->status = C64_ERR_FORMAT;
 		return;
 	}
-	if (rv_atomic_form(&h, e->art->key.flags)) {
+	rv_helper_kind kind = rv_helper_lowering(&h, e->art->key.flags);
+	switch (kind) {
+	case RV_HL_ATOMIC_SYS:
 		rv_v_atomic_emit(e, &h, i);
 		return;
-	}
-	if (!rv_has(e, C64_RVV) || !rv_vector_form(&h)) {
+	case RV_HL_SCALAR_FP:
+		rv_v_scalar_fp_emit(e, &h, i);
+		return;
+	case RV_HL_SCALAR_MEM:
+		rv_v_memory_emit(e, &h, i);
+		return;
+	case RV_HL_SCALAR_NEON:
+		rv_v_scalar_neon_emit(e, &h, i);
+		return;
+	case RV_HL_RVV:
+		if (h.count) {
+			rv_v_memory_emit(e, &h, i);
+			return;
+		}
+		/* Full-width register moves and bitwise operations use neither a0
+			nor a3. Reuse the last flags read across copies of accumulators. */
+		if (i && !e->diamond_join[i] && h.length == 16 &&
+			(h.id == C64_H_VORR || h.id == C64_H_VAND || h.id == C64_H_VEOR)) {
+			if (e->nx_in_a0_at == i)
+				e->nx_in_a0_at = i + 1;
+			if (e->nx_in_a3_at == i)
+				e->nx_in_a3_at = i + 1;
+		}
+		rv_v_alu_emit(e, &h, i);
+		return;
+	default:
 		e->status = C64_ERR_FORMAT;
 		return;
 	}
-	if (h.count) {
-		rv_v_memory_emit(e, &h, i);
-		return;
-	}
-	if (rv_v_scalar_fp_form(&h)) {
-		rv_v_scalar_fp_emit(e, &h, i);
-		return;
-	}
-	/* Full-width register moves and bitwise operations use neither a0
-		nor a3. Reuse the last flags read across copies of accumulators. */
-	if (i && !e->diamond_join[i] && h.length == 16 &&
-		(h.id == C64_H_VORR || h.id == C64_H_VAND || h.id == C64_H_VEOR)) {
-		if (e->nx_in_a0_at == i)
-			e->nx_in_a0_at = i + 1;
-		if (e->nx_in_a3_at == i)
-			e->nx_in_a3_at = i + 1;
-	}
-	rv_v_alu_emit(e, &h, i);
 }

@@ -87,7 +87,7 @@ typedef struct {
 	uint16_t diamond_dst[RV_VALUES];
 	bool diamond_join[C64_BLOCK_INSNS];
 	struct rv_vec_cold {
-		uint32_t origin, deopt[4], deopt_count, fail[8], fail_count, q_dirty;
+		uint32_t origin, deopt[8], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t fp_branch, fp_resume;
 		rv_fp_result fp_probe;
 		rv_fp_nx prior_fma;

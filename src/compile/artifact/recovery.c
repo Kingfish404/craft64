@@ -123,21 +123,44 @@ bool c64_deopts_valid(const c64_artifact *a) {
 				cur_pc.value += 4;
 				continue;
 			}
-			if ((a->key.flags & C64_RVV) && rv_vector_form(&h)) {
+			rv_helper_kind kind = rv_helper_lowering(&h, a->key.flags);
+			if (kind != RV_HL_UNSUPPORTED && kind != RV_HL_ATOMIC_SYS) {
 				if (h.count && (a->key.flags & C64_DIRECT_VA) && (a->key.flags & C64_GUARD)) {
-					bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
-					unsigned n = is_ldst ? 1u : (unsigned)h.count;
-					unsigned expect_size = is_ldst ? (unsigned)h.size * h.count : (unsigned)h.size;
-					for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
-						if (cursor >= a->deopt_count)
-							return false;
-						c64_deopt d = a->deopts[cursor];
-						if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
-							d.frontier != (k ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION) ||
-							d.instruction != i || d.element != k || d.size != expect_size ||
-							d.access != (h.load ? C64_ACCESS_READ : C64_ACCESS_WRITE) ||
-							(d.slow & 3) || d.slow <= d.offset || d.recovery != d.slow)
-							return false;
+					if (!(a->key.flags & C64_RVV) && h.size == 16) {
+						if (h.load) {
+							unsigned n = (unsigned)h.count * 2u;
+							for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
+								if (cursor >= a->deopt_count)
+									return false;
+								c64_deopt d = a->deopts[cursor];
+								rv_decoded access;
+								if (d.reason != C64_DEOPT_MEMORY ||
+									d.resume != C64_RESUME_GUEST_FAULT ||
+									d.frontier != C64_BEFORE_INSTRUCTION ||
+									d.instruction != i || d.element != 0 ||
+									d.size != 8u || d.access != C64_ACCESS_READ ||
+									(d.slow & 3) || d.slow <= d.offset ||
+									d.recovery != d.slow ||
+									!rv_decode(a->words[d.offset / 4], &access) ||
+									access.opcode != RV_LOAD || access.f3 != 3u)
+									return false;
+							}
+						}
+					} else {
+						bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
+						unsigned n = is_ldst ? 1u : (unsigned)h.count;
+						unsigned expect_size = is_ldst ? (unsigned)h.size * h.count : (unsigned)h.size;
+						for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
+							if (cursor >= a->deopt_count)
+								return false;
+							c64_deopt d = a->deopts[cursor];
+							if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
+								d.frontier != (k ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION) ||
+								d.instruction != i || d.element != k || d.size != expect_size ||
+								d.access != (h.load ? C64_ACCESS_READ : C64_ACCESS_WRITE) ||
+								(d.slow & 3) || d.slow <= d.offset || d.recovery != d.slow)
+								return false;
+						}
 					}
 				}
 				cur_pc.value += 4;

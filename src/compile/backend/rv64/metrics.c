@@ -53,8 +53,13 @@ void rv_measure(rv_emitter *e) {
 					e->status = C64_ERR_FORMAT;
 					return;
 				}
+				bool neon_scratch =
+					base == R_FRAME && d.imm >= (int)RV_NEON_SCRATCH_OFF &&
+					d.imm < (int)(RV_NEON_SCRATCH_OFF +
+									(size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint64_t));
 				bool spill = base == R_SP ||
-							(base == R_FRAME && d.imm >= (int)offsetof(c64_native_frame, saved));
+							(base == R_FRAME && !neon_scratch &&
+							d.imm >= (int)offsetof(c64_native_frame, saved));
 				loads += spill && load;
 				stores += spill && store;
 			}

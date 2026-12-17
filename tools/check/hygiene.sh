@@ -38,17 +38,18 @@ check_isa() {
 }
 
 check_isa rv64gc '-march=rv64gc -mabi=lp64d' 'rv64imafdc'
+check_isa rv64gc_zba_zbb '-march=rv64gc_zba_zbb -mabi=lp64d' 'rv64imafdc_zba_zbb'
 check_isa rva22  '-march=rv64gc_zba_zbb_zbs -mabi=lp64d' 'rv64imafdcv_zba_zbb_zbc_zbs'
 check_isa rva22  '-march=rv64gc_zba_zbb_zbs -mabi=lp64d' 'rv64imafdcbv'
 check_isa rva23  '-march=rv64gc_zba_zbb_zbs_zicond -mabi=lp64d' 'rv64imafdcbv_zicond_zba_zbb_zbs'
-for profile in rv64gc rva22 rva23; do
+for profile in rv64gc rv64gc_zba_zbb rva22 rva23; do
 	got=$(RV64_PROFILE="$profile" ./tools/rv64/detect-isa.sh --profile)
 	if [ "$got" != "$profile" ]; then
 		printf 'detect-isa override mismatch for %s: got %s\n' "$profile" "$got" >&2
 		exit 1
 	fi
 done
-echo "ISA profile detection passed (rv64gc, rva22, rva23)"
+echo "ISA profile detection passed (rv64gc, rv64gc_zba_zbb, rva22, rva23)"
 
 # Validate shell and Python script syntax without creating __pycache__ files.
 SKIP_CONTRACTS="$skip_contracts" python3 -B - <<'PY'

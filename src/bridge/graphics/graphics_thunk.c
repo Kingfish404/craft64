@@ -219,6 +219,8 @@ void c64_gfx_api_init_locked(void) {
 		memcpy(&c64_gfx_api.x_map_window, &s, sizeof(s));
 		s = c64_dlsym(c64_gfx_api.x11_handle, "XDestroyWindow");
 		memcpy(&c64_gfx_api.x_destroy_window, &s, sizeof(s));
+		s = c64_dlsym(c64_gfx_api.x11_handle, "XSetErrorHandler");
+		memcpy(&c64_gfx_api.x_set_error_handler, &s, sizeof(s));
 	}
 	c64_gfx_api.xext_handle = c64_dlopen("libXext.so.6");
 	if (c64_gfx_api.xext_handle) {

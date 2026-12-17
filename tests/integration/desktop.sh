@@ -30,6 +30,7 @@ sh "$base/tests/integration/x86-dispatch.sh" "$cli" "$@"
 cat >"$work/envcheck.c" <<'EOF'
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,36 @@ int main(int argc, char **argv) {
 		char *a[] = {"./appimg", "appimg", NULL};
 		execv("./appimg", a);
 		return 99;
+	}
+	if (argc == 2 && !strcmp(argv[1], "exec-chromium-util")) {
+		char *a[] = {"./envcheck", "--type=utility", "--no-sandbox", NULL};
+		execv("./envcheck", a);
+		return 98;
+	}
+	if (argc == 2 && !strcmp(argv[1], "exec-chromium-gpu-sw")) {
+		char *a[] = {"./envcheck", "--type=gpu-process", "--no-sandbox", "--disable-gpu", NULL};
+		execv("./envcheck", a);
+		return 97;
+	}
+	if (argc >= 3 && !strcmp(argv[1], "--type=utility")) {
+		for (int i = 2; i < argc; ++i)
+			if (!strcmp(argv[i], "--disable-seccomp-filter-sandbox"))
+				return 0;
+		return 19;
+	}
+	if (argc >= 3 && !strcmp(argv[1], "--type=gpu-process")) {
+		int has_seccomp = 0, has_gpu_sb = 0;
+		for (int i = 2; i < argc; ++i) {
+			if (!strcmp(argv[i], "--disable-seccomp-filter-sandbox"))
+				has_seccomp = 1;
+			if (!strcmp(argv[i], "--disable-gpu-sandbox"))
+				has_gpu_sb = 1;
+		}
+		return (has_seccomp && has_gpu_sb) ? 0 : 20;
+	}
+	if (argc == 2 && !strcmp(argv[1], "kill-all-eperm")) {
+		errno = 0;
+		return (kill(-1, SIGUSR1) == -1 && errno == EPERM) ? 0 : 22;
 	}
 	if (argc == 3 && !strcmp(argv[1], "no-foreign-elf")) {
 		int fd = open(argv[2], O_RDONLY);
@@ -53,11 +84,16 @@ int main(int argc, char **argv) {
 	const char *sdl = getenv("SDL_VIDEODRIVER");
 	const char *sdl3 = getenv("SDL_VIDEO_DRIVER");
 	const char *kopper = getenv("LIBGL_KOPPER_DISABLE");
+	const char *qtw = getenv("QTWEBENGINE_DISABLE_SANDBOX");
+	const char *els = getenv("ELECTRON_DISABLE_SANDBOX");
 	const char *ai = getenv("APPIMAGE_EXTRACT_AND_RUN");
 	if (argc == 2 && !strcmp(argv[1], "x11"))
 		return (gdk && !strcmp(gdk, "x11") && !wl &&
 				sdl && !strcmp(sdl, "x11") && sdl3 && !strcmp(sdl3, "x11") &&
-				kopper && !strcmp(kopper, "1")) ? 0 : 11;
+				kopper && !strcmp(kopper, "1") &&
+				qtw && !strcmp(qtw, "1") && els && !strcmp(els, "1")) ? 0 : 11;
+	if (argc == 2 && !strcmp(argv[1], "sb-override"))
+		return (qtw && !strcmp(qtw, "0") && els && !strcmp(els, "0")) ? 0 : 21;
 	if (argc == 2 && !strcmp(argv[1], "wayland"))
 		return (wl && !strcmp(wl, "wayland-0")) ? 0 : 12;
 	if (argc == 2 && !strcmp(argv[1], "appimg"))
@@ -87,9 +123,15 @@ cp "$work/envcheck" "$work/appimg"
 perl -e 'open my $f, "+<", $ARGV[0] or die $!; seek $f, 8, 0; print $f "AI\x02"; close $f' "$work/appimg"
 chmod +x "$work/appimg"
 timeout 30 env -u GDK_BACKEND -u CRAFT64_WAYLAND -u QT_QPA_PLATFORM -u LIBGL_KOPPER_DISABLE \
+	-u QTWEBENGINE_DISABLE_SANDBOX -u ELECTRON_DISABLE_SANDBOX \
 	DISPLAY=:99 WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
 	SDL_VIDEODRIVER=wayland SDL_VIDEO_DRIVER=wayland CRAFT64_GRAPHICS_THUNKS=0 \
 	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" x11
+timeout 30 env QTWEBENGINE_DISABLE_SANDBOX=0 ELECTRON_DISABLE_SANDBOX=0 \
+	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" sb-override
+timeout 30 "$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" exec-chromium-util
+timeout 30 "$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" exec-chromium-gpu-sw
+timeout 30 "$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" kill-all-eperm
 timeout 30 env -u GDK_BACKEND -u QT_QPA_PLATFORM CRAFT64_WAYLAND=1 \
 	DISPLAY=:99 WAYLAND_DISPLAY=wayland-0 \
 	"$@" "$cli" --desktop --artifact-cache off -- "$work/envcheck" wayland

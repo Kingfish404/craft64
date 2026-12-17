@@ -200,6 +200,7 @@ typedef struct {
 	int (*x_store_name)(void *, unsigned long, const char *);
 	int (*x_map_window)(void *, unsigned long);
 	int (*x_destroy_window)(void *, unsigned long);
+	int (*(*x_set_error_handler)(int (*)(void *, void *)))(void *, void *);
 
 	void *xext_handle;
 	int (*xshm_event_base)(void *);
@@ -255,6 +256,7 @@ typedef struct {
 bool c64_gfx_present_stats_get(void *guest_surf, c64_gfx_present_stats *out);
 
 void *c64_gfx_find_host_x11_locked(void *egl_dpy);
+uint64_t c64_gfx_find_guest_xlib_locked(void *egl_dpy);
 bool c64_gfx_is_surfaceless_dpy_locked(void *egl_dpy);
 void *c64_gfx_argb_config_locked(void *dpy, void *cfg, unsigned long visual);
 

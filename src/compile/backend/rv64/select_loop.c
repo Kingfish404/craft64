@@ -259,10 +259,11 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 
 void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	if (!u->vector_prefix || !rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || e->art->key.exact ||
-		!rv_has(e, C64_DIRECT_VA) || !rv_has(e, C64_GUARD) || !rv_has(e, C64_RVV) ||
+		!rv_has(e, C64_DIRECT_VA) || !rv_has(e, C64_GUARD) ||
 		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO) ||
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
+	bool has_rvv = rv_has(e, C64_RVV);
 	bool reads_fpsr = false, has_vxsat = false;
 	/* For SIMD blocks only indexed_word_loop sets a nonzero delta, even
 		when register pressure prevents hoisting the flag recipe. */
@@ -301,13 +302,15 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			!(defer_fma && h.id == C64_H_FMADD) &&
 			h.id != C64_H_LANE_SCVTF && h.id != C64_H_LANE_UCVTF && h.id != C64_H_VFP_PRECISION)
 			reads_fpsr = true;
-		if (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
-			h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM)
+		if (!has_rvv && ((h.id >= C64_H_VFADD && h.id <= C64_H_VFMLS) || h.id == C64_H_UQADD_SUB))
+			reads_fpsr = true;
+		if (has_rvv && (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
+						h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM))
 			has_vxsat = true;
 		/* FCVTL/N use length to select the half. All four stay in Q registers. */
-		bool is_128 = native_crypto || (h.count && h.size == 16) ||
+		bool is_128 = has_rvv && (native_crypto || (h.count && h.size == 16) ||
 						(!h.count && (h.length == 16 || h.id == C64_H_VFP_PRECISION) &&
-						rv_vector_form(&h) && !rv_v_scalar_fp_form(&h));
+						rv_vector_form(&h) && !rv_v_scalar_fp_form(&h)));
 		if (is_128) {
 			vec_read |= h.effects.read_vec;
 			/* A preceding indexed load already made its Q register dirty.

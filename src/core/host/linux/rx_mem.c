@@ -25,6 +25,7 @@
 #endif
 
 static _Atomic bool icache_syscall_blocked;
+static _Atomic int icache_syscall_errno;
 static _Atomic bool huge_collapse_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
@@ -53,12 +54,24 @@ bool c64_icache_syscall_blocked(void) {
 	return __atomic_load_n(&icache_syscall_blocked, __ATOMIC_ACQUIRE);
 }
 
+int c64_icache_syscall_errno(void) {
+	return __atomic_load_n(&icache_syscall_errno, __ATOMIC_ACQUIRE);
+}
+
 int c64_icache_flush_global(void *start, void *end) {
 	if (!__atomic_load_n(&icache_syscall_blocked, __ATOMIC_RELAXED)) {
-		if (__riscv_flush_icache(start, end, 0) == 0)
+		errno = 0;
+		int rc = __riscv_flush_icache(start, end, 0);
+		if (rc == 0)
 			return 0;
-		if (errno != EPERM && errno != ENOSYS)
+		/* glibc's __riscv_flush_icache dispatches to __vdso_flush_icache when
+			present, which returns -errno directly without updating errno. */
+		int err = errno ? errno : (rc < 0 ? -rc : EPERM);
+		if (err != EPERM && err != ENOSYS)
 			return -1;
+		int expected = 0;
+		__atomic_compare_exchange_n(&icache_syscall_errno, &expected, err, false,
+									__ATOMIC_RELEASE, __ATOMIC_RELAXED);
 		__atomic_store_n(&icache_syscall_blocked, true, __ATOMIC_RELEASE);
 	}
 	rv_local_icache_barrier();
@@ -89,7 +102,7 @@ bool c64_icache_fast(void) {
 
 bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
 						uint8_t **out_rx, uint8_t **out_rw) {
-	constexpr size_t huge_align = 2u << 20;
+	const size_t huge_align = 2u << 20;
 	size_t total_bytes = link_bytes + code_bytes;
 	int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
 	if (fd < 0)
@@ -168,7 +181,7 @@ static bool rx_mem_available_for_huge(void) {
 }
 
 bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes) {
-	constexpr size_t huge_align = 2u << 20;
+	const size_t huge_align = 2u << 20;
 	if (!rx || code_bytes < huge_align || ((uintptr_t)rx & (huge_align - 1u)) != 0 ||
 		!c64_icache_fast() ||
 		__atomic_load_n(&huge_collapse_blocked, __ATOMIC_RELAXED) ||
@@ -208,6 +221,10 @@ bool c64_icache_fast(void) {
 
 bool c64_icache_syscall_blocked(void) {
 	return true;
+}
+
+int c64_icache_syscall_errno(void) {
+	return 0;
 }
 
 int c64_icache_flush_global(void *start, void *end) {

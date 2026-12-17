@@ -763,6 +763,7 @@ static void scalar_fp_high_mask(void) {
 
 void c64_test_rvv(void) {
 	scalar_fp_high_mask();
+	c64_test_non_rvv();
 	catalogue();
 	precision_encodings();
 	c64_test_rvv_fp_forms();
