@@ -65,7 +65,11 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 		if (p->size > e->alignment)
 			e->alignment = p->size;
 	}
-	if ((self || strict_align) && u->vector_prefix && !(vec_writes & (UINT32_C(1) << 31))) {
+	bool sp_written = (vec_writes & (UINT32_C(1) << 31)) != 0;
+	for (uint32_t i = 0; i < u->count && !sp_written; ++i)
+		if (u->ops[i].tag == C64_IR_WRITE && u->ops[i].reg == 31)
+			sp_written = true;
+	if ((self || strict_align) && u->vector_prefix && !sp_written) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&

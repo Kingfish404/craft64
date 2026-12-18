@@ -2,6 +2,11 @@
 #define C64_HOST_H
 #include "craft64/types.h"
 
+enum {
+	C64_RVV_MIN_VLENB = 16u,   /* RVV 1.0 minimum VLEN=128 */
+	C64_RVV_MAX_VLENB = 8192u, /* RVV 1.0 architectural max VLEN=65536 (covers VLEN=16384 / 2048 B) */
+};
+
 typedef struct {
 	uint32_t available_cpus, scalar_isa, probed_isa, ext_isa, vlenb;
 	bool fast_lui_mem;

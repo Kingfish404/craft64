@@ -384,6 +384,7 @@ bool rv_try_branchless_diamond(rv_emitter *e, const c64_ir *u, uint32_t op, bool
 			rv_alu(e, upd[j].rd, 0, upd[j].rd, R_T1, upd[j].is_sub ? 32u : 0u);
 		}
 		e->checked_gpr &= ~(UINT32_C(1) << upd[j].g);
+		e->aligned_bases &= ~(UINT32_C(1) << upd[j].g);
 		e->written_gpr |= UINT32_C(1) << upd[j].g;
 	}
 	*next_op = first_dst;

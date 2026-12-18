@@ -1,6 +1,6 @@
 # Capability and verification ledger
 
-Craft64 `0.5.1` is verified continuously on x86-64 Linux, RV64 Linux user-mode emulation (RV64GC, Zba/Zbb/Zbs/Zicond, and RVA23 RVV 1.0 VLEN 128/256), and native RV64 Linux hardware (reference testbed: SpacemiT K3 X100 with VLEN=256 and `Zba`, `Zbb`, `Zbs`, `Zicond`). The runtime ABI is 11 and the relocatable artifact schema is 3.
+CRaft64 (targeting Linux 6.6+ on `main` and the latest 3 tagged releases) is verified continuously on x86-64 Linux, RV64 Linux user-mode emulation (RV64GC, Zba/Zbb/Zbs/Zicond, and RVA23 RVV 1.0 VLEN 128/256/512/1024, plus formal SMT and 16384-bit VRF checks), and native RV64 Linux hardware (reference testbed: SpacemiT K3 X100 with VLEN=256 and `Zba`, `Zbb`, `Zbs`, `Zicond`). The runtime ABI is 11 and the relocatable artifact schema is 3.
 
 ## Evidence by configuration
 

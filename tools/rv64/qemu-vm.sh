@@ -34,7 +34,7 @@ Commands:
 
 Start options:
   --tier gc|rva22|rva23  Guest RV64 CPU tier (default: rva23)
-  --vlen 0|128|256       RVV 1.0 vector length (default: 256, or 0 for gc)
+  --vlen 0|128..16384    RVV 1.0 vector length (power of 2; default: 256, or 0 for gc)
   --cpus N               vCPU count (default: 8)
   --mem SIZE             Guest RAM size (default: 12G)
   --ssh-port PORT        Host SSH forward port (default: 2299)

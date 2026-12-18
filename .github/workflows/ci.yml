@@ -103,6 +103,8 @@ jobs:
           make -j4 concurrency-test
           make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,v=true,vext_spec=v1.0,vlen=256"
           make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=256"
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=512"
+          make -j4 concurrency-test RV64_RUN="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,zba=true,zbb=true,zbs=true,zicond=true,v=true,vext_spec=v1.0,vlen=1024"
 
   cross-workloads:
     name: Cross workloads (apps, games, benchmarks)

@@ -1,6 +1,6 @@
 # Build and distribution
 
-The core build uses GNU Make, a C23 compiler (falling back to `-std=c2x` on GCC 13), an archiver, libc, libm and POSIX threads. Runtime sources use `-std=c23` (or `-std=c2x`) with warnings treated as errors. Make compiles a small probe for the C23 features used by the project and stops with a clear diagnostic if the selected compiler cannot compile them. Floating-point semantics are compiled with rounding-mode support and contraction disabled. Make probes candidate compiler drivers when `CC` is unset. A versioned GCC or Clang driver can be set explicitly.
+The core build targets **Linux 6.6+** (required for RV64 `riscv_hwprobe`, `PR_RISCV_V_GET_CONTROL`/`PR_RISCV_V_SET_CONTROL` vector context management, `memfd`, `pidfd`, and `binfmt_misc` `POCF`) and uses GNU Make, a C23 compiler (falling back to `-std=c2x` on GCC 13), an archiver, libc, libm and POSIX threads. Runtime sources use `-std=c23` (or `-std=c2x`) with warnings treated as errors. Make compiles a small probe for the C23 features used by the project and stops with a clear diagnostic if the selected compiler cannot compile them. Floating-point semantics are compiled with rounding-mode support and contraction disabled. Make probes candidate compiler drivers when `CC` is unset. A versioned GCC or Clang driver can be set explicitly.
 
 ```sh
 make help
@@ -19,13 +19,13 @@ Run these GNU Make targets in the repository root.
 | `check` | Host units, CLI, worker failure/replacement, concurrent cache access, corpus structure, wire format and distribution-name audit. |
 | `sanitize`, `tsan` | Separate ASan+UBSan and TSan builds. Each executes the host suites and transport probes. |
 | `oracle` | Assemble and replay the AArch64 corpus. `CASE` selects one manifest name. |
-| `cross-build`, `rv64-test` | Build the GC library, CLI, worker and test executable. Execute RV64 units under the GC, scalar and two vector models. |
+| `cross-build`, `rv64-test` | Build the GC library, CLI, worker and test executable. Execute RV64 units under GC, RVA22/RVA23 scalar and RVV 1.0 (`VLEN=128/256/512/1024`, configurable via `RV64_TEST_VLENS`). |
 | `fixtures`, `cross-test` | Build guest ELF variants and their rootfs. Run all fixtures, compiler/executor combinations, cache and AOT tests. |
 | `desktop-test`, `rv64-desktop-test` | Verify multi-threaded `--desktop` runtime (threads, fork/exec, sockets, epoll, inotify, rseq, SysV IPC) on host, RV64GC, and RVA23+RVV. |
 | `mt-test`, `ipc-test`, `shared_rx-test`, `concurrency-test` | Run checksum-verified pthread, IPC, and shared-RX unguard/code-epoch suites across native, host, QEMU AArch64, and RV64 JIT. |
 | `app-build`, `app-test`, `game-test` | Build and compare dynamic applications (Lua, LZ4, xxHash, SQLite, C++17, `dlopen`) and games (DOOM, Vice) across four tiers. |
 | `coremark-test`, `embench-test` | Verify pinned upstream inputs and official self-checks using the translated programs. |
-| `neon-test`, `compiler-throughput` | Compare complete kernel output in seven configurations, or measure 1/2/8-worker compilation with a deterministic output digest. |
+| `neon-test`, `compiler-throughput` | Compare complete kernel output across 11 configurations (incl. RVV `VLEN=128/256/512/1024`), or measure 1/2/8-worker compilation with a deterministic output digest. |
 | `rv64-install`, `rv64-pgo` | Cross-compile or natively build, verify, and deploy to a remote RV64 host (`RV64_HOST`, auto-detecting `rv64gc`/`rva22`/`rva23`), or run profile-guided builds. |
 | `bench` | Build the RVA23 release, compile workloads and write four standalone JSON files. |
 | `install`, `uninstall` | Build optimized release artifacts (`-O3 -DNDEBUG`) and stage or install binaries, static library, public headers, `craft64.pc` and `binfmt.d` drop-in using `DESTDIR` and `PREFIX`. |

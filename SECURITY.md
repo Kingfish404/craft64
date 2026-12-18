@@ -8,8 +8,8 @@ Guest AArch64 programs run with the host process's OS credentials, filesystem ac
 
 Security reports that are **in scope** include:
 
-- **W^X enforcement bypasses** in JIT executable arena allocation or code publication (`src/host/linux/executable.c`, `src/jit/install.c`).
-- **Untrusted artifact / IPC validation flaws** allowing memory corruption, out-of-bounds execution, or host code execution when loading cached artifacts or communicating with `craft64-compiler-worker` (`src/artifact/`, `src/ipc/`, `src/compiler/`).
+- **W^X enforcement bypasses** in JIT executable arena allocation or code publication (`src/core/host/linux/rx_mem.c`, `src/runtime/jit/install.c`).
+- **Untrusted artifact / IPC validation flaws** allowing memory corruption, out-of-bounds execution, or host code execution when loading cached artifacts or communicating with `craft64-compiler-worker` (`src/compile/artifact/`, `src/compile/ipc/`, `src/compile/pool/`).
 - **Privilege escalation or path-traversal flaws** in `craft64-binfmt`, Debian packaging scripts, or `install` / `uninstall` helpers (`tools/binfmt/`, `packaging/`, `tools/cross/`).
 - **Supply-chain or integrity verification bypasses** in release checksums, provenance attestations, or pinned workload downloads (`SHA256SUMS`, `tests/apps/sources.tsv`).
 
@@ -19,7 +19,11 @@ Bugs that simply allow an already-authorized guest program to access host resour
 
 | Version | Supported |
 | --- | --- |
-| `main` / `0.1.x` | Yes |
+| `main` | Yes |
+| Latest 3 tagged releases | Yes |
+| Older releases | No |
+
+Minimum supported host operating system: **Linux 6.6+** (required for RV64 `riscv_hwprobe`, `PR_RISCV_V_GET_CONTROL` / `PR_RISCV_V_SET_CONTROL` vector context management, `memfd`, `pidfd`, and `binfmt_misc` `POCF`).
 
 ## Reporting a Vulnerability
 

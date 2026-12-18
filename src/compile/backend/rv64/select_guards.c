@@ -282,7 +282,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 				pointers |= UINT32_C(1) << h.rn;
 		}
 	}
-	e->aligned_bases &= ~vec_writes;
+	e->aligned_bases &= pointers & ~vec_writes;
 	uint32_t loop_proven = 0;
 	if (rv_has(e, C64_GUARD) && !e->art->key.exact) {
 		uint64_t check_written = pointers & written & ~vec_writes & ~e->aligned_bases;

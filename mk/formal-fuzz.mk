@@ -44,6 +44,14 @@ rv64-fuzz-smoke: rv64-fuzz-bin ## Run native RV64 + RVV differential fuzzer smok
 		$(RV64_FUZZ_BIN) -t 2 -m irq -d $(BUILD_ROOT)/rv64/fuzz-smoke/irq --seconds 3 --report-sec 3
 	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256 \
 		$(RV64_FUZZ_BIN) -t 2 -m mt -d $(BUILD_ROOT)/rv64/fuzz-smoke/mt --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=512 \
+		$(RV64_FUZZ_BIN) -t 2 -m mixed -d $(BUILD_ROOT)/rv64/fuzz-smoke/v512-mixed --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=512 \
+		$(RV64_FUZZ_BIN) -t 2 -m exc -d $(BUILD_ROOT)/rv64/fuzz-smoke/v512-exc --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=1024 \
+		$(RV64_FUZZ_BIN) -t 2 -m mixed -d $(BUILD_ROOT)/rv64/fuzz-smoke/v1024-mixed --seconds 3 --report-sec 3
+	@$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=1024 \
+		$(RV64_FUZZ_BIN) -t 2 -m cfg -d $(BUILD_ROOT)/rv64/fuzz-smoke/v1024-cfg --seconds 3 --report-sec 3
 
 fuzz-build:
 	@if ! $(FUZZ_CC) -fsanitize=fuzzer -x c /dev/null -o /dev/null >/dev/null 2>&1 && \

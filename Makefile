@@ -207,6 +207,9 @@ shared_rx-smoke: $(CLI) rootfs ## Run the threaded shared_rx guest on the host
 	@timeout 120 "$(CLI)" --desktop --artifact-cache off --rootfs "$(abspath $(AARCH64_ROOTFS))" \
 		-- "$(BENCH_DIR)/shared_rx/shared_rx-aarch64" 2 256 2 16 4000
 
+RV64_TEST_VLENS ?= 128 256 512 1024
+RV64_DESKTOP_VLENS ?= 256 512 1024
+
 rv64-test: export CRAFT64_STALE_WORKER := $(abspath $(WORKER))
 rv64-test: cross-build $(TEST) $(WORKER) ## Execute RV64GC, RVA22, RVA23 and RVV 1.0 unit/CLI suites
 	@echo "Testing RV64GC on $(QEMU_CPU)"
@@ -215,7 +218,7 @@ rv64-test: cross-build $(TEST) $(WORKER) ## Execute RV64GC, RVA22, RVA23 and RVV
 	@CRAFT64_TEST_ISA=rva22 CRAFT64_TEST_RVV=off $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_RVA22_CPU) $(BUILD_ROOT)/rv64/unit-tests
 	@echo "Testing RVA23 scalar (Zba, Zbb, Zbs, Zicond) on $(QEMU_SCALAR_CPU)"
 	@CRAFT64_TEST_ISA=rva23 CRAFT64_TEST_RVV=off $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_SCALAR_CPU) $(BUILD_ROOT)/rv64/unit-tests
-	@set -e; for vl in 128 256; do \
+	@set -e; for vl in $(RV64_TEST_VLENS); do \
 		echo "Testing RVA23 RVV 1.0 VLEN=$$vl"; \
 		CRAFT64_TEST_ISA=rva23 CRAFT64_EXPECT_VLEN=$$vl $(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) \
 			-cpu $(QEMU_VECTOR_CPU),vlen=$$vl $(BUILD_ROOT)/rv64/unit-tests; done
@@ -231,9 +234,11 @@ rv64-test: cross-build $(TEST) $(WORKER) ## Execute RV64GC, RVA22, RVA23 and RVV
 rv64-desktop-test: cross-build ## Verify --desktop runtime under RV64GC and RVA23 + RVV
 	@CRAFT64_ENGINE=jit QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
 		sh tests/integration/desktop.sh "$(BUILD_ROOT)/rv64/craft64" $(RV64_RUN)
-	@CRAFT64_ENGINE=jit QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
-		sh tests/integration/desktop.sh "$(BUILD_ROOT)/rv64/craft64" \
-		$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=256
+	@set -e; for vl in $(RV64_DESKTOP_VLENS); do \
+		echo "Testing --desktop on RVA23 RVV 1.0 VLEN=$$vl"; \
+		CRAFT64_ENGINE=jit QEMU_LD_PREFIX="$(QEMU_LD_PREFIX)" AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
+			sh tests/integration/desktop.sh "$(BUILD_ROOT)/rv64/craft64" \
+			$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=$$vl; done
 
 doc-check: all unit cross-build package ## Check local links and execute documented examples
 	@python3 -B tools/check/apps.py

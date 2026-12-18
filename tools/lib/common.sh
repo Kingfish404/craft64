@@ -105,11 +105,15 @@ c64_run_target() {
 	fi
 }
 
-# Build QEMU -cpu flag for gc|rva22|rva23 + vlen (optional 3rd arg overrides gc+vlen=0 CPU).
+# Build QEMU -cpu flag for gc|rva22|rva23 + vlen (0 or power-of-2 in 128..65536; optional 3rd arg overrides gc+vlen=0 CPU).
 c64_qemu_cpu() {
 	local tier=$1
 	local vlen=$2
 	local gc_nov=${3:-rv64}
+	case "$vlen" in
+		0|128|256|512|1024|2048|4096|8192|16384|32768|65536) ;;
+		*) c64_die "unsupported --vlen '$vlen' (use 0 or power-of-2 in 128..16384/65536)" ;;
+	esac
 	local base=""
 	case "$tier" in
 		gc|rv64gc)

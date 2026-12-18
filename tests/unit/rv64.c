@@ -1473,6 +1473,39 @@ static void rvv_vset_vxsat_and_checked_gpr(void) {
 	}
 }
 
+static void strict_align_written_sp_fp_load(void) {
+	c64_test_begin("C64_STRICT_ALIGN keeps alignment check on SP-based FP load after scalar SP write");
+	c64_frozen req = {
+		.key = {.abi = C64_NATIVE_ABI,
+				.flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_STRICT_ALIGN,
+				.count = 2,
+				.pc = {0x40000},
+				.mapping_epoch = 1,
+				.generation = 1,
+				.source = {0x910007ffu, 0x7d400fe0u}},
+		.profile = c64_profile_default(),
+	};
+	req.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_artifact a = {0};
+	c64_guest_pc succ[2] = {0};
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&req, &a, succ, &sc) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	bool saw_align_check = false, saw_lhu_6 = false;
+	for (uint32_t i = 0; i < a.word_count; ++i) {
+		uint32_t w = a.words[i];
+		unsigned op = w & 127u, f3 = (w >> 12) & 7u;
+		if (op == RV_IMM && f3 == 7u && (w >> 20) == 1u)
+			saw_align_check = true;
+		if (op == RV_LOAD && f3 == 5u && (w >> 20) == 6u) {
+			C64_CHECK(saw_align_check);
+			saw_lhu_6 = true;
+			break;
+		}
+	}
+	C64_CHECK(saw_lhu_6);
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -1495,4 +1528,5 @@ void c64_test_rv64(void) {
 	rvv_to_scalar_fp_fflags_drain();
 	edge_flags_dead_select_preserves_operands();
 	rvv_vset_vxsat_and_checked_gpr();
+	strict_align_written_sp_fp_load();
 }

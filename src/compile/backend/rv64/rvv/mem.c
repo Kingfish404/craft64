@@ -316,6 +316,8 @@ void rv_vector_cold(rv_emitter *e) {
 		rv_v_flush_deferred_zext(e, vc->origin, false);
 		if (vc->flush_fflags || vc->fp_rewind)
 			cold_nx(e, vc->fp_rewind ? R_A0 : vc->saved_nx ? R_A3 : R_T0);
+		if (vc->deopt_count && rv_has(e, C64_RVV) && !vc->fp_saved && !vc->q_dirty)
+			rv_put(e, rv_vset(1)); /* Clear vstart after a partial vector load/store fault. */
 		rv_vector_cold_state(e, vc->q_dirty, vc->f_dirty, vc->f_double, false, vc->flush_vxsat);
 		rv_fault_defer_flags_origin(e, vc->origin);
 		rv_capsule_transfer(e, false);

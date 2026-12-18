@@ -25,7 +25,7 @@ Check all verification gates executed locally (see [CONTRIBUTING.md](CONTRIBUTIN
 - [ ] `make sanitize` (ASan + UBSan)
 - [ ] `make tsan` (ThreadSanitizer)
 - [ ] `make oracle` (AArch64 observation corpus)
-- [ ] `make rv64-test` (RV64GC, RVA22, RVA23 scalar, RVV `VLEN=128/256`)
+- [ ] `make rv64-test` (RV64GC, RVA22, RVA23 scalar, RVV `VLEN=128/256/512/1024`)
 - [ ] `make cross-test` (ELF fixtures, transports, disk cache, AOT)
 - [ ] `make desktop-test && make rv64-desktop-test`
 - [ ] `make concurrency-test`

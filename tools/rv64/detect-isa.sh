@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Detect or resolve the safe RV64 host C compiler profile and -march flags.
-# Supports RV64GC (C920/JH7110/generic), rv64gc_zba_zbb (P550), RVA22 (K1/Titan), and RVA23 (K3+).
+# Supports RV64GC (C920/JH7110/generic), rv64gc_zba_zbb (P550), RVA22 (K1/UR-CP100), and RVA23 (K3+).
 # Host C builds omit 'v' so auto-vectorization cannot emit unaligned vle*.v
 # on strict-alignment RVV cores; generated JIT code probes RVV 1.0 dynamically.
 set -eu

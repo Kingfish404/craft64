@@ -966,6 +966,15 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	/* Wide RVV signal frames scale with 32 * vlenb (~67 KiB at VLEN=16384).
+		Ensure host worker stacks have >=8x signal-frame headroom on small-stack libcs/ulimits. */
+	c64_host_caps caps = c64_host_capabilities();
+	if (caps.vlenb >= 128u) {
+		size_t min_stack = (size_t)caps.vlenb * 32u * 8u + 131072u;
+		size_t cur_stack = 0;
+		if (pthread_attr_getstacksize(&attr, &cur_stack) == 0 && cur_stack < min_stack)
+			(void)pthread_attr_setstacksize(&attr, min_stack);
+	}
 	pthread_mutex_lock(&p->thread_lock);
 	pthread_t host;
 	int err = pthread_create(&host, &attr, worker, &start);

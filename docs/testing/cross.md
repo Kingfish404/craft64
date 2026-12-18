@@ -9,8 +9,11 @@ Two different QEMU user-mode executables take part. AArch64 QEMU executes guest 
 | `rv64,zba=true,zbb=true,zbs=true,zicond=true` | RVA23 scalar lowerings with vector selection disabled |
 | Same scalar extensions plus `v=true,vext_spec=v1.0,vlen=128` | Vector code execution, full architectural comparisons and dirty-Q fault recovery |
 | Same with `vlen=256` | Longer hardware register length, same guest bytes and fault frontier |
+| Same with `vlen=512` | Wide RVV 1.0 execution with upper-lane poison checks and 256-byte single-iter `e8/m4` inline memory ops |
+| Same with `vlen=1024` | Maximum QEMU 8.2 RVV 1.0 VLEN with upper-lane poison checks, `vstart` fault clearing and `e8/m4` inline memory ops |
+| Formal `VLEN=2048..16384` | Dual-solver SMT proofs (Z3 + cvc5) and 16384-bit (`vlenb=2048`) poisoned-VRF evaluation of compiled RVV code (`RV64_TEST_VLENS` supports wider QEMU builds) |
 
-`rv64-test` checks all five configurations and compares the independently built host and RV64 registry dumps. `CRAFT64_TEST_ISA` (`gc`, `rva22`, `rva23`) and `CRAFT64_TEST_RVV` select tiers in the harness, and `CRAFT64_EXPECT_VLEN` asserts the observed length. `CRAFT64_TEST_VA` accepts `exact`, `biased`, `no-guard` or `portable`. A GC executable remains the entry point throughout the unit suite. The separate RVA22 and RVA23 release kits compile the runtime itself for those ISA profiles. [Root build rules](../../Makefile) / [Capability probes](../../src/core/host/linux/caps.c)
+`rv64-test` checks all seven configurations and compares the independently built host and RV64 registry dumps. `CRAFT64_TEST_ISA` (`gc`, `rva22`, `rva23`) and `CRAFT64_TEST_RVV` select tiers in the harness, and `CRAFT64_EXPECT_VLEN` asserts the observed length. `CRAFT64_TEST_VA` accepts `exact`, `biased`, `no-guard` or `portable`. A GC executable remains the entry point throughout the unit suite. The separate RVA22 and RVA23 release kits compile the runtime itself for those ISA profiles. [Root build rules](../../Makefile) / [Capability probes](../../src/core/host/linux/caps.c)
 
 From the checkout, run a dynamic AArch64 program via the GC launcher.
 

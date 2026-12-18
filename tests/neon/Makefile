@@ -1,6 +1,7 @@
 OUT ?= ../../build/neon
 QEMU_RISCV64 ?= qemu-riscv64
 QEMU_AARCH64 ?= qemu-aarch64
+NEON_VLENS ?= 128 256 512 1024
 STRICT ?= -std=c2x
 FLAGS := -O2 $(STRICT)
 .PHONY: test build steady
@@ -27,15 +28,20 @@ test: $(OUT)/scalar $(OUT)/guest $(OUT)/native
 	$(QEMU_RISCV64) -L "$(SYSROOT)" -cpu sifive-u54 "$(CLI)" --engine jit --artifact-cache off --jit-stats \
 	    "$(OUT)/guest" > "$(OUT)/gc" 2>"$(OUT)/gc.stats"; \
 	grep -q 'vector_instructions=0 ' "$(OUT)/gc.stats"; \
-	for vl in 128 256; do \
-	    cpu="$(VECTOR_CPU),vlen=$$vl"; \
-	    $(QEMU_RISCV64) -L "$(SYSROOT)" -cpu "$$cpu" "$(OUT)/native" > "$(OUT)/native-$$vl"; \
-	    CRAFT64_TEST_ISA=rva23 $(QEMU_RISCV64) -L "$(SYSROOT)" -cpu "$$cpu" "$(CLI)" --engine jit \
-	        --artifact-cache off --jit-stats "$(OUT)/guest" > "$(OUT)/jit-$$vl" 2>"$(OUT)/jit-$$vl.stats"; \
-	    grep -Eq 'vector_instructions=[1-9][0-9]* ' "$(OUT)/jit-$$vl.stats"; \
+	for vl in $(NEON_VLENS); do \
+		cpu="$(VECTOR_CPU),vlen=$$vl"; \
+		$(QEMU_RISCV64) -L "$(SYSROOT)" -cpu "$$cpu" "$(OUT)/native" > "$(OUT)/native-$$vl"; \
+		CRAFT64_TEST_ISA=rva23 $(QEMU_RISCV64) -L "$(SYSROOT)" -cpu "$$cpu" "$(CLI)" --engine jit \
+			--artifact-cache off --jit-stats "$(OUT)/guest" > "$(OUT)/jit-$$vl" 2>"$(OUT)/jit-$$vl.stats"; \
+		grep -Eq 'vector_instructions=[1-9][0-9]* ' "$(OUT)/jit-$$vl.stats"; \
 	done; \
-	for mode in arm interp gc native-128 jit-128 native-256 jit-256; do \
-	    cmp "$(OUT)/expected" "$(OUT)/$$mode"; done; \
+	modes="arm interp gc"; \
+	for vl in $(NEON_VLENS); do modes="$$modes native-$$vl jit-$$vl"; done; \
+	nmodes=0; \
+	for mode in $$modes; do \
+		cmp "$(OUT)/expected" "$(OUT)/$$mode"; \
+		nmodes=$$((nmodes + 1)); \
+	done; \
 	test "$$(wc -c < "$(OUT)/expected")" -eq 6144; \
 	sha256sum "$(OUT)/expected" "$(OUT)/guest"; \
-	echo "NEON: 64 integer and FP inputs, 6144 bytes equal across all 7 execution modes"
+	echo "NEON: 64 integer and FP inputs, 6144 bytes equal across all $$nmodes execution modes"

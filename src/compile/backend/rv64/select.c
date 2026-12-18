@@ -217,6 +217,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		case C64_IR_WRITE:
 			e->written_gpr |= UINT32_C(1) << p->reg;
 			e->checked_gpr &= ~(UINT32_C(1) << p->reg);
+			e->aligned_bases &= ~(UINT32_C(1) << p->reg);
 			if (p->type == C64_I64 && e->checked_val[p->a - 1])
 				e->checked_gpr |= UINT32_C(1) << p->reg;
 			if (r) {
@@ -453,9 +454,11 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				c64_helper h;
 				if (c64_helper_classify(u->origins[i].word, &h)) {
 					e->checked_gpr &= ~h.effects.write_gpr;
+					e->aligned_bases &= ~h.effects.write_gpr;
 					e->written_gpr |= h.effects.write_gpr;
 				} else {
 					e->checked_gpr = 0;
+					e->aligned_bases = 0;
 					e->written_gpr = ~UINT32_C(0);
 				}
 				rv_vector_emit(e, i);

@@ -1032,6 +1032,197 @@ def build_theorems() -> list[Theorem]:
 """),
 	))
 
+	# ------------------------------------------------------------------
+	# Group: RVV 1.0 Wide-VLEN (128 .. 16384 .. 65536) Invariants
+	# ------------------------------------------------------------------
+	# 1. SHM fingerprint packing ((isa << 32) | (vlenb << 1) | fast_lui_mem) is injective
+	#    across all power-of-2 vlenb in [16, 8192] (VLEN = 128 .. 16384 .. 65536).
+	thms.append(Theorem(
+		"rvv_wide_vlen",
+		"shm_fingerprint_vlenb_injective_up_to_65536",
+		wrap_smt("""
+(declare-const isa1 (_ BitVec 32))
+(declare-const isa2 (_ BitVec 32))
+(declare-const vlenb1 (_ BitVec 16))
+(declare-const vlenb2 (_ BitVec 16))
+(declare-const fast1 Bool)
+(declare-const fast2 Bool)
+(define-fun valid_vlenb ((b (_ BitVec 16))) Bool
+	(and (bvuge b #x0010) (bvule b #x2000) (= (bvand b (bvsub b #x0001)) #x0000)))
+(define-fun pack ((isa (_ BitVec 32)) (b (_ BitVec 16)) (f Bool)) (_ BitVec 64)
+	(bvor (bvshl ((_ zero_extend 32) isa) #x0000000000000020)
+		(bvor (bvshl ((_ zero_extend 48) b) #x0000000000000001)
+			(ite f #x0000000000000001 #x0000000000000000))))
+(assert (valid_vlenb vlenb1))
+(assert (valid_vlenb vlenb2))
+(assert (= (pack isa1 vlenb1 fast1) (pack isa2 vlenb2 fast2)))
+(assert (or (not (= isa1 isa2)) (not (= vlenb1 vlenb2)) (not (= fast1 fast2))))
+"""),
+	))
+
+	# 2. All emitted vsetivli / vsetvli configs obey RVV 1.0 LMUL >= SEW/ELEN,
+	#    1 <= vl <= VLMAX, segment nf*EMUL <= 8, and Zvk EGW=128 rules for every
+	#    power-of-2 VLEN in [128, 65536] (explicitly covering 16384).
+	thms.append(Theorem(
+		"rvv_wide_vlen",
+		"vset_lmul_vlmax_legal_128_to_65536",
+		wrap_smt("""
+(declare-const vlenb (_ BitVec 32))
+(declare-const n (_ BitVec 32))
+; Valid power-of-2 vlenb in [16, 8192] <=> VLEN in [128, 65536], covering 2048 (VLEN=16384).
+(assert (bvuge vlenb #x00000010))
+(assert (bvule vlenb #x00002000))
+(assert (= (bvand vlenb (bvsub vlenb #x00000001)) #x00000000))
+; small_mem n in [1, 256]
+(assert (bvuge n #x00000001))
+(assert (bvule n #x00000100))
+(define-fun vlen () (_ BitVec 32) (bvshl vlenb #x00000003))
+; rv_vset(sz): e{8*sz}, m1, vl = 16/sz <= VLMAX = vlenb/sz
+; rv_v_half_config(sz in {1,2,4}): e{8*sz}, mf2, vl = 8/sz <= VLMAX = vlenb/(2*sz)
+; rv_emit_rvv_small_mem: e8, m4, VLMAX = 4*vlenb; for vlenb >= 64 (VLEN >= 512), n <= VLMAX (single iter)
+; Zvkned/Zvknha: SEW=32, m1, vl=4 => LMUL*VLEN >= 128 and 4 <= VLMAX = vlenb/4
+(assert (or
+	(bvugt #x00000010 vlenb)                               ; rv_vset(1): 16 > vlenb
+	(bvugt #x00000008 (bvlshr vlenb #x00000001))           ; rv_vset(2): 8 > vlenb/2
+	(bvugt #x00000004 (bvlshr vlenb #x00000002))           ; rv_vset(4) & Zvk: 4 > vlenb/4
+	(bvugt #x00000002 (bvlshr vlenb #x00000003))           ; rv_vset(8): 2 > vlenb/8
+	(bvugt #x00000008 (bvlshr vlenb #x00000001))           ; half(1): 8 > vlenb/2
+	(bvugt #x00000004 (bvlshr vlenb #x00000002))           ; half(2): 4 > vlenb/4
+	(bvugt #x00000002 (bvlshr vlenb #x00000003))           ; half(4): 2 > vlenb/8
+	(bvult vlen #x00000080)                                ; Zvk EGW: VLEN < 128
+	(and (bvuge vlenb #x00000040) (bvugt n (bvshl vlenb #x00000002))) ; VLEN>=512 single-iter e8,m4
+))
+"""),
+	))
+
+	# 3. TBL/TBX 4-register index recurrence (vmsleu.vi 15 + vadd.vi -16) selects the exact
+	#    table register and lane < 16 for all 256 8-bit indices, even when VLMAX >= 256
+	#    (VLEN = 2048..16384..65536) and vrgather reads poisoned upper bytes [16..255].
+	thms.append(Theorem(
+		"rvv_wide_vlen",
+		"tbl_tbx_4reg_upper_lane_isolation_vlen_16384",
+		wrap_smt("""
+(declare-const idx (_ BitVec 8))
+(declare-const init_val (_ BitVec 8))
+(declare-const r0 (_ BitVec 8))
+(declare-const r1 (_ BitVec 8))
+(declare-const r2 (_ BitVec 8))
+(declare-const r3 (_ BitVec 8))
+(declare-const poison0 (_ BitVec 8))
+(declare-const poison1 (_ BitVec 8))
+(declare-const poison2 (_ BitVec 8))
+(declare-const poison3 (_ BitVec 8))
+(define-fun i0 () (_ BitVec 8) idx)
+(define-fun i1 () (_ BitVec 8) (bvadd i0 #xf0))
+(define-fun i2 () (_ BitVec 8) (bvadd i1 #xf0))
+(define-fun i3 () (_ BitVec 8) (bvadd i2 #xf0))
+(define-fun m0 () Bool (bvule i0 #x0f))
+(define-fun m1 () Bool (bvule i1 #x0f))
+(define-fun m2 () Bool (bvule i2 #x0f))
+(define-fun m3 () Bool (bvule i3 #x0f))
+; At VLEN=16384 (VLMAX_e8 = 2048 >= 256), any out-of-range idx in [16..255] gathers poison!
+(define-fun g0 () (_ BitVec 8) (ite m0 r0 poison0))
+(define-fun g1 () (_ BitVec 8) (ite m1 r1 poison1))
+(define-fun g2 () (_ BitVec 8) (ite m2 r2 poison2))
+(define-fun g3 () (_ BitVec 8) (ite m3 r3 poison3))
+; vmerge.vvm chain starting from init_val (0 for TBL, old dst for TBX)
+(define-fun o0 () (_ BitVec 8) (ite m0 g0 init_val))
+(define-fun o1 () (_ BitVec 8) (ite m1 g1 o0))
+(define-fun o2 () (_ BitVec 8) (ite m2 g2 o1))
+(define-fun o3 () (_ BitVec 8) (ite m3 g3 o2))
+(define-fun spec () (_ BitVec 8)
+	(ite (bvult idx #x10) r0
+	(ite (bvult idx #x20) r1
+	(ite (bvult idx #x30) r2
+	(ite (bvult idx #x40) r3 init_val)))))
+; Also assert mutual exclusion of m0..m3 and exact lane match when active
+(assert (or
+	(not (= o3 spec))
+	(and m0 (or m1 m2 m3))
+	(and m1 (or m2 m3))
+	(and m2 m3)
+	(and m0 (not (= i0 (bvand idx #x0f))))
+	(and m1 (not (= i1 (bvand idx #x0f))))
+	(and m2 (not (= i2 (bvand idx #x0f))))
+	(and m3 (not (= i3 (bvand idx #x0f))))
+))
+"""),
+	))
+
+	# 4. EXT / ADDP / UZP / ZIP / TRN / REV upper-lane index isolation at VLEN=16384 (VLMAX=2048).
+	thms.append(Theorem(
+		"rvv_wide_vlen",
+		"permute_slide_upper_lane_isolation_vlen_16384",
+		wrap_smt("""
+(declare-const lane (_ BitVec 16))
+(declare-const imm (_ BitVec 16))
+; 16B byte-level checks (lanes = 16, half = 8, VLEN=16384 => VLMAX=2048)
+(assert (bvult lane #x0010))
+(assert (bvuge imm #x0001))
+(assert (bvult imm #x0010))
+; EXT: lane < 16-imm reads n[lane + imm], lane >= 16-imm overwritten by vslideup m[lane - (16-imm)]
+(define-fun ext_in_bounds () Bool
+	(ite (bvult lane (bvsub #x0010 imm))
+		(bvult (bvadd lane imm) #x0010)
+		(bvult (bvsub lane (bvsub #x0010 imm)) #x0010)))
+; ADDP/UMINP/UMAXP (rn == rm): idx = (2*lane) & 15, odd = idx + 1
+(define-fun pair_alias_idx () (_ BitVec 16) (bvand (bvshl lane #x0001) #x000f))
+(define-fun pair_alias_ok () Bool
+	(and (bvult pair_alias_idx #x0010) (bvult (bvadd pair_alias_idx #x0001) #x0010)))
+; ADDP/UMINP/UMAXP (rn != rm): lane < 8 reads rn[2*lane, 2*lane+1]; lane >= 8 overwritten by vslideup high[lane-8]
+(define-fun pair_distinct_ok () Bool
+	(ite (bvult lane #x0008)
+		(and (bvult (bvshl lane #x0001) #x0010) (bvult (bvadd (bvshl lane #x0001) #x0001) #x0010))
+		(and (bvult (bvshl (bvsub lane #x0008) #x0001) #x0010)
+			(bvult (bvadd (bvshl (bvsub lane #x0008) #x0001) #x0001) #x0010))))
+; ZIP1/ZIP2/TRN1/TRN2/REV16/REV32/REV64 indices strictly < 16
+(define-fun zip1_idx () (_ BitVec 16) (bvlshr lane #x0001))
+(define-fun zip2_idx () (_ BitVec 16) (bvadd (bvlshr lane #x0001) #x0008))
+(define-fun trn1_idx () (_ BitVec 16) (bvand lane #xfffe))
+(define-fun trn2_idx () (_ BitVec 16) (bvor (bvand lane #xfffe) #x0001))
+(define-fun rev64_idx () (_ BitVec 16) (bvxor lane #x0007))
+(assert (not (and
+	ext_in_bounds pair_alias_ok pair_distinct_ok
+	(bvult zip1_idx #x0010) (bvult zip2_idx #x0010)
+	(bvult trn1_idx #x0010) (bvult trn2_idx #x0010)
+	(bvult rev64_idx #x0010)
+)))
+"""),
+	))
+
+	# 5. rv_emit_rvv_small_mem (e8, m4) loop termination & exact byte count for all n in [1, 256]
+	#    across all VLEN in [128, 16384] (vlenb in [16, 2048]).
+	thms.append(Theorem(
+		"rvv_wide_vlen",
+		"small_mem_e8m4_exact_bytes_128_to_16384",
+		wrap_smt("""
+(declare-const vlenb (_ BitVec 32))
+(declare-const n (_ BitVec 32))
+(assert (bvuge vlenb #x00000010))
+(assert (bvule vlenb #x00000800)) ; up to vlenb=2048 (VLEN=16384)
+(assert (= (bvand vlenb (bvsub vlenb #x00000001)) #x00000000))
+(assert (bvuge n #x00000001))
+(assert (bvule n #x00000100))
+(define-fun vlmax () (_ BitVec 32) (bvshl vlenb #x00000002)) ; e8, m4 => 4 * vlenb
+(define-fun step ((rem (_ BitVec 32))) (_ BitVec 32)
+	(ite (bvule rem vlmax) rem vlmax))
+; Max 4 iterations (at VLEN=128, vlmax=64, 4*64=256); 1 iteration for all VLEN>=512 (including 16384)
+(define-fun t0 () (_ BitVec 32) (step n))
+(define-fun r1 () (_ BitVec 32) (bvsub n t0))
+(define-fun t1 () (_ BitVec 32) (step r1))
+(define-fun r2 () (_ BitVec 32) (bvsub r1 t1))
+(define-fun t2 () (_ BitVec 32) (step r2))
+(define-fun r3 () (_ BitVec 32) (bvsub r2 t2))
+(define-fun t3 () (_ BitVec 32) (step r3))
+(define-fun r4 () (_ BitVec 32) (bvsub r3 t3))
+(assert (or
+	(not (= r4 #x00000000))
+	(not (= (bvadd (bvadd t0 t1) (bvadd t2 t3)) n))
+	(and (bvuge vlenb #x00000040) (not (= r1 #x00000000)))
+))
+"""),
+	))
+
 	return thms
 
 

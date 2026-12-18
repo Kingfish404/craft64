@@ -794,5 +794,6 @@ void c64_test_rvv(void) {
 		scalar_advsimd_fcvt();
 		c64_test_rvv_fp_exec();
 		c64_test_rvv_regressions();
+		c64_test_rvv_wide(caps.vlenb);
 	}
 }

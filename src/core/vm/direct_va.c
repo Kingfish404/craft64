@@ -31,8 +31,9 @@ static void probe_misalign_traps(void) {
 	struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_CPUPERF_0};
 	if (syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) == 0 && p.key >= 0) {
 		uint64_t mode = p.value & RISCV_HWPROBE_MISALIGNED_MASK;
-		misalign_traps_cached =
-			mode == RISCV_HWPROBE_MISALIGNED_EMULATED || mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
+		misalign_traps_cached = mode == RISCV_HWPROBE_MISALIGNED_EMULATED ||
+								mode == RISCV_HWPROBE_MISALIGNED_SLOW ||
+								mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
 	}
 }
 
@@ -551,7 +552,7 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
 	if (perms != MAP_FAILED)
 		d->permissions = perms;
 #ifdef MADV_NOHUGEPAGE
-	/* Prevent THP=[always] hosts (e.g. Titan) from inflating sparse metadata
+	/* Prevent THP=[always] hosts (e.g. UR-CP100) from inflating sparse metadata
 		pages by 512x or triggering 2 MiB STLB regressions on metadata lookups. */
 	(void)madvise(gens, (size_t)ap_pages * sizeof(*d->generations), MADV_NOHUGEPAGE);
 	if (perms != MAP_FAILED)

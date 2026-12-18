@@ -28,7 +28,7 @@ Start / stop / status / screenshot options:
 
 Run options:
   --tier gc|rva22|rva23 RV64 ISA profile (default: rva23)
-  --vlen 0|128|256      RVV 1.0 vector length in bits (default: 256, or 0 for gc)
+  --vlen 0|128..16384   RVV 1.0 vector length in bits (power of 2; default: 256, or 0 for gc)
   --display :N          Export DISPLAY=:N for GUI applications
   --sysroot PATH        RV64 QEMU_LD_PREFIX (auto: build/rv64-sysroot -> /usr/riscv64-linux-gnu)
   --rootfs PATH         ARM64 guest rootfs (auto: desktop-rootfs -> aarch64-rootfs)

@@ -13,6 +13,21 @@
 #endif
 #if defined(__riscv)
 #include <sys/auxv.h>
+#ifndef PR_RISCV_V_SET_CONTROL
+#define PR_RISCV_V_SET_CONTROL 69
+#endif
+#ifndef PR_RISCV_V_GET_CONTROL
+#define PR_RISCV_V_GET_CONTROL 70
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_ON
+#define PR_RISCV_V_VSTATE_CTRL_ON 2
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_CUR_MASK
+#define PR_RISCV_V_VSTATE_CTRL_CUR_MASK 0x3
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_INHERIT
+#define PR_RISCV_V_VSTATE_CTRL_INHERIT (1 << 4)
+#endif
 #endif
 #include <unistd.h>
 
@@ -60,23 +75,40 @@ c64_host_caps c64_host_capabilities(void) {
 #endif
 	unsigned probed = isa;
 #if defined(__riscv)
-	int control = prctl(70 /* PR_RISCV_V_GET_CONTROL */, 0ul, 0ul, 0ul, 0ul);
-	if (vector &&
-		((control >= 0 && (control & 3) == 2) || (control < 0 && (errno == EINVAL || errno == ENOSYS)))) {
-		unsigned long bytes;
-		__asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
-		if (bytes >= 16 && bytes <= 8192 && !(bytes & (bytes - 1)))
-			vlenb = (unsigned)bytes;
-	}
 	const char *override = secure_getenv("CRAFT64_TEST_ISA");
+	const char *disable = secure_getenv("CRAFT64_TEST_RVV");
+	bool rvv_disabled =
+		(override && !strcmp(override, "gc")) || (disable && !strcmp(disable, "off"));
+	if (vector && !rvv_disabled) {
+		int control = prctl(PR_RISCV_V_GET_CONTROL, 0ul, 0ul, 0ul, 0ul);
+		if (control >= 0 &&
+			(control & PR_RISCV_V_VSTATE_CTRL_CUR_MASK) != PR_RISCV_V_VSTATE_CTRL_ON) {
+			/* Under sysctl abi.riscv_v_default_allow=0, opt this thread (and future
+				execve children) into V context; fall back to current-thread-only if
+				policy forbids inheritance, or safely stay scalar if denied. */
+			unsigned long req = (unsigned long)PR_RISCV_V_VSTATE_CTRL_ON |
+								((unsigned long)PR_RISCV_V_VSTATE_CTRL_ON << 2) |
+								(unsigned long)PR_RISCV_V_VSTATE_CTRL_INHERIT;
+			if (prctl(PR_RISCV_V_SET_CONTROL, req, 0ul, 0ul, 0ul) != 0)
+				(void)prctl(PR_RISCV_V_SET_CONTROL, (unsigned long)PR_RISCV_V_VSTATE_CTRL_ON,
+							0ul, 0ul, 0ul);
+			control = prctl(PR_RISCV_V_GET_CONTROL, 0ul, 0ul, 0ul, 0ul);
+		}
+		if ((control >= 0 &&
+			(control & PR_RISCV_V_VSTATE_CTRL_CUR_MASK) == PR_RISCV_V_VSTATE_CTRL_ON) ||
+			(control < 0 && (errno == EINVAL || errno == ENOSYS))) {
+			unsigned long bytes;
+			__asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
+			if (bytes >= C64_RVV_MIN_VLENB && bytes <= C64_RVV_MAX_VLENB &&
+				!(bytes & (bytes - 1)))
+				vlenb = (unsigned)bytes;
+		}
+	}
 	if (override && !strcmp(override, "gc")) {
 		isa = 0;
 		ext = 0;
 		vlenb = 0;
 	}
-	const char *disable = secure_getenv("CRAFT64_TEST_RVV");
-	if (disable && !strcmp(disable, "off"))
-		vlenb = 0;
 	if (!vlenb)
 		ext &= ~(unsigned)(C64_ZVBB | C64_ZVCRYPTO);
 	if (override && !strcmp(override, "rva22")) {

@@ -11,7 +11,7 @@ Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates
 | Area | Highlights |
 | --- | --- |
 | Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, and ARMv8.2-9.0 extensions (`LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, PAC, SVE/SVE2) |
-| Host targets | RV64GC (e.g. C920, JH7110), RVA22 (e.g. K1, P550), and RVA23 (e.g. K3) with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128/256`); portable interpreter on x86-64 Linux |
+| Host targets | Little-endian RV64 **Linux 6.6+**: RV64GC (e.g. C920, JH7110), RVA22 (e.g. K1, P550), and RVA23 (e.g. K3) with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 (`VLEN=128..16384`); portable interpreter on x86-64 Linux 6.6+ |
 | JIT & memory | Superblock chaining, dynamic code cache with arena GC, shared `/dev/shm` and AOT caching, Direct-VA with precise fault recovery, W^X code publication |
 | Desktop & GPU | Full Linux compatibility by default (`--desktop`; `--sandbox` for isolated runs): threads, `fork`/`exec`, IPC, host library thunks (`libc`, `libm`, `vDSO`, compression, crypto, `libpixman`), Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
 | Verified apps | ARM64 Steam (+ Stardew Valley via `FEX-Emu`), Obsidian, EasyEDA Pro, DOOM, Vice, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, Herdr CLI, Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench |

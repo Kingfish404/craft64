@@ -32,6 +32,8 @@ typedef struct {
 } c64_shm_link;
 static_assert(sizeof(c64_shm_link) == 16);
 
+static_assert(((uint64_t)C64_RVV_MAX_VLENB << 1) < (UINT64_C(1) << 32));
+
 bool c64_shm_fingerprint(uint64_t out[2]) {
 	c64_host_caps caps = c64_host_capabilities();
 	struct stat exe_st = {0};
