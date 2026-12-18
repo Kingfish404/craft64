@@ -476,11 +476,14 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		bool fast_stores = !exact && (open_budget || threaded);
 		bool hi_va = !exact && ((j->desktop && threaded) ||
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
+		bool fp_fz = !exact && e->context.fpcr != 0 &&
+					(e->context.fpcr & ~UINT32_C(0x03000000)) == 0;
 		if (!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
 			((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
+			((j->flags & C64_FP_FZ) != 0) == fp_fz &&
 			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {

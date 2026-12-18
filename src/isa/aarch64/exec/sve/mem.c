@@ -109,6 +109,50 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 		return C64_EXIT_BLOCK;
 	}
 
+	/* 2b. SVE prefetch hints: PRFB/PRFH/PRFW/PRFD (scalar+imm, scalar+reg, vec+imm 32/64) */
+	if ((w & 0xffc08010u) == 0x85c00000u ||
+		((w & 0xfe60e010u) == 0x8400c000u && rm != 31u) ||
+		(w & 0xfe60e010u) == 0x8400e000u ||
+		(w & 0xfe60e010u) == 0xc400e000u) {
+		*ok = true;
+		return C64_EXIT_BLOCK;
+	}
+
+	/* 2c. SVE2 gather LDNT1* (vector+scalar unscaled: 32-bit 0x84008000, 64-bit 0xc4008000) */
+	if ((w & 0xfe60c000u) == 0x84008000u || (w & 0xfe60a000u) == 0xc4008000u) {
+		bool is_64 = (top == 6u);
+		unsigned msz_bits = (w >> 23) & 3u;
+		unsigned msz = 1u << msz_bits;
+		unsigned esz = is_64 ? 8u : 4u;
+		bool uns = is_64 ? ((w & (1u << 14)) != 0) : ((w & (1u << 13)) != 0);
+		bool sign_ext = !uns;
+		if (msz > esz || (msz == esz && sign_ext))
+			return C64_EXIT_UNSUPPORTED;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rn);
+			h->effects.read_gpr |= gpr_bit(rm);
+			h->effects.read_state |= C64_H_MEM;
+			h->effects.write_vec |= vec_bit(rd);
+			return C64_EXIT_BLOCK;
+		}
+		unsigned count = 16u / esz;
+		uint16_t p = e->sve_p[pg];
+		uint64_t off = c64_gpr(c, rm);
+		c64_vector128 res = {0};
+		for (unsigned i = 0; i < count; ++i) {
+			if (!p_active(p, i, esz))
+				continue;
+			uint64_t ea = z_lane(c->v[rn], i, esz) + off;
+			uint8_t buf[8] = {0};
+			if (c64_vm_read(e->vm, ea, buf, msz, fault) != C64_OK)
+				return C64_EXIT_FAULT;
+			z_put(&res, i, esz, sve_load_elem(buf, msz, sign_ext));
+		}
+		c->v[rd] = res;
+		return C64_EXIT_BLOCK;
+	}
+
 	/* 3. Contiguous LD1 / LDFF1 / LDNF1 (0xa4/0xa5) */
 	if (top == 5u) {
 		unsigned op3 = (w >> 13) & 7u;
@@ -199,11 +243,9 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 			c->v[rd] = res;
 			return C64_EXIT_BLOCK;
 		}
-		/* LD2/LD3/LD4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=6, rm!=31) */
-		if ((op3 == 7u && ((w & (1u << 20)) != 0)) || (op3 == 6u && rm != 31u)) {
+		/* LDNT1 / LD2 / LD3 / LD4 (scalar+imm: op3=7, bit20=0; scalar+reg: op3=6, rm!=31) */
+		if ((op3 == 7u && ((w & (1u << 20)) == 0)) || (op3 == 6u && rm != 31u)) {
 			unsigned nreg = ((w >> 21) & 3u) + 1u;
-			if (nreg < 2u)
-				return C64_EXIT_UNSUPPORTED;
 			unsigned esz = 1u << ((w >> 23) & 3u);
 			bool is_imm = (op3 == 7u);
 			*ok = true;
@@ -361,11 +403,9 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 			}
 			return C64_EXIT_BLOCK;
 		}
-		/* ST2/ST3/ST4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=3, rm!=31) */
+		/* STNT1 / ST2 / ST3 / ST4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=3, rm!=31) */
 		if ((op3 == 7u && ((w & (1u << 20)) != 0)) || (op3 == 3u && rm != 31u)) {
 			unsigned nreg = ((w >> 21) & 3u) + 1u;
-			if (nreg < 2u)
-				return C64_EXIT_UNSUPPORTED;
 			unsigned esz = 1u << ((w >> 23) & 3u);
 			bool is_imm = (op3 == 7u);
 			*ok = true;
@@ -394,6 +434,36 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 					if (st != C64_OK)
 						return c64_memory_exit(st);
 				}
+			}
+			return C64_EXIT_BLOCK;
+		}
+		/* SVE2 scatter STNT1* (vector+scalar unscaled: op3=1, bit21=0) */
+		if (op3 == 1u && ((w & (1u << 21)) == 0)) {
+			unsigned msz_bits = (w >> 23) & 3u;
+			unsigned msz = 1u << msz_bits;
+			bool is_32 = (w & (1u << 22)) != 0;
+			unsigned esz = is_32 ? 4u : 8u;
+			if (msz > esz)
+				return C64_EXIT_UNSUPPORTED;
+			*ok = true;
+			if (!e) {
+				h->effects.read_vec |= vec_bit(rd) | vec_bit(rn);
+				h->effects.read_gpr |= gpr_bit(rm);
+				h->effects.write_state |= C64_H_MEM | C64_H_MONITOR;
+				return C64_EXIT_BLOCK;
+			}
+			unsigned count = 16u / esz;
+			uint16_t p = e->sve_p[pg];
+			uint64_t off = c64_gpr(c, rm);
+			for (unsigned i = 0; i < count; ++i) {
+				if (!p_active(p, i, esz))
+					continue;
+				uint64_t ea = z_lane(c->v[rn], i, esz) + off;
+				uint8_t buf[8];
+				sve_store_elem(buf, z_lane(c->v[rd], i, esz), msz);
+				c64_status st = c64_vm_write(e->vm, ea, buf, msz, fault);
+				if (st != C64_OK)
+					return c64_memory_exit(st);
 			}
 			return C64_EXIT_BLOCK;
 		}

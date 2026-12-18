@@ -31,6 +31,10 @@ struct rv_vec_cold *rv_v_alloc_vec_cold(rv_emitter *e, unsigned i);
 void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra);
 
 struct rv_vec_cold *rv_v_fp_cold(rv_emitter *e, unsigned i);
+void rv_v_emit_fz_guard(rv_emitter *e, struct rv_vec_cold *vc, unsigned v1, unsigned v2,
+						unsigned v3, unsigned tmp, unsigned mask);
+void rv_v_scalar_fz_guard(rv_emitter *e, struct rv_vec_cold *vc, unsigned fmt,
+						unsigned f1, unsigned f2, unsigned f3);
 void rv_v_guard_fflags(rv_emitter *e, struct rv_vec_cold *vc);
 void rv_v_save_batch_nx(rv_emitter *e, unsigned i);
 void rv_v_fp_flags_stub(rv_emitter *e);
@@ -42,7 +46,8 @@ typedef struct {
 	enum { RV_CMP_LE, RV_CMP_LT, RV_CMP_EQ } predicate; /* scalar FCOMPARE funct3 */
 	bool zero, reverse, absolute;
 } rv_fp_cmp;
-bool rv_v_prepare_cmp(rv_emitter *e, const c64_helper *h, unsigned i, rv_fp_cmp *cmp);
+bool rv_v_prepare_cmp(rv_emitter *e, const c64_helper *h, unsigned i, rv_fp_cmp *cmp,
+					struct rv_vec_cold **vc_out);
 void rv_v_cmp_flags(rv_emitter *e);
 void rv_v_fp_cmp_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved);
 void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved);
@@ -64,5 +69,6 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_widen_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_elem_int_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_permute_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
+void rv_v_dot_mmla_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_shift_var_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 #endif

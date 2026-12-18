@@ -141,8 +141,6 @@ static bool sve2_dot_widen(c64_exec_state *e, c64_helper *h, uint32_t w, bool *o
 				{ *exit_out = C64_EXIT_UNSUPPORTED; return true; }
 			if (op3 == 6u && uns && esz == 4u)
 				{ *exit_out = C64_EXIT_UNSUPPORTED; return true; } /* PMULLB/T only H/D */
-			if (op3 == 6u && !uns && esz == 2u)
-				{ *exit_out = C64_EXIT_UNSUPPORTED; return true; } /* SQDMULLB/T only S/D */
 			*ok = true;
 			if (!e) {
 				h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
@@ -181,6 +179,8 @@ static bool sve2_dot_widen(c64_exec_state *e, c64_helper *h, uint32_t w, bool *o
 						r = (uint64_t)INT64_MAX;
 					else if (esz == 4u && p == (INT64_C(1) << 30))
 						r = (uint64_t)INT32_MAX;
+					else if (esz == 2u && p == (INT64_C(1) << 14))
+						r = (uint64_t)INT16_MAX;
 					else
 						r = (uint64_t)(p * 2);
 				} else
@@ -428,8 +428,8 @@ static bool sve2_halving_narrow(c64_exec_state *e, c64_helper *h, uint32_t w, bo
 	/* 6. SVE2 SQXTNB/T, UQXTNB/T, SQXTUNB/T (0x45204000..5400),
 		SHRNB/T, RSHRNB/T, SQSHRNB/T, SQRSHRNB/T, UQSHRNB/T, UQRSHRNB/T,
 		SQSHRUNB/T, SQRSHRUNB/T (0x45200000..3c00), SSHLLB/T, USHLLB/T (0x4500a000..ac00) */
-	if ((w & 0xff27e000u) == 0x45204000u) {
-		unsigned tsz = ((w >> 21) & 4u) | ((w >> 19) & 3u);
+	if ((w & 0xffa7e000u) == 0x45204000u) {
+		unsigned tsz = ((w >> 20) & 4u) | ((w >> 19) & 3u);
 		unsigned dsz = tsz == 1u ? 1u : tsz == 2u ? 2u : tsz == 4u ? 4u : 0u;
 		bool is_un = (w & (1u << 12)) != 0;
 		bool uns = (w & (1u << 11)) != 0;
@@ -540,7 +540,7 @@ static bool sve2_shift_match(c64_exec_state *e, c64_helper *h, uint32_t w, bool 
 
 	(void)c; (void)rd; (void)rn; (void)rm; (void)pg; (void)sz_bits; (void)esz; (void)bits; (void)count;
 	/* 7. SVE2 SSRA/USRA/SRSRA/URSRA/SRI/SLI (0x4500e000..f400) */
-	if ((w & 0xff00e000u) == 0x4500e000u) {
+	if ((w & 0xff20e000u) == 0x4500e000u) {
 		bool is_si = (w & (1u << 12)) != 0;
 		bool rnd = !is_si && ((w & (1u << 11)) != 0);
 		bool op2 = (w & (1u << 10)) != 0;
@@ -643,8 +643,9 @@ static bool sve2_shift_match(c64_exec_state *e, c64_helper *h, uint32_t w, bool 
 	}
 
 	/* 9. SVE2 ADCLB/T, SBCLB/T (0x4500d000) */
-	if ((w & 0xff20f800u) == 0x4500d000u && (sz_bits == 0u || sz_bits == 2u)) {
-		bool is_sub = (sz_bits == 2u);
+	if ((w & 0xff20f800u) == 0x4500d000u) {
+		bool is_sub = (w & (1u << 23)) != 0;
+		bool is_64 = (w & (1u << 22)) != 0;
 		bool top = (w & (1u << 10)) != 0;
 		*ok = true;
 		if (!e) {
@@ -652,15 +653,31 @@ static bool sve2_shift_match(c64_exec_state *e, c64_helper *h, uint32_t w, bool 
 			h->effects.write_vec |= vec_bit(rd);
 			{ *exit_out = C64_EXIT_BLOCK; return true; }
 		}
+		unsigned lsz = is_64 ? 8u : 4u;
+		unsigned pairs = is_64 ? 1u : 2u;
 		c64_vector128 vd = c->v[rd], vn = c->v[rn], vm = c->v[rm], res = {0};
-		for (unsigned i = 0; i < 2u; ++i) {
-			uint64_t carry = z_lane(vd, 2u * i, 4u) & 1u;
-			uint64_t a = z_lane(vn, 2u * i + (top ? 1u : 0u), 4u);
-			uint64_t b = z_lane(vm, 2u * i + (top ? 1u : 0u), 4u);
-			if (is_sub)
-				b = (~b) & 0xffffffffu;
-			uint64_t sum = a + b + carry;
-			z_put(&res, i, 8u, sum);
+		for (unsigned p = 0; p < pairs; ++p) {
+			uint64_t a = z_lane(vd, 2u * p, lsz);
+			uint64_t b = z_lane(vn, 2u * p + (top ? 1u : 0u), lsz);
+			uint64_t cin = z_lane(vm, 2u * p + 1u, lsz) & 1u;
+			uint64_t sum, cout;
+			if (is_64) {
+				if (is_sub)
+					b = ~b;
+				uint64_t t = a + b;
+				uint64_t c1 = t < a ? 1u : 0u;
+				sum = t + cin;
+				uint64_t c2 = sum < t ? 1u : 0u;
+				cout = c1 | c2;
+			} else {
+				if (is_sub)
+					b = (~b) & 0xffffffffu;
+				uint64_t full = a + b + cin;
+				sum = full & 0xffffffffu;
+				cout = (full >> 32) & 1u;
+			}
+			z_put(&res, 2u * p, lsz, sum);
+			z_put(&res, 2u * p + 1u, lsz, cout);
 		}
 		c->v[rd] = res;
 		{ *exit_out = C64_EXIT_BLOCK; return true; }

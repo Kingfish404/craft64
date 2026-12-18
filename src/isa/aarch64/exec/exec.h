@@ -25,6 +25,8 @@ uint64_t c64_fp_lane_convert(c64_guest_context *ctx, const c64_helper *h, uint64
 							bool to_integer, bool unsign);
 uint64_t c64_fp_int_convert(c64_guest_context *ctx, unsigned fp_size, unsigned int_size,
 							bool to_integer, bool unsign, uint64_t a);
+uint64_t c64_fp_int_convert_mode(c64_guest_context *ctx, unsigned fp_size, unsigned int_size,
+								unsigned mode, bool to_integer, bool unsign, uint64_t a);
 uint16_t c64_bf16_convert(c64_guest_context *c, uint32_t f32);
 uint32_t c64_bf16_mla(uint32_t acc, uint16_t a, uint16_t b);
 uint32_t c64_bf16_dot(uint32_t acc, const uint16_t *a, const uint16_t *b, unsigned count);

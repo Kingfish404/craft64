@@ -35,7 +35,6 @@ static void non_rvv_classifier_and_purity(void) {
 		0x6e620c20u, /* uqadd v0.8h, v1.8h, v2.8h (bit13=0) */
 		0x7e622c20u, /* uqsub h0, h1, h2 (scalar bit28=1) */
 		0x4eb0a820u, /* smaxv s0, v1.4s (bit29=0) */
-		0x6ea2d420u, /* fabd v0.4s, v1.4s, v2.4s (VFSUB bit29=1) */
 		0x4c408020u, /* ld2 {v0.16b, v1.16b}, [x1] */
 	};
 	for (size_t i = 0; i < C64_COUNT(rejected); ++i) {
@@ -60,6 +59,7 @@ static void non_rvv_classifier_and_purity(void) {
 		0x4c007020u, /* st1 {v0.16b}, [x1] */
 		0x4c002020u, /* st1 {v0.16b-v3.16b}, [x1] */
 		0x6e22d420u, /* faddp v0.4s, v1.4s, v2.4s */
+		0x6ea2d420u, /* fabd v0.4s, v1.4s, v2.4s */
 		0x6ea1f820u, /* fsqrt v0.4s, v1.4s */
 		0x4e022020u, /* tbl v0.16b, {v1.16b-v2.16b}, v2.16b */
 		0x6ea24420u, /* ushl v0.4s, v1.4s, v2.4s */
@@ -120,6 +120,7 @@ static void non_rvv_classifier_and_purity(void) {
 	const unsigned flag_sets[] = {
 		C64_CHAIN | C64_DIRECT_VA | C64_GUARD,
 		C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_ZBA | C64_ZBB | C64_OPEN_BUDGET,
+		C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_ZBA | C64_ZBB | C64_OPEN_BUDGET | C64_FP_FZ,
 		C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_HI_VA | C64_OPEN_BUDGET,
 		C64_CHAIN | C64_DIRECT_VA,
 	};
@@ -578,6 +579,140 @@ static void strict_align_direct_va_exec(void) {
 	c64_engine_destroy(ref);
 }
 
+static void fp_fz_dn_case(const char *label, const uint32_t *prog, unsigned n, uint32_t fpcr,
+						const c64_vector128 *v_init, size_t nv, bool require_no_bail) {
+	c64_test_begin(label);
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, n), *jit = nullptr;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	ref->context.fpcr = fpcr;
+	ref->context.x[7] = 4;
+	for (size_t k = 0; k < nv; ++k)
+		ref->context.v[k] = v_init[k];
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view a = c64_engine_run(ref, (c64_budget){true, 256});
+	c64_report_view b = c64_engine_run(jit, (c64_budget){false, 0});
+	C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == C64_EXIT_SYSCALL &&
+			a.pc.value == b.pc.value);
+	C64_CHECK(!memcmp(ref->context.x, jit->context.x, sizeof(ref->context.x)));
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	C64_CHECK(ref->context.nzcv == jit->context.nzcv);
+	C64_CHECK(ref->context.fpcr == jit->context.fpcr);
+	C64_CHECK(ref->context.fpsr == jit->context.fpsr);
+	if (require_no_bail) {
+		c64_jit_block *blk = c64_jit_find(jit, (c64_guest_pc){0x40000}, nullptr);
+		C64_CHECK(blk && blk->rx.base && (blk->key.flags & C64_FP_FZ) && !blk->guard_fails);
+		C64_CHECK(!c64_engine_jit_stats(jit).instruction_helper_calls);
+	}
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
+static void fp_fz_dn_jit_exec(void) {
+	/* 1. Normal scalar + vector FP loop stays 100% inside C64_FP_FZ JIT without bailing. */
+	const uint32_t normal_loop[] = {
+		0x1e212800u, /* fadd s0, s0, s1 */
+		0x1e630842u, /* fmul d2, d2, d3 */
+		0x4e25d484u, /* fadd v4.4s, v4.4s, v5.4s */
+		0x4e66cc84u, /* fmla v4.2d, v4.2d, v6.2d */
+		0x4e25f487u, /* fmax v7.4s, v4.4s, v5.4s */
+		0x4e25e488u, /* fcmeq v8.4s, v4.4s, v5.4s */
+		0x1e380001u, /* fcvtzs w1, s0 */
+		0x1e212000u, /* fcmp s0, s1 */
+		0xf10004e7u, /* subs x7, x7, #1 */
+		0x54fffee1u, /* b.ne -36 */
+		0xd4000001u, /* svc #0 */
+	};
+	const c64_vector128 normal_v[8] = {
+		[0] = {0x3fc00000u, 0},                                      /* s0 = 1.5f */
+		[1] = {0x40200000u, 0},                                      /* s1 = 2.5f */
+		[2] = {0x3ff8000000000000ULL, 0},                            /* d2 = 1.5 */
+		[3] = {0x3ff4000000000000ULL, 0},                            /* d3 = 1.25 */
+		[4] = {0x3fc000003f800000ULL, 0x4000000040200000ULL},        /* v4.4s */
+		[5] = {0x3f8000003f800000ULL, 0x3f8000003f800000ULL},        /* v5.4s = 1.0f */
+		[6] = {0x3ff0000000000000ULL, 0x3ff0000000000000ULL},        /* v6.2d = 1.0 */
+	};
+	fp_fz_dn_case("FPCR.FZ normal scalar and vector FP loop stays in JIT",
+				normal_loop, C64_COUNT(normal_loop), 0x01000000u, normal_v, 8, true);
+	fp_fz_dn_case("FPCR.DN normal scalar and vector FP loop stays in JIT",
+				normal_loop, C64_COUNT(normal_loop), 0x02000000u, normal_v, 8, true);
+	fp_fz_dn_case("FPCR.FZ|DN normal scalar and vector FP loop stays in JIT",
+				normal_loop, C64_COUNT(normal_loop), 0x03000000u, normal_v, 8, true);
+
+	/* 2. Subnormal input, exact subnormal output (Sterbenz fsub & min_normal * 0.5),
+		and vector subnormals under FPCR.FZ match interpreter bit-for-bit. */
+	const uint32_t subnorm_ops[] = {
+		0x1e212800u, /* fadd s0, s0, s1 (subnormal input s0 -> IDC) */
+		0x1e233842u, /* fsub s2, s2, s3 (exact subnormal output -> UFC, flush to 0) */
+		0x1e250884u, /* fmul s4, s4, s5 (min_normal * 0.5 exact subnormal -> UFC, flush) */
+		0x1e2020c8u, /* fcmp s6, #0.0 (subnormal input -> equal to 0, Z=1, IDC) */
+		0x4ea9d508u, /* fsub v8.4s, v8.4s, v9.4s (vector exact subnormal output) */
+		0x4e21e4cbu, /* fcmeq v11.4s, v6.4s, v1.4s (vector subnormal compare) */
+		0x1e2800c2u, /* fcvtps w2, s6 (+subnormal -> 0 under FZ instead of 1) */
+		0x1e24c0ccu, /* frintp s12, s6 (+subnormal -> 0.0 under FZ instead of 1.0) */
+		0xd4000001u, /* svc #0 */
+	};
+	const c64_vector128 subnorm_v[12] = {
+		[0] = {0x00000001u, 0},                                      /* +min subnormal f32 */
+		[1] = {0x00000000u, 0},                                      /* +0.0f */
+		[2] = {0x00800005u, 0},                                      /* min_normal + 5 ulp */
+		[3] = {0x00800000u, 0},                                      /* min_normal */
+		[4] = {0x00800000u, 0},                                      /* min_normal */
+		[5] = {0x3f000000u, 0},                                      /* 0.5f */
+		[6] = {0x00000003u, 0},                                      /* +subnormal f32 */
+		[8] = {0x0080000500800003ULL, 0x3f80000000800001ULL},        /* v8.4s */
+		[9] = {0x0080000000800000ULL, 0x3f80000000800000ULL},        /* v9.4s */
+	};
+	fp_fz_dn_case("FPCR.FZ subnormal inputs and exact subnormal outputs match interpreter",
+				subnorm_ops, C64_COUNT(subnorm_ops), 0x01000000u, subnorm_v, 12, false);
+
+	/* 3. qNaN payload canonicalization under FPCR.DN (including vector frintn). */
+	const uint32_t dn_ops[] = {
+		0x1e212800u, /* fadd s0, s0, s1 (qNaN with custom payload -> default NaN) */
+		0x4e218842u, /* frintn v2.4s, v2.4s (vector qNaN -> default NaN under DN) */
+		0x1e214863u, /* fmax s3, s3, s1 */
+		0xd4000001u, /* svc #0 */
+	};
+	const c64_vector128 dn_v[4] = {
+		[0] = {0x7fc12345u, 0},
+		[1] = {0x3f800000u, 0},
+		[2] = {0x7fc543213f800000ULL, 0xffc0123440000000ULL},
+		[3] = {0x7fc0abcdu, 0},
+	};
+	fp_fz_dn_case("FPCR.DN canonicalizes qNaN payloads across scalar FP and VFRINT",
+				dn_ops, C64_COUNT(dn_ops), 0x02000000u, dn_v, 4, false);
+	fp_fz_dn_case("FPCR.FZ|DN canonicalizes qNaN payloads across scalar FP and VFRINT",
+				dn_ops, C64_COUNT(dn_ops), 0x03000000u, dn_v, 4, false);
+
+	/* 4. Dynamic FPCR switching: 0 -> FZ -> DN -> RP(0x00400000) -> 0. */
+	const uint32_t switch_ops[] = {
+		0x1e213802u, /* fsub s2, s0, s1 (FPCR=0: keeps exact subnormal 5) */
+		0xd2a02000u, /* movz x0, #0x0100, lsl #16 (FPCR.FZ) */
+		0xd51b4400u, /* msr fpcr, x0 */
+		0x1e213803u, /* fsub s3, s0, s1 (FPCR=FZ: flushes exact subnormal to 0) */
+		0xd2a00800u, /* movz x0, #0x0040, lsl #16 (FPCR.RMode=RP) */
+		0xd51b4400u, /* msr fpcr, x0 */
+		0x1e252886u, /* fadd s6, s4, s5 (RP rounds up) */
+		0xd51b441fu, /* msr fpcr, xzr (back to 0) */
+		0x1e213807u, /* fsub s7, s0, s1 (FPCR=0 again: exact subnormal 5) */
+		0xd4000001u, /* svc #0 */
+	};
+	const c64_vector128 switch_v[6] = {
+		[0] = {0x00800005u, 0},
+		[1] = {0x00800000u, 0},
+		[4] = {0x3f800000u, 0}, /* 1.0f */
+		[5] = {0x33000000u, 0}, /* 2^-25 (rounds up under RP, down under RN) */
+	};
+	fp_fz_dn_case("Dynamic FPCR transitions across 0, FZ, RP and back to 0",
+				switch_ops, C64_COUNT(switch_ops), 0u, switch_v, 6, false);
+}
+
 void c64_test_non_rvv(void) {
 	non_rvv_classifier_and_purity();
 	vm_unmap_reclaim_prot_none();
@@ -586,5 +721,6 @@ void c64_test_non_rvv(void) {
 		non_rvv_scalar_neon_exec();
 		non_rvv_scalar_neon_ext_exec();
 		strict_align_direct_va_exec();
+		fp_fz_dn_jit_exec();
 	}
 }

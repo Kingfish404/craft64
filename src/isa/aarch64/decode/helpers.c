@@ -40,6 +40,7 @@ typedef enum {
 	VECTOR_FP,
 	VECTOR_FP_ELEM,
 	VECTOR_INT_ELEM,
+	VFP16,
 	SCALED,
 	IMMEDIATE,
 	INDEXED,
@@ -241,15 +242,23 @@ static bool resolve(c64_helper *h, shape layout) {
 		if (h->id == C64_H_SHA_2 || h->id == C64_H_SHA256_3)
 			return ((w >> 12) & 3u) != 3u;
 		if (h->id == C64_H_FCADD || h->id == C64_H_FCMLA) {
-			if (size < 2u || (size == 3u && h->length != 16))
+			if (size == 0u || (size == 3u && h->length != 16))
 				return false;
 			h->size = (uint8_t)(1u << size);
 			h->features |= C64_FEATURE_FP;
 			return true;
 		}
 		if (h->id == C64_H_FCMLA_ELEM) {
-			h->size = 4;
-			h->lane_index = (uint8_t)((w >> 11) & 1u);
+			unsigned l_bit = (w >> 21) & 1u, h_bit = (w >> 11) & 1u;
+			bool q = (w & (1u << 30)) != 0;
+			if (size == 0u || size == 3u)
+				return false;
+			if (size == 2u && (l_bit || !q))
+				return false;
+			if (size == 1u && h_bit && !q)
+				return false;
+			h->size = (uint8_t)(1u << size);
+			h->lane_index = (uint8_t)(size == 1u ? ((h_bit << 1) | l_bit) : h_bit);
 			h->features |= C64_FEATURE_FP;
 			return true;
 		}
@@ -380,9 +389,9 @@ static bool resolve(c64_helper *h, shape layout) {
 		if (h->id == C64_H_VFIX_FCVT && (((w >> 11) & 3u) == 1u || ((w >> 11) & 3u) == 2u))
 			return false;
 		unsigned imm = (w >> 16) & 127;
-		if (imm < 32)
+		if (imm < 16)
 			return false;
-		h->size = imm >= 64 ? 8 : 4;
+		h->size = imm >= 64 ? 8 : imm >= 32 ? 4 : 2;
 		h->shift = (uint8_t)(16u * h->size - imm);
 		h->features |= C64_FEATURE_NEON;
 		return true;
@@ -394,7 +403,15 @@ static bool resolve(c64_helper *h, shape layout) {
 		[[fallthrough]];
 	case SCALAR_FP:
 	case VECTOR_FP:
-		h->size = (size & 1) ? 8 : 4;
+		if (layout != VECTOR_FP && h->id != C64_H_FRECPX &&
+			h->id != C64_H_HIGH_TO_X && h->id != C64_H_X_TO_HIGH) {
+			unsigned ftype = (w >> 22) & 3u;
+			if (ftype == 2u)
+				return false;
+			h->size = ftype == 3u ? 2u : ftype == 1u ? 8u : 4u;
+		} else {
+			h->size = (size & 1) ? 8 : 4;
+		}
 		if (layout == VECTOR_FP) {
 			h->features |= C64_FEATURE_FP;
 			if (h->id == C64_H_VFCMP_ZERO && (w & (1u << 29)) && (w & (1u << 13)))
@@ -455,6 +472,61 @@ static bool resolve(c64_helper *h, shape layout) {
 			h->length = h->size;
 		}
 		h->lane_index = (uint8_t)(sz ? hi : ((hi << 1) | l));
+		return true;
+	}
+	case VFP16: {
+		bool scalar = (w & (1u << 28)) != 0;
+		if (scalar && h->length != 16)
+			return false;
+		h->size = 2;
+		h->features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		if (h->id == C64_H_VFP16_MISC) {
+			unsigned u = (w >> 29) & 1u, a = (w >> 23) & 1u, op5 = (w >> 12) & 31u;
+			uint32_t valid = 0;
+			if (!u && !a)
+				valid = scalar ? 0x3c000000u : 0x3f000000u;
+			else if (!u && a)
+				valid = scalar ? 0xac007000u : 0x2f00f000u;
+			else if (u && !a)
+				valid = scalar ? 0x3c000000u : 0x3f000000u;
+			else
+				valid = scalar ? 0x2c003000u : 0xae00b000u;
+			if (!((valid >> op5) & 1u))
+				return false;
+			if (scalar)
+				h->length = 2;
+			return true;
+		}
+		if (h->id == C64_H_VFP16_SAME) {
+			unsigned key = (((w >> 29) & 1u) << 4) | (((w >> 23) & 1u) << 3) | ((w >> 11) & 7u);
+			uint32_t mask = scalar ? 0x34308098u : 0x75fdc7dfu;
+			if (!((mask >> key) & 1u))
+				return false;
+			if (scalar)
+				h->length = 2;
+			return true;
+		}
+		if (h->id == C64_H_VFP16_ELEM) {
+			unsigned u = (w >> 29) & 1u, op4 = (w >> 12) & 15u;
+			if (u ? (op4 != 9u) : (op4 != 1u && op4 != 5u && op4 != 9u))
+				return false;
+			h->rm = (uint8_t)((w >> 16) & 15u);
+			h->lane_index =
+				(uint8_t)((((w >> 11) & 1u) << 2) | (((w >> 21) & 1u) << 1) | ((w >> 20) & 1u));
+			if (scalar)
+				h->length = 2;
+			return true;
+		}
+		/* VFP16_ACROSS: across-lanes (vec) and pairwise (scalar) */
+		unsigned op2 = (w >> 12) & 3u, a = (w >> 23) & 1u;
+		if (scalar) {
+			if (!(op2 == 0u || op2 == 3u || (!a && op2 == 1u)))
+				return false;
+			h->length = 2;
+		} else {
+			if (op2 != 0u && op2 != 3u)
+				return false;
+		}
 		return true;
 	}
 	case NARROW:

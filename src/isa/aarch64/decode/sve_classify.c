@@ -131,7 +131,7 @@ static bool classify_sve_int_arith(c64_helper *h, uint32_t w, bool *matched) {
 	/* 11. Unpredicated shifts by wide 64-bit element (0x04208000) */
 	if ((w & 0xff20f000u) == 0x04208000u) {
 		unsigned op = (w >> 10) & 3u;
-		if (op == 2u)
+		if (op == 2u || esz == 8u)
 			{ *matched = true; return false; }
 		h->effects.read_vec |= sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
@@ -274,7 +274,7 @@ static bool classify_sve_int_perm(c64_helper *h, uint32_t w) {
 		if (!imm)
 			return false;
 		unsigned dsz = imm & (0u - imm);
-		if (dsz > 8u)
+		if (dsz > 16u)
 			return false;
 		h->effects.read_vec |= sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
@@ -410,19 +410,19 @@ static bool classify_sve_int_perm(c64_helper *h, uint32_t w) {
 	}
 
 	/* 31. FCPY / FMOV Zd.<T>, Pg/M, #immVFP (0x0510c000) */
-	if ((w & 0xff30e000u) == 0x0510c000u && esz >= 4u) {
+	if ((w & 0xff30e000u) == 0x0510c000u && esz >= 2u) {
 		h->effects.read_vec |= sve_vec_bit(rd);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		return true;
 	}
 
 	/* 32. FTSSEL (0x0420b000) & FEXPA (0x0420b800) */
-	if ((w & 0xff20fc00u) == 0x0420b000u && esz >= 4u) {
+	if ((w & 0xff20fc00u) == 0x0420b000u && esz >= 2u) {
 		h->effects.read_vec |= sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		return true;
 	}
-	if ((w & 0xff3ffc00u) == 0x0420b800u && esz >= 4u) {
+	if ((w & 0xff3ffc00u) == 0x0420b800u && esz >= 2u) {
 		h->effects.read_vec |= sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		return true;
@@ -697,6 +697,30 @@ static bool classify_sve_mem(c64_helper *h, uint32_t w) {
 		return true;
 	}
 
+	/* 2b. SVE prefetch hints: PRFB/PRFH/PRFW/PRFD (scalar+imm, scalar+reg, vec+imm 32/64) */
+	if ((w & 0xffc08010u) == 0x85c00000u ||
+		((w & 0xfe60e010u) == 0x8400c000u && rm != 31u) ||
+		(w & 0xfe60e010u) == 0x8400e000u ||
+		(w & 0xfe60e010u) == 0xc400e000u) {
+		return true;
+	}
+
+	/* 2c. SVE2 gather LDNT1* (vector+scalar unscaled: 32-bit 0x84008000, 64-bit 0xc4008000) */
+	if ((w & 0xfe60c000u) == 0x84008000u || (w & 0xfe60a000u) == 0xc4008000u) {
+		bool is_64 = (top == 6u);
+		unsigned msz_bits = (w >> 23) & 3u;
+		bool uns = is_64 ? ((w & (1u << 14)) != 0) : ((w & (1u << 13)) != 0);
+		if (!is_64 && (msz_bits == 3u || (msz_bits == 2u && !uns)))
+			return false;
+		if (is_64 && msz_bits == 3u && !uns)
+			return false;
+		h->effects.read_vec |= sve_vec_bit(rn);
+		h->effects.read_gpr |= sve_gpr_bit(rm);
+		h->effects.read_state |= C64_H_MEM;
+		h->effects.write_vec |= sve_vec_bit(rd);
+		return true;
+	}
+
 	/* 3. Contiguous LD1 / LDFF1 / LDNF1 (0xa4/0xa5) */
 	if (top == 5u) {
 		unsigned op3 = (w >> 13) & 7u;
@@ -718,11 +742,9 @@ static bool classify_sve_mem(c64_helper *h, uint32_t w) {
 			h->effects.write_vec |= sve_vec_bit(rd);
 			return true;
 		}
-		/* LD2/LD3/LD4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=6, rm!=31) */
-		if ((op3 == 7u && ((w & (1u << 20)) != 0)) || (op3 == 6u && rm != 31u)) {
+		/* LDNT1 / LD2 / LD3 / LD4 (scalar+imm: op3=7, bit20=0; scalar+reg: op3=6, rm!=31) */
+		if ((op3 == 7u && ((w & (1u << 20)) == 0)) || (op3 == 6u && rm != 31u)) {
 			unsigned nreg = ((w >> 21) & 3u) + 1u;
-			if (nreg < 2u)
-				return false;
 			bool is_imm = (op3 == 7u);
 			h->effects.read_gpr |= sve_base_bit(rn) | (!is_imm ? sve_gpr_bit(rm) : 0u);
 			h->effects.read_state |= C64_H_MEM;
@@ -785,15 +807,24 @@ static bool classify_sve_mem(c64_helper *h, uint32_t w) {
 			h->effects.write_state |= C64_H_MEM | C64_H_MONITOR;
 			return true;
 		}
-		/* ST2/ST3/ST4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=3, rm!=31) */
+		/* STNT1 / ST2 / ST3 / ST4 (scalar+imm: op3=7, bit20=1; scalar+reg: op3=3, rm!=31) */
 		if ((op3 == 7u && ((w & (1u << 20)) != 0)) || (op3 == 3u && rm != 31u)) {
 			unsigned nreg = ((w >> 21) & 3u) + 1u;
-			if (nreg < 2u)
-				return false;
 			bool is_imm = (op3 == 7u);
 			h->effects.read_gpr |= sve_base_bit(rn) | (!is_imm ? sve_gpr_bit(rm) : 0u);
 			for (unsigned r = 0; r < nreg; ++r)
 				h->effects.read_vec |= sve_vec_bit(rd + r);
+			h->effects.write_state |= C64_H_MEM | C64_H_MONITOR;
+			return true;
+		}
+		/* SVE2 scatter STNT1* (vector+scalar unscaled: op3=1, bit21=0) */
+		if (op3 == 1u && ((w & (1u << 21)) == 0)) {
+			unsigned msz_bits = (w >> 23) & 3u;
+			bool is_32 = (w & (1u << 22)) != 0;
+			if (is_32 && msz_bits == 3u)
+				return false;
+			h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn);
+			h->effects.read_gpr |= sve_gpr_bit(rm);
 			h->effects.write_state |= C64_H_MEM | C64_H_MONITOR;
 			return true;
 		}

@@ -56,6 +56,13 @@ static int rv_v_alu_emit_perm_arith(rv_emitter *e, const c64_helper *h, unsigned
 	case C64_H_TBX:
 		rv_v_permute_emit(e, h, reserved);
 		break;
+	case C64_H_DOT:
+	case C64_H_DOT_ELEM:
+	case C64_H_USDOT:
+	case C64_H_USDOT_ELEM:
+	case C64_H_MMLA:
+		rv_v_dot_mmla_emit(e, h, reserved);
+		break;
 	case C64_H_XTN:
 	case C64_H_SHRN:
 	case C64_H_ADDHN:
@@ -488,11 +495,15 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 		unsigned vs1 = mode == 3u ? (uns ? 6u : 7u) : (uns ? 0u : 1u);
 		bool direct_dst = !(e->q_dirty & rv_v_bit(d)) && d != n;
 		unsigned result = direct_dst ? d : rv_v_scratch(e, &reserved);
+		unsigned fz_tmp = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
+		unsigned fz_mask = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
 		struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
 		if (!vc)
 			return 2;
 		if (h->length == 8)
 			rv_v_set_word(e, rv_v_two_s_config(), 0);
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_emit_fz_guard(e, vc, n, 32u, 32u, fz_tmp, fz_mask);
 		unsigned frm = mode == 1u ? 3u : mode == 2u ? 2u : mode == 4u ? 4u : 0u;
 		if (frm)
 			rv_put(e, rv_csr(0, 5, frm, 2)); /* fsrmi rup / rdn / rmm */
@@ -729,7 +740,8 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		h->id == C64_H_UADDLV || h->id == C64_H_UADDW || h->id == C64_H_UMLAL ||
 		h->id == C64_H_UMULL || h->id == C64_H_SMULL || h->id == C64_H_UADDL ||
 		h->id == C64_H_SSUBL || h->id == C64_H_USHLL || h->id == C64_H_SSHLL ||
-		h->id == C64_H_SHLL;
+		h->id == C64_H_SHLL || h->id == C64_H_DOT || h->id == C64_H_DOT_ELEM ||
+		h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM || h->id == C64_H_MMLA;
 	if (!defer_vset)
 		rv_v_config(e, size);
 	uint64_t reads = h->effects.read_vec;

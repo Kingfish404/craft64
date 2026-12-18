@@ -172,8 +172,8 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	/* Non-RVV scalar FP ops bail on any non-NX exception (0x1e), so when only
 		NX can be pending in hardware fflags we skip both draining NX and the
 		pipeline-serializing fsflagsi 0 between consecutive FP operations. */
-	bool clean_nx_only = !e->rvv_fp_pending && (e->fflags_pending || e->loop_defers_fflags) &&
-						i >= e->fp_batch.end;
+	bool clean_nx_only = !rv_has(e, C64_FP_FZ) && !e->rvv_fp_pending &&
+						(e->fflags_pending || e->loop_defers_fflags) && i >= e->fp_batch.end;
 	if (!clean_nx_only)
 		emit_drain_prior_fflags(e);
 
@@ -182,13 +182,15 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 		return;
 	vc->flush_fflags = clean_nx_only;
 	if (!e->fpcr_checked) {
-		rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 		e->fpcr_checked = true;
 	}
 	if (!clean_nx_only)
 		rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
 
+	bool fz = rv_has(e, C64_FP_FZ);
+	if (fz)
+		rv_addi(e, R_A1, 0, 0);
 	if (needs_tiny) {
 		rv_addi(e, R_A4, 0, 0);
 		if (!dbl)
@@ -219,12 +221,24 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 			if (fused)
 				rv_put(e, rv_i(RV_FLOAD, SN_F2, fwidth, rv_ctx(e), voff_d + disp));
 		}
+		if (fz) {
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, SN_F0, 0));
+			rv_alu(e, R_A1, 6, R_A1, R_T0, 0);
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, SN_F1, 0));
+			rv_alu(e, R_A1, 6, R_A1, R_T0, 0);
+			if (fused) {
+				rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, SN_F2, 0));
+				rv_alu(e, R_A1, 6, R_A1, R_T0, 0);
+			}
+		}
 		switch (h->id) {
 		case C64_H_VFADD:
 			rv_put(e, rv_float(RV_FADD, fmt, 0, SN_F0, SN_F0, SN_F1));
 			break;
 		case C64_H_VFSUB:
 			rv_put(e, rv_float(RV_FSUB, fmt, 0, SN_F0, SN_F0, SN_F1));
+			if (h->word & (1u << 29))
+				rv_put(e, rv_float(RV_FSGNJ, fmt, 2, SN_F0, SN_F0, SN_F0));
 			break;
 		case C64_H_VFMUL:
 			rv_put(e, rv_float(RV_FMUL, fmt, 0, SN_F0, SN_F0, SN_F1));
@@ -241,6 +255,10 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 		}
 		/* Signaling self-compare catches even quiet NaNs for payload replay. */
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, 0, SN_F0, SN_F0));
+		if (fz) {
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, SN_F0, 0));
+			rv_alu(e, R_A1, 6, R_A1, R_T0, 0);
+		}
 		if (needs_tiny) {
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SN_F0, 0));
 			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
@@ -254,6 +272,10 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	if (fz) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A1, 0x24));
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
 	if (needs_tiny) {
 		if (clean_nx_only) {
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));

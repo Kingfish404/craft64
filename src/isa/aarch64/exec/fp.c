@@ -13,7 +13,17 @@
 static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 && sizeof(float) == 4);
 static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && sizeof(double) == 8);
 
-enum { IOC = 1, DZC = 2, OFC = 4, UFC = 8, IXC = 16, IDC = 128, FZ = 1u << 24, DN = 1u << 25 };
+enum {
+	IOC = 1,
+	DZC = 2,
+	OFC = 4,
+	UFC = 8,
+	IXC = 16,
+	IDC = 128,
+	FZ16 = 1u << 19,
+	FZ = 1u << 24,
+	DN = 1u << 25
+};
 typedef struct {
 	uint64_t sign, exponent, fraction, quiet;
 } format;
@@ -45,7 +55,27 @@ static double unpack64(uint64_t u) {
 	memcpy(&v, &u, 8);
 	return v;
 }
+static uint64_t fp16_to_f64_bits(uint64_t h) {
+	uint64_t sign = (h & 0x8000u) << 48;
+	unsigned exp = (unsigned)((h >> 10) & 0x1fu);
+	uint64_t frac = h & 0x3ffu;
+	if (exp == 0x1fu)
+		return sign | UINT64_C(0x7ff0000000000000) | (frac << 42);
+	if (!exp) {
+		if (!frac)
+			return sign;
+		int e = -14;
+		while (!(frac & 0x400u)) {
+			frac <<= 1;
+			--e;
+		}
+		return sign | ((uint64_t)(e + 1023) << 52) | ((frac & 0x3ffu) << 42);
+	}
+	return sign | ((uint64_t)(exp - 15u + 1023u) << 52) | (frac << 42);
+}
 static double number(uint64_t u, unsigned size) {
+	if (size == 2)
+		return unpack64(fp16_to_f64_bits(u));
 	return size == 4 ? (double)unpack32(u) : unpack64(u);
 }
 
@@ -109,22 +139,27 @@ static uint64_t quiet_nan(c64_guest_context *c, uint64_t v, format f) {
 		c->fpsr |= IOC;
 	return (c->fpcr & DN) ? f.exponent | f.quiet : v | f.quiet;
 }
+static bool fz_enabled(const c64_guest_context *c, format f) {
+	return (c->fpcr & (f.exponent == 0x7c00u ? FZ16 : FZ)) != 0;
+}
 static uint64_t operand(c64_guest_context *c, uint64_t v, format f) {
 	v &= f.sign | f.exponent | f.fraction;
-	if ((c->fpcr & FZ) && !(v & f.exponent) && (v & f.fraction)) {
+	if (fz_enabled(c, f) && !(v & f.exponent) && (v & f.fraction)) {
 		c->fpsr |= IDC;
 		return v & f.sign;
 	}
 	return v;
 }
 static uint64_t finish(c64_guest_context *c, uint64_t v, format f, uint32_t raised) {
-	if ((c->fpcr & FZ) && !(v & f.exponent) && ((v & f.fraction) || (raised & UFC))) {
+	if (fz_enabled(c, f) && !(v & f.exponent) && ((v & f.fraction) || (raised & UFC))) {
 		raised = (raised & ~(uint32_t)IXC) | UFC;
 		v &= f.sign;
 	}
 	c->fpsr |= raised;
 	return v;
 }
+
+static uint64_t double_to_fp16(c64_guest_context *c, uint64_t dbits);
 
 static uint64_t ordered_key(uint64_t bits, format f) {
 	return (bits & f.sign) ? ~bits & (f.sign | f.exponent | f.fraction) : bits ^ f.sign;
@@ -192,6 +227,43 @@ uint64_t c64_fp_arithmetic(c64_guest_context *c, c64_helper_id id, unsigned size
 	if (minimum || numeric || id == C64_H_FMAX) {
 		bool less = ordered_key(n, f) < ordered_key(m, f);
 		return (minimum ? less : !less) ? n : m;
+	}
+	if (size == 2) {
+		uint64_t dn = fp16_to_f64_bits(n);
+		uint64_t dm = id == C64_H_FSQRT ? 0 : fp16_to_f64_bits(m);
+		uint64_t da = fused ? fp16_to_f64_bits(addend) : 0;
+		bool exact_in_f64 = id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL ||
+							id == C64_H_FNMUL;
+		c64_fp_env saved;
+		enter_fp(c, &saved);
+		if (!exact_in_f64)
+			set_round(3);
+#if defined(__riscv)
+		__asm__ volatile("" : "+r"(dn), "+r"(dm), "+r"(da) : : "memory");
+#endif
+		uint64_t d = host_arithmetic(id, 8, dn, dm, da);
+#if defined(__riscv)
+		__asm__ volatile("" : "+r"(d) : : "memory");
+#endif
+		uint32_t raised = exceptions();
+		if (!exact_in_f64 && !(raised & IXC) && (d & UINT64_C(0x7fffffffffffffff)) == 0 &&
+			guest_round(c) == 2u) {
+			set_round(2);
+			volatile uint64_t probe = dn;
+			d = host_arithmetic(id, 8, probe, dm, da);
+		}
+		leave_fp(&saved);
+		c->fpsr |= raised & (IOC | DZC);
+		if (nan_bits(d, layout(8))) {
+			uint64_t q = 0x7e00u;
+			return id == C64_H_FNMUL ? q ^ 0x8000u : q;
+		}
+		if ((raised & IXC) && (d & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000))
+			d |= 1u;
+		uint64_t res = double_to_fp16(c, d);
+		if (id == C64_H_FNMUL)
+			res ^= 0x8000u;
+		return res;
 	}
 	c64_fp_env saved;
 	enter_fp(c, &saved);
@@ -313,6 +385,54 @@ uint64_t c64_fp_precision(c64_guest_context *c, unsigned size, unsigned dest, ui
 	return sign | ((uint64_t)(exponent + dst_bias) << dst_frac) | (mantissa & to.fraction);
 }
 
+static uint64_t double_to_fp16(c64_guest_context *c, uint64_t dbits) {
+	bool negative = (dbits >> 63) != 0;
+	uint64_t sign = negative ? 0x8000u : 0u;
+	uint64_t exp = (dbits >> 52) & 0x7ffu;
+	uint64_t fraction = dbits & UINT64_C(0xfffffffffffff);
+	if (exp == 0x7ffu) {
+		if (!fraction)
+			return sign | 0x7c00u;
+		return 0x7e00u;
+	}
+	if (!exp && !fraction)
+		return sign;
+	int exponent = exp ? (int)exp - 1023 : -1022;
+	uint64_t hidden = UINT64_C(1) << 52;
+	if (exp)
+		fraction |= hidden;
+	while (fraction < hidden) {
+		fraction <<= 1;
+		--exponent;
+	}
+	bool tiny = exponent < -14;
+	if (tiny && (c->fpcr & FZ16)) {
+		c->fpsr |= UFC;
+		return sign;
+	}
+	int discard = 42 + (tiny ? -14 - exponent : 0);
+	bool inexact = false;
+	unsigned mode = guest_round(c);
+	uint64_t mantissa = round_significand(fraction, discard, mode, negative, &inexact);
+	if (tiny) {
+		if (inexact)
+			c->fpsr |= UFC | IXC;
+		return sign | mantissa;
+	}
+	if (mantissa == 0x800u) {
+		mantissa >>= 1;
+		++exponent;
+	}
+	if (exponent > 15) {
+		c->fpsr |= OFC | IXC;
+		bool infinity = !mode || (mode == 1 && !negative) || (mode == 2 && negative);
+		return sign | (infinity ? 0x7c00u : 0x7bffu);
+	}
+	if (inexact)
+		c->fpsr |= IXC;
+	return sign | ((uint64_t)(exponent + 15) << 10) | (mantissa & 0x3ffu);
+}
+
 static uint64_t from_int(c64_guest_context *c, const c64_helper *h, uint64_t value, unsigned width,
 						bool unsign) {
 	uint64_t mask = c64_low_mask(width);
@@ -321,10 +441,40 @@ static uint64_t from_int(c64_guest_context *c, const c64_helper *h, uint64_t val
 	uint64_t magnitude = negative ? -value & mask : value;
 	if (!magnitude)
 		return 0;
-	/* A 32/64-bit integer scaled by 2^-shift (0..64) is always normal
-		in binary32 and binary64. Only significand rounding can raise IXC. */
 	unsigned top = 63u - (unsigned)__builtin_clzll(magnitude);
 	unsigned bits = fraction_bits(h->size);
+	if (h->size == 2) {
+		uint64_t sign = negative ? 0x8000u : 0u;
+		int exponent = (int)top - (int)h->shift;
+		bool tiny = exponent < -14;
+		if (tiny && (c->fpcr & FZ16)) {
+			c->fpsr |= UFC;
+			return sign;
+		}
+		int discard = (int)top - 10 + (tiny ? -14 - exponent : 0);
+		bool inexact = false;
+		unsigned mode = guest_round(c);
+		uint64_t mantissa = round_significand(magnitude, discard, mode, negative, &inexact);
+		if (tiny) {
+			if (inexact)
+				c->fpsr |= UFC | IXC;
+			return sign | mantissa;
+		}
+		if (mantissa == 0x800u) {
+			mantissa >>= 1;
+			++exponent;
+		}
+		if (exponent > 15) {
+			c->fpsr |= OFC | IXC;
+			bool infinity = !mode || (mode == 1 && !negative) || (mode == 2 && negative);
+			return sign | (infinity ? 0x7c00u : 0x7bffu);
+		}
+		if (inexact)
+			c->fpsr |= IXC;
+		return sign | ((uint64_t)(exponent + 15) << 10) | (mantissa & 0x3ffu);
+	}
+	/* A 32/64-bit integer scaled by 2^-shift (0..64) is always normal
+		in binary32 and binary64. Only significand rounding can raise IXC. */
 	bool inexact = false;
 	uint64_t mantissa = round_significand(magnitude, (int)top - (int)bits,
 											guest_round(c), negative, &inexact);
@@ -357,8 +507,9 @@ static uint64_t to_int(c64_guest_context *c, const c64_helper *h, uint64_t bits,
 	double raw = number(bits, h->size);
 	double value = h->shift ? ldexp(raw, h->shift) : raw;
 	double rounded = round_value(value, mode);
-	double limit = width == 32 ? (unsign ? 4294967296.0 : 2147483648.0)
-								: (unsign ? 18446744073709551616.0 : 9223372036854775808.0);
+	double limit = width == 16 ? (unsign ? 65536.0 : 32768.0)
+								: width == 32 ? (unsign ? 4294967296.0 : 2147483648.0)
+											: (unsign ? 18446744073709551616.0 : 9223372036854775808.0);
 	uint64_t mask = c64_low_mask(width), result;
 	if (rounded >= limit) {
 		c->fpsr |= IOC;
@@ -388,8 +539,13 @@ uint64_t c64_fp_lane_convert(c64_guest_context *c, const c64_helper *h, uint64_t
 
 uint64_t c64_fp_int_convert(c64_guest_context *c, unsigned fp_size, unsigned int_size,
 							bool to_integer, bool unsign, uint64_t a) {
+	return c64_fp_int_convert_mode(c, fp_size, int_size, 3u, to_integer, unsign, a);
+}
+
+uint64_t c64_fp_int_convert_mode(c64_guest_context *c, unsigned fp_size, unsigned int_size,
+								unsigned mode, bool to_integer, bool unsign, uint64_t a) {
 	c64_helper tmp = {.size = (uint8_t)fp_size, .shift = 0};
-	return to_integer ? to_int(c, &tmp, a, int_size * 8u, 3u, unsign)
+	return to_integer ? to_int(c, &tmp, a, int_size * 8u, mode, unsign)
 						: from_int(c, &tmp, a, int_size * 8u, unsign);
 }
 
@@ -414,7 +570,9 @@ uint64_t c64_fp_round(c64_guest_context *c, c64_helper_id id, unsigned size, uin
 		rounded = -limit;
 	} else if ((bounded || id == C64_H_FRINTX) && value != rounded)
 		c->fpsr |= IXC;
-	uint64_t result = size == 4 ? pack32((float)rounded) : pack64(rounded);
+	uint64_t result = size == 2 ? double_to_fp16(c, pack64(rounded))
+								: size == 4 ? pack32((float)rounded)
+											: pack64(rounded);
 	leave_fp(&saved);
 	return result;
 }
@@ -467,7 +625,9 @@ uint64_t c64_fp_recip(c64_guest_context *c, unsigned size, uint64_t bits, bool r
 	}
 	c64_fp_env saved;
 	enter_fp(c, &saved);
-	uint64_t res = size == 4 ? pack32((float)est_val) : pack64(est_val);
+	uint64_t res = size == 2 ? double_to_fp16(c, pack64(est_val))
+							: size == 4 ? pack32((float)est_val)
+										: pack64(est_val);
 	leave_fp(&saved);
 	return sign | (res & ~f.sign);
 }
@@ -482,8 +642,29 @@ uint64_t c64_fp_recip_step(c64_guest_context *c, unsigned size, uint64_t a, uint
 		return quiet_nan(c, b, f);
 	uint64_t ma = a & ~f.sign, mb = b & ~f.sign;
 	if ((!ma && mb == f.exponent) || (!mb && ma == f.exponent)) {
+		if (size == 2)
+			return rsqrt ? 0x3e00u : 0x4000u;
 		double k = rsqrt ? 1.5 : 2.0;
 		return size == 4 ? pack32((float)k) : pack64(k);
+	}
+	if (size == 2) {
+		c64_fp_env saved;
+		enter_fp(c, &saved);
+		set_round(3);
+		volatile double da = number(a, 2), db = number(b, 2);
+		double r = rsqrt ? fma(-da, db, 3.0) * 0.5 : fma(-da, db, 2.0);
+		uint64_t d = pack64(r);
+#if defined(__riscv)
+		__asm__ volatile("" : "+r"(d) : : "memory");
+#endif
+		uint32_t raised = exceptions();
+		leave_fp(&saved);
+		c->fpsr |= raised & (IOC | DZC);
+		if (nan_bits(d, layout(8)))
+			return 0x7e00u;
+		if ((raised & IXC) && (d & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000))
+			d |= 1u;
+		return double_to_fp16(c, d);
 	}
 	c64_fp_env saved;
 	enter_fp(c, &saved);
@@ -521,7 +702,8 @@ uint64_t c64_fp_mulx(c64_guest_context *c, unsigned size, uint64_t a, uint64_t b
 		return quiet_nan(c, b, f);
 	uint64_t ma = a & ~f.sign, mb = b & ~f.sign;
 	if ((!ma && mb == f.exponent) || (!mb && ma == f.exponent)) {
-		uint64_t two = size == 4 ? UINT64_C(0x40000000) : UINT64_C(0x4000000000000000);
+		uint64_t two = size == 2 ? UINT64_C(0x4000)
+								: size == 4 ? UINT64_C(0x40000000) : UINT64_C(0x4000000000000000);
 		return ((a ^ b) & f.sign) | two;
 	}
 	return c64_fp_arithmetic(c, C64_H_FMUL, size, a, b, 0);
@@ -815,19 +997,22 @@ c64_exit_kind c64_fp(c64_exec_state *e, const c64_helper *h, c64_fault *fault) {
 	a &= f.sign | f.exponent | f.fraction;
 	switch (h->id) {
 	case C64_H_S_TO_W:
-	case C64_H_D_TO_X: c64_set_gpr(c, h->rd, a); return C64_EXIT_BLOCK;
+	case C64_H_D_TO_X:
+	case C64_H_H_TO_GPR: c64_set_gpr(c, h->rd, a); return C64_EXIT_BLOCK;
 	case C64_H_HIGH_TO_X: c64_set_gpr(c, h->rd, c->v[h->rn].hi); return C64_EXIT_BLOCK;
 	case C64_H_X_TO_HIGH: c->v[h->rd].hi = c64_gpr(c, h->rn); return C64_EXIT_BLOCK;
 	case C64_H_W_TO_S: result = (uint32_t)c64_gpr(c, h->rn); break;
 	case C64_H_X_TO_D: result = c64_gpr(c, h->rn); break;
+	case C64_H_GPR_TO_H: result = (uint16_t)c64_gpr(c, h->rn); break;
 	case C64_H_FMOV: result = a; break;
 	case C64_H_FABS: result = a & ~f.sign; break;
 	case C64_H_FABD: result = c64_fp_arithmetic(c, C64_H_FSUB, h->size, a, b, 0) & ~f.sign; break;
 	case C64_H_FNEG: result = a ^ f.sign; break;
 	case C64_H_FIMM: {
 		unsigned imm = (h->word >> 13) & 255;
-		unsigned exp = (imm & 64) ? (h->size == 4 ? 124u : 1020u) : (h->size == 4 ? 128u : 1024u);
-		unsigned fraction = h->size == 4 ? 23u : 52u;
+		unsigned exp = (imm & 64) ? (h->size == 2 ? 12u : h->size == 4 ? 124u : 1020u)
+								: (h->size == 2 ? 16u : h->size == 4 ? 128u : 1024u);
+		unsigned fraction = fraction_bits(h->size);
 		result = ((imm & 128) ? f.sign : 0) | ((uint64_t)(exp + ((imm >> 4) & 3)) << fraction) |
 				((uint64_t)(imm & 15) << (fraction - 4));
 		break;

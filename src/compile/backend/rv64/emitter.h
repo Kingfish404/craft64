@@ -268,6 +268,7 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u);
 void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop);
 void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop);
 void rv_select(rv_emitter *e, const c64_ir *u);
+uint32_t rv_v_fpcr_guard(rv_emitter *e, unsigned reg, unsigned scratch);
 static inline void rv_f_mark_used(rv_emitter *e, unsigned fr) {
 	if (fr >= 10u && fr < 18u)
 		e->f_ever_used = true;

@@ -2,17 +2,7 @@
 
 static uint64_t sve_fp_arith(c64_guest_context *c, c64_helper_id fop, unsigned esz,
 							uint64_t a, uint64_t b, uint64_t d) {
-	if (esz >= 4u)
-		return c64_fp_arithmetic(c, fop, esz, a, b, d);
-	/* FP16 via exact binary64 computation (zero double-rounding for add/sub/mul/fma/minmax) */
-	uint64_t da = c64_fp_precision(c, 2u, 8u, a);
-	uint64_t db = (fop == C64_H_FSQRT) ? 0u : c64_fp_precision(c, 2u, 8u, b);
-	uint64_t dd = (fop == C64_H_FMADD || fop == C64_H_FMSUB || fop == C64_H_FNMADD ||
-					fop == C64_H_FNMSUB)
-						? c64_fp_precision(c, 2u, 8u, d)
-						: 0u;
-	uint64_t r = c64_fp_arithmetic(c, fop, 8u, da, db, dd);
-	return c64_fp_precision(c, 8u, 2u, r);
+	return c64_fp_arithmetic(c, fop, esz, a, b, d);
 }
 
 static uint64_t sve_fp_bin(c64_guest_context *c, unsigned op, unsigned esz, uint64_t a,
@@ -28,24 +18,7 @@ static uint64_t sve_fp_bin(c64_guest_context *c, unsigned op, unsigned esz, uint
 	case 6: return c64_fp_arithmetic(c, C64_H_FMAX, esz, a, b, 0);
 	case 7: return c64_fp_arithmetic(c, C64_H_FMIN, esz, a, b, 0);
 	case 8: return c64_fp_arithmetic(c, C64_H_FSUB, esz, a, b, 0) & ~sign;
-	case 10: { /* FMULX */
-		uint64_t p = c64_fp_arithmetic(c, C64_H_FMUL, esz, a, b, 0);
-		if (esz == 4u) {
-			float fa, fb;
-			uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
-			memcpy(&fa, &ua, 4);
-			memcpy(&fb, &ub, 4);
-			if ((fa == 0.0f && isinf(fb)) || (isinf(fa) && fb == 0.0f))
-				return ((a ^ b) & sign) | 0x40000000u; /* ±2.0f */
-		} else if (esz == 8u) {
-			double da, db;
-			memcpy(&da, &a, 8);
-			memcpy(&db, &b, 8);
-			if ((da == 0.0 && isinf(db)) || (isinf(da) && db == 0.0))
-				return ((a ^ b) & sign) | UINT64_C(0x4000000000000000);
-		}
-		return p;
-	}
+	case 10: return c64_fp_mulx(c, esz, a, b);
 	case 12: return c64_fp_arithmetic(c, C64_H_FDIV, esz, b, a, 0);
 	case 13: return c64_fp_arithmetic(c, C64_H_FDIV, esz, a, b, 0);
 	default: return 0;
@@ -183,11 +156,12 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
 
-	/* Require S or D (or H for convert) for remaining FP ops */
+	/* Require H, S or D for remaining FP ops */
 	bool is_f32_f64 = (esz == 4u || esz == 8u);
+	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
 
 	/* 2. Unpredicated FP binary: FADD/FSUB/FMUL/FTSMUL/FRECPS/FRSQRTS (0x65000000) */
-	if ((w & 0xff20fc00u) == 0x65000c00u && is_f32_f64) { /* FTSMUL */
+	if ((w & 0xff20fc00u) == 0x65000c00u && is_fp) { /* FTSMUL */
 		*ok = true;
 		if (!e) {
 			h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
@@ -198,8 +172,10 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		}
 		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
 		uint64_t sign = UINT64_C(1) << (esz * 8u - 1u);
-		uint64_t emask = esz == 4u ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
-		uint64_t fmask = esz == 4u ? UINT64_C(0x007fffff) : UINT64_C(0x000fffffffffffff);
+		uint64_t emask = esz == 2u ? UINT64_C(0x7c00)
+						: esz == 4u ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+		uint64_t fmask = esz == 2u ? UINT64_C(0x03ff)
+						: esz == 4u ? UINT64_C(0x007fffff) : UINT64_C(0x000fffffffffffff);
 		for (unsigned i = 0; i < count; ++i) {
 			uint64_t a = z_lane(vn, i, esz), b = z_lane(vm, i, esz);
 			uint64_t r = c64_fp_arithmetic(c, C64_H_FMUL, esz, a, a, 0);
@@ -211,7 +187,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
-	if ((w & 0xff3fe000u) == 0x65098000u && is_f32_f64) { /* FSCALE */
+	if ((w & 0xff3fe000u) == 0x65098000u && is_fp) { /* FSCALE */
 		*ok = true;
 		if (!e) {
 			h->effects.read_vec |= vec_bit(rd) | vec_bit(rn);
@@ -222,7 +198,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		}
 		c64_vector128 vd = c->v[rd], vn = c->v[rn], res = vd;
 		uint16_t p = e->sve_p[pg];
-		int max_s = esz == 4u ? 300 : 2200;
+		int max_s = esz == 2u ? 64 : esz == 4u ? 300 : 2200;
 		for (unsigned i = 0; i < count; ++i) {
 			if (!p_active(p, i, esz))
 				continue;
@@ -230,7 +206,15 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 			int64_t si = (int64_t)c64_sign_extend(z_lane(vn, i, esz), esz * 8u);
 			int sc = si > max_s ? max_s : si < -max_s ? -max_s : (int)si;
 			uint64_t r;
-			if (esz == 4u) {
+			if (esz == 2u) {
+				uint32_t u = (uint32_t)c64_fp_precision(c, 2u, 4u, a);
+				float f;
+				memcpy(&f, &u, sizeof(f));
+				float y = ldexpf(f, sc);
+				uint32_t ru;
+				memcpy(&ru, &y, sizeof(ru));
+				r = c64_fp_precision(c, 4u, 2u, ru);
+			} else if (esz == 4u) {
 				uint32_t u = (uint32_t)a;
 				float f;
 				memcpy(&f, &u, sizeof(f));
@@ -249,7 +233,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
-	if ((w & 0xff20e000u) == 0x65000000u && is_f32_f64) {
+	if ((w & 0xff20e000u) == 0x65000000u && is_fp) {
 		unsigned op = (w >> 10) & 7u;
 		if (op != 0u && op != 1u && op != 2u && op != 6u && op != 7u)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
@@ -275,7 +259,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 	}
 
 	/* 3. Predicated FP binary reg (0x65008000) & imm (0x65188000) */
-	if ((w & 0xff30e000u) == 0x65008000u && is_f32_f64) {
+	if ((w & 0xff30e000u) == 0x65008000u && is_fp) {
 		unsigned op = (w >> 16) & 15u;
 		if (op == 9u || op == 11u || op >= 14u)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
@@ -295,7 +279,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
-	if ((w & 0xff38e3c0u) == 0x65188000u && is_f32_f64) {
+	if ((w & 0xff38e3c0u) == 0x65188000u && is_fp) {
 		unsigned op = (w >> 16) & 7u;
 		unsigned i1 = (w >> 5) & 1u;
 		*ok = true;
@@ -320,7 +304,7 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 	}
 
 	/* 4. Predicated FP FMA: FMLA/FMLS/FNMLA/FNMLS/FMAD/FMSB/FNMAD/FNMSB (0x65200000) */
-	if ((w & 0xff200000u) == 0x65200000u && is_f32_f64) {
+	if ((w & 0xff200000u) == 0x65200000u && is_fp) {
 		unsigned op3 = (w >> 13) & 7u;
 		*ok = true;
 		if (!e) {
@@ -389,13 +373,12 @@ static bool sve_fp_unary(c64_exec_state *e, c64_helper *h, uint32_t w, bool *ok,
 	unsigned count = 16u / esz;
 
 	(void)c; (void)rd; (void)rn; (void)rm; (void)pg; (void)sz_bits; (void)esz; (void)count;
-	bool is_f32_f64 = (esz == 4u || esz == 8u);
-	(void)is_f32_f64;
+	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
 	/* 6. FP unary: FRINT*, FSQRT, FCVT, SCVTF, UCVTF, FCVTZS, FCVTZU (0x6500a000) */
 	if ((w & 0xff20e000u) == 0x6500a000u) {
 		unsigned op = (w >> 16) & 31u;
 		if ((op <= 7u && op != 5u) || op == 12u || op == 13u) { /* FRINT* / FRECPX / FSQRT */
-			if (!is_f32_f64)
+			if (!is_fp)
 				{ *out = C64_EXIT_UNSUPPORTED; return true; }
 			*ok = true;
 			if (!e) {
@@ -631,7 +614,7 @@ static bool sve_fp_unary(c64_exec_state *e, c64_helper *h, uint32_t w, bool *ok,
 	}
 
 	/* 7. FRECPE / FRSQRTE unpredicated (0x650e3000 / 0x650f3000) */
-	if ((w & 0xff3efc00u) == 0x650e3000u && is_f32_f64) {
+	if ((w & 0xff3efc00u) == 0x650e3000u && is_fp) {
 		bool is_sqrt = (w & (1u << 16)) != 0;
 		*ok = true;
 		if (!e) {
@@ -661,9 +644,10 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 
 	(void)c; (void)rd; (void)rn; (void)rm; (void)pg; (void)sz_bits; (void)esz; (void)count;
 	bool is_f32_f64 = (esz == 4u || esz == 8u);
+	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
 	(void)is_f32_f64;
 	/* 8. FP compares: reg-reg (0x65004000/6000/c000/e000) & reg-zero (0x65102000) */
-	if ((w & 0xff204000u) == 0x65004000u && is_f32_f64) {
+	if ((w & 0xff204000u) == 0x65004000u && is_fp) {
 		unsigned op3 = (w >> 13) & 7u;
 		bool o2 = (w & (1u << 4)) != 0;
 		if (op3 == 2u || op3 == 3u || op3 == 6u || (op3 == 7u && o2)) {
@@ -709,7 +693,7 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
 	}
-	if ((w & 0xff3ce000u) == 0x65102000u && is_f32_f64) { /* FCMP with #0.0 */
+	if ((w & 0xff3ce000u) == 0x65102000u && is_fp) { /* FCMP with #0.0 */
 		unsigned op = ((w >> 15) & 6u) | ((w >> 4) & 1u);
 		if (op == 5u || op == 7u)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
@@ -823,7 +807,7 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 	}
 
 	/* 11. SVE FCADD (0x64008000) & FCMLA (0x64000000, bit15=0, bit14=0, bit13=0/1) */
-	if ((w & 0xff3ee000u) == 0x64008000u && is_f32_f64) {
+	if ((w & 0xff3ee000u) == 0x64008000u && is_fp) {
 		bool rot270 = (w & (1u << 16)) != 0;
 		*ok = true;
 		if (!e) {
@@ -849,7 +833,7 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
-	if ((w & 0xff208000u) == 0x64000000u && is_f32_f64) {
+	if ((w & 0xff208000u) == 0x64000000u && is_fp) {
 		unsigned rot = (w >> 13) & 3u;
 		*ok = true;
 		if (!e) {
@@ -886,7 +870,13 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 	}
 
 	/* 12. SVE FTMAD (0x65108000) */
-	if ((w & 0xff38fc00u) == 0x65108000u && is_f32_f64) { /* FTMAD */
+	if ((w & 0xff38fc00u) == 0x65108000u && is_fp) { /* FTMAD */
+		static const uint16_t sin_f16[8] = {
+			0x3c00u, 0xb155u, 0x2030u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+		};
+		static const uint16_t cos_f16[8] = {
+			0x3c00u, 0xb800u, 0x293au, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+		};
 		static const uint32_t sin_f32[8] = {
 			0x3f800000u, 0xbe2aaaabu, 0x3c088886u, 0xb95008b9u,
 			0x36369d6du, 0x00000000u, 0x00000000u, 0x00000000u,
@@ -922,7 +912,8 @@ static bool sve_fp_cmp_complex(c64_exec_state *e, c64_helper *h, uint32_t w, boo
 			uint64_t a = z_lane(vd, i, esz), b = z_lane(vn, i, esz);
 			bool is_cos = (b & sign) != 0;
 			uint64_t b_pos = b & ~sign;
-			uint64_t cb = esz == 4u ? (is_cos ? cos_f32[imm3] : sin_f32[imm3])
+			uint64_t cb = esz == 2u ? (is_cos ? cos_f16[imm3] : sin_f16[imm3])
+						: esz == 4u ? (is_cos ? cos_f32[imm3] : sin_f32[imm3])
 						: (is_cos ? cos_f64[imm3] : sin_f64[imm3]);
 			z_put(&res, i, esz, c64_fp_arithmetic(c, C64_H_FMADD, esz, a, b_pos, cb));
 		}

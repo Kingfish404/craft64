@@ -44,6 +44,7 @@ void c64_test_phdr(uint8_t *ph, uint32_t type, uint32_t flags, uint64_t offset,
 int c64_dump_registry(void);
 int c64_dump_evidence(void);
 int c64_check_isa_words(void);
+int c64_audit_isa_words(void);
 
 #define C64_CHECK(expr) ((void)c64_test_check((expr), #expr, __FILE__, __LINE__))
 #define C64_REQUIRE(expr) do { if (!c64_test_check((expr), #expr, __FILE__, __LINE__)) return; } while (0)

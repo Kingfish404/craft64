@@ -59,25 +59,25 @@ typedef struct {
 	bool shared : 1;
 } c64_jit_block;
 static_assert(sizeof(c64_jit_block) == 112 || sizeof(void *) != 8);
-#define C64_LINK_NEEDS_FLAGS (UINT32_C(1) << 20)
-#define C64_LINK_PATCHED (UINT32_C(1) << 21)
-#define C64_LINK_IS_PIC (UINT32_C(1) << 22)
-#define C64_LINK_HAS_RW (UINT32_C(1) << 23)
-#define C64_LINK_MODE_MASK ((UINT32_C(1) << 20) - UINT32_C(1))
+#define C64_LINK_NEEDS_FLAGS (UINT32_C(1) << 21)
+#define C64_LINK_PATCHED (UINT32_C(1) << 22)
+#define C64_LINK_IS_PIC (UINT32_C(1) << 23)
+#define C64_LINK_HAS_RW (UINT32_C(1) << 24)
+#define C64_LINK_MODE_MASK ((UINT32_C(1) << 21) - UINT32_C(1))
 #define C64_LINK_PREV_HEAD (UINT32_C(1) << 31)
 #define C64_LINK_PREV_PIC UINT32_MAX
 #define C64_LINK_NO_ARENA UINT16_MAX
 static_assert(C64_ARENA_LIMIT + 16u <= 2047u);
 static inline uint32_t c64_link_pack_mode(unsigned m) {
-	return (m & 0x1ffu) | ((m >> 2) & 0x3e00u) | ((m >> 12) & 0xfc000u);
+	return (m & 0x1ffu) | ((m >> 2) & 0x3e00u) | ((m >> 11) & 0x1fc000u);
 }
 static inline unsigned c64_link_unpack_mode(uint32_t p) {
-	return (p & 0x1ffu) | ((p & 0x3e00u) << 2) | ((p & 0xfc000u) << 12);
+	return (p & 0x1ffu) | ((p & 0x3e00u) << 2) | ((p & 0x1fc000u) << 11);
 }
 static_assert((((C64_MODE_MASK & 0x1ffu) | ((C64_MODE_MASK >> 2) & 0x3e00u) |
-				((C64_MODE_MASK >> 12) & 0xfc000u)) <= C64_LINK_MODE_MASK) &&
+				((C64_MODE_MASK >> 11) & 0x1fc000u)) <= C64_LINK_MODE_MASK) &&
 				(((C64_MODE_MASK & 0x1ffu) | (((C64_MODE_MASK >> 2) & 0x3e00u) << 2) |
-				(((C64_MODE_MASK >> 12) & 0xfc000u) << 12)) == C64_MODE_MASK));
+				(((C64_MODE_MASK >> 11) & 0x1fc000u) << 11)) == C64_MODE_MASK));
 static inline uint32_t c64_link_make_ref(uint16_t arena_id, uint32_t cell_idx) {
 	return ((uint32_t)(arena_id + 1u) << 20) | (cell_idx & 0xfffffu);
 }

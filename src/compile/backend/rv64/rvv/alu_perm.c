@@ -455,4 +455,96 @@ void rv_v_shift_var_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) 
 		rv_v_op(e, 23, VV, d, 0, out);
 }
 
+static void emit_vwmul_bytes(rv_emitter *e, unsigned dst, unsigned a, unsigned b,
+							bool a_uns, bool b_uns) {
+	if (a_uns && b_uns)
+		rv_v_op(e, 56, MVV, dst, a, b);      /* vwmulu.vv */
+	else if (!a_uns && !b_uns)
+		rv_v_op(e, 59, MVV, dst, a, b);      /* vwmul.vv */
+	else if (a_uns)
+		rv_v_op(e, 58, MVV, dst, b, a);      /* vwmulsu.vv (vs2=signed b, vs1=unsigned a) */
+	else
+		rv_v_op(e, 58, MVV, dst, a, b);      /* vwmulsu.vv (vs2=signed a, vs1=unsigned b) */
+}
+
+static void emit_dot_half(rv_emitter *e, unsigned dst, unsigned prod, unsigned hi, unsigned rfn) {
+	rv_v_config(e, 4);
+	rv_v_op(e, rfn, VI, hi, prod, 16);
+	rv_v_op(e, 37, VI, dst, prod, 16);
+	rv_v_op(e, rfn, VI, dst, dst, 16);
+	rv_v_op(e, 0, VV, dst, dst, hi);
+	rv_v_op(e, 15, VI, hi, dst, 1);
+	rv_v_op(e, 0, VV, dst, dst, hi);
+	rv_v_op(e, 15, VI, hi, dst, 2);
+	rv_v_op(e, 14, VI, dst, hi, 1);
+}
+
+void rv_v_dot_mmla_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
+	unsigned d = h->rd, n = h->rn, m = h->rm;
+	if (h->id == C64_H_MMLA) {
+		bool a_uns = (h->word & rv_v_bit(29)) != 0 || (h->word & rv_v_bit(11)) != 0;
+		bool b_uns = (h->word & rv_v_bit(29)) != 0;
+		unsigned red_fn = (a_uns && b_uns) ? 48u : 49u; /* vwredsumu.vs / vwredsum.vs */
+		unsigned r1 = rv_v_scratch(e, &reserved), c1 = rv_v_scratch(e, &reserved);
+		unsigned p0 = rv_v_scratch(e, &reserved), p1 = rv_v_scratch(e, &reserved);
+		unsigned s0 = rv_v_scratch(e, &reserved);
+		rv_v_config(e, 8);
+		rv_v_op(e, 15, VI, r1, n, 1); /* row 1 */
+		rv_v_op(e, 15, VI, c1, m, 1); /* col 1 */
+		rv_v_set_word(e, rv_v_half_config(1), 0);
+		emit_vwmul_bytes(e, p0, n, m, a_uns, b_uns);
+		emit_vwmul_bytes(e, p1, n, c1, a_uns, b_uns);
+		rv_v_config(e, 2);
+		rv_v_op(e, 23, VI, s0, 0, 0);
+		rv_v_op(e, red_fn, VV, s0, p0, s0);
+		rv_v_op(e, 23, VI, p0, 0, 0);
+		rv_v_op(e, red_fn, VV, p0, p1, p0);
+		rv_v_config(e, 4);
+		rv_v_op(e, 14, VI, s0, p0, 1); /* s0[0..1] = [dot(0,0), dot(0,1)] */
+		rv_v_set_word(e, rv_v_half_config(1), 0);
+		emit_vwmul_bytes(e, p0, r1, m, a_uns, b_uns);
+		emit_vwmul_bytes(e, p1, r1, c1, a_uns, b_uns);
+		rv_v_config(e, 2);
+		rv_v_op(e, 23, VI, c1, 0, 0);
+		rv_v_op(e, red_fn, VV, c1, p0, c1);
+		rv_v_op(e, 23, VI, r1, 0, 0);
+		rv_v_op(e, red_fn, VV, r1, p1, r1);
+		rv_v_config(e, 4);
+		rv_v_op(e, 14, VI, c1, r1, 1); /* c1[0..1] = [dot(1,0), dot(1,1)] */
+		rv_v_op(e, 14, VI, s0, c1, 2); /* s0[0..3] */
+		rv_v_op(e, 0, VV, d, d, s0);
+		return;
+	}
+	bool elem = h->id == C64_H_DOT_ELEM || h->id == C64_H_USDOT_ELEM;
+	bool is_us = h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM;
+	bool a_uns = is_us ? (!elem || (h->word & rv_v_bit(23)) != 0) : ((h->word & rv_v_bit(29)) != 0);
+	bool b_uns = is_us ? !a_uns : a_uns;
+	unsigned rfn = (a_uns && b_uns) ? 40u : 41u; /* vsrl.vi / vsra.vi */
+	unsigned lo = rv_v_scratch(e, &reserved), hi = rv_v_scratch(e, &reserved);
+	unsigned p0 = rv_v_scratch(e, &reserved), t0 = rv_v_scratch(e, &reserved);
+	unsigned m_src = m;
+	if (elem) {
+		m_src = t0;
+		rv_v_config(e, 4);
+		rv_v_op(e, 12, VI, m_src, m, h->lane_index); /* vrgather.vi broadcast lane */
+	}
+	rv_v_set_word(e, rv_v_half_config(1), 0);
+	emit_vwmul_bytes(e, p0, n, m_src, a_uns, b_uns);
+	emit_dot_half(e, lo, p0, hi, rfn);
+	if (h->length == 16) {
+		rv_v_config(e, 8);
+		rv_v_op(e, 15, VI, p0, n, 1);
+		unsigned m_hi = m_src;
+		if (!elem) {
+			rv_v_op(e, 15, VI, hi, m, 1);
+			m_hi = hi;
+		}
+		rv_v_set_word(e, rv_v_half_config(1), 0);
+		emit_vwmul_bytes(e, elem ? hi : t0, p0, m_hi, a_uns, b_uns);
+		emit_dot_half(e, t0, elem ? hi : t0, p0, rfn);
+		rv_v_op(e, 14, VI, lo, t0, 2);
+	}
+	rv_v_op(e, 0, VV, d, d, lo);
+}
+
 

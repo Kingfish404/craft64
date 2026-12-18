@@ -338,11 +338,14 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 	if (h->id == C64_H_VFCMEQ || h->id == C64_H_VFCMEQ_ZERO ||
 		h->id == C64_H_VFCMP_REG || h->id == C64_H_VFCMP_ZERO) {
 		rv_fp_cmp cmp;
-		if (!rv_v_prepare_cmp(e, h, i, &cmp))
+		struct rv_vec_cold *vc = nullptr;
+		if (!rv_v_prepare_cmp(e, h, i, &cmp, &vc))
 			return true;
 		unsigned fmt = h->size == 8 ? 1u : 0u;
 		unsigned fn = get_scalar_fp(e, h->rn, h->size, F0);
 		unsigned fm = cmp.zero ? F1 : get_scalar_fp(e, h->rm, h->size, F1);
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, fmt, fn, cmp.zero ? 32u : fm, 32u);
 		if (cmp.zero)
 			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, fm, 0, 0));
 		if (cmp.absolute) {
@@ -383,11 +386,12 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 		if (!vc)
 			return true;
 		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			if (h->id != C64_H_FCCMP)
 				e->fpcr_checked = true;
 		}
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, fmt, fn, h->id == C64_H_FCMP_ZERO ? 32u : fm, 32u);
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, R_T0, fn, fm));
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T1, fn, fm));
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, R_T2, fm, fn));
@@ -420,10 +424,11 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 		if (!vc)
 			return true;
 		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			e->fpcr_checked = true;
 		}
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, 1u, fn, 32u, 32u);
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, 1, 0, R_T1, fn, 0));
 		rv_shift_i(e, R_T0, R_T1, 52, C64_SHIFT_LSR);
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x7ff));
@@ -456,11 +461,12 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 	}
 
 	if (h->id == C64_H_SCVTF || h->id == C64_H_UCVTF || h->id == C64_H_LANE_SCVTF ||
-		h->id == C64_H_LANE_UCVTF) {
+		h->id == C64_H_LANE_UCVTF || h->id == C64_H_FIX_SCVTF || h->id == C64_H_FIX_UCVTF) {
 		unsigned fmt = h->size == 8 ? 1u : 0u;
 		bool lane_src = h->id == C64_H_LANE_SCVTF || h->id == C64_H_LANE_UCVTF;
+		bool fixed = h->id == C64_H_FIX_SCVTF || h->id == C64_H_FIX_UCVTF;
 		bool is64 = lane_src ? (h->size == 8) : ((h->word >> 31) != 0);
-		bool uns = h->id == C64_H_UCVTF || h->id == C64_H_LANE_UCVTF;
+		bool uns = h->id == C64_H_UCVTF || h->id == C64_H_LANE_UCVTF || h->id == C64_H_FIX_UCVTF;
 		unsigned kind = (is64 ? 2u : 0u) | (uns ? 1u : 0u);
 		unsigned src;
 		if (lane_src) {
@@ -475,12 +481,18 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 			struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
 			if (!vc)
 				return true;
-			rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T1, R_T2);
 			e->fpcr_checked = true;
 		}
 		unsigned dst = e->f_reg[h->rd] ? e->f_reg[h->rd] : F0;
 		rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, dst, src, kind));
+		if (fixed && h->shift) {
+			uint64_t scale = fmt ? ((uint64_t)(1023u - h->shift) << 52)
+								: ((uint64_t)(127u - h->shift) << 23);
+			rv_li(e, R_T0, scale);
+			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, F1, R_T0, 0));
+			rv_put(e, rv_float(RV_FMUL, fmt, 0, dst, dst, F1));
+		}
 		/* Even exact W -> D conversions need a drain before RVV FP. The
 			normal block-exit NX check also covers chained successors. */
 		e->scalar_fp_pending = true;
@@ -508,7 +520,7 @@ static bool scalar_move(c64_helper_id id) {
 /* Only the final arithmetic operation may use an uncached destination.
 	Loads and sign moves stay speculative until a later arithmetic guard. */
 static unsigned scalar_batch_end(rv_emitter *e, const c64_helper *h, unsigned i) {
-	if (!rv_sfp_batchable(h->id))
+	if (rv_has(e, C64_FP_FZ) || !rv_sfp_batchable(h->id))
 		return i + 1;
 	uint32_t doubles = e->f_double;
 	unsigned end = i + 1;
@@ -581,10 +593,11 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		if (!vc)
 			return;
 		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			e->fpcr_checked = true;
 		}
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, fmt, fn, 32u, 32u);
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T1, fn, 0));
 		rv_shift_i(e, R_T1, R_T1, fmt ? 52u : 23u, C64_SHIFT_LSR);
 		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, fmt ? 0x7ff : 0xff));
@@ -608,10 +621,11 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		if (!vc)
 			return;
 		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			e->fpcr_checked = true;
 		}
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, fmt, fn, fm, 32u);
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T0, fn, fn)); /* feq fn, fn */
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T1, fm, fm)); /* feq fm, fm */
 		rv_alu(e, R_T0, 7, R_T0, R_T1, 0);
@@ -638,10 +652,11 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		if (!vc)
 			return;
 		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			e->fpcr_checked = true;
 		}
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_scalar_fz_guard(e, vc, fmt, fn, 32u, 32u);
 		if (!fmt && !is64 && !uns) {
 			/* Below 2^31 all binary32 values round into int32 for every
 				mode. Shift off the sign and compare sign-extended words
@@ -703,17 +718,22 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 	unsigned fa = fused ? get_scalar_fp(e, h->ra, in_size, F2) : 0;
 	if (i >= e->sfp_batch_end) {
 		unsigned end = scalar_batch_end(e, h, i);
-		if (end > i + 1)
+		if (end > i + 1 || rv_has(e, C64_FP_FZ))
 			rv_v_save_batch_nx(e, i);
 		e->sfp_batch_cold = e->vec_cold_count;
 		struct rv_vec_cold *origin = rv_v_fp_cold(e, i);
 		if (!origin)
 			return;
 		origin->fp_probe.size = out_size;
+		if (rv_has(e, C64_FP_FZ))
+			origin->saved_nx = origin->flush_fflags;
 		e->sfp_batch_end = end;
 		e->sfp_batch_tiny = 0;
 	}
 	struct rv_vec_cold *vc = &e->vec_cold[e->sfp_batch_cold];
+	if (rv_has(e, C64_FP_FZ))
+		rv_v_scalar_fz_guard(e, vc, in_size == 8 ? 1u : 0u, fn, binary ? fm : 32u,
+							fused ? fa : 32u);
 	/* RV64 reads all operands before writing fd, even for a fused addend
 		alias. Protect registers needed by replay or an earlier tiny check. */
 	unsigned fd = e->f_reg[h->rd];
@@ -742,6 +762,8 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 	if (h->id == C64_H_FNMUL || h->id == C64_H_FABD)
 		rv_put(e, rv_float(RV_FSGNJ, out_fmt, h->id == C64_H_FNMUL ? 1u : 2u, fd, fd, fd));
 	rv_put(e, rv_float(RV_FCOMPARE, out_fmt, 1, 0, fd, fd));
+	if (rv_has(e, C64_FP_FZ) && h->id != C64_H_FCVT_TO_D)
+		rv_v_scalar_fz_guard(e, vc, out_fmt, fd, 32u, 32u);
 	if (scalar_needs_tiny(h->id))
 		e->sfp_batch_tiny |= rv_v_bit(fd);
 	if (i + 1 == e->sfp_batch_end)

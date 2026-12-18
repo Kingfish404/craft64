@@ -125,13 +125,17 @@ static bool sve_int_cnt_dup(c64_exec_state *e, c64_helper *h, uint32_t w, bool *
 		if (!imm)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
 		unsigned dsz = imm & (0u - imm);
-		if (dsz > 8u)
+		if (dsz > 16u)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
 		unsigned idx = imm / (2u * dsz);
 		*ok = true;
 		if (!e) {
 			h->effects.read_vec |= vec_bit(rn);
 			h->effects.write_vec |= vec_bit(rd);
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		if (dsz == 16u) {
+			c->v[rd] = idx == 0u ? c->v[rn] : (c64_vector128){0, 0};
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
 		unsigned dcnt = 16u / dsz;
@@ -534,7 +538,7 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 	}
 
 	/* 31. FCPY / FMOV Zd.<T>, Pg/M, #immVFP (0x0510c000) */
-	if ((w & 0xff30e000u) == 0x0510c000u && esz >= 4u) {
+	if ((w & 0xff30e000u) == 0x0510c000u && esz >= 2u) {
 		unsigned pg4 = (w >> 16) & 15u;
 		unsigned imm8 = (w >> 5) & 255u;
 		*ok = true;
@@ -554,7 +558,7 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 	}
 
 	/* 32. FTSSEL (0x0420b000) & FEXPA (0x0420b800) */
-	if ((w & 0xff20fc00u) == 0x0420b000u && esz >= 4u) {
+	if ((w & 0xff20fc00u) == 0x0420b000u && esz >= 2u) {
 		*ok = true;
 		if (!e) {
 			h->effects.read_vec |= vec_bit(rn) | vec_bit(rm);
@@ -562,7 +566,8 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
 		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
-		uint64_t one = esz == 4u ? UINT64_C(0x3f800000) : UINT64_C(0x3ff0000000000000);
+		uint64_t one = esz == 2u ? UINT64_C(0x3c00)
+					: esz == 4u ? UINT64_C(0x3f800000) : UINT64_C(0x3ff0000000000000);
 		uint64_t sign = UINT64_C(1) << (bits - 1u);
 		for (unsigned i = 0; i < count; ++i) {
 			uint64_t a = z_lane(vn, i, esz), b = z_lane(vm, i, esz);
@@ -574,7 +579,13 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
-	if ((w & 0xff3ffc00u) == 0x0420b800u && esz >= 4u) {
+	if ((w & 0xff3ffc00u) == 0x0420b800u && esz >= 2u) {
+		static const uint16_t fexpa_f16[32] = {
+			0x000, 0x016, 0x02d, 0x045, 0x05d, 0x075, 0x08e, 0x0a8,
+			0x0c2, 0x0dc, 0x0f8, 0x114, 0x130, 0x14d, 0x16b, 0x189,
+			0x1a8, 0x1c8, 0x1e8, 0x209, 0x22b, 0x24e, 0x271, 0x295,
+			0x2ba, 0x2e0, 0x306, 0x32e, 0x356, 0x37f, 0x3a9, 0x3d4,
+		};
 		*ok = true;
 		if (!e) {
 			h->effects.read_vec |= vec_bit(rn);
@@ -582,15 +593,24 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
 		c64_vector128 vn = c->v[rn], res = {0};
-		unsigned fbits = esz == 4u ? 23u : 52u;
-		uint64_t emask = esz == 4u ? 0xffu : 0x7ffu;
-		for (unsigned i = 0; i < count; ++i) {
-			uint64_t a = z_lane(vn, i, esz);
-			unsigned idx = (unsigned)(a & 63u);
-			uint64_t exp = (a >> 6) & emask;
-			double f = exp2((double)idx / 64.0) - 1.0;
-			uint64_t frac = idx == 0u ? 0u : (uint64_t)llrint(f * (double)(UINT64_C(1) << fbits));
-			z_put(&res, i, esz, (exp << fbits) | (frac & c64_low_mask(fbits)));
+		if (esz == 2u) {
+			for (unsigned i = 0; i < count; ++i) {
+				uint64_t a = z_lane(vn, i, 2u);
+				uint64_t exp = (a >> 5) & 0x1fu;
+				uint64_t frac = fexpa_f16[a & 31u];
+				z_put(&res, i, 2u, (exp << 10) | frac);
+			}
+		} else {
+			unsigned fbits = esz == 4u ? 23u : 52u;
+			uint64_t emask = esz == 4u ? 0xffu : 0x7ffu;
+			for (unsigned i = 0; i < count; ++i) {
+				uint64_t a = z_lane(vn, i, esz);
+				unsigned idx = (unsigned)(a & 63u);
+				uint64_t exp = (a >> 6) & emask;
+				double f = exp2((double)idx / 64.0) - 1.0;
+				uint64_t frac = idx == 0u ? 0u : (uint64_t)llrint(f * (double)(UINT64_C(1) << fbits));
+				z_put(&res, i, esz, (exp << fbits) | (frac & c64_low_mask(fbits)));
+			}
 		}
 		c->v[rd] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }

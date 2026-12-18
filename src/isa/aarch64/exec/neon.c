@@ -92,9 +92,188 @@ static c64_exit_kind transfer(c64_exec_state *e, const c64_helper *h, c64_fault 
 	return C64_EXIT_BLOCK;
 }
 
+static bool neon_exec_fp16(c64_guest_context *c, const c64_helper *h, c64_vector128 n,
+							c64_vector128 m, c64_vector128 d, c64_exit_kind *out) {
+	c64_vector128 result = {0, 0};
+	uint32_t w = h->word;
+	if (h->id == C64_H_VFIMM_H) {
+		unsigned imm = (((w >> 16) & 7u) << 5) | ((w >> 5) & 31u);
+		unsigned exp = (imm & 64u) ? 12u : 16u;
+		uint64_t val = ((imm & 128u) ? 0x8000u : 0u) |
+						((uint64_t)(exp + ((imm >> 4) & 3u)) << 10) | ((uint64_t)(imm & 15u) << 6);
+		for (unsigned i = 0; i < h->length / 2u; ++i)
+			c64_neon_put_lane(&result, i, 2, val);
+		c->v[h->rd] = result;
+		*out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if (h->id == C64_H_VFP16_MISC) {
+		unsigned u = (w >> 29) & 1u, a = (w >> 23) & 1u, op5 = (w >> 12) & 31u;
+		unsigned lanes = h->length / 2u;
+		for (unsigned i = 0; i < lanes; ++i) {
+			uint64_t x = c64_neon_lane(n, i, 2), v = 0;
+			switch (op5) {
+			case 12u: {
+				uint32_t fl = c64_fp_compare(c, 2, x, 0, true);
+				v = (fl == 0x20000000u || (u && fl == 0x60000000u)) ? 0xffffu : 0u;
+				break;
+			}
+			case 13u: {
+				uint32_t fl = c64_fp_compare(c, 2, x, 0, u != 0);
+				v = (fl == 0x60000000u || (u && fl == 0x80000000u)) ? 0xffffu : 0u;
+				break;
+			}
+			case 14u:
+				v = c64_fp_compare(c, 2, x, 0, true) == 0x80000000u ? 0xffffu : 0u;
+				break;
+			case 15u:
+				v = u ? (x ^ 0x8000u) : (x & 0x7fffu);
+				break;
+			case 24u:
+				v = c64_fp_round(c, u ? C64_H_FRINTA : (a ? C64_H_FRINTP : C64_H_FRINTN), 2, x);
+				break;
+			case 25u:
+				v = c64_fp_round(
+					c, u ? (a ? C64_H_FRINTI : C64_H_FRINTX) : (a ? C64_H_FRINTZ : C64_H_FRINTM),
+					2, x);
+				break;
+			case 26u:
+				v = c64_fp_int_convert_mode(c, 2, 2, a ? 1u : 0u, true, u != 0, x);
+				break;
+			case 27u:
+				v = c64_fp_int_convert_mode(c, 2, 2, a ? 3u : 2u, true, u != 0, x);
+				break;
+			case 28u:
+				v = c64_fp_int_convert_mode(c, 2, 2, 4u, true, u != 0, x);
+				break;
+			case 29u:
+				v = a ? c64_fp_recip(c, 2, x, u != 0)
+					: c64_fp_int_convert_mode(c, 2, 2, 0u, false, u != 0, x);
+				break;
+			case 31u:
+				v = u ? c64_fp_arithmetic(c, C64_H_FSQRT, 2, x, 0, 0) : c64_fp_recipx(c, 2, x);
+				break;
+			default:
+				break;
+			}
+			c64_neon_put_lane(&result, i, 2, v);
+		}
+		c->v[h->rd] = result;
+		*out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if (h->id == C64_H_VFP16_SAME) {
+		unsigned key = (((w >> 29) & 1u) << 4) | (((w >> 23) & 1u) << 3) | ((w >> 11) & 7u);
+		unsigned lanes = h->length / 2u;
+		bool pair = key == 16u || key == 18u || key == 22u || key == 24u || key == 30u;
+		unsigned half = lanes / 2u;
+		for (unsigned i = 0; i < lanes; ++i) {
+			uint64_t a, b, acc = c64_neon_lane(d, i, 2), v = 0;
+			if (pair) {
+				c64_vector128 src = i < half ? n : m;
+				unsigned pi = i < half ? i : i - half;
+				a = c64_neon_lane(src, 2u * pi, 2);
+				b = c64_neon_lane(src, 2u * pi + 1u, 2);
+			} else {
+				a = c64_neon_lane(n, i, 2);
+				b = c64_neon_lane(m, i, 2);
+			}
+			switch (key) {
+			case 0u:
+			case 16u: v = c64_fp_arithmetic(c, C64_H_FMAXNM, 2, a, b, 0); break;
+			case 1u: v = c64_fp_arithmetic(c, C64_H_FMADD, 2, a, b, acc); break;
+			case 2u:
+			case 18u: v = c64_fp_arithmetic(c, C64_H_FADD, 2, a, b, 0); break;
+			case 3u: v = c64_fp_mulx(c, 2, a, b); break;
+			case 4u: v = c64_fp_compare(c, 2, a, b, false) == 0x60000000u ? 0xffffu : 0u; break;
+			case 6u:
+			case 22u: v = c64_fp_arithmetic(c, C64_H_FMAX, 2, a, b, 0); break;
+			case 7u: v = c64_fp_recip_step(c, 2, a, b, false); break;
+			case 8u:
+			case 24u: v = c64_fp_arithmetic(c, C64_H_FMINNM, 2, a, b, 0); break;
+			case 9u: v = c64_fp_arithmetic(c, C64_H_FMSUB, 2, a, b, acc); break;
+			case 10u: v = c64_fp_arithmetic(c, C64_H_FSUB, 2, a, b, 0); break;
+			case 14u:
+			case 30u: v = c64_fp_arithmetic(c, C64_H_FMIN, 2, a, b, 0); break;
+			case 15u: v = c64_fp_recip_step(c, 2, a, b, true); break;
+			case 19u: v = c64_fp_arithmetic(c, C64_H_FMUL, 2, a, b, 0); break;
+			case 20u:
+			case 21u: {
+				uint64_t la = key == 21u ? (a & 0x7fffu) : a;
+				uint64_t lb = key == 21u ? (b & 0x7fffu) : b;
+				uint32_t fl = c64_fp_compare(c, 2, la, lb, true);
+				v = (fl == 0x20000000u || fl == 0x60000000u) ? 0xffffu : 0u;
+				break;
+			}
+			case 23u: v = c64_fp_arithmetic(c, C64_H_FDIV, 2, a, b, 0); break;
+			case 26u: v = c64_fp_arithmetic(c, C64_H_FSUB, 2, a, b, 0) & 0x7fffu; break;
+			case 28u:
+			case 29u: {
+				uint64_t la = key == 29u ? (a & 0x7fffu) : a;
+				uint64_t lb = key == 29u ? (b & 0x7fffu) : b;
+				v = c64_fp_compare(c, 2, la, lb, true) == 0x20000000u ? 0xffffu : 0u;
+				break;
+			}
+			default:
+				break;
+			}
+			c64_neon_put_lane(&result, i, 2, v);
+		}
+		c->v[h->rd] = result;
+		*out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if (h->id == C64_H_VFP16_ELEM) {
+		unsigned u = (w >> 29) & 1u, op4 = (w >> 12) & 15u;
+		uint64_t elem = c64_neon_lane(m, h->lane_index, 2);
+		unsigned lanes = h->length / 2u;
+		for (unsigned i = 0; i < lanes; ++i) {
+			uint64_t a = c64_neon_lane(n, i, 2), acc = c64_neon_lane(d, i, 2), v;
+			if (u)
+				v = c64_fp_mulx(c, 2, a, elem);
+			else if (op4 == 1u)
+				v = c64_fp_arithmetic(c, C64_H_FMADD, 2, a, elem, acc);
+			else if (op4 == 5u)
+				v = c64_fp_arithmetic(c, C64_H_FMSUB, 2, a, elem, acc);
+			else
+				v = c64_fp_arithmetic(c, C64_H_FMUL, 2, a, elem, 0);
+			c64_neon_put_lane(&result, i, 2, v);
+		}
+		c->v[h->rd] = result;
+		*out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if (h->id == C64_H_VFP16_ACROSS) {
+		unsigned op2 = (w >> 12) & 3u, a = (w >> 23) & 1u;
+		c64_helper_id fop = op2 == 1u ? C64_H_FADD
+							: op2 == 0u ? (a ? C64_H_FMINNM : C64_H_FMAXNM)
+										: (a ? C64_H_FMIN : C64_H_FMAX);
+		if (w & (1u << 28)) {
+			uint64_t v = c64_fp_arithmetic(c, fop, 2, c64_neon_lane(n, 0, 2), c64_neon_lane(n, 1, 2), 0);
+			c->v[h->rd] = (c64_vector128){.lo = v};
+		} else {
+			unsigned cnt = h->length / 2u;
+			uint64_t vals[8];
+			for (unsigned i = 0; i < cnt; ++i)
+				vals[i] = c64_neon_lane(n, i, 2);
+			while (cnt > 1u) {
+				cnt /= 2u;
+				for (unsigned i = 0; i < cnt; ++i)
+					vals[i] = c64_fp_arithmetic(c, fop, 2, vals[2u * i], vals[2u * i + 1u], 0);
+			}
+			c->v[h->rd] = (c64_vector128){.lo = vals[0]};
+		}
+		*out = C64_EXIT_BLOCK;
+		return true;
+	}
+	return false;
+}
+
 static bool neon_scalar_complex(c64_guest_context *c, const c64_helper *h,
 								c64_vector128 n, c64_vector128 m, c64_vector128 d,
 								c64_exit_kind *out) {
+	if (neon_exec_fp16(c, h, n, m, d, out))
+		return true;
 	c64_vector128 result = {0, 0};
 	(void)d; (void)result;
 	if (h->id == C64_H_INS_ELEMENT || h->id == C64_H_INS_GPR) {

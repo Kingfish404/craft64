@@ -44,9 +44,14 @@ static void emit_drain_fflags(rv_emitter *e) {
 	e->rvv_fp_pending = false;
 }
 
+static void fz_accum(rv_emitter *e, unsigned fmt, unsigned fr) {
+	rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, fr, 0));
+	rv_alu(e, R_A1, 6, R_A1, R_T0, 0);
+}
+
 static bool begin_scalar_fp(rv_emitter *e, unsigned i, struct rv_vec_cold **vc_out) {
-	bool clean_nx_only = !e->rvv_fp_pending && (e->fflags_pending || e->loop_defers_fflags) &&
-						i >= e->fp_batch.end;
+	bool clean_nx_only = !rv_has(e, C64_FP_FZ) && !e->rvv_fp_pending &&
+						(e->fflags_pending || e->loop_defers_fflags) && i >= e->fp_batch.end;
 	if (!clean_nx_only)
 		emit_drain_fflags(e);
 	struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
@@ -55,8 +60,7 @@ static bool begin_scalar_fp(rv_emitter *e, unsigned i, struct rv_vec_cold **vc_o
 		return clean_nx_only;
 	vc->flush_fflags = clean_nx_only;
 	if (!e->fpcr_checked) {
-		rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 		e->fpcr_checked = true;
 	}
 	if (!clean_nx_only)
@@ -66,10 +70,14 @@ static bool begin_scalar_fp(rv_emitter *e, unsigned i, struct rv_vec_cold **vc_o
 
 static void emit_fp_check_and_commit(rv_emitter *e, struct rv_vec_cold *vc, unsigned d,
 									unsigned lanes, unsigned lane_size, bool write_hi_only,
-									bool check_tiny, bool clean_nx_only) {
+									bool check_tiny, bool check_fz, bool clean_nx_only) {
 	rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
 	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	if (check_fz) {
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_A1, 0x24));
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	}
 	if (check_tiny) {
 		if (clean_nx_only) {
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
@@ -128,6 +136,9 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
+		bool fz = rv_has(e, C64_FP_FZ);
+		if (fz)
+			rv_addi(e, R_A1, 0, 0);
 		rv_addi(e, R_A4, 0, 0);
 		if (!dbl)
 			rv_li(e, R_A3, UINT64_C(1) << 24);
@@ -137,17 +148,26 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_addi(e, R_A3, 0, 1);
 			rv_shift_i(e, R_A3, R_A3, 53, C64_SHIFT_LSL);
 		}
-		if (!is_div)
+		if (!is_div) {
 			rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e),
 							voff_m + (int)(h->lane_index * h->size)));
+			if (fz)
+				fz_accum(e, fmt, SNF_F1);
+		}
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
 			rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
+			if (fz)
+				fz_accum(e, fmt, SNF_F0);
 			if (is_div) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e), voff_m + loff));
+				if (fz)
+					fz_accum(e, fmt, SNF_F1);
 				rv_put(e, rv_float(RV_FDIV, fmt, 0, SNF_F0, SNF_F0, SNF_F1));
 			} else if (fused) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F2, fwidth, rv_ctx(e), voff_d + loff));
+				if (fz)
+					fz_accum(e, fmt, SNF_F2);
 				rv_put(e, rv_r4(h->id == C64_H_VFMLA_ELEM ? RV_MADD : RV_NMSUB,
 								SNF_F0, 0, SNF_F0, SNF_F1, SNF_F2, fmt));
 			} else {
@@ -155,13 +175,15 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			}
 			rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 			rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, 0, SNF_F0, SNF_F0));
+			if (fz)
+				fz_accum(e, fmt, SNF_F0);
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SNF_F0, 0));
 			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
 			rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
 			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 			rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 		}
-		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, true, clean_nx);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, true, fz, clean_nx);
 		return true;
 	}
 
@@ -175,30 +197,39 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
+		bool fz = rv_has(e, C64_FP_FZ);
+		if (fz)
+			rv_addi(e, R_A1, 0, 0);
 		if (widen) {
 			int src_base = voff_n + (upper ? 8 : 0);
 			for (unsigned k = 0; k < 2u; ++k) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, 2, rv_ctx(e), src_base + (int)(k * 4u)));
+				if (fz)
+					fz_accum(e, 0u, SNF_F0);
 				rv_put(e, rv_float(RV_FCVT_FLOAT, 1, 0, SNF_F0, SNF_F0, 0)); /* fcvt.d.s */
 				rv_put(e, rv_s(RV_FSTORE, 3, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + (int)(k * 8u)));
 				rv_put(e, rv_float(RV_FCOMPARE, 1, 1, 0, SNF_F0, SNF_F0));
 			}
-			emit_fp_check_and_commit(e, vc, d, 2u, 8u, false, false, clean_nx);
+			emit_fp_check_and_commit(e, vc, d, 2u, 8u, false, false, fz, clean_nx);
 		} else {
 			rv_addi(e, R_A4, 0, 0);
 			rv_li(e, R_A3, UINT64_C(1) << 24);
 			for (unsigned k = 0; k < 2u; ++k) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, 3, rv_ctx(e), voff_n + (int)(k * 8u)));
+				if (fz)
+					fz_accum(e, 1u, SNF_F0);
 				rv_put(e, rv_float(RV_FCVT_FLOAT, 0, 0, SNF_F0, SNF_F0, 1)); /* fcvt.s.d */
 				rv_put(e, rv_s(RV_FSTORE, 2, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + (int)(k * 4u)));
 				rv_put(e, rv_float(RV_FCOMPARE, 0, 1, 0, SNF_F0, SNF_F0));
+				if (fz)
+					fz_accum(e, 0u, SNF_F0);
 				rv_put(e, rv_float(RV_FMOVE_TO_INT, 0, 0, R_T0, SNF_F0, 0));
 				rv_put(e, rv_i(RV_IMMW, R_T0, 1, R_T0, 1));
 				rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
 				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 				rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 			}
-			emit_fp_check_and_commit(e, vc, d, 2u, 4u, upper, true, clean_nx);
+			emit_fp_check_and_commit(e, vc, d, 2u, 4u, upper, true, fz, clean_nx);
 		}
 		return true;
 	}
@@ -225,16 +256,25 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
+		bool fz = rv_has(e, C64_FP_FZ) && (is_sqrt || to_int);
+		if (fz)
+			rv_addi(e, R_A1, 0, 0);
 		unsigned rs2 = (dbl ? 2u : 0u) | (unsign ? 1u : 0u);
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
 			if (is_sqrt) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
+				if (fz)
+					fz_accum(e, fmt, SNF_F0);
 				rv_put(e, rv_float(RV_FSQRT, fmt, 0, SNF_F0, SNF_F0, 0));
 				rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, 0, SNF_F0, SNF_F0));
+				if (fz)
+					fz_accum(e, fmt, SNF_F0);
 				rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 			} else if (to_int) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
+				if (fz)
+					fz_accum(e, fmt, SNF_F0);
 				rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T0, SNF_F0, rs2));
 				rv_put(e, rv_s(RV_STORE, fwidth, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
 			} else {
@@ -243,7 +283,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 				rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 			}
 		}
-		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, clean_nx);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, fz, clean_nx);
 		return true;
 	}
 
@@ -260,11 +300,18 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		(void)begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
+		bool fz = rv_has(e, C64_FP_FZ);
+		if (fz)
+			rv_addi(e, R_A1, 0, 0);
 		rv_addi(e, R_A4, 0, 1);
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
 			rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
 			rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e), voff_m + loff));
+			if (fz) {
+				fz_accum(e, fmt, SNF_F0);
+				fz_accum(e, fmt, SNF_F1);
+			}
 			rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T0, SNF_F0, SNF_F0));
 			rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T1, SNF_F1, SNF_F1));
 			rv_alu(e, R_T0, 7, R_T0, R_T1, 0);
@@ -273,6 +320,10 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 		}
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_A4, 0, 0));
+		if (fz) {
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A1, 0x24));
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
 			rv_put(e, rv_i(RV_LOAD, R_T1, fwidth, R_FRAME, (int)RV_NEON_SCRATCH_OFF + loff));
@@ -301,13 +352,21 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
+		bool fz = rv_has(e, C64_FP_FZ);
+		if (fz)
+			rv_addi(e, R_A1, 0, 0);
 		if (zero_rhs)
 			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, SNF_F1, 0, 0));
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
 			rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
-			if (!zero_rhs)
+			if (fz)
+				fz_accum(e, fmt, SNF_F0);
+			if (!zero_rhs) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e), voff_m + loff));
+				if (fz)
+					fz_accum(e, fmt, SNF_F1);
+			}
 			if (abs_cmp) {
 				rv_put(e, rv_float(RV_FSGNJ, fmt, 2, SNF_F0, SNF_F0, SNF_F0));
 				rv_put(e, rv_float(RV_FSGNJ, fmt, 2, SNF_F1, SNF_F1, SNF_F1));
@@ -330,7 +389,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_alu(e, R_T0, 0, 0, R_T0, 32);
 			rv_put(e, rv_s(RV_STORE, fwidth, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
 		}
-		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, clean_nx);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, fz, clean_nx);
 		return true;
 	}
 

@@ -237,7 +237,7 @@ static void classifier(void) {
 	C64_REQUIRE(c64_helper_classify(0x4f005420, &h) && h.id == C64_H_ORR_IMM && h.size == 4);
 	C64_CHECK(c64_helper_classify(0x4e030c20, &h) && h.id == C64_H_DUP && h.size == 1);
 	const uint32_t invalid[] = {0x4ee29c20, 0x4e100c20, 0x0f405420, 0x4ef1b820, 0x085f7820,
-								0x3ce20820, 0xec400420, 0x1ee22820, 0x1e180020, 0x4c417000};
+								0x3ce20820, 0xec400420, 0x1ea22820, 0x1e180020, 0x4c417000};
 	for (size_t i = 0; i < C64_COUNT(invalid); ++i)
 		C64_CHECK(!c64_helper_classify(invalid[i], &h));
 }
@@ -453,6 +453,115 @@ void c64_test_cpu(void) {
 			C64_CHECK(ok);
 		}
 	}
+	{
+		c64_test_begin("ISA audit regressions: FP16 FCMA, SVE-FP16, SVE2 narrow/carry/ldnt1, over-broad masks");
+		/* Reject previously over-broad unallocated encodings. */
+		const uint32_t bad[] = {
+			0x2f821061u, /* unallocated FCMLA_ELEM Q=0 size=10 */
+			0x0fc2e061u, /* unallocated SDOT_ELEM size=11 */
+			0x04e28061u, /* unallocated SVE wide ASR size=11 */
+			0x45684061u, /* unallocated SVE2 SQXTNB tsize=101 */
+			0x4562ec42u, /* unimplemented SVE_AES2 previously swallowed by SSRA/SRI */
+		};
+		const c64_guest_profile prof = c64_profile_default();
+		for (size_t i = 0; i < C64_COUNT(bad); ++i) {
+			c64_decoded d;
+			c64_helper h;
+			C64_CHECK(c64_decode((c64_guest_pc){0x1000}, bad[i], &prof, &d) != C64_DECODED);
+			C64_CHECK(!c64_helper_classify(bad[i], &h));
+		}
+		/* Execute key newly fixed instructions and verify bit-exact outputs. */
+		const uint32_t prog[] = {
+			0x2e42e461u, /* 0: fcadd v1.4h, v3.4h, v2.4h, #90 */
+			0x2f421061u, /* 1: fcmla v1.4h, v3.4h, v2.h[0], #0 */
+			0x0551c021u, /* 2: fcpy z1.h, p1/m, #2.125 */
+			0x65498441u, /* 3: fscale z1.h, p1/m, z1.h, z2.h */
+			0x0460b861u, /* 4: fexpa z1.h, z3.h */
+			0x65518041u, /* 5: ftmad z1.h, z1.h, z2.h, #1 */
+			0x65420c61u, /* 6: ftsmul z1.h, z3.h, z2.h */
+			0x0462b061u, /* 7: ftssel z1.h, z3.h, z2.h */
+			0x05702061u, /* 8: dup z1.q, z3.q[1] */
+			0x05302061u, /* 9: dup z1.q, z3.q[0] */
+			0x85c10461u, /* 10: prfb pldl1strm, p1, [x3, #1, mul vl] */
+			0x45426061u, /* 11: sqdmullb z1.h, z3.b, z2.b */
+			0x45604061u, /* 12: sqxtnb z1.s, z3.d */
+			0x4542d061u, /* 13: adclb z1.d, z3.d, z2.d */
+			0xe5022461u, /* 14: stnt1w {z1.d}, p1, [z3.d, x2] */
+			0xc502c464u, /* 15: ldnt1w {z4.d}, p1/z, [z3.d, x2] */
+		};
+		c64_engine *e = machine(prog, C64_COUNT(prog));
+		C64_REQUIRE(e != nullptr);
+		e->exec.sve_p[1] = 0xffffu;
+		/* 0: FCADD .4h #90: (1.0 + 2.0i) + i*(3.0 + 4.0i) = (-3.0, 5.0) */
+		e->context.v[3] = (c64_vector128){0x40003c00u, 0}; /* (1.0, 2.0) */
+		e->context.v[2] = (c64_vector128){0x44004200u, 0}; /* (3.0, 4.0) */
+		C64_CHECK(at(e, 0).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffffffu) == 0x4500c200u); /* (-3.0, 5.0) */
+		/* 1: FCMLA .4h elem #0: acc(1.0, 2.0) + 1.0*(3.0, 4.0) = (4.0, 6.0) */
+		e->context.v[1] = (c64_vector128){0x40003c00u, 0};
+		e->context.v[3] = (c64_vector128){0x3c003c00u, 0};
+		e->context.v[2] = (c64_vector128){0x44004200u, 0};
+		C64_CHECK(at(e, 1).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffffffu) == 0x46004400u); /* (4.0, 6.0) */
+		/* 2: FCPY z1.h, p1/m, #2.125 (0x4040) */
+		e->context.v[1] = (c64_vector128){0, 0};
+		C64_CHECK(at(e, 2).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0x4040u);
+		/* 3: FSCALE z1.h: 1.5 (0x3e00) * 2^2 = 6.0 (0x4600) */
+		e->context.v[1] = (c64_vector128){0x3e00u, 0};
+		e->context.v[2] = (c64_vector128){2u, 0};
+		C64_CHECK(at(e, 3).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0x4600u);
+		/* 4: FEXPA z1.h: exp=15, idx=1 -> (15<<10)|0x016 = 0x3c16 */
+		e->context.v[3] = (c64_vector128){(15u << 5) | 1u, 0};
+		C64_CHECK(at(e, 4).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0x3c16u);
+		/* 5..7: FTMAD / FTSMUL / FTSSEL .h */
+		e->context.v[1] = (c64_vector128){0x3c00u, 0};
+		e->context.v[2] = (c64_vector128){0x3c00u, 0}; /* +1.0 -> sin coeff[1] = 0xb155 */
+		C64_CHECK(at(e, 5).kind == C64_EXIT_BLOCK);
+		e->context.v[3] = (c64_vector128){0x4000u, 0}; /* 2.0 -> 2*2 = 4.0 (0x4400) */
+		e->context.v[2] = (c64_vector128){1u, 0};      /* odd -> negate -> -4.0 (0xc400) */
+		C64_CHECK(at(e, 6).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0xc400u);
+		e->context.v[2] = (c64_vector128){3u, 0};      /* bit0=1 (1.0), bit1=1 (neg) -> -1.0 (0xbc00) */
+		C64_CHECK(at(e, 7).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0xbc00u);
+		/* 8..9: DUP z1.q, z3.q[1] (zero at VL=128) & z3.q[0] (copy) */
+		e->context.v[3] = (c64_vector128){UINT64_C(0x1122334455667788), UINT64_C(0x99aabbccddeeff00)};
+		C64_CHECK(at(e, 8).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.v[1].lo == 0 && e->context.v[1].hi == 0);
+		C64_CHECK(at(e, 9).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.v[1].lo == e->context.v[3].lo && e->context.v[1].hi == e->context.v[3].hi);
+		/* 10: PRFB on unmapped address 0 -> clean NOP */
+		e->context.x[3] = 0;
+		C64_CHECK(at(e, 10).kind == C64_EXIT_BLOCK);
+		/* 11: SQDMULLB z1.h, z3.b, z2.b: (-128)*(-128)*2 saturates to 0x7fff */
+		e->context.v[3] = (c64_vector128){0x0080u, 0};
+		e->context.v[2] = (c64_vector128){0x0080u, 0};
+		C64_CHECK(at(e, 11).kind == C64_EXIT_BLOCK);
+		C64_CHECK((e->context.v[1].lo & 0xffffu) == 0x7fffu);
+		/* 12: SQXTNB z1.s, z3.d: INT64_MAX -> INT32_MAX, INT64_MIN -> INT32_MIN */
+		e->context.v[3] = (c64_vector128){(uint64_t)INT64_MAX, (uint64_t)INT64_MIN};
+		C64_CHECK(at(e, 12).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.v[1].lo == 0x7fffffffu && e->context.v[1].hi == 0x80000000u);
+		/* 13: ADCLB z1.d, z3.d, z2.d: UINT64_MAX + 5 + carry(1) -> sum=5, cout=1 */
+		e->context.v[1] = (c64_vector128){UINT64_MAX, 0};
+		e->context.v[3] = (c64_vector128){5u, 0};
+		e->context.v[2] = (c64_vector128){0u, 1u};
+		C64_CHECK(at(e, 13).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.v[1].lo == 5u && e->context.v[1].hi == 1u);
+		/* 14..15: SVE2 STNT1W / LDNT1W vector+scalar round-trip */
+		e->context.v[1] = (c64_vector128){UINT64_C(0xdeadbeef), UINT64_C(0xcafebabe)};
+		e->context.v[3] = (c64_vector128){0x2100u, 0x2120u};
+		e->context.x[2] = 0x10u;
+		C64_CHECK(at(e, 14).kind == C64_EXIT_BLOCK);
+		e->context.v[4] = (c64_vector128){0, 0};
+		C64_CHECK(at(e, 15).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.v[4].lo == UINT64_C(0xdeadbeef) &&
+				e->context.v[4].hi == UINT64_C(0xcafebabe));
+		c64_engine_destroy(e);
+	}
 }
 
 int c64_check_isa_words(void) {
@@ -469,4 +578,94 @@ int c64_check_isa_words(void) {
 			++missing;
 	}
 	return missing ? 1 : 0;
+}
+
+/* Deep per-word ISA audit: verifies full lift (decode/classify + helper_verify
+	+ scalar IR verify) AND sandboxed execution of helpers to catch hidden
+	C64_EXIT_UNSUPPORTED paths inside exec/ handlers. */
+int c64_audit_isa_words(void) {
+	c64_guest_profile profile = c64_profile_default();
+	profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_engine *e = nullptr;
+	if (c64_engine_create(&profile, &e) != C64_OK)
+		return 2;
+	if (c64_vm_map(e->vm, (c64_guest_range){{0x1000}, {4096}}, 7) != C64_OK ||
+		c64_vm_map(e->vm, (c64_guest_range){{0x10000}, {65536}}, 3) != C64_OK) {
+		c64_engine_destroy(e);
+		return 2;
+	}
+	unsigned raw = 0;
+	int issues = 0;
+	while (scanf("%x", &raw) == 1) {
+		uint32_t word = (uint32_t)raw;
+		uint8_t bytes[8192];
+		c64_arena arena = {.base = bytes, .capacity = sizeof(bytes)};
+		c64_translation t;
+		c64_status st = c64_lift_word((c64_guest_pc){0x1000}, word, &profile, &arena, &t);
+		if (st != C64_OK) {
+			c64_decoded d;
+			c64_helper h;
+			c64_decode_status ds = c64_trace_decode((c64_guest_pc){0x1000}, word, &profile, &d);
+			bool hc = c64_helper_classify(word, &h);
+			if (ds == C64_DECODE_UNSUPPORTED_FEATURE)
+				printf("%08x FEATURE_REJECT %s\n", word, d.info ? d.info->name : "-");
+			else if (ds == C64_DECODED)
+				printf("%08x LIFT_FAIL %s\n", word, d.info ? d.info->name : "-");
+			else if (hc && !c64_helper_verify(&h))
+				printf("%08x VERIFY_FAIL %s\n", word, c64_helper_name(h.id));
+			else if (hc)
+				printf("%08x LIFT_HELPER_FAIL %s\n", word, c64_helper_name(h.id));
+			else
+				printf("%08x UNDECODED -\n", word);
+			++issues;
+			continue;
+		}
+		if (!t.is_helper) {
+			const c64_opcode_info *info = c64_opcode_metadata(t.ir.origins[0].opcode);
+			const char *opname = info ? info->name : "?";
+			if (c64_ir_verify(&t.ir) != C64_VERIFY_OK) {
+				printf("%08x IR_INVALID %s\n", word, opname);
+				++issues;
+			} else {
+				printf("%08x OK_SCALAR %s\n", word, opname);
+			}
+			continue;
+		}
+		memset(&e->context, 0, sizeof(e->context));
+		e->context.pc.value = 0x1000;
+		e->context.sp = 0x18000;
+		unsigned rn_bits = (word >> 5) & 31u;
+		if (t.helper.id == C64_H_MOPS_CPY || t.helper.id == C64_H_MOPS_SET) {
+			if (t.helper.rd < 31u)
+				e->context.x[t.helper.rd] = 0x18000;
+			if (t.helper.rm < 31u)
+				e->context.x[t.helper.rm] = 0x18100;
+			if (t.helper.rn < 31u)
+				e->context.x[t.helper.rn] = 16;
+		} else {
+			if (t.helper.rn < 31u)
+				e->context.x[t.helper.rn] = 0x18000;
+			if (rn_bits < 31u)
+				e->context.x[rn_bits] = 0x18000;
+		}
+		for (unsigned i = 0; i < 16u; ++i)
+			e->exec.sve_p[i] = 0xffffu;
+		e->exec.sve_ffr = 0xffffu;
+		e->exec.reservation.address = &e->context.exclusive_address;
+		e->exec.reservation.size = 0;
+		c64_fault fault = {0};
+		c64_exit_kind kind = c64_helper_execute_verified(&e->exec, &t.helper, &fault);
+		const char *hname = c64_helper_name(t.helper.id);
+		if (kind == C64_EXIT_UNSUPPORTED) {
+			printf("%08x EXEC_UNSUPPORTED %s\n", word, hname);
+			++issues;
+		} else if (kind == C64_EXIT_INTERNAL) {
+			printf("%08x EXEC_INTERNAL %s\n", word, hname);
+			++issues;
+		} else {
+			printf("%08x OK_HELPER %s %u\n", word, hname, (unsigned)kind);
+		}
+	}
+	c64_engine_destroy(e);
+	return issues ? 1 : 0;
 }

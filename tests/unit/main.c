@@ -28,6 +28,7 @@ int main(int argc, char **argv) {
 	if (argc == 2 && strcmp(argv[1], "--registry") == 0) return c64_dump_registry();
 	if (argc == 2 && strcmp(argv[1], "--evidence") == 0) return c64_dump_evidence();
 	if (argc == 2 && strcmp(argv[1], "--check-words") == 0) return c64_check_isa_words();
+	if (argc == 2 && strcmp(argv[1], "--audit-words") == 0) return c64_audit_isa_words();
 	if (argc == 2 && !strcmp(argv[1], "--boot-probe"))
 		return c64_exec_boot(3, 42) ? 23 : 125;
 	if (argc == 3 && !strcmp(argv[1], "--cache-probe"))

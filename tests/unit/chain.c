@@ -538,7 +538,7 @@ static void guard_training(bool fp) {
 	unsigned enabled = j->flags & guards;
 	C64_REQUIRE(enabled & C64_GUARD);
 	e->context.x[1] = fp ? base : high;
-	e->context.fpcr = 1u << 25; /* DN forces the FPCR cold path. */
+	e->context.fpcr = 1u << 22; /* Non-RN RMode forces the FPCR cold path. */
 	e->context.v[1].lo = e->context.v[2].lo = 0x3f800000; /* 1.0f */
 	c64_jit_block *b;
 	for (unsigned i = 0; i < count; ++i) {

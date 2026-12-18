@@ -588,13 +588,15 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
 	bool hi_va = !j->exact && ((j->desktop && threaded) ||
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
+	bool fp_fz = !j->exact && e->context.fpcr != 0 &&
+				(e->context.fpcr & ~UINT32_C(0x03000000)) == 0;
 	if (j->desktop)
 		e->vm->prefer_wide_aperture = true;
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
 				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
-				(hi_va ? C64_HI_VA : 0u);
+				(hi_va ? C64_HI_VA : 0u) | (fp_fz ? C64_FP_FZ : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;

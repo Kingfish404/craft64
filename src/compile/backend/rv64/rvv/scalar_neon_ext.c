@@ -870,11 +870,16 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 	}
 
 	case C64_H_DOT:
-	case C64_H_DOT_ELEM: {
-		bool uns = (h->word & (1u << 29)) != 0;
-		bool elem = h->id == C64_H_DOT_ELEM;
+	case C64_H_DOT_ELEM:
+	case C64_H_USDOT:
+	case C64_H_USDOT_ELEM: {
+		bool elem = h->id == C64_H_DOT_ELEM || h->id == C64_H_USDOT_ELEM;
+		bool is_us = h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM;
+		bool a_uns = is_us ? (!elem || (h->word & (1u << 23)) != 0) : ((h->word & (1u << 29)) != 0);
+		bool b_uns = is_us ? !a_uns : a_uns;
 		unsigned lanes = h->length / 4u;
-		unsigned bf3 = load_f3(1, !uns);
+		unsigned af3 = load_f3(1, !a_uns);
+		unsigned bf3 = load_f3(1, !b_uns);
 		flush_v_in(e, d);
 		flush_v_in(e, n);
 		flush_v_in(e, m);
@@ -882,7 +887,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 			unsigned m_base = elem ? h->lane_index * 4u : i * 4u;
 			rv_put(e, rv_i(RV_LOAD, R_A0, 2, rv_ctx(e), voff_d + (int)(i * 4u)));
 			for (unsigned k = 0; k < 4u; ++k) {
-				rv_put(e, rv_i(RV_LOAD, R_T0, bf3, rv_ctx(e), voff_n + (int)(i * 4u + k)));
+				rv_put(e, rv_i(RV_LOAD, R_T0, af3, rv_ctx(e), voff_n + (int)(i * 4u + k)));
 				rv_put(e, rv_i(RV_LOAD, R_T1, bf3, rv_ctx(e), voff_m + (int)(m_base + k)));
 				rv_alu(e, R_T0, 0, R_T0, R_T1, 1); /* mul */
 				rv_alu(e, R_A0, 0, R_A0, R_T0, 0); /* add */
@@ -896,6 +901,47 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+	}
+
+	case C64_H_MMLA: {
+		bool a_uns = (h->word & (1u << 29)) != 0 || (h->word & (1u << 11)) != 0;
+		bool b_uns = (h->word & (1u << 29)) != 0;
+		unsigned af3 = load_f3(1, !a_uns);
+		unsigned bf3 = load_f3(1, !b_uns);
+		flush_v_in(e, d);
+		flush_v_in(e, n);
+		flush_v_in(e, m);
+		rv_put(e, rv_i(RV_LOAD, R_A0, 2, rv_ctx(e), voff_d + 0));
+		rv_put(e, rv_i(RV_LOAD, R_A1, 2, rv_ctx(e), voff_d + 4));
+		rv_put(e, rv_i(RV_LOAD, R_A2, 2, rv_ctx(e), voff_d + 8));
+		rv_put(e, rv_i(RV_LOAD, R_A3, 2, rv_ctx(e), voff_d + 12));
+		rv_addi(e, R_A4, 0, 7);
+		uint32_t loop = rv_offset(e);
+		rv_alu(e, R_T2, 0, rv_ctx(e), R_A4, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T0, af3, R_T2, voff_n + 0));
+		rv_put(e, rv_i(RV_LOAD, R_T1, bf3, R_T2, voff_m + 0));
+		rv_alu(e, R_T2, 0, R_T0, R_T1, 1);
+		rv_alu(e, R_A0, 0, R_A0, R_T2, 0);
+		rv_alu(e, R_T2, 0, rv_ctx(e), R_A4, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, bf3, R_T2, voff_m + 8));
+		rv_alu(e, R_T2, 0, R_T0, R_T1, 1);
+		rv_alu(e, R_A1, 0, R_A1, R_T2, 0);
+		rv_alu(e, R_T2, 0, rv_ctx(e), R_A4, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T0, af3, R_T2, voff_n + 8));
+		rv_alu(e, R_T2, 0, R_T0, R_T1, 1);
+		rv_alu(e, R_A3, 0, R_A3, R_T2, 0);
+		rv_alu(e, R_T2, 0, rv_ctx(e), R_A4, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, bf3, R_T2, voff_m + 0));
+		rv_alu(e, R_T2, 0, R_T0, R_T1, 1);
+		rv_alu(e, R_A2, 0, R_A2, R_T2, 0);
+		rv_addi(e, R_A4, R_A4, -1);
+		rv_bind(e, rv_edge(e, rv_b(5, R_A4, 0, 0)), loop); /* bge a4, zero, loop */
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, voff_d + 0));
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A1, voff_d + 4));
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A2, voff_d + 8));
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A3, voff_d + 12));
 		invalidate_v_out(e, d);
 		return true;
 	}

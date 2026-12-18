@@ -29,8 +29,7 @@ static void catalogue(void) {
 					(strstr(sample.name, ".whole.") || strstr(sample.name, ".two.") ||
 						strstr(sample.name, ".three.") || strstr(sample.name, ".four.")));
 		bool mask = !strncmp(sample.name, "mask.", 5);
-		bool hash_form = !strncmp(sample.name, "app.uzp", 7) || !strncmp(sample.name, "app.xtn.", 8) ||
-						!strncmp(sample.name, "app.umlal", 9);
+		bool hash_form = !strncmp(sample.name, "neon.rvv.", 9);
 		if (!hash_form && !qmem && !mask && strncmp(sample.name, "q.", 2))
 			continue;
 		c64_artifact a;

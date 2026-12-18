@@ -163,8 +163,6 @@ bool c64_sve_classify_sve2(c64_helper *h, uint32_t w) {
 				return false;
 			if (op3 == 6u && uns && esz == 4u)
 				return false; /* PMULLB/T only H/D */
-			if (op3 == 6u && !uns && esz == 2u)
-				return false; /* SQDMULLB/T only S/D */
 			h->effects.read_vec |= sve_vec_bit(rn) | sve_vec_bit(rm);
 			h->effects.write_vec |= sve_vec_bit(rd);
 			return true;
@@ -215,8 +213,8 @@ bool c64_sve_classify_sve2(c64_helper *h, uint32_t w) {
 	/* 6. SVE2 SQXTNB/T, UQXTNB/T, SQXTUNB/T (0x45204000..5400),
 		SHRNB/T, RSHRNB/T, SQSHRNB/T, SQRSHRNB/T, UQSHRNB/T, UQRSHRNB/T,
 		SQSHRUNB/T, SQRSHRUNB/T (0x45200000..3c00), SSHLLB/T, USHLLB/T (0x4500a000..ac00) */
-	if ((w & 0xff27e000u) == 0x45204000u) {
-		unsigned tsz = ((w >> 21) & 4u) | ((w >> 19) & 3u);
+	if ((w & 0xffa7e000u) == 0x45204000u) {
+		unsigned tsz = ((w >> 20) & 4u) | ((w >> 19) & 3u);
 		unsigned dsz = tsz == 1u ? 1u : tsz == 2u ? 2u : tsz == 4u ? 4u : 0u;
 		bool is_un = (w & (1u << 12)) != 0;
 		bool uns = (w & (1u << 11)) != 0;
@@ -248,7 +246,7 @@ bool c64_sve_classify_sve2(c64_helper *h, uint32_t w) {
 	}
 
 	/* 7. SVE2 SSRA/USRA/SRSRA/URSRA/SRI/SLI (0x4500e000..f400) */
-	if ((w & 0xff00e000u) == 0x4500e000u) {
+	if ((w & 0xff20e000u) == 0x4500e000u) {
 		bool is_si = (w & (1u << 12)) != 0;
 		bool op2 = (w & (1u << 10)) != 0;
 		if (is_si && ((w & (1u << 11)) != 0))
@@ -271,7 +269,7 @@ bool c64_sve_classify_sve2(c64_helper *h, uint32_t w) {
 	}
 
 	/* 9. SVE2 ADCLB/T, SBCLB/T (0x4500d000) */
-	if ((w & 0xff20f800u) == 0x4500d000u && (sz_bits == 0u || sz_bits == 2u)) {
+	if ((w & 0xff20f800u) == 0x4500d000u) {
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		return true;
@@ -348,25 +346,26 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 		return true;
 	}
 
-	/* Require S or D (or H for convert) for remaining FP ops */
+	/* Require H, S or D for remaining FP ops */
 	bool is_f32_f64 = (esz == 4u || esz == 8u);
+	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
 
 	/* 2. Unpredicated FP binary: FADD/FSUB/FMUL/FTSMUL/FRECPS/FRSQRTS (0x65000000) */
-	if ((w & 0xff20fc00u) == 0x65000c00u && is_f32_f64) { /* FTSMUL */
+	if ((w & 0xff20fc00u) == 0x65000c00u && is_fp) { /* FTSMUL */
 		h->effects.read_vec |= sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
 		h->effects.write_state |= C64_H_FPSR;
 		return true;
 	}
-	if ((w & 0xff3fe000u) == 0x65098000u && is_f32_f64) { /* FSCALE */
+	if ((w & 0xff3fe000u) == 0x65098000u && is_fp) { /* FSCALE */
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
 		h->effects.write_state |= C64_H_FPSR;
 		return true;
 	}
-	if ((w & 0xff20e000u) == 0x65000000u && is_f32_f64) {
+	if ((w & 0xff20e000u) == 0x65000000u && is_fp) {
 		unsigned op = (w >> 10) & 7u;
 		if (op != 0u && op != 1u && op != 2u && op != 6u && op != 7u)
 			return false;
@@ -378,7 +377,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 3. Predicated FP binary reg (0x65008000) & imm (0x65188000) */
-	if ((w & 0xff30e000u) == 0x65008000u && is_f32_f64) {
+	if ((w & 0xff30e000u) == 0x65008000u && is_fp) {
 		unsigned op = (w >> 16) & 15u;
 		if (op == 9u || op == 11u || op >= 14u)
 			return false;
@@ -388,7 +387,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 		h->effects.write_state |= C64_H_FPSR;
 		return true;
 	}
-	if ((w & 0xff38e3c0u) == 0x65188000u && is_f32_f64) {
+	if ((w & 0xff38e3c0u) == 0x65188000u && is_fp) {
 		h->effects.read_vec |= sve_vec_bit(rd);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
@@ -397,7 +396,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 4. Predicated FP FMA: FMLA/FMLS/FNMLA/FNMLS/FMAD/FMSB/FNMAD/FNMSB (0x65200000) */
-	if ((w & 0xff200000u) == 0x65200000u && is_f32_f64) {
+	if ((w & 0xff200000u) == 0x65200000u && is_fp) {
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
@@ -423,7 +422,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	if ((w & 0xff20e000u) == 0x6500a000u) {
 		unsigned op = (w >> 16) & 31u;
 		if ((op <= 7u && op != 5u) || op == 12u || op == 13u) { /* FRINT* / FRECPX / FSQRT */
-			if (!is_f32_f64)
+			if (!is_fp)
 				return false;
 			h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn);
 			h->effects.write_vec |= sve_vec_bit(rd);
@@ -472,7 +471,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 7. FRECPE / FRSQRTE unpredicated (0x650e3000 / 0x650f3000) */
-	if ((w & 0xff3efc00u) == 0x650e3000u && is_f32_f64) {
+	if ((w & 0xff3efc00u) == 0x650e3000u && is_fp) {
 		h->effects.read_vec |= sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
@@ -481,7 +480,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 8. FP compares: reg-reg (0x65004000/6000/c000/e000) & reg-zero (0x65102000) */
-	if ((w & 0xff204000u) == 0x65004000u && is_f32_f64) {
+	if ((w & 0xff204000u) == 0x65004000u && is_fp) {
 		unsigned op3 = (w >> 13) & 7u;
 		bool o2 = (w & (1u << 4)) != 0;
 		if (op3 == 2u || op3 == 3u || op3 == 6u || (op3 == 7u && o2)) {
@@ -491,7 +490,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 			return true;
 		}
 	}
-	if ((w & 0xff3ce000u) == 0x65102000u && is_f32_f64) { /* FCMP with #0.0 */
+	if ((w & 0xff3ce000u) == 0x65102000u && is_fp) { /* FCMP with #0.0 */
 		unsigned op = ((w >> 15) & 6u) | ((w >> 4) & 1u);
 		if (op == 5u || op == 7u)
 			return false;
@@ -526,14 +525,14 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 11. SVE FCADD (0x64008000) & FCMLA (0x64000000, bit15=0, bit14=0, bit13=0/1) */
-	if ((w & 0xff3ee000u) == 0x64008000u && is_f32_f64) {
+	if ((w & 0xff3ee000u) == 0x64008000u && is_fp) {
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
 		h->effects.write_state |= C64_H_FPSR;
 		return true;
 	}
-	if ((w & 0xff208000u) == 0x64000000u && is_f32_f64) {
+	if ((w & 0xff208000u) == 0x64000000u && is_fp) {
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn) | sve_vec_bit(rm);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
@@ -542,7 +541,7 @@ bool c64_sve_classify_fp(c64_helper *h, uint32_t w) {
 	}
 
 	/* 12. SVE FTMAD (0x65108000) */
-	if ((w & 0xff38fc00u) == 0x65108000u && is_f32_f64) { /* FTMAD */
+	if ((w & 0xff38fc00u) == 0x65108000u && is_fp) { /* FTMAD */
 		h->effects.read_vec |= sve_vec_bit(rd) | sve_vec_bit(rn);
 		h->effects.write_vec |= sve_vec_bit(rd);
 		h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;

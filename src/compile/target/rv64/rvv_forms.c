@@ -64,6 +64,8 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_LANE_FCVTZU:
 	case C64_H_LANE_FCVTAS:
 	case C64_H_LANE_FCVTAU:
+	case C64_H_FIX_SCVTF:
+	case C64_H_FIX_UCVTF:
 		return h->size == 4 || h->size == 8;
 	case C64_H_VFCMEQ:
 	case C64_H_VFCMEQ_ZERO:
@@ -236,7 +238,11 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_ADDP:
 	case C64_H_DOT:
 	case C64_H_DOT_ELEM:
+	case C64_H_USDOT:
+	case C64_H_USDOT_ELEM:
 		return (h->length == 8 || h->length == 16) && h->size == 4;
+	case C64_H_MMLA:
+		return h->length == 16 && h->size == 4;
 	case C64_H_USHL:
 		return !(h->word & (1u << 28)) && !(h->word & (1u << 12)) &&
 				(h->length == 8 || h->length == 16) &&
@@ -289,11 +295,8 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 		return !(h->word & (1u << 28)) &&
 				((h->length == 16 && (h->size == 4 || h->size == 8)) ||
 				(h->length == 8 && h->size == 4));
-	case C64_H_VFSUB:
-		if (h->word & (1u << 29))
-			return false;
-		[[fallthrough]];
 	case C64_H_VFADD:
+	case C64_H_VFSUB:
 	case C64_H_VFMUL:
 	case C64_H_VFMLA:
 	case C64_H_VFMLS:
@@ -341,7 +344,7 @@ bool rv_vector_form(const c64_helper *h) {
 		return false;
 	if (h->id == C64_H_VFP_PRECISION)
 		return (h->word & rv_v_bit(22)) != 0; /* S <-> D only */
-	if ((h->id == C64_H_VFADD || h->id == C64_H_VFSUB ||
+	if ((h->id == C64_H_VFADD ||
 		h->id == C64_H_VFP_MINMAX || h->id == C64_H_VFP_MINMAXNM) && (h->word & (1u << 29)))
 		return false;
 	if ((h->id == C64_H_UMINV || h->id == C64_H_UMAXV || h->id == C64_H_UMINP || h->id == C64_H_UMAXP) &&
@@ -363,6 +366,8 @@ bool rv_vector_form(const c64_helper *h) {
 		h->id == C64_H_TRN1 || h->id == C64_H_TRN2 ||
 		h->id == C64_H_REV16 || h->id == C64_H_REV32 || h->id == C64_H_REV64 ||
 		h->id == C64_H_EXT || h->id == C64_H_TBL || h->id == C64_H_TBX ||
+		h->id == C64_H_DOT || h->id == C64_H_DOT_ELEM ||
+		h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM || h->id == C64_H_MMLA ||
 		h->id == C64_H_UMLAL || h->id == C64_H_UMULL || h->id == C64_H_SMULL ||
 		h->id == C64_H_VMUL_ELEM || h->id == C64_H_MLA_ELEM ||
 		h->id == C64_H_UADDW || h->id == C64_H_UADDL || h->id == C64_H_SSUBL ||
@@ -449,7 +454,7 @@ bool rv_vector_word(uint32_t w) {
 				(fn >= 40 && fn <= 44) || fn == 46 || fn == 47;
 	case MVV:
 		return fn <= 11 || fn == 16 || fn == 18 || fn == 20 || fn == 37 || fn == 45 || fn == 47 ||
-				(fn >= 48 && fn <= 56) || fn == 59 || fn == 60 || fn == 61;
+				(fn >= 48 && fn <= 56) || fn == 58 || fn == 59 || fn == 60 || fn == 61;
 	case MVX:
 		return fn == 16;
 	case FVV:

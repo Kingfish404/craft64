@@ -466,8 +466,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 					reads_fpcr = true;
 			}
 			if (reads_fpcr && !writes_fpcr) {
-				rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-				exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+				exits[count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 				e->fpcr_checked = true;
 			}
 		}

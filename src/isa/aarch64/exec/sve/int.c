@@ -463,7 +463,7 @@ static bool sve_int_shifts(c64_exec_state *e, c64_helper *h, uint32_t w, bool *o
 	/* 11. Unpredicated shifts by wide 64-bit element (0x04208000) */
 	if ((w & 0xff20f000u) == 0x04208000u) {
 		unsigned op = (w >> 10) & 3u;
-		if (op == 2u)
+		if (op == 2u || esz == 8u)
 			{ *out = C64_EXIT_UNSUPPORTED; return true; }
 		*ok = true;
 		if (!e) {

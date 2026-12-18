@@ -670,7 +670,7 @@ static void loop_entry_replay(void) {
 	for (unsigned i = 0; i < 4; ++i) {
 		e->context.pc.value = 0x40000;
 		e->context.x[7] = 2;
-		e->context.fpcr = i < 2 ? DN : 0;
+		e->context.fpcr = i < 2 ? (1u << 22) : 0;
 		e->context.v[0] = (c64_vector128){0, i < 2 ? 0 : UINT64_MAX};
 		native_boundary(e, 4, 0, C64_REPLAY_EXIT);
 		c64_report_view r = c64_engine_run(e, (c64_budget){0});
