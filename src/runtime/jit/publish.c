@@ -204,7 +204,7 @@ static inline uint8_t *split_ptr(uint8_t *hot, uint8_t *cold, size_t hot_n, uint
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 #if C64_NATIVE
 	if (!l || !(l->meta & C64_LINK_HAS_RW) || !j || l->arena_id == C64_LINK_NO_ARENA ||
-		c64_icache_syscall_blocked())
+		c64_icache_syscall_blocked() || !c64_icache_patch_coherent())
 		return;
 	c64_rx_arena *ar = j->arena_slots[l->arena_id];
 	if (!ar || !ar->rw)
@@ -471,7 +471,8 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		c64_store_le32(anchor_rw + 4, compact ? rv_i(RV_LOAD, R_T2, 3, R_T1, low) :
 												rv_i(RV_IMM, R_T1, 0, R_T1, low));
 		bool is_call = compact && !in_place && (c64_load_le32(jump_rw) & 0xfffu) == 0x0efu;
-		if (compact && ar && (in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
+		if (compact && ar && c64_icache_patch_coherent() &&
+			(in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
 			cell->meta |= C64_LINK_HAS_RW;
 			cell->orig_word = c64_load_le32(jump_rw);
 		}

@@ -278,7 +278,7 @@ static void shared_patch_link_locked(const c64_shared_rx *srx, c64_bound_link *l
 									bool *patched_any) C64_REQUIRES(srx->lock) {
 	__atomic_store_n(&l->entry, target, __ATOMIC_RELEASE);
 	if (!(l->meta & C64_LINK_HAS_RW) || l->arena_id == C64_LINK_NO_ARENA ||
-		c64_icache_syscall_blocked())
+		c64_icache_syscall_blocked() || !c64_icache_patch_coherent())
 		return;
 	c64_shared_arena *sa = srx->arenas[l->arena_id];
 	if (!sa || !sa->rw)
@@ -817,7 +817,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		c64_store_le32(anchor_rw, rv_u(RV_AUIPC, R_T1, high));
 		c64_store_le32(anchor_rw + 4, rv_i(RV_LOAD, R_T2, 3, R_T1, low));
 		bool is_call = !in_place && (c64_load_le32(jump_rw) & 0xfffu) == 0x0efu;
-		if (in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS)) {
+		if (c64_icache_patch_coherent() &&
+			(in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
 			cell->meta |= C64_LINK_HAS_RW;
 			cell->orig_word = c64_load_le32(jump_rw);
 		}

@@ -164,7 +164,7 @@ static bool arena_pool_push(c64_rx_arena *a) {
 		I-cache ctx-switch support (Linux 6.10+) to avoid memfd munmap/mmap VA
 		churn; skip on QEMU user-mode where munmap invalidates TCG TBs. */
 	if (!a->rw || a->fork_generation != arena_fork_generation || !c64_icache_fast() ||
-		c64_icache_syscall_blocked())
+		c64_icache_syscall_blocked() || !c64_icache_patch_coherent())
 		return false;
 	if (__atomic_load_n(&arena_pool_count, __ATOMIC_RELAXED) >= C64_ARENA_POOL_CAP)
 		return false;

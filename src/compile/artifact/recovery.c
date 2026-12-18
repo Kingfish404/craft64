@@ -127,7 +127,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			if (kind != RV_HL_UNSUPPORTED && kind != RV_HL_ATOMIC_SYS) {
 				if (h.count && (a->key.flags & C64_DIRECT_VA) && (a->key.flags & C64_GUARD)) {
 					if (!(a->key.flags & C64_RVV) && h.size == 16) {
-						if (h.load) {
+						if (h.load && h.count <= 2) {
 							unsigned n = (unsigned)h.count * 2u;
 							for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 								if (cursor >= a->deopt_count)

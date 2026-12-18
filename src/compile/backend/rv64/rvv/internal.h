@@ -51,6 +51,8 @@ void rv_v_scalar_fp_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 void rv_v_scalar_neon_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 bool rv_v_scalar_neon_ext_emit(rv_emitter *e, const c64_helper *h);
 bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i);
+void rv_v_scalar_q_mem_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *vc,
+							unsigned i, unsigned q_addr);
 void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 void rv_v_atomic_emit(rv_emitter *e, const c64_helper *h, unsigned i);
 bool rv_v_crypto_emit(rv_emitter *e, const c64_helper *h, unsigned i);

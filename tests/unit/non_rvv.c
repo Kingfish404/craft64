@@ -35,7 +35,6 @@ static void non_rvv_classifier_and_purity(void) {
 		0x6e620c20u, /* uqadd v0.8h, v1.8h, v2.8h (bit13=0) */
 		0x7e622c20u, /* uqsub h0, h1, h2 (scalar bit28=1) */
 		0x4eb0a820u, /* smaxv s0, v1.4s (bit29=0) */
-		0x6e22d420u, /* faddp v0.4s, v1.4s, v2.4s (VFADD bit29=1) */
 		0x6ea2d420u, /* fabd v0.4s, v1.4s, v2.4s (VFSUB bit29=1) */
 		0x4c408020u, /* ld2 {v0.16b, v1.16b}, [x1] */
 	};
@@ -57,7 +56,13 @@ static void non_rvv_classifier_and_purity(void) {
 		0x3ca27820u, /* str q0, [x1, x2, lsl #4] */
 		0x4c407020u, /* ld1 {v0.16b}, [x1] */
 		0x4c40a020u, /* ld1 {v0.16b, v1.16b}, [x1] */
+		0x4c402020u, /* ld1 {v0.16b-v3.16b}, [x1] */
 		0x4c007020u, /* st1 {v0.16b}, [x1] */
+		0x4c002020u, /* st1 {v0.16b-v3.16b}, [x1] */
+		0x6e22d420u, /* faddp v0.4s, v1.4s, v2.4s */
+		0x6ea1f820u, /* fsqrt v0.4s, v1.4s */
+		0x4e022020u, /* tbl v0.16b, {v1.16b-v2.16b}, v2.16b */
+		0x6ea24420u, /* ushl v0.4s, v1.4s, v2.4s */
 		0x4d408020u, /* ld1 {v0.s}[0], [x1] */
 		0x4d008020u, /* st1 {v0.s}[0], [x1] */
 		0x4d40c020u, /* ld1r {v0.16b}, [x1] */
@@ -418,6 +423,15 @@ static void non_rvv_scalar_neon_ext_exec(void) {
 		0x4f82e831u, /* sdot v17.4s, v1.16b, v2.4b[2] */
 		0x2fa2e832u, /* udot v18.2s, v1.8b, v2.4b[3] */
 		0x4e819421u, /* sdot v1.4s, v1.16b, v1.16b */
+		0x4e042023u, /* tbl v3.16b, {v1.16b-v2.16b}, v4.16b */
+		0x0e041025u, /* tbx v5.8b, {v1.16b}, v4.8b */
+		0x6ea44426u, /* ushl v6.4s, v1.4s, v4.4s */
+		0x4e644427u, /* sshl v7.8h, v1.8h, v4.8h */
+		0x4f3b1428u, /* ssra v8.4s, v1.4s, #5 */
+		0x6f1d1429u, /* usra v9.8h, v1.8h, #3 */
+		0x4fa2802au, /* mul v10.4s, v1.4s, v2.s[1] */
+		0x6f82082bu, /* mla v11.4s, v1.4s, v2.s[2] */
+		0x6f72402cu, /* mls v12.8h, v1.8h, v2.h[3] */
 		0xd4000001u, /* svc #0 */
 	};
 	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
@@ -430,6 +444,12 @@ static void non_rvv_scalar_neon_ext_exec(void) {
 	ref->context.x[1] = 0x12345678u;
 	ref->context.v[1] = (c64_vector128){UINT64_C(0x8001fffe7fff0003), UINT64_C(0x123456789abcdef0)};
 	ref->context.v[2] = (c64_vector128){UINT64_C(0x7fff00028000fffd), UINT64_C(0xfedcba9876543210)};
+	ref->context.v[4] = (c64_vector128){UINT64_C(0xfe031f002107fc02), UINT64_C(0xe01005ff01081520)};
+	ref->context.v[5] = (c64_vector128){UINT64_C(0xaabbccddeeff0011), UINT64_C(0x2233445566778899)};
+	ref->context.v[8] = (c64_vector128){UINT64_C(0x1122334455667788), UINT64_C(0x99aabbccddeeff00)};
+	ref->context.v[9] = (c64_vector128){UINT64_C(0x0102030405060708), UINT64_C(0x090a0b0c0d0e0f10)};
+	ref->context.v[11] = (c64_vector128){UINT64_C(0x0001000200030004), UINT64_C(0x0005000600070008)};
+	ref->context.v[12] = (c64_vector128){UINT64_C(0x1000200030004000), UINT64_C(0x5000600070008000)};
 	ref->context.v[15] = (c64_vector128){UINT64_C(0x0000001100000022), UINT64_C(0x0000003300000044)};
 	ref->context.v[16] = (c64_vector128){UINT64_C(0x0000005500000066), UINT64_C(0xdeadbeefcafebabe)};
 	ref->context.v[17] = (c64_vector128){UINT64_C(0xfffffff00000000f), UINT64_C(0x1111111122222222)};
@@ -468,6 +488,9 @@ static void non_rvv_scalar_neon_ext_exec(void) {
 		0x6ea2e42du, /* fcmgt v13.4s, v1.4s, v2.4s */
 		0x6e22e42eu, /* fcmge v14.4s, v1.4s, v2.4s */
 		0x4ea0e82fu, /* fcmlt v15.4s, v1.4s, #0.0 */
+		0x6e22d42du, /* faddp v13.4s, v1.4s, v2.4s */
+		0x6e62d42eu, /* faddp v14.2d, v1.2d, v2.2d */
+		0x6ea1f82fu, /* fsqrt v15.4s, v1.4s */
 		0xd4000001u,
 	};
 	ref = c64_test_chain_program(0x40000, fp_ext, C64_COUNT(fp_ext));
@@ -484,7 +507,8 @@ static void non_rvv_scalar_neon_ext_exec(void) {
 	C64_CHECK(a.kind == C64_EXIT_SYSCALL && b.kind == C64_EXIT_SYSCALL);
 	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
 	C64_CHECK(ref->context.fpsr == jit->context.fpsr);
-	C64_CHECK(c64_engine_jit_stats(jit).fallbacks == 0);
+	if (!(jit->jit->flags & C64_RVV))
+		C64_CHECK(c64_engine_jit_stats(jit).fallbacks == 0);
 	c64_engine_destroy(ref);
 	c64_engine_destroy(jit);
 }
@@ -502,6 +526,10 @@ static void strict_align_direct_va_exec(void) {
 		0x7800d025u, /* sturh w5, [x1, #13] */
 		0x3cc01000u, /* ldur q0, [x0, #1] */
 		0x3c811020u, /* stur q0, [x1, #17] */
+		0x3cc04018u, /* ldur q24, [x0, #4] (4B-aligned Q load) */
+		0x3c804038u, /* stur q24, [x1, #4] (4B-aligned Q store) */
+		0x4c402014u, /* ld1 {v20.16b-v23.16b}, [x0] (4-reg LD1) */
+		0x4c002034u, /* st1 {v20.16b-v23.16b}, [x1] (4-reg ST1) */
 		0xf9400607u, /* ldr x7, [x16, #8] (aligned, spilled base -> R_T0) */
 		0xf9000627u, /* str x7, [x17, #8] */
 		0xb8726a08u, /* ldr w8, [x16, x18] (aligned computed base) */

@@ -29,6 +29,8 @@ static _Atomic int icache_syscall_errno;
 static _Atomic bool huge_collapse_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
+static pthread_once_t icache_patch_once = PTHREAD_ONCE_INIT;
+static _Atomic int icache_patch_state;
 
 static void rv_icache_ctx_init(void) {
 	/* Linux 6.10+ guarantees fence.i on hart switches for tasks with
@@ -96,6 +98,63 @@ bool c64_icache_fast(void) {
 	if (state == 0) {
 		pthread_once(&icache_ctx_once, rv_icache_ctx_init);
 		state = __atomic_load_n(&icache_sw_fencei, __ATOMIC_ACQUIRE);
+	}
+	return state > 0;
+}
+
+static void rv_icache_patch_init(void) {
+	/* Empirically verify that modifying an already-executed instruction through
+		a dual-mapped memfd RW alias becomes visible on the RX alias after both
+		thread-local and global icache flushes. Real RV64 hardware always passes;
+		user-mode emulators whose sys_riscv_flush_icache / fence.i do not flush
+		cached translations across dual-mapped aliases return the stale value and
+		must stay on indirect link cells rather than in-place jump patching. */
+	int ok = -1;
+	long page = sysconf(_SC_PAGESIZE);
+	if (page > 0) {
+		size_t len = (size_t)page;
+		int fd = memfd_create("craft64-icache-probe", MFD_CLOEXEC);
+		if (fd >= 0) {
+			uint32_t *rx = MAP_FAILED;
+			uint32_t *rw = MAP_FAILED;
+			if (ftruncate(fd, (off_t)len) == 0) {
+				rx = mmap(nullptr, len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+				if (rx != MAP_FAILED)
+					rw = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			}
+			close(fd);
+			if (rx != MAP_FAILED && rw != MAP_FAILED) {
+				typedef uint64_t (*probe_fn)(void);
+				probe_fn fn;
+				static_assert(sizeof(fn) == sizeof(rx));
+				memcpy(&fn, &rx, sizeof(fn));
+				/* addi a0, zero, 1; ret */
+				__atomic_store_n(&rw[0], UINT32_C(0x00100513), __ATOMIC_RELAXED);
+				__atomic_store_n(&rw[1], UINT32_C(0x00008067), __ATOMIC_RELEASE);
+				if (c64_icache_flush_global(rx, rx + 2) == 0 &&
+					!c64_icache_syscall_blocked() && fn() == 1u) {
+					__atomic_store_n(&rw[0], UINT32_C(0x00200513), __ATOMIC_RELEASE);
+					if (c64_icache_flush_thread() == 0 && fn() == 2u) {
+						__atomic_store_n(&rw[0], UINT32_C(0x00300513), __ATOMIC_RELEASE);
+						if (c64_icache_flush_global(nullptr, nullptr) == 0 && fn() == 3u)
+							ok = 1;
+					}
+				}
+			}
+			if (rw != MAP_FAILED)
+				munmap(rw, len);
+			if (rx != MAP_FAILED)
+				munmap(rx, len);
+		}
+	}
+	__atomic_store_n(&icache_patch_state, ok, __ATOMIC_RELEASE);
+}
+
+bool c64_icache_patch_coherent(void) {
+	int state = __atomic_load_n(&icache_patch_state, __ATOMIC_ACQUIRE);
+	if (state == 0) {
+		pthread_once(&icache_patch_once, rv_icache_patch_init);
+		state = __atomic_load_n(&icache_patch_state, __ATOMIC_ACQUIRE);
 	}
 	return state > 0;
 }
@@ -217,6 +276,10 @@ void c64_rx_mem_dontneed(void *p, size_t bytes) {
 #else
 bool c64_icache_fast(void) {
 	return true;
+}
+
+bool c64_icache_patch_coherent(void) {
+	return false;
 }
 
 bool c64_icache_syscall_blocked(void) {

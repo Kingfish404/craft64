@@ -12,6 +12,7 @@
 #endif
 
 bool c64_icache_fast(void);
+bool c64_icache_patch_coherent(void);
 bool c64_icache_syscall_blocked(void);
 int c64_icache_syscall_errno(void);
 int c64_icache_flush_global(void *start, void *end);

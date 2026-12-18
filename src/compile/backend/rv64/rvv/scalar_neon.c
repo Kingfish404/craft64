@@ -161,6 +161,7 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	unsigned fmt = dbl ? 1u : 0u;
 	unsigned fwidth = dbl ? 3u : 2u;
 	unsigned lanes = h->length / h->size;
+	bool pairwise = h->id == C64_H_VFADD && (h->word & (1u << 29)) != 0;
 	bool fused = h->id == C64_H_VFMLA || h->id == C64_H_VFMLS;
 	bool needs_tiny = h->id == C64_H_VFMUL || fused;
 
@@ -168,20 +169,25 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	flush_v_in(e, m);
 	if (fused)
 		flush_v_in(e, d);
-	emit_drain_prior_fflags(e);
+	/* Non-RVV scalar FP ops bail on any non-NX exception (0x1e), so when only
+		NX can be pending in hardware fflags we skip both draining NX and the
+		pipeline-serializing fsflagsi 0 between consecutive FP operations. */
+	bool clean_nx_only = !e->rvv_fp_pending && (e->fflags_pending || e->loop_defers_fflags) &&
+						i >= e->fp_batch.end;
+	if (!clean_nx_only)
+		emit_drain_prior_fflags(e);
 
 	struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
 	if (!vc)
 		return;
-	/* Prior pending NX was already drained into ctx->fpsr above; never merge
-		speculative NX from a failing lane on replay. */
-	vc->flush_fflags = false;
+	vc->flush_fflags = clean_nx_only;
 	if (!e->fpcr_checked) {
 		rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		e->fpcr_checked = true;
 	}
-	rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
+	if (!clean_nx_only)
+		rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
 
 	if (needs_tiny) {
 		rv_addi(e, R_A4, 0, 0);
@@ -198,12 +204,21 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	int voff_n = rv_v_vec_offset(n);
 	int voff_m = rv_v_vec_offset(m);
 	int voff_d = rv_v_vec_offset(d);
+	unsigned half = lanes / 2u;
 	for (unsigned lane = 0; lane < lanes; ++lane) {
 		int disp = (int)(lane * h->size);
-		rv_put(e, rv_i(RV_FLOAD, SN_F0, fwidth, rv_ctx(e), voff_n + disp));
-		rv_put(e, rv_i(RV_FLOAD, SN_F1, fwidth, rv_ctx(e), voff_m + disp));
-		if (fused)
-			rv_put(e, rv_i(RV_FLOAD, SN_F2, fwidth, rv_ctx(e), voff_d + disp));
+		if (pairwise) {
+			int src_voff = lane < half ? voff_n : voff_m;
+			unsigned pi = lane < half ? lane : lane - half;
+			rv_put(e, rv_i(RV_FLOAD, SN_F0, fwidth, rv_ctx(e), src_voff + (int)(2u * pi * h->size)));
+			rv_put(e, rv_i(RV_FLOAD, SN_F1, fwidth, rv_ctx(e),
+							src_voff + (int)((2u * pi + 1u) * h->size)));
+		} else {
+			rv_put(e, rv_i(RV_FLOAD, SN_F0, fwidth, rv_ctx(e), voff_n + disp));
+			rv_put(e, rv_i(RV_FLOAD, SN_F1, fwidth, rv_ctx(e), voff_m + disp));
+			if (fused)
+				rv_put(e, rv_i(RV_FLOAD, SN_F2, fwidth, rv_ctx(e), voff_d + disp));
+		}
 		switch (h->id) {
 		case C64_H_VFADD:
 			rv_put(e, rv_float(RV_FADD, fmt, 0, SN_F0, SN_F0, SN_F1));
@@ -240,20 +255,30 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	if (needs_tiny) {
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 1));
-		rv_alu(e, R_T0, 7, R_T0, R_A4, 0);
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		if (clean_nx_only) {
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
+		} else {
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 1));
+			rv_alu(e, R_T0, 7, R_T0, R_A4, 0);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
 	}
 
-	/* All lanes passed with no non-NX exception or before-rounding tininess.
-		Commit staged result atomically into ctx->v[d]. */
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-	rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
-	if (h->length == 16) {
+	/* Commit staged results with matching-width loads to avoid 4B->8B store-to-load
+		forwarding hazards on RV64 OoO pipelines. */
+	if (dbl) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
 		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)(RV_NEON_SCRATCH_OFF + 8)));
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
 	} else {
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		for (unsigned lane = 0; lane < lanes; ++lane) {
+			int disp = (int)(lane * 4u);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 2, R_FRAME, (int)RV_NEON_SCRATCH_OFF + disp));
+			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, voff_d + disp));
+		}
+		if (h->length == 8)
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
 	}
 	invalidate_v_out(e, d);
 	e->fflags_pending = true;

@@ -994,6 +994,39 @@ static void compact_jit_metadata_and_chain_meta(void) {
 		}
 }
 
+static void unguarded_chained_loop_fault(void) {
+	c64_test_begin("chained caller targets replaced unguarded block on Direct-VA fault");
+	/* 0x40000: subs x7, x7, #1; b.ne 0x40010; svc #0; nop
+		0x40010: str w7, [x4, w3, uxtw #2]; b 0x40000 */
+	const uint32_t prog[] = {0xf10004e7, 0x54000061, 0xd4000001, 0xd503201f, 0xb8235887, 0x17fffffb};
+	const uint64_t low = 0x20000, high = C64_APERTURE + 0x20000, unmapped = 0x20000000;
+	c64_engine *e = PROGRAM(prog);
+	C64_REQUIRE(e && c64_vm_map(e->vm, (c64_guest_range){{low}, {4096}}, 3) == C64_OK &&
+				c64_vm_map(e->vm, (c64_guest_range){{high}, {4096}}, 3) == C64_OK);
+	__atomic_store_n(&e->vm->threaded, true, __ATOMIC_RELEASE);
+	C64_REQUIRE(native(e, false, C64_VA_AUTO));
+	/* Compile 0x40000 and 0x40010 in separate slabs, then execute the patched A->B->A chain. */
+	e->context = (c64_guest_context){.pc = {0x40000}, .x = {[3] = 0, [4] = low, [7] = 1}};
+	C64_REQUIRE(run(e, 16).kind == C64_EXIT_SYSCALL);
+	e->context = (c64_guest_context){.pc = {0x40000}, .x = {[3] = 0, [4] = low, [7] = 4}};
+	C64_REQUIRE(run(e, 32).kind == C64_EXIT_SYSCALL);
+	/* Trigger guard demotion on 0x40010 twice so its slab is discarded and replaced. */
+	for (unsigned k = 0; k < 2; ++k) {
+		e->context = (c64_guest_context){.pc = {0x40000}, .x = {[3] = 0, [4] = high, [7] = 2}};
+		C64_REQUIRE(run(e, 32).kind == C64_EXIT_SYSCALL);
+	}
+	c64_jit_block *b = c64_jit_find(e, (c64_guest_pc){0x40010}, nullptr);
+	if (e->jit->flags & C64_GUARD)
+		C64_CHECK(b && b->unguarded);
+	/* Re-enter via 0x40000 and fault inside the replaced 0x40010 block; must not jump to the
+		discarded slab (which would miss c64_chain_fault_map and crash the host). */
+	e->context = (c64_guest_context){.pc = {0x40000}, .x = {[3] = 0, [4] = unmapped, [7] = 2}};
+	c64_report_view v = run(e, 32);
+	C64_CHECK(v.kind == C64_EXIT_FAULT && v.fault.access == C64_ACCESS_WRITE &&
+			v.fault.address.value == unmapped);
+	c64_engine_destroy(e);
+}
+
 void c64_test_chain(void) {
 	layout();
 	compact_jit_metadata_and_chain_meta();
@@ -1025,4 +1058,5 @@ void c64_test_chain(void) {
 	shared_rx_unguard_and_surgical_inval();
 	non_arena_links_never_dangle();
 	loop_const_deferred_compare_branch();
+	unguarded_chained_loop_fault();
 }

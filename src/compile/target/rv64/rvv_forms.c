@@ -128,7 +128,7 @@ bool rv_v_scalar_mem_form(const c64_helper *h) {
 		return h->id == C64_H_LD1_LANE && h->count >= 1 && h->count <= 4 &&
 				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
 	if (h->id >= C64_H_LD1_ONE && h->id <= C64_H_LD1_FOUR)
-		return h->size == 8 || (h->size == 16 && h->count <= 2);
+		return h->size == 8 || (h->size == 16 && h->count <= 4);
 	return (h->id >= C64_H_V_SCALED && h->id <= C64_H_V_PAIR) &&
 			(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8 || h->size == 16);
 }
@@ -149,6 +149,8 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_MOVI_WORD:
 	case C64_H_MOVI_D:
 	case C64_H_EXT:
+	case C64_H_TBL:
+	case C64_H_TBX:
 	case C64_H_CNT:
 	case C64_H_VFIMM_S:
 	case C64_H_VFIMM_D:
@@ -192,6 +194,8 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_SHL:
 	case C64_H_USHR:
 	case C64_H_SSHR:
+	case C64_H_SSRA:
+	case C64_H_USRA:
 	case C64_H_CMEQ:
 	case C64_H_CMGT:
 	case C64_H_CMGE:
@@ -233,6 +237,14 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_DOT:
 	case C64_H_DOT_ELEM:
 		return (h->length == 8 || h->length == 16) && h->size == 4;
+	case C64_H_USHL:
+		return !(h->word & (1u << 28)) && !(h->word & (1u << 12)) &&
+				(h->length == 8 || h->length == 16) &&
+				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8) &&
+				h->size < h->length;
+	case C64_H_VMUL_ELEM:
+	case C64_H_MLA_ELEM:
+		return (h->length == 8 || h->length == 16) && (h->size == 2 || h->size == 4);
 	case C64_H_ADDP_SCALAR:
 		return h->length == 16;
 	case C64_H_UMAXV:
@@ -257,8 +269,12 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 				((h->length == 16 && (h->size == 4 || h->size == 8)) ||
 				(h->length == 8 && h->size == 4));
 	case C64_H_VSCVTF:
-	case C64_H_VUCVTF:
 		return !(h->word & (1u << 28)) && !(h->word & (1u << 23)) &&
+				((h->length == 16 && (h->size == 4 || h->size == 8)) ||
+				(h->length == 8 && h->size == 4));
+	case C64_H_VUCVTF:
+		return !(h->word & (1u << 28)) &&
+				(!(h->word & (1u << 23)) || (h->word & (1u << 13)) != 0) &&
 				((h->length == 16 && (h->size == 4 || h->size == 8)) ||
 				(h->length == 8 && h->size == 4));
 	case C64_H_VFCVTZS:
@@ -273,11 +289,11 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 		return !(h->word & (1u << 28)) &&
 				((h->length == 16 && (h->size == 4 || h->size == 8)) ||
 				(h->length == 8 && h->size == 4));
-	case C64_H_VFADD:
 	case C64_H_VFSUB:
 		if (h->word & (1u << 29))
 			return false;
 		[[fallthrough]];
+	case C64_H_VFADD:
 	case C64_H_VFMUL:
 	case C64_H_VFMLA:
 	case C64_H_VFMLS:

@@ -1,9 +1,10 @@
 #include "compile/backend/rv64/rvv/internal.h"
 #include "core/base/checked.h"
 
-/* Extended scalarized RV64FD vector FP NEON lowering for C64_RVV == 0.
-	Handles element multiply/FMA, vector FDIV, S<->D FCVTL/FCVTN,
-	vector int<->FP conversions, FP comparisons, and FMIN/FMAX/FMINNM/FMAXNM. */
+/* Extended scalarized RV64FD vector FP NEON lowering and non-RVV Q memory
+	lowering for C64_RVV == 0. Handles element multiply/FMA, vector FDIV/FSQRT,
+	S<->D FCVTL/FCVTN, int<->FP conversions, FP comparisons, FMIN/FMAX, and
+	aligned/4B/1B strict-align non-RVV 16-byte vector loads and stores. */
 
 enum { SNF_F0 = 29, SNF_F1 = 30, SNF_F2 = 31 };
 
@@ -43,38 +44,63 @@ static void emit_drain_fflags(rv_emitter *e) {
 	e->rvv_fp_pending = false;
 }
 
+static bool begin_scalar_fp(rv_emitter *e, unsigned i, struct rv_vec_cold **vc_out) {
+	bool clean_nx_only = !e->rvv_fp_pending && (e->fflags_pending || e->loop_defers_fflags) &&
+						i >= e->fp_batch.end;
+	if (!clean_nx_only)
+		emit_drain_fflags(e);
+	struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+	*vc_out = vc;
+	if (!vc)
+		return clean_nx_only;
+	vc->flush_fflags = clean_nx_only;
+	if (!e->fpcr_checked) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		e->fpcr_checked = true;
+	}
+	if (!clean_nx_only)
+		rv_put(e, rv_csr(0, 5, 0, 1));
+	return clean_nx_only;
+}
+
 static void emit_fp_check_and_commit(rv_emitter *e, struct rv_vec_cold *vc, unsigned d,
-									unsigned chunks, bool write_hi_only, bool check_tiny) {
+									unsigned lanes, unsigned lane_size, bool write_hi_only,
+									bool check_tiny, bool clean_nx_only) {
 	rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
 	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
 	if (check_tiny) {
-		uint32_t no_tiny = rv_edge(e, rv_b(0, R_A4, 0, 0));
-		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 1));
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
-		rv_bind(e, no_tiny, rv_offset(e));
-	}
-	int voff_d = rv_v_vec_offset(d);
-	if (write_hi_only) {
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
-	} else {
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d));
-		if (chunks == 2) {
-			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + 8));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
+		if (clean_nx_only) {
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
 		} else {
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+			uint32_t no_tiny = rv_edge(e, rv_b(0, R_A4, 0, 0));
+			rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 1));
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+			rv_bind(e, no_tiny, rv_offset(e));
 		}
 	}
-	uint32_t no_nx = rv_edge(e, rv_b(0, R_T0, 0, 0));
-	rv_put(e, rv_csr(0, 5, 0, 1));
-	rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), offsetof(c64_guest_context, fpsr)));
-	rv_put(e, rv_i(RV_IMM, R_T1, 6, R_T1, 16));
-	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T1, offsetof(c64_guest_context, fpsr)));
-	rv_bind(e, no_nx, rv_offset(e));
+	int voff_d = rv_v_vec_offset(d);
+	int dst_base = write_hi_only ? voff_d + 8 : voff_d;
+	if (lane_size == 8) {
+		for (unsigned k = 0; k < lanes; ++k) {
+			int loff = (int)(k * 8u);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + loff));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, dst_base + loff));
+		}
+	} else {
+		for (unsigned k = 0; k < lanes; ++k) {
+			int loff = (int)(k * 4u);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 2, R_FRAME, (int)RV_NEON_SCRATCH_OFF + loff));
+			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T1, dst_base + loff));
+		}
+	}
+	if (!write_hi_only && lanes * lane_size == 8)
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
 	invalidate_v_out(e, d);
+	e->fflags_pending = true;
+	e->scalar_fp_pending = true;
+	e->loop_has_scalar_fp = true;
 }
 
 bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
@@ -92,24 +118,16 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		unsigned fmt = dbl ? 1u : 0u;
 		unsigned fwidth = dbl ? 3u : 2u;
 		unsigned lanes = h->length / h->size;
-		unsigned chunks = h->length == 16 ? 2u : 1u;
 		bool fused = h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM;
 		bool is_div = h->id == C64_H_VFDIV;
 		flush_v_in(e, n);
 		flush_v_in(e, m);
 		if (fused)
 			flush_v_in(e, d);
-		emit_drain_fflags(e);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = nullptr;
+		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
-		vc->flush_fflags = false;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		rv_put(e, rv_csr(0, 5, 0, 1));
 		rv_addi(e, R_A4, 0, 0);
 		if (!dbl)
 			rv_li(e, R_A3, UINT64_C(1) << 24);
@@ -138,16 +156,12 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 			rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, 0, SNF_F0, SNF_F0));
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SNF_F0, 0));
-			rv_alu(e, R_T0, 0, R_T0, R_T0, 0);
-			if (!dbl) {
-				rv_shift_i(e, R_T0, R_T0, 32, C64_SHIFT_LSL);
-				rv_shift_i(e, R_T0, R_T0, 32, C64_SHIFT_LSR);
-			}
+			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
 			rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
 			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 			rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 		}
-		emit_fp_check_and_commit(e, vc, d, chunks, false, true);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, true, clean_nx);
 		return true;
 	}
 
@@ -157,17 +171,10 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		flush_v_in(e, n);
 		if (!widen && upper)
 			flush_v_in(e, d);
-		emit_drain_fflags(e);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = nullptr;
+		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
-		vc->flush_fflags = false;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		rv_put(e, rv_csr(0, 5, 0, 1));
 		if (widen) {
 			int src_base = voff_n + (upper ? 8 : 0);
 			for (unsigned k = 0; k < 2u; ++k) {
@@ -176,7 +183,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 				rv_put(e, rv_s(RV_FSTORE, 3, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + (int)(k * 8u)));
 				rv_put(e, rv_float(RV_FCOMPARE, 1, 1, 0, SNF_F0, SNF_F0));
 			}
-			emit_fp_check_and_commit(e, vc, d, 2u, false, false);
+			emit_fp_check_and_commit(e, vc, d, 2u, 8u, false, false, clean_nx);
 		} else {
 			rv_addi(e, R_A4, 0, 0);
 			rv_li(e, R_A3, UINT64_C(1) << 24);
@@ -186,14 +193,12 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 				rv_put(e, rv_s(RV_FSTORE, 2, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + (int)(k * 4u)));
 				rv_put(e, rv_float(RV_FCOMPARE, 0, 1, 0, SNF_F0, SNF_F0));
 				rv_put(e, rv_float(RV_FMOVE_TO_INT, 0, 0, R_T0, SNF_F0, 0));
-				rv_alu(e, R_T0, 0, R_T0, R_T0, 0);
-				rv_shift_i(e, R_T0, R_T0, 32, C64_SHIFT_LSL);
-				rv_shift_i(e, R_T0, R_T0, 32, C64_SHIFT_LSR);
+				rv_put(e, rv_i(RV_IMMW, R_T0, 1, R_T0, 1));
 				rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
 				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 				rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 			}
-			emit_fp_check_and_commit(e, vc, d, 1u, upper, true);
+			emit_fp_check_and_commit(e, vc, d, 2u, 4u, upper, true, clean_nx);
 		}
 		return true;
 	}
@@ -206,7 +211,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		unsigned fmt = dbl ? 1u : 0u;
 		unsigned fwidth = dbl ? 3u : 2u;
 		unsigned lanes = h->length / h->size;
-		unsigned chunks = h->length == 16 ? 2u : 1u;
+		bool is_sqrt = h->id == C64_H_VUCVTF && (h->word & (1u << 23)) != 0;
 		bool to_int = h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU;
 		bool unsign = h->id == C64_H_VUCVTF || h->id == C64_H_VFCVTZU;
 		unsigned rm = 0;
@@ -216,21 +221,19 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rm = rv_rm[amode];
 		}
 		flush_v_in(e, n);
-		emit_drain_fflags(e);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = nullptr;
+		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
-		vc->flush_fflags = false;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		rv_put(e, rv_csr(0, 5, 0, 1));
 		unsigned rs2 = (dbl ? 2u : 0u) | (unsign ? 1u : 0u);
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
-			if (to_int) {
+			if (is_sqrt) {
+				rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
+				rv_put(e, rv_float(RV_FSQRT, fmt, 0, SNF_F0, SNF_F0, 0));
+				rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, 0, SNF_F0, SNF_F0));
+				rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
+			} else if (to_int) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
 				rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T0, SNF_F0, rs2));
 				rv_put(e, rv_s(RV_STORE, fwidth, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
@@ -240,7 +243,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 				rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 			}
 		}
-		emit_fp_check_and_commit(e, vc, d, chunks, false, false);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, clean_nx);
 		return true;
 	}
 
@@ -250,21 +253,13 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		unsigned fmt = dbl ? 1u : 0u;
 		unsigned fwidth = dbl ? 3u : 2u;
 		unsigned lanes = h->length / h->size;
-		unsigned chunks = h->length == 16 ? 2u : 1u;
 		unsigned f3 = (h->word & (1u << 23)) ? 0u : 1u; /* 0=fmin, 1=fmax */
 		flush_v_in(e, n);
 		flush_v_in(e, m);
-		emit_drain_fflags(e);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = nullptr;
+		(void)begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
-		vc->flush_fflags = false;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		rv_put(e, rv_csr(0, 5, 0, 1));
 		rv_addi(e, R_A4, 0, 1);
 		for (unsigned k = 0; k < lanes; ++k) {
 			int loff = (int)(k * h->size);
@@ -278,14 +273,13 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SNF_F0, (int)RV_NEON_SCRATCH_OFF + loff));
 		}
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_A4, 0, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d));
-		if (chunks == 2) {
-			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + 8));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
-		} else {
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		for (unsigned k = 0; k < lanes; ++k) {
+			int loff = (int)(k * h->size);
+			rv_put(e, rv_i(RV_LOAD, R_T1, fwidth, R_FRAME, (int)RV_NEON_SCRATCH_OFF + loff));
+			rv_put(e, rv_s(RV_STORE, fwidth, rv_ctx(e), R_T1, voff_d + loff));
 		}
+		if (h->length == 8)
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
 		invalidate_v_out(e, d);
 		return true;
 	}
@@ -298,23 +292,15 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		unsigned fmt = dbl ? 1u : 0u;
 		unsigned fwidth = dbl ? 3u : 2u;
 		unsigned lanes = h->length / h->size;
-		unsigned chunks = h->length == 16 ? 2u : 1u;
 		bool zero_rhs = h->id == C64_H_VFCMEQ_ZERO || h->id == C64_H_VFCMP_ZERO;
 		bool abs_cmp = h->id == C64_H_VFCMP_REG && (h->word & (1u << 11)) != 0;
 		flush_v_in(e, n);
 		if (!zero_rhs)
 			flush_v_in(e, m);
-		emit_drain_fflags(e);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		struct rv_vec_cold *vc = nullptr;
+		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
-		vc->flush_fflags = false;
-		if (!e->fpcr_checked) {
-			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			e->fpcr_checked = true;
-		}
-		rv_put(e, rv_csr(0, 5, 0, 1));
 		if (zero_rhs)
 			rv_put(e, rv_float(RV_FMOVE_FROM_INT, fmt, 0, SNF_F1, 0, 0));
 		for (unsigned k = 0; k < lanes; ++k) {
@@ -344,11 +330,197 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_alu(e, R_T0, 0, 0, R_T0, 32);
 			rv_put(e, rv_s(RV_STORE, fwidth, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
 		}
-		emit_fp_check_and_commit(e, vc, d, chunks, false, false);
+		emit_fp_check_and_commit(e, vc, d, lanes, h->size, false, false, clean_nx);
 		return true;
 	}
 
 	default:
 		return false;
+	}
+}
+
+static void vec_deopt_q_load_s(rv_emitter *e, struct rv_vec_cold *vc, unsigned i) {
+	if (!vc)
+		return;
+	if (e->art->deopt_count == C64_DEOPTS || e->faults == C64_FAULTS || vc->deopt_count == 8) {
+		e->status = C64_ERR_CAPACITY;
+		return;
+	}
+	uint32_t idx = e->art->deopt_count++;
+	++e->faults;
+	e->art->deopts[idx] = (c64_deopt){.offset = rv_offset(e),
+										.instruction = i,
+										.element = 0,
+										.access = C64_ACCESS_READ,
+										.size = 8,
+										.reason = C64_DEOPT_MEMORY,
+										.frontier = C64_BEFORE_INSTRUCTION,
+										.resume = C64_RESUME_GUEST_FAULT};
+	vc->deopt[vc->deopt_count++] = idx;
+}
+
+void rv_v_scalar_q_mem_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *vc,
+							unsigned i, unsigned q_addr) {
+	bool strict = rv_has(e, C64_STRICT_ALIGN);
+	if (h->load) {
+		uint32_t unaligned = UINT32_MAX;
+		if (strict) {
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, q_addr, 7));
+			unaligned = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		}
+		if (h->count == 1) {
+			unsigned q = c64_transfer_register(h, 0);
+			int voff = rv_v_vec_offset(q);
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 0));
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 8));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff + 8));
+		} else if (h->count == 2 && vc) {
+			unsigned q0 = c64_transfer_register(h, 0);
+			unsigned q1 = c64_transfer_register(h, 1);
+			int voff0 = rv_v_vec_offset(q0);
+			int voff1 = rv_v_vec_offset(q1);
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 0));
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 8));
+			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF));
+			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T1, (int)(RV_NEON_SCRATCH_OFF + 8)));
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, 16));
+			vec_deopt_q_load_s(e, vc, i);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, 24));
+			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T2, voff0));
+			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, (int)(RV_NEON_SCRATCH_OFF + 8)));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T2, voff0 + 8));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff1));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff1 + 8));
+		} else {
+			/* count 2..4 with !vc: checked_address already verified fault-free range. */
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, q_addr, (int)(k * 16u)));
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, q_addr, (int)(k * 16u + 8u)));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff + 8));
+			}
+		}
+		if (strict) {
+			uint32_t done = rv_edge(e, rv_j(0, 0));
+			rv_bind(e, unaligned, rv_offset(e));
+			uint32_t local_fail[4];
+			unsigned nfail = 0;
+			if (vc) {
+				/* Verify aperture + single-page + READ permission so misaligned
+					loads cannot fault and never trigger C64_GUARD_EXIT on valid pages. */
+				if (rv_has(e, C64_BIASED)) {
+					rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(e, R_T1, 0, q_addr, R_T0, 32); /* sub t1, q_addr, bias */
+				} else {
+					rv_move(e, R_T1, q_addr);
+				}
+				rv_shift_i(e, R_T0, R_T1, C64_APERTURE_BITS, C64_SHIFT_LSR);
+				local_fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+				rv_addi(e, R_T0, R_T1, (int)(h->count * 16u - 1u));
+				rv_alu(e, R_T0, 4, R_T0, R_T1, 0);
+				rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+				local_fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, vm)));
+				rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T2, offsetof(c64_vm_hot, direct.permissions)));
+				local_fail[nfail++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
+				rv_shift_i(e, R_T0, R_T1, 12, C64_SHIFT_LSR);
+				rv_alu(e, R_T2, 0, R_T2, R_T0, 0);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T2, 0));
+				rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_READ));
+				local_fail[nfail++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+			}
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, q_addr, 3));
+			uint32_t byte_load = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				for (unsigned w = 0; w < 4u; ++w) {
+					rv_put(e, rv_i(RV_LOAD, R_T0, 6, q_addr, (int)(k * 16u + w * 4u)));
+					rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_T0, voff + (int)(w * 4u)));
+				}
+			}
+			uint32_t done4 = rv_edge(e, rv_j(0, 0));
+			rv_bind(e, byte_load, rv_offset(e));
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				for (unsigned b = 0; b < 16u; ++b) {
+					rv_put(e, rv_i(RV_LOAD, R_T0, 4, q_addr, (int)(k * 16u + b)));
+					rv_put(e, rv_s(RV_STORE, 0, rv_ctx(e), R_T0, voff + (int)b));
+				}
+			}
+			uint32_t done1 = rv_edge(e, rv_j(0, 0));
+			if (vc) {
+				uint32_t fail_here = rv_offset(e);
+				for (unsigned f = 0; f < nfail; ++f)
+					rv_bind(e, local_fail[f], fail_here);
+				vc->fail[vc->fail_count++] = rv_edge(e, rv_j(0, 0));
+			}
+			rv_bind(e, done, rv_offset(e));
+			rv_bind(e, done4, rv_offset(e));
+			rv_bind(e, done1, rv_offset(e));
+		}
+		uint32_t wmask = 0;
+		for (unsigned k = 0; k < h->count; ++k)
+			wmask |= rv_v_bit(c64_transfer_register(h, k));
+		e->f_loaded &= ~wmask;
+		e->f_dirty &= ~wmask;
+	} else {
+		for (unsigned k = 0; k < h->count; ++k)
+			rv_v_flush_scalar_one(e, c64_transfer_register(h, k));
+		if (strict) {
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, q_addr, 7));
+			uint32_t unaligned = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff));
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff + 8));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T0, (int)(k * 16u)));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T1, (int)(k * 16u + 8u)));
+			}
+			uint32_t done = rv_edge(e, rv_j(0, 0));
+			rv_bind(e, unaligned, rv_offset(e));
+			rv_put(e, rv_i(RV_IMM, R_T0, 7, q_addr, 3));
+			uint32_t byte_store = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				for (unsigned w = 0; w < 4u; ++w) {
+					rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), voff + (int)(w * 4u)));
+					rv_put(e, rv_s(RV_STORE, 2, q_addr, R_T0, (int)(k * 16u + w * 4u)));
+				}
+			}
+			uint32_t done4 = rv_edge(e, rv_j(0, 0));
+			rv_bind(e, byte_store, rv_offset(e));
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				for (unsigned b = 0; b < 16u; ++b) {
+					rv_put(e, rv_i(RV_LOAD, R_T0, 4, rv_ctx(e), voff + (int)b));
+					rv_put(e, rv_s(RV_STORE, 0, q_addr, R_T0, (int)(k * 16u + b)));
+				}
+			}
+			rv_bind(e, done, rv_offset(e));
+			rv_bind(e, done4, rv_offset(e));
+		} else {
+			for (unsigned k = 0; k < h->count; ++k) {
+				unsigned q = c64_transfer_register(h, k);
+				int voff = rv_v_vec_offset(q);
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff));
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff + 8));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T0, (int)(k * 16u)));
+				rv_put(e, rv_s(RV_STORE, 3, q_addr, R_T1, (int)(k * 16u + 8u)));
+			}
+		}
 	}
 }
