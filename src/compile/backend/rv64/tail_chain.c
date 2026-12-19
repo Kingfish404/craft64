@@ -298,7 +298,16 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 					rv_extend(e, r, r, 32, false);
 					zext_low &= zext_low - 1u;
 				}
-				if (defer_after_loop)
+				bool loop_flags_killed = defer_after_loop && rv_has(e, C64_ASYNC_IRQ) &&
+										c64_ir_flags_killed(u) &&
+										rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN);
+				if (loop_flags_killed && u->vector_prefix)
+					for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
+						if (u->origins[o].opcode == C64_OP_SIMD) {
+							loop_flags_killed = false;
+							break;
+						}
+				if (defer_after_loop && !loop_flags_killed)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
 				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
 					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
@@ -327,7 +336,8 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				zext &= zext - 1u;
 			}
 			if (defer_after_loop &&
-				(!rv_has(e, C64_OPEN_BUDGET) || !rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN)))
+				(!rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) ||
+				!rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN)))
 				rv_defer_flags(e, &u->ops[e->flag_op]);
 			rv_tail_edge(e, taken ? C64_EXIT_BLOCK : C64_EXIT_BRANCH, true,
 				taken ? t->next.value : t->target.value, false);

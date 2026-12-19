@@ -30,6 +30,7 @@ typedef struct c64_shared_block {
 	uint64_t epoch;
 	uint64_t page2_gen;
 	struct c64_shared_block *pc_next;
+	uint32_t link_mode;
 	int8_t page2_delta;
 	bool kills_flags;
 	bool unguarded;
@@ -275,8 +276,10 @@ static inline unsigned shared_mode_mask(bool unguarded) {
 }
 
 static void shared_patch_link_locked(const c64_shared_rx *srx, c64_bound_link *l, void *target,
-									bool *patched_any) C64_REQUIRES(srx->lock) {
+									bool kills_flags, bool *patched_any) C64_REQUIRES(srx->lock) {
 	__atomic_store_n(&l->entry, target, __ATOMIC_RELEASE);
+	if ((l->meta & C64_LINK_NEEDS_FLAGS) && !kills_flags)
+		return;
 	if (!(l->meta & C64_LINK_HAS_RW) || l->arena_id == C64_LINK_NO_ARENA ||
 		c64_icache_syscall_blocked() || !c64_icache_patch_coherent())
 		return;
@@ -340,9 +343,7 @@ static void shared_link_target_locked(c64_shared_rx *srx, c64_shared_block *targ
 			continue;
 		if ((c64_link_unpack_mode(l->meta) & mask) != target_mode)
 			continue;
-		if ((l->meta & C64_LINK_NEEDS_FLAGS) && !target->kills_flags)
-			continue;
-		shared_patch_link_locked(srx, l, target->rx.base, patched_any);
+		shared_patch_link_locked(srx, l, target->rx.base, target->kills_flags, patched_any);
 	}
 }
 
@@ -361,13 +362,12 @@ static void shared_resolve_outgoing_locked(c64_shared_rx *srx, c64_shared_block 
 											bool *patched_any) C64_REQUIRES(srx->lock) {
 	if (!sb || sb->dead)
 		return;
-	unsigned mode = sb->key.flags & C64_MODE_MASK;
+	unsigned mode = sb->link_mode;
 	for (unsigned i = 0; i < sb->rx.link_count; ++i) {
 		c64_bound_link *l = &sb->rx.links[i];
 		c64_shared_block *dst = shared_find_pc_locked(srx, l->pc, mode, true);
-		if (dst && dst->epoch <= srx->flushed_epoch &&
-			(!(l->meta & C64_LINK_NEEDS_FLAGS) || dst->kills_flags))
-			shared_patch_link_locked(srx, l, dst->rx.base, patched_any);
+		if (dst && dst->epoch <= srx->flushed_epoch)
+			shared_patch_link_locked(srx, l, dst->rx.base, dst->kills_flags, patched_any);
 	}
 }
 
@@ -786,7 +786,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	}
 
 	c64_bound_link *links = (c64_bound_link *)(void *)sa->base + sa->cells;
-	uint32_t packed_mode = c64_link_pack_mode(r->key.flags & C64_MODE_MASK);
+	uint32_t link_mode = (uint32_t)(e->jit->flags & C64_MODE_MASK);
+	uint32_t packed_mode = c64_link_pack_mode(link_mode);
 	for (uint32_t i = 0; i < a->link_count; ++i) {
 		c64_direct_link l = a->links[i];
 		c64_bound_link *cell = &links[i];
@@ -869,6 +870,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		.faults = fmap,
 		.epoch = ++srx->publish_epoch,
 		.page2_gen = page2_gen,
+		.link_mode = link_mode,
 		.page2_delta = page2_delta,
 		.kills_flags = a->kills_entry_flags,
 		.unguarded = r->unguarded,

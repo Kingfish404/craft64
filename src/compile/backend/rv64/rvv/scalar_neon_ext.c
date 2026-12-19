@@ -350,6 +350,98 @@ static bool emit_scalar_neon_perm_ext(rv_emitter *e, const c64_helper *h) {
 		invalidate_v_out(e, d);
 		return true;
 
+	case C64_H_VNEG_D:
+		flush_v_in(e, n);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n));
+		rv_alu(e, R_T0, 0, 0, R_T0, 32u);
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+
+	case C64_H_VABS_D:
+		flush_v_in(e, n);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n));
+		rv_shift_i(e, R_T1, R_T0, 63, C64_SHIFT_ASR);
+		rv_alu(e, R_T0, 4, R_T0, R_T1, 0);
+		rv_alu(e, R_T0, 0, R_T0, R_T1, 32u);
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+
+	case C64_H_CMGT_D:
+	case C64_H_CMEQ_D:
+	case C64_H_CMGE_D:
+	case C64_H_CMHI_D:
+	case C64_H_CMHS_D:
+	case C64_H_CMTST_D:
+		flush_v_in(e, n);
+		flush_v_in(e, m);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff_m));
+		switch (h->id) {
+		case C64_H_CMGT_D:
+			rv_alu(e, R_A0, 2, R_T1, R_T0, 0);
+			rv_alu(e, R_A0, 0, 0, R_A0, 32u);
+			break;
+		case C64_H_CMGE_D:
+			rv_alu(e, R_A0, 2, R_T0, R_T1, 0);
+			rv_addi(e, R_A0, R_A0, -1);
+			break;
+		case C64_H_CMHI_D:
+			rv_alu(e, R_A0, 3, R_T1, R_T0, 0);
+			rv_alu(e, R_A0, 0, 0, R_A0, 32u);
+			break;
+		case C64_H_CMHS_D:
+			rv_alu(e, R_A0, 3, R_T0, R_T1, 0);
+			rv_addi(e, R_A0, R_A0, -1);
+			break;
+		case C64_H_CMEQ_D:
+			rv_alu(e, R_A0, 4, R_T0, R_T1, 0);
+			rv_put(e, rv_i(RV_IMM, R_A0, 3, R_A0, 1));
+			rv_alu(e, R_A0, 0, 0, R_A0, 32u);
+			break;
+		case C64_H_CMTST_D:
+			rv_alu(e, R_A0, 7, R_T0, R_T1, 0);
+			rv_alu(e, R_A0, 3, 0, R_A0, 0);
+			rv_alu(e, R_A0, 0, 0, R_A0, 32u);
+			break;
+		default: break;
+		}
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_A0, voff_d));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+
+	case C64_H_SLI_D: {
+		bool left = (h->word & (1u << 12)) != 0;
+		unsigned shift = h->shift;
+		flush_v_in(e, n);
+		flush_v_in(e, d);
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff_d));
+		if (left) {
+			if (shift) {
+				rv_shift_i(e, R_T0, R_T0, shift, C64_SHIFT_LSL);
+				rv_li(e, R_A0, (UINT64_C(1) << shift) - 1u);
+				rv_alu(e, R_T1, 7, R_T1, R_A0, 0);
+				rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+			}
+		} else if (shift >= 64) {
+			rv_alu(e, R_T0, 0, R_T1, 0, 0);
+		} else {
+			rv_shift_i(e, R_T0, R_T0, shift, C64_SHIFT_LSR);
+			rv_li(e, R_A0, ~((UINT64_C(1) << (64u - shift)) - 1u));
+			rv_alu(e, R_T1, 7, R_T1, R_A0, 0);
+			rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+		}
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
+		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+	}
+
 	default:
 		return false;
 	}
@@ -595,6 +687,45 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 		for (unsigned c = 0; c < chunks; ++c) {
 			int off = (int)(c * 8u);
 			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+		}
+		if (chunks == 1)
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+	}
+
+	case C64_H_SLI: {
+		bool left = (h->word & (1u << 12)) != 0;
+		unsigned bits = h->size * 8u;
+		unsigned shift = h->shift;
+		flush_v_in(e, n);
+		flush_v_in(e, d);
+		if (!left && shift >= bits) {
+			if (chunks == 1)
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+			invalidate_v_out(e, d);
+			return true;
+		}
+		uint64_t src_mask = (left && shift == 0) ? UINT64_MAX : lane_shift_mask(h->size, shift, left);
+		uint64_t dst_keep = ~src_mask;
+		if (src_mask != UINT64_MAX)
+			rv_li(e, R_A2, src_mask);
+		if (dst_keep)
+			rv_li(e, R_A3, dst_keep);
+		for (unsigned c = 0; c < chunks; ++c) {
+			int off = (int)(c * 8u);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n + off));
+			if (shift) {
+				rv_shift_i(e, R_T0, R_T0, shift, left ? C64_SHIFT_LSL : C64_SHIFT_LSR);
+				if (src_mask != UINT64_MAX)
+					rv_alu(e, R_T0, 7, R_T0, R_A2, 0);
+			}
+			if (dst_keep) {
+				rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff_d + off));
+				rv_alu(e, R_T1, 7, R_T1, R_A3, 0);
+				rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+			}
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
 		}
 		if (chunks == 1)

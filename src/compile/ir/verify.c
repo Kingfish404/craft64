@@ -107,8 +107,9 @@ c64_verify_result c64_ir_verify(const c64_ir *u) {
 				h.id != C64_H_READ_TPIDRRO &&
 				h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
 				h.id != C64_H_READ_FPCR && h.id != C64_H_READ_FPSR &&
-				h.id != C64_H_READ_CNTVCT && h.id != C64_H_CVAU && h.id != C64_H_CVAC &&
-				h.id != C64_H_CIVAC && h.id != C64_H_IVAU &&
+				h.id != C64_H_READ_DCZID && h.id != C64_H_READ_CNTVCT &&
+				h.id != C64_H_CVAU && h.id != C64_H_CVAC &&
+				h.id != C64_H_CIVAC && h.id != C64_H_IVAU && h.id != C64_H_ZVA &&
 				h.id != C64_H_HINT && h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
 				h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 				h.id != C64_H_SBC && h.id != C64_H_SBCS &&

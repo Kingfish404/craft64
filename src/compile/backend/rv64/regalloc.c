@@ -355,7 +355,7 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 							break;
 						}
 				bool self_dead = false;
-				if (rv_has(e, C64_OPEN_BUDGET) &&
+				if (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
 					(u->entry.value == u->term.target.value || u->entry.value == u->term.next.value)) {
 					bool taken = u->entry.value == u->term.target.value;
 					bool killed = c64_ir_flags_killed(u);

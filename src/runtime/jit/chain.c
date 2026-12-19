@@ -547,14 +547,15 @@ void c64_chain_sync(c64_engine *e) {
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
 	bool hi_va = !j->exact && ((j->desktop && threaded) ||
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
-	bool fp_fz = !j->exact && e->context.fpcr != 0 &&
-				(e->context.fpcr & ~UINT32_C(0x03000000)) == 0;
+	bool fp_fz = false, fast_fp = false;
+	c64_jit_fp_modes(j, e->vm, e->context.fpcr, j->exact, &fast_fp, &fp_fz);
 	bool mode_match =
 		((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
 		((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 		((j->flags & C64_HI_VA) != 0) == hi_va &&
 		((j->flags & C64_FP_FZ) != 0) == fp_fz &&
+		((j->flags & C64_FAST_FP) != 0) == fast_fp &&
 		(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags;
 	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
 	uint64_t srx_inval = c64_shared_rx_inval_epoch(j->shared);
@@ -618,7 +619,8 @@ void c64_chain_sync(c64_engine *e) {
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
 				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
-				(hi_va ? C64_HI_VA : 0u) | (fp_fz ? C64_FP_FZ : 0u);
+				(hi_va ? C64_HI_VA : 0u) | (fp_fz ? C64_FP_FZ : 0u) |
+				(fast_fp ? C64_FAST_FP : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = vm_code;
 	j->exec_map_epoch = e->vm->exec_map_epoch;

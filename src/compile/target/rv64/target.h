@@ -204,6 +204,8 @@ typedef enum {
 	RV_HL_RVV
 } rv_helper_kind;
 bool rv_vector_form(const c64_helper *h);
+bool rv_zvfh_form(const c64_helper *h);
+bool rv_zfh_form(const c64_helper *h);
 bool rv_v_scalar_fp_form(const c64_helper *h);
 bool rv_v_scalar_mem_form(const c64_helper *h);
 bool rv_v_scalar_neon_form(const c64_helper *h);

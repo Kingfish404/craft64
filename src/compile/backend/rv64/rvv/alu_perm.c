@@ -1,9 +1,10 @@
 #include "compile/backend/rv64/rvv/internal.h"
 
 void rv_v_reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t reserved) {
+	bool is_signed = (h->id == C64_H_UMINV || h->id == C64_H_UMAXV) && !(h->word & (1u << 29));
 	/* With tail-undisturbed vtype the zero seed is also the complete
 		scalar destination, including the inactive upper lanes. */
-	if (h->length == 16 && h->rd != h->rn && h->id != C64_H_UMINV) {
+	if (h->length == 16 && h->rd != h->rn && !is_signed && h->id != C64_H_UMINV) {
 		rv_v_op(e, 23, VI, h->rd, 0, 0);
 		rv_v_op(e, h->id == C64_H_UMAXV ? 6u : 0u, MVV, h->rd, h->rn, h->rd);
 		return;
@@ -11,8 +12,16 @@ void rv_v_reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t 
 	unsigned tmp = rv_v_scratch(e, &reserved);
 	if (h->length == 8 && h->id != C64_H_ADDP_SCALAR)
 		rv_v_set_word(e, rv_v_half_config(size), 0);
-	rv_v_op(e, 23, VI, tmp, 0, h->id == C64_H_UMINV ? 31u : 0u);
-	unsigned fn = h->id == C64_H_UMINV ? 4 : h->id == C64_H_UMAXV ? 6 : 0;
+	if (is_signed) {
+		uint64_t sbit = UINT64_C(1) << (size * 8u - 1u);
+		rv_li(e, R_A0, h->id == C64_H_UMINV ? (sbit - 1u) : sbit);
+		rv_v_op(e, 23, VX, tmp, 0, R_A0);
+	} else {
+		rv_v_op(e, 23, VI, tmp, 0, h->id == C64_H_UMINV ? 31u : 0u);
+	}
+	unsigned fn = h->id == C64_H_UMINV ? (is_signed ? 5u : 4u)
+				: h->id == C64_H_UMAXV ? (is_signed ? 7u : 6u)
+									: 0u;
 	rv_v_op(e, fn, MVV, tmp, h->rn, tmp);
 	rv_v_op(e, 16, MVV, R_A0, tmp, 0); /* vmv.x.s */
 	rv_v_config(e, size);
@@ -22,7 +31,10 @@ void rv_v_reduction(rv_emitter *e, const c64_helper *h, unsigned size, uint32_t 
 void rv_v_pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned idx = rv_v_scratch(e, &reserved), odd = rv_v_scratch(e, &reserved);
 	unsigned a = rv_v_scratch(e, &reserved), b = rv_v_scratch(e, &reserved);
-	unsigned fn = h->id == C64_H_UMAXP ? 6 : h->id == C64_H_UMINP ? 4 : 0;
+	bool is_signed = (h->id == C64_H_UMINP || h->id == C64_H_UMAXP) && !(h->word & (1u << 29));
+	unsigned fn = h->id == C64_H_UMAXP ? (is_signed ? 7u : 6u)
+				: h->id == C64_H_UMINP ? (is_signed ? 5u : 4u)
+									: 0u;
 	unsigned lanes = h->length / h->size;
 	rv_v_op(e, 20, MVV, idx, 0, 17); /* vid.v */
 	rv_v_op(e, 37, VI, idx, idx, 1);

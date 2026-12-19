@@ -46,6 +46,7 @@ struct c64_vm {
 	bool threaded;
 	bool jit_multi;
 	bool wall_clock;
+	uint32_t strict_fp_budget;
 	c64_libc_slot *libc_thunks;
 	unsigned libc_thunk_count;
 	unsigned libc_thunk_cap;

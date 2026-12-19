@@ -71,7 +71,10 @@ uint32_t rv_atomic(unsigned rd, unsigned width, unsigned address, unsigned value
 }
 uint32_t rv_float(rv_fp_family family, unsigned format, unsigned f, unsigned rd, unsigned a,
 					unsigned b) {
-	if (format > 1 || f > 7)
+	if (format > 2 || f > 7)
+		return 0;
+	if (format == 2 && family != RV_FCVT_FLOAT && family != RV_FMOVE_TO_INT &&
+		family != RV_FCOMPARE)
 		return 0;
 	switch (family) {
 	case RV_FSGNJ:
@@ -97,7 +100,7 @@ uint32_t rv_float(rv_fp_family family, unsigned format, unsigned f, unsigned rd,
 			return 0;
 		break;
 	case RV_FCVT_FLOAT:
-		if (b != 1 - format)
+		if (b > 2 || b == format)
 			return 0;
 		break;
 	case RV_FSQRT:

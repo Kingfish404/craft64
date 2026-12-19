@@ -111,6 +111,19 @@ static bool atomic_emit_sys_barrier(rv_emitter *e, const c64_helper *h, unsigned
 		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), val, offsetof(c64_guest_context, tpidr_el0)));
 		return true;
 	}
+	if (h->id == C64_H_READ_DCZID) {
+		static_assert(offsetof(c64_exec_state, zva_bytes) < 2048);
+		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+		if (!vc)
+			return true;
+		rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_exec_state, zva_bytes)));
+		rv_addi(e, R_T1, 0, 64);
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+		rv_addi(e, R_A0, 0, 4);
+		if (h->rd < 31)
+			rv_v_write_gpr(e, h->rd, R_A0);
+		return true;
+	}
 	if (h->id == C64_H_READ_NZCV) {
 		rv_put(e, rv_i(RV_LOAD, R_A0, 6, rv_ctx(e), offsetof(c64_guest_context, nzcv)));
 		if (h->rd < 31)
@@ -197,6 +210,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	*vc = (struct rv_vec_cold){.origin = i};
 	bool is_cache = h->id == C64_H_CVAU || h->id == C64_H_CVAC ||
 					h->id == C64_H_CIVAC || h->id == C64_H_IVAU;
+	bool is_zva = h->id == C64_H_ZVA;
 	bool is_write = !is_cache && h->id != C64_H_LDAR && h->id != C64_H_LDAPR &&
 					h->id != C64_H_LDAPUR && h->id != C64_H_LDXR &&
 					h->id != C64_H_LDAXR && h->id != C64_H_LDR_LITERAL &&
@@ -247,9 +261,16 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 			return;
 		}
 		rv_li(e, R_A1, lit_addr);
-	} else if (is_cache) {
+	} else if (is_cache || is_zva) {
 		unsigned base = rv_v_gpr(e, h->rd, R_A1, false);
 		rv_move(e, R_A1, base);
+		if (is_zva) {
+			static_assert(offsetof(c64_exec_state, zva_bytes) < 2048);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 6, rv_ctx(e), offsetof(c64_exec_state, zva_bytes)));
+			rv_addi(e, R_T1, 0, 64);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+			rv_put(e, rv_i(RV_IMM, R_A1, 7, R_A1, -64));
+		}
 	} else {
 		unsigned base = rv_v_gpr(e, h->rn, R_A1, true);
 		rv_move(e, R_A1, base);
@@ -368,7 +389,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 
 	/* Validate natural alignment; unaligned accesses defer to the interpreter
 		helper so FEAT_LSE2 (desktop) and strict Alignment-fault modes match exactly. */
-	unsigned align_sz = (h->id == C64_H_VLDR_LITERAL && h->size == 16) ? 8u : h->size;
+	unsigned align_sz = is_zva ? 1u : (h->id == C64_H_VLDR_LITERAL && h->size == 16) ? 8u : h->size;
 	if (align_sz > 1) {
 		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A1, (int)align_sz - 1));
 		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
@@ -379,6 +400,7 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	/* Compute host pointer in R_A2 (with out-of-line hi_tlb fallback for high-VA). */
 	bool ptr_checked = !e->art->key.exact && !rv_has(e, C64_BIASED) && rv_has(e, C64_GUARD) &&
 						h->id != C64_H_LDR_LITERAL && h->id != C64_H_VLDR_LITERAL && !is_cache &&
+						!is_zva &&
 						!((h->id == C64_H_LDAPUR || h->id == C64_H_STLUR) && h->offset) &&
 						(e->checked_gpr & (UINT32_C(1) << h->rn));
 	if (ptr_checked) {
@@ -406,6 +428,13 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 
 	switch (h->id) {
+	case C64_H_ZVA:
+		atomic_deopt(e, vc, C64_ACCESS_WRITE, 8, i);
+		for (int off = 0; off < 64; off += 8)
+			rv_put(e, rv_s(RV_STORE, 3, R_A2, 0, off));
+		atomic_stamp_write(e, skip_gen);
+		rv_count(e, offsetof(c64_native_frame, direct_stores));
+		return;
 	case C64_H_CVAU:
 	case C64_H_CVAC:
 	case C64_H_CIVAC:

@@ -3,7 +3,7 @@
 
 uint32_t rv_v_fpcr_guard(rv_emitter *e, unsigned reg, unsigned scratch) {
 	rv_put(e, rv_i(RV_LOAD, reg, 6, rv_ctx(e), offsetof(c64_guest_context, fpcr)));
-	if (rv_has(e, C64_FP_FZ)) {
+	if (rv_has(e, C64_FP_FZ) || rv_has(e, C64_FAST_FP)) {
 		if (rv_has(e, C64_ZBS)) {
 			rv_put(e, rv_scalar(RV_BCLRI, reg, reg, 24));
 			rv_put(e, rv_scalar(RV_BCLRI, reg, reg, 25));
@@ -122,7 +122,9 @@ void rv_v_fp_flags_stub(rv_emitter *e) {
 /* Shift away the sign at the result width. Only a rounded minimum normal
 	can hide before-rounding tininess when RV64 reports NX without UF. */
 static void min_normal(rv_emitter *e, unsigned rd, unsigned size) {
-	if (size == 4)
+	if (size == 2)
+		rv_li(e, rd, 1u << 11);
+	else if (size == 4)
 		rv_li(e, rd, 1u << 24);
 	else if (rv_has(e, C64_ZBS))
 		rv_put(e, rv_scalar(RV_BSETI, rd, 0, 53));
@@ -138,9 +140,15 @@ static void probe_result(rv_emitter *e, rv_fp_result *r, unsigned cmp) {
 	tiny &= tiny - 1u;
 	if (r->kind == RV_FP_SCALAR) {
 		r->tiny_dsts = (uint32_t)tiny;
-		bool dbl = r->size == 8;
-		rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_T0, q, 0));
-		rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
+		if (r->size == 2) {
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, 2u, 0, R_T0, q, 0));
+			rv_shift_i(e, R_T0, R_T0, 49, C64_SHIFT_LSL);
+			rv_shift_i(e, R_T0, R_T0, 48, C64_SHIFT_LSR);
+		} else {
+			bool dbl = r->size == 8;
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, dbl ? 1u : 0u, 0, R_T0, q, 0));
+			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
+		}
 	} else {
 		rv_v_op(e, 37, VI, r->tmp, q, 1);         /* vsll.vi */
 		rv_v_op(e, 24, VX, r->mask, r->tmp, cmp); /* vmseq.vx */
@@ -291,6 +299,26 @@ void rv_v_finish_fp(rv_emitter *e, struct rv_vec_cold *vc, unsigned i, rv_fp_res
 
 static void narrow_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
 	bool upper = h->length == 16;
+	bool dbl = (h->word & rv_v_bit(22)) != 0;
+	unsigned dst_size = dbl ? 4u : 2u;
+	if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+		if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+			return;
+		bool direct = !upper && h->rd != h->rn;
+		unsigned result = direct ? h->rd : rv_v_scratch(e, &reserved);
+		if (!upper)
+			rv_v_op(e, 23, VI, result, 0, 0);
+		rv_v_set_word(e, rv_v_half_config(dst_size), 0);
+		rv_v_op(e, 18, FVV, result, h->rn, RV_VFNCVT_F_F);
+		if (!direct) {
+			rv_v_config(e, 8);
+			if (upper)
+				rv_v_op(e, 14, VI, h->rd, result, 1);
+			else
+				rv_v_op(e, 23, VV, h->rd, 0, result);
+		}
+		return;
+	}
 	/* Keep dirty destinations, aliases and FCVTN2's low half intact until
 		all guards pass. Allocate scratch before recording any cold spills. */
 	bool direct = !upper && h->rd != h->rn && !(e->q_dirty & rv_v_bit(h->rd));
@@ -309,14 +337,14 @@ static void narrow_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t
 	/* Tail-undisturbed narrowing keeps the high 64 bits zero. */
 	if (!upper)
 		rv_v_op(e, 23, VI, result, 0, 0);
-	/* VL=2, e32,mf2 makes the wide operand e64,m1 at every VLEN. */
-	rv_v_set_word(e, rv_v_half_config(4), 0);
+	/* VL=2/e32,mf2 (2D->2S) or VL=4/e16,mf2 (4S->4H) makes wide operand m1 at every VLEN. */
+	rv_v_set_word(e, rv_v_half_config(dst_size), 0);
 	rv_v_op(e, 18, FVV, result, h->rn, RV_VFNCVT_F_F);
 	/* Signaling vmflt catches canonicalized quiet NaNs for payload replay. */
 	rv_v_op(e, 27, FVV, mask, result, result);
 	if (rv_has(e, C64_FP_FZ))
 		rv_v_emit_fz_guard(e, vc, result, 32u, 32u, tmp, mask);
-	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_PRECISION, .size = 4, .sets_nx = true,
+	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_PRECISION, .size = dst_size, .sets_nx = true,
 											.tiny_dsts = rv_v_bit(result),
 											.tmp = tmp, .mask = mask});
 	if (!direct) {
@@ -402,7 +430,8 @@ void rv_v_fp_cmp_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	rv_v_op(e, 23, VI, z, 0, 0);
 	unsigned fn = cmp.predicate == RV_CMP_EQ ? 24u : cmp.predicate == RV_CMP_LT ? 27u : 25u;
 	rv_v_op(e, fn, FVV, 0, cmp.reverse ? m : n, cmp.reverse ? n : m);
-	rv_v_cmp_flags(e);
+	if (!rv_has(e, C64_FAST_FP))
+		rv_v_cmp_flags(e);
 	unsigned out = h->rd ? h->rd : z;
 	rv_put(e, rv_vop(23, VI, out, z, 31) & ~rv_v_bit(25)); /* vmerge.vim out, z, -1, v0 */
 	if (!h->rd)
@@ -458,18 +487,34 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	}
 }
 
-/* Widening is exact except for NaN handling and produces full .2D vectors.
+static unsigned fp16_same_key(uint32_t w) {
+	return (((w >> 29) & 1u) << 4) | (((w >> 23) & 1u) << 3) | ((w >> 11) & 7u);
+}
+
+/* Widening is exact except for NaN handling and produces full .2D/.4S vectors.
 	Narrowing, partial results and changes of result width end the run. */
 static unsigned batch_width(const c64_helper *h) {
 	if (h->id == C64_H_VFP_PRECISION && (h->word & rv_v_bit(12)))
-		return 8;
-	if (h->length == 16 && h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS)
+		return (h->word & rv_v_bit(22)) ? 8u : 4u;
+	if (h->length == 16 && h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS &&
+		!(h->id == C64_H_VFADD && (h->word & rv_v_bit(29))))
 		return h->size;
+	if (h->length == 16 && h->id == C64_H_VFP16_SAME) {
+		unsigned key = fp16_same_key(h->word);
+		if (key == 1u || key == 2u || key == 9u || key == 10u || key == 19u)
+			return 2u;
+	}
 	return 0;
 }
 
-static bool product(c64_helper_id id) {
-	return id == C64_H_VFMUL || id == C64_H_VFMLA || id == C64_H_VFMLS;
+static bool product(const c64_helper *h) {
+	if (h->id == C64_H_VFMUL || h->id == C64_H_VFMLA || h->id == C64_H_VFMLS)
+		return true;
+	if (h->id == C64_H_VFP16_SAME) {
+		unsigned key = fp16_same_key(h->word);
+		return key == 1u || key == 9u || key == 19u;
+	}
+	return false;
 }
 
 /* A store always ends speculation. When two double FMAs are separated
@@ -570,7 +615,7 @@ static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 				++copies;
 				tiny &= ~writes;
 			}
-			if (product(h->id)) {
+			if (product(h)) {
 				if (++products > RV_FP_TINY_LIMIT)
 					break;
 				tiny |= writes;
@@ -601,7 +646,7 @@ static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 				break;
 			next = snh;
 		}
-		if (!rv_vector_form(&next))
+		if (!rv_vector_form(&next) && !(rv_has(e, C64_ZVFH) && rv_zvfh_form(&next)))
 			break;
 		h = &next;
 	}
@@ -644,8 +689,12 @@ static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 
 static void widen_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *vc,
 						unsigned result, unsigned mask, unsigned tmp, unsigned fz_mask) {
+	bool dbl = (h->word & rv_v_bit(22)) != 0;
+	unsigned src_size = dbl ? 4u : 2u;
+	unsigned dst_size = dbl ? 8u : 4u;
 	unsigned src = h->rn;
 	if (h->length == 16) {
+		rv_v_config(e, 8);
 		rv_v_op(e, 15, VI, mask, src, 1); /* vslidedown.vi at e64,m1 */
 		src = mask;
 	} else if (src == result) {
@@ -653,11 +702,11 @@ static void widen_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *v
 		rv_v_op(e, 23, VV, mask, 0, src);
 		src = mask;
 	}
-	rv_v_set_word(e, rv_v_half_config(4), 0);
+	rv_v_set_word(e, rv_v_half_config(src_size), 0);
 	if (rv_has(e, C64_FP_FZ))
 		rv_v_emit_fz_guard(e, vc, src, 32u, 32u, tmp, fz_mask);
 	rv_v_op(e, 18, FVV, result, src, RV_VFWCVT_F_F);
-	rv_v_config(e, 8);
+	rv_v_config(e, dst_size);
 }
 
 void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
@@ -666,11 +715,25 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		narrow_emit(e, h, i, reserved);
 		return;
 	}
-	bool elem = h->id == C64_H_VFMUL_ELEM || h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM;
+	unsigned fp16_key = h->id == C64_H_VFP16_SAME ? fp16_same_key(h->word) : 0u;
+	unsigned fp16_op4 = h->id == C64_H_VFP16_ELEM ? ((h->word >> 12) & 15u) : 0u;
+	bool elem = h->id == C64_H_VFMUL_ELEM || h->id == C64_H_VFMLA_ELEM ||
+				h->id == C64_H_VFMLS_ELEM || h->id == C64_H_VFP16_ELEM;
 	bool is_sqrt = h->id == C64_H_VUCVTF;
 	bool is_acc = h->id == C64_H_VFMLA || h->id == C64_H_VFMLS ||
-					h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM;
-	bool needs_tiny = product(h->id) || h->id == C64_H_VFDIV || elem;
+					h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM ||
+					(h->id == C64_H_VFP16_ELEM && (fp16_op4 == 1u || fp16_op4 == 5u)) ||
+					(h->id == C64_H_VFP16_SAME && (fp16_key == 1u || fp16_key == 9u));
+	bool is_minmax = h->id == C64_H_VFP_MINMAX ||
+					(h->id == C64_H_VFP16_SAME && (fp16_key == 6u || fp16_key == 14u));
+	bool is_minmaxnm = h->id == C64_H_VFP_MINMAXNM ||
+					(h->id == C64_H_VFP16_SAME && (fp16_key == 0u || fp16_key == 8u));
+	bool is_fabd = (h->id == C64_H_VFSUB && (h->word & rv_v_bit(29))) ||
+					(h->id == C64_H_VFP16_SAME && fp16_key == 26u);
+	bool pair = (h->id == C64_H_VFADD || h->id == C64_H_VFP_MINMAX ||
+				h->id == C64_H_VFP_MINMAXNM) && (h->word & rv_v_bit(29));
+	bool needs_tiny = product(h) || h->id == C64_H_VFDIV || elem ||
+					(h->id == C64_H_VFP16_SAME && fp16_key == 23u);
 	unsigned op_fn;
 	switch (h->id) {
 	case C64_H_VFP_PRECISION: op_fn = 18; break;
@@ -686,24 +749,85 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 	case C64_H_VFP_MINMAX:
 	case C64_H_VFP_MINMAXNM: op_fn = (h->word & rv_v_bit(23)) ? 4u : 6u; break;
 	case C64_H_VUCVTF: op_fn = 19; break;
+	case C64_H_VFP16_ELEM:
+		op_fn = fp16_op4 == 1u ? 44u : fp16_op4 == 5u ? 47u : 36u;
+		break;
+	case C64_H_VFP16_SAME:
+		switch (fp16_key) {
+		case 0u:
+		case 6u: op_fn = 6u; break;
+		case 8u:
+		case 14u: op_fn = 4u; break;
+		case 1u: op_fn = 44u; break;
+		case 9u: op_fn = 47u; break;
+		case 2u: op_fn = 0u; break;
+		case 10u:
+		case 26u: op_fn = 2u; break;
+		case 19u: op_fn = 36u; break;
+		case 23u: op_fn = 32u; break;
+		default: e->status = C64_ERR_FORMAT; return;
+		}
+		break;
 	default: e->status = C64_ERR_FORMAT; return;
+	}
+	if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) && !is_minmax) {
+		if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+			return;
+		if (widen) {
+			unsigned mask = rv_v_scratch(e, &reserved);
+			widen_emit(e, h, nullptr, h->rd, mask, 0u, 0u);
+			return;
+		}
+		unsigned pa = pair ? rv_v_scratch(e, &reserved) : h->rn;
+		unsigned rhs = (elem || pair) ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
+		unsigned pair_idx = (pair && h->length == 16 && h->size == 4) ? rv_v_scratch(e, &reserved) : 0u;
+		unsigned mask = pair ? rv_v_scratch(e, &reserved) : 0u;
+		if (h->length == 8)
+			rv_v_set_word(e, h->size == 2 ? rv_v_m1_half_config(2) : rv_v_two_s_config(), 0);
+		if (elem)
+			rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index);
+		if (pair) {
+			if (h->length == 16 && h->size == 4) {
+				rv_v_op(e, 20, MVV, pair_idx, 0, 17);
+				rv_v_op(e, 37, VI, pair_idx, pair_idx, 1);
+				rv_v_op(e, 12, VV, pa, h->rn, pair_idx);
+				rv_v_op(e, 12, VV, mask, h->rm, pair_idx);
+				rv_v_op(e, 14, VI, pa, mask, 2);
+				rv_v_op(e, 0, VI, pair_idx, pair_idx, 1);
+				rv_v_op(e, 12, VV, rhs, h->rn, pair_idx);
+				rv_v_op(e, 12, VV, mask, h->rm, pair_idx);
+				rv_v_op(e, 14, VI, rhs, mask, 2);
+			} else {
+				rv_v_op(e, 23, VV, pa, 0, h->rn);
+				rv_v_op(e, 14, VI, pa, h->rm, 1);
+				rv_v_op(e, 15, VI, rhs, h->rn, 1);
+				rv_v_op(e, 15, VI, mask, h->rm, 1);
+				rv_v_op(e, 14, VI, rhs, mask, 1);
+			}
+		}
+		rv_v_op(e, op_fn, FVV, h->rd, pa, rhs);
+		if (is_fabd)
+			rv_v_op(e, 10, FVV, h->rd, h->rd, h->rd);
+		return;
 	}
 	if (i >= e->fp_batch.end)
 		plan_batch(e, h, i);
 	struct rv_fp_batch *batch = i < e->fp_batch.end ? &e->fp_batch : nullptr;
 	bool finish = !batch || i + 1 == batch->end;
-	bool nx = batch ? batch->sets_nx : !widen && h->id != C64_H_VFP_MINMAXNM && h->id != C64_H_VFP_MINMAX;
+	bool nx = batch ? batch->sets_nx : !widen && !is_minmaxnm && !is_minmax;
 	if (nx && !batch && !e->prior_fma.fn)
 		rv_v_save_batch_nx(e, i);
 	bool direct = batch || (!(e->q_dirty & rv_v_bit(h->rd)) &&
-							(h->id != C64_H_VFP_MINMAX || (h->rd != h->rn && h->rd != h->rm)));
+							((!is_minmax && !pair) || (h->rd != h->rn && h->rd != h->rm)));
 	/* A standalone FMA can use its accumulator in place if we keep the
 		old value for replay. Partial vectors also need the high half. */
 	bool backup = is_acc && !direct && h->length == 16 && !rv_has(e, C64_FP_FZ);
 	uint32_t written = 0;
 	bool range = backup && !elem && h->size == 8 && h->rd != h->rn && h->rd != h->rm &&
 				before_store(e, i, &reserved, &written);
-	unsigned rhs = elem ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
+	unsigned pa = pair ? rv_v_scratch(e, &reserved) : h->rn;
+	unsigned rhs = (elem || pair) ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
+	unsigned pair_idx = (pair && h->length == 16 && h->size == 4) ? rv_v_scratch(e, &reserved) : 0u;
 	unsigned scratch = direct ? 0u : rv_v_scratch(e, &reserved);
 	unsigned result = direct || backup ? h->rd : scratch;
 	unsigned mask = batch ? batch->mask : rv_v_scratch(e, &reserved);
@@ -736,36 +860,55 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 		widen_emit(e, h, vc, result, mask, tmp, fz_mask);
 	} else {
 		if (h->length == 8)
-			rv_v_set_word(e, rv_v_two_s_config(), 0);
+			rv_v_set_word(e, h->size == 2 ? rv_v_m1_half_config(2) : rv_v_two_s_config(), 0);
 		if (elem)
 			rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index); /* vrgather.vi */
+		if (pair) {
+			if (h->length == 16 && h->size == 4) {
+				rv_v_op(e, 20, MVV, pair_idx, 0, 17); /* vid.v */
+				rv_v_op(e, 37, VI, pair_idx, pair_idx, 1);
+				rv_v_op(e, 12, VV, pa, h->rn, pair_idx);
+				rv_v_op(e, 12, VV, mask, h->rm, pair_idx);
+				rv_v_op(e, 14, VI, pa, mask, 2);
+				rv_v_op(e, 0, VI, pair_idx, pair_idx, 1);
+				rv_v_op(e, 12, VV, rhs, h->rn, pair_idx);
+				rv_v_op(e, 12, VV, mask, h->rm, pair_idx);
+				rv_v_op(e, 14, VI, rhs, mask, 2);
+			} else {
+				rv_v_op(e, 23, VV, pa, 0, h->rn);
+				rv_v_op(e, 14, VI, pa, h->rm, 1);
+				rv_v_op(e, 15, VI, rhs, h->rn, 1);
+				rv_v_op(e, 15, VI, mask, h->rm, 1);
+				rv_v_op(e, 14, VI, rhs, mask, 1);
+			}
+		}
 		if (rv_has(e, C64_FP_FZ))
-			rv_v_emit_fz_guard(e, vc, h->rn, is_sqrt ? 32u : rhs, is_acc ? h->rd : 32u,
+			rv_v_emit_fz_guard(e, vc, pa, is_sqrt ? 32u : rhs, is_acc ? h->rd : 32u,
 								tmp, mask);
 		if (is_acc && !direct)
 			rv_v_op(e, 23, VV, scratch, 0, h->rd);
-		rv_v_op(e, op_fn, FVV, result, h->rn, rhs);
-		if (h->id == C64_H_VFSUB && (h->word & rv_v_bit(29)))
+		rv_v_op(e, op_fn, FVV, result, pa, rhs);
+		if (is_fabd)
 			rv_v_op(e, 10, FVV, result, result, result); /* vfabs.v */
 	}
 	if (range) {
 		retire_fma(e, h, vc, op_fn, tmp, mask, written);
 		return;
 	}
-	if (h->id == C64_H_VFP_MINMAX) {
+	if (is_minmax) {
 		/* FMIN/FMAX can return the numeric operand for a quiet NaN. */
-		rv_v_op(e, 27, FVV, mask, h->rn, h->rn);
-		rv_v_op(e, 27, FVV, mask, h->rm, h->rm);
+		rv_v_op(e, 27, FVV, mask, pa, pa);
+		rv_v_op(e, 27, FVV, mask, rhs, rhs);
 	} else {
 		/* Signal on every NaN, even if a later op overwrites the payload. */
 		rv_v_op(e, 27, FVV, mask, result, result);
 	}
-	if (rv_has(e, C64_FP_FZ) && !widen &&
-		h->id != C64_H_VFP_MINMAX && h->id != C64_H_VFP_MINMAXNM)
+	if (rv_has(e, C64_FP_FZ) && !widen && !is_minmax && !is_minmaxnm)
 		rv_v_emit_fz_guard(e, vc, result, 32u, 32u, tmp, mask);
 	if (!finish)
 		return;
-	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_VECTOR, .size = widen ? 8u : h->size,
+	unsigned dst_size = widen ? ((h->word & rv_v_bit(22)) ? 8u : 4u) : h->size;
+	rv_v_finish_fp(e, vc, i, (rv_fp_result){.kind = RV_FP_VECTOR, .size = dst_size,
 											.sets_nx = nx, .tiny_dsts = tiny, .tmp = tmp, .mask = mask});
 	if (result != h->rd)
 		rv_v_op(e, 23, VV, h->rd, 0, result);

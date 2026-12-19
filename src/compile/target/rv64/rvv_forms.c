@@ -4,7 +4,9 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	switch (h->id) {
 	case C64_H_READ_FPCR:
 	case C64_H_READ_FPSR:
-		return true; /* BASE system registers, no scalar FP width. */
+	case C64_H_HIGH_TO_X:
+	case C64_H_X_TO_HIGH:
+		return true; /* BASE system registers / 64-bit high-lane moves. */
 	case C64_H_FMOV:
 	case C64_H_FABS:
 	case C64_H_FNEG:
@@ -25,6 +27,8 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_FRINTM:
 	case C64_H_FRINTZ:
 	case C64_H_FRINTA:
+	case C64_H_FRINTX:
+	case C64_H_FRINTI:
 	case C64_H_FMADD:
 	case C64_H_FMSUB:
 	case C64_H_FNMADD:
@@ -66,7 +70,15 @@ bool rv_v_scalar_fp_form(const c64_helper *h) {
 	case C64_H_LANE_FCVTAU:
 	case C64_H_FIX_SCVTF:
 	case C64_H_FIX_UCVTF:
+	case C64_H_FIX_FCVTZS:
+	case C64_H_FIX_FCVTZU:
 		return h->size == 4 || h->size == 8;
+	case C64_H_FADDP_SCALAR:
+		return h->size == 4 || h->size == 8;
+	case C64_H_VFMUL_ELEM:
+	case C64_H_VFMLA_ELEM:
+	case C64_H_VFMLS_ELEM:
+		return (h->word & (1u << 28)) != 0 && (h->size == 4 || h->size == 8);
 	case C64_H_VFCMEQ:
 	case C64_H_VFCMEQ_ZERO:
 	case C64_H_VFCMP_REG:
@@ -86,6 +98,7 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	if (h->id == C64_H_DMB || h->id == C64_H_DSB || h->id == C64_H_ISB || h->id == C64_H_CLREX ||
 		h->id == C64_H_READ_TLS || h->id == C64_H_WRITE_TLS || h->id == C64_H_READ_TPIDRRO ||
 		h->id == C64_H_READ_NZCV || h->id == C64_H_WRITE_NZCV ||
+		h->id == C64_H_READ_DCZID ||
 		h->id == C64_H_READ_CNTVCT || rv_crypto_form(h->id) ||
 		h->id == C64_H_HINT ||
 		h->id == C64_H_PRFUM || h->id == C64_H_PRFM_REG ||
@@ -94,7 +107,7 @@ bool rv_atomic_form(const c64_helper *h, unsigned flags) {
 	if (!(flags & C64_DIRECT_VA))
 		return false;
 	if ((h->id == C64_H_CVAU || h->id == C64_H_CVAC || h->id == C64_H_CIVAC ||
-		h->id == C64_H_IVAU) &&
+		h->id == C64_H_IVAU || h->id == C64_H_ZVA) &&
 		(flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
 		return true;
 	if (h->id == C64_H_LDAR || h->id == C64_H_LDAPR || h->id == C64_H_LDAPUR ||
@@ -158,7 +171,7 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_VFIMM_D:
 		return h->length == 8 || h->length == 16;
 	case C64_H_VORR:
-		return !(h->word & (1u << 22)) && (h->length == 8 || h->length == 16);
+		return h->length == 8 || h->length == 16;
 	case C64_H_DUP_SCALAR:
 		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
 	case C64_H_DUP:
@@ -167,12 +180,20 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8) &&
 				h->size < h->length;
 	case C64_H_UMOV:
-		return (h->word & (1u << 12)) != 0 &&
-				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
+		return h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8;
 	case C64_H_USHR_D:
 		return h->size == 8 && h->length == 8 && h->shift >= 1 && h->shift <= 64;
 	case C64_H_ADD_D:
 	case C64_H_SUB_D:
+	case C64_H_VABS_D:
+	case C64_H_VNEG_D:
+	case C64_H_SLI_D:
+	case C64_H_CMGT_D:
+	case C64_H_CMEQ_D:
+	case C64_H_CMGE_D:
+	case C64_H_CMHI_D:
+	case C64_H_CMHS_D:
+	case C64_H_CMTST_D:
 		return h->size == 8 && h->length == 8;
 	case C64_H_SHL_D:
 		return h->size == 8 && h->length == 8 && h->shift < 64;
@@ -194,6 +215,7 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_VNEG:
 	case C64_H_VABS:
 	case C64_H_SHL:
+	case C64_H_SLI:
 	case C64_H_USHR:
 	case C64_H_SSHR:
 	case C64_H_SSRA:
@@ -486,6 +508,33 @@ bool rv_sve_as_neon(const c64_helper *h, c64_helper *out, unsigned *pg, uint16_t
 	return false;
 }
 
+bool rv_zfh_form(const c64_helper *h) {
+	return h->id == C64_H_FCVT_S_H || h->id == C64_H_FCVT_D_H ||
+			h->id == C64_H_FCVT_H_S || h->id == C64_H_FCVT_H_D;
+}
+
+bool rv_zvfh_form(const c64_helper *h) {
+	if (h->count)
+		return false;
+	if (h->id == C64_H_VFP_PRECISION)
+		return !(h->word & rv_v_bit(22)); /* 4H <-> 4S */
+	if (h->id == C64_H_VFP16_ELEM) {
+		if (h->length != 8 && h->length != 16)
+			return false;
+		unsigned u = (h->word >> 29) & 1u, op4 = (h->word >> 12) & 15u;
+		return !u && (op4 == 1u || op4 == 5u || op4 == 9u);
+	}
+	if (h->id == C64_H_VFP16_SAME) {
+		if (h->length != 8 && h->length != 16)
+			return false;
+		unsigned key = (((h->word >> 29) & 1u) << 4) | (((h->word >> 23) & 1u) << 3) |
+						((h->word >> 11) & 7u);
+		return key == 0u || key == 1u || key == 2u || key == 6u || key == 8u ||
+				key == 9u || key == 10u || key == 14u || key == 19u || key == 23u || key == 26u;
+	}
+	return false;
+}
+
 rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags) {
 	c64_helper nh;
 	unsigned pg;
@@ -504,10 +553,13 @@ rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags) {
 			return rv_vector_form(h) ? RV_HL_RVV : RV_HL_UNSUPPORTED;
 		return rv_v_scalar_mem_form(h) ? RV_HL_SCALAR_MEM : RV_HL_UNSUPPORTED;
 	}
-	if (rv_v_scalar_fp_form(h))
+	if ((flags & C64_FAST_FP) && h->id == C64_H_READ_FPSR)
+		return RV_HL_UNSUPPORTED;
+	if (rv_v_scalar_fp_form(h) || ((flags & C64_ZFH) && rv_zfh_form(h)))
 		return RV_HL_SCALAR_FP;
 	if (flags & C64_RVV)
-		return rv_vector_form(h) ? RV_HL_RVV : RV_HL_UNSUPPORTED;
+		return (rv_vector_form(h) || ((flags & C64_ZVFH) && rv_zvfh_form(h)))
+					? RV_HL_RVV : RV_HL_UNSUPPORTED;
 	return rv_v_scalar_neon_form(h) ? RV_HL_SCALAR_NEON : RV_HL_UNSUPPORTED;
 }
 
@@ -525,18 +577,8 @@ bool rv_vector_form(const c64_helper *h) {
 		return (h->id >= C64_H_V_SCALED && h->id <= C64_H_V_PAIR) &&
 				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8 || h->size == 16);
 	}
-	if (h->id == C64_H_UMOV && !(h->word & (1u << 12)))
-		return false;
-	if (h->id == C64_H_VORR && (h->word & (1u << 22)))
-		return false;
 	if (h->id == C64_H_VFP_PRECISION)
 		return (h->word & rv_v_bit(22)) != 0; /* S <-> D only */
-	if ((h->id == C64_H_VFADD ||
-		h->id == C64_H_VFP_MINMAX || h->id == C64_H_VFP_MINMAXNM) && (h->word & (1u << 29)))
-		return false;
-	if ((h->id == C64_H_UMINV || h->id == C64_H_UMAXV || h->id == C64_H_UMINP || h->id == C64_H_UMAXP) &&
-		!(h->word & (1u << 29)))
-		return false;
 	if ((h->word & (1u << 28)) &&
 		(h->id == C64_H_QXTN || h->id == C64_H_QSHRN ||
 		h->id == C64_H_QDMULH || h->id == C64_H_QDMULH_ELEM || h->id == C64_H_USHL))
@@ -548,6 +590,16 @@ bool rv_vector_form(const c64_helper *h) {
 		return true;
 	if (h->id == C64_H_USHR_D)
 		return h->size == 8 && h->length == 8 && h->shift >= 1 && h->shift <= 64;
+	if (h->id == C64_H_ADD_D || h->id == C64_H_SUB_D ||
+		h->id == C64_H_VABS_D || h->id == C64_H_VNEG_D || h->id == C64_H_SLI_D ||
+		h->id == C64_H_CMGT_D || h->id == C64_H_CMEQ_D || h->id == C64_H_CMGE_D ||
+		h->id == C64_H_CMHI_D || h->id == C64_H_CMHS_D || h->id == C64_H_CMTST_D)
+		return h->size == 8 && h->length == 8;
+	if (h->id == C64_H_SHL_D)
+		return h->size == 8 && h->length == 8 && h->shift < 64;
+	if (h->id == C64_H_SLI)
+		return (h->length == 8 || h->length == 16) &&
+				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
 	if (h->id == C64_H_UZP1 || h->id == C64_H_UZP2 ||
 		h->id == C64_H_ZIP1 || h->id == C64_H_ZIP2 ||
 		h->id == C64_H_TRN1 || h->id == C64_H_TRN2 ||
@@ -586,7 +638,8 @@ bool rv_vector_form(const c64_helper *h) {
 			return !(h->word & (1u << 23));
 		if (h->id == C64_H_VUCVTF)
 			return !(h->word & (1u << 23)) || (h->word & (1u << 13)) != 0;
-		if (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU || h->id == C64_H_VFCVTA)
+		if (h->id == C64_H_VFCVTZS || h->id == C64_H_VFCVTZU || h->id == C64_H_VFCVTA ||
+			(h->id == C64_H_VFIX_FCVT && (h->size == 4 || h->size == 8)))
 			return true;
 		if ((h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS) ||
 			h->id == C64_H_VFMUL_ELEM || h->id == C64_H_VFMLA_ELEM || h->id == C64_H_VFMLS_ELEM ||
@@ -663,6 +716,20 @@ bool rv_vcrypto_word(uint32_t w, unsigned isa) {
 	unsigned op = w & 127u, mode = (w >> 12) & 7u, fn = w >> 26;
 	if (op == RV_OP && (isa & C64_ZBC))
 		return (w >> 25) == 5u && (mode == 1u || mode == 3u); /* clmul / clmulh */
+	if (isa & C64_ZFH) {
+		if ((op == RV_FLOAD || op == RV_FSTORE) && mode == 1u)
+			return true; /* flh / fsh */
+		if (op == RV_FP) {
+			unsigned f7 = w >> 25, fam = f7 >> 2, fmt = f7 & 3u, rs2 = (w >> 20) & 31u;
+			if (fam == RV_FCVT_FLOAT && mode != 5u && mode != 6u &&
+				((fmt == 2u && rs2 <= 1u) || (fmt <= 1u && rs2 == 2u)))
+				return true; /* fcvt.h.{s,d} / fcvt.{s,d}.h */
+			if (fam == RV_FMOVE_TO_INT && fmt == 2u && rs2 == 0u && mode <= 1u)
+				return true; /* fmv.x.h / fclass.h */
+			if (fam == RV_FCOMPARE && fmt == 2u && mode <= 2u)
+				return true; /* fle.h / flt.h / feq.h */
+		}
+	}
 	if (!(isa & C64_RVV))
 		return false;
 	if (op == 0x77u && (isa & C64_ZVCRYPTO) && (w & rv_v_bit(25)) && mode == 2u) {

@@ -132,6 +132,32 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 		flush_v_in(e, m);
 		if (fused)
 			flush_v_in(e, d);
+		if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+			if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+				return true;
+			if (!is_div)
+				rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e),
+								voff_m + (int)(h->lane_index * h->size)));
+			for (unsigned k = 0; k < lanes; ++k) {
+				int loff = (int)(k * h->size);
+				rv_put(e, rv_i(RV_FLOAD, SNF_F0, fwidth, rv_ctx(e), voff_n + loff));
+				if (is_div) {
+					rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e), voff_m + loff));
+					rv_put(e, rv_float(RV_FDIV, fmt, 0, SNF_F0, SNF_F0, SNF_F1));
+				} else if (fused) {
+					rv_put(e, rv_i(RV_FLOAD, SNF_F2, fwidth, rv_ctx(e), voff_d + loff));
+					rv_put(e, rv_r4(h->id == C64_H_VFMLA_ELEM ? RV_MADD : RV_NMSUB,
+									SNF_F0, 0, SNF_F0, SNF_F1, SNF_F2, fmt));
+				} else {
+					rv_put(e, rv_float(RV_FMUL, fmt, 0, SNF_F0, SNF_F0, SNF_F1));
+				}
+				rv_put(e, rv_s(RV_FSTORE, fwidth, rv_ctx(e), SNF_F0, voff_d + loff));
+			}
+			if (h->length == 8)
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+			invalidate_v_out(e, d);
+			return true;
+		}
 		struct rv_vec_cold *vc = nullptr;
 		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)

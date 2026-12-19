@@ -169,6 +169,60 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	flush_v_in(e, m);
 	if (fused)
 		flush_v_in(e, d);
+	if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+		if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+			return;
+		int voff_n = rv_v_vec_offset(n);
+		int voff_m = rv_v_vec_offset(m);
+		int voff_d = rv_v_vec_offset(d);
+		bool stage = pairwise && (d == n || d == m);
+		unsigned half = lanes / 2u;
+		for (unsigned lane = 0; lane < lanes; ++lane) {
+			int disp = (int)(lane * h->size);
+			if (pairwise) {
+				int src_voff = lane < half ? voff_n : voff_m;
+				unsigned pi = lane < half ? lane : lane - half;
+				rv_put(e, rv_i(RV_FLOAD, SN_F0, fwidth, rv_ctx(e),
+								src_voff + (int)(2u * pi * h->size)));
+				rv_put(e, rv_i(RV_FLOAD, SN_F1, fwidth, rv_ctx(e),
+								src_voff + (int)((2u * pi + 1u) * h->size)));
+			} else {
+				rv_put(e, rv_i(RV_FLOAD, SN_F0, fwidth, rv_ctx(e), voff_n + disp));
+				rv_put(e, rv_i(RV_FLOAD, SN_F1, fwidth, rv_ctx(e), voff_m + disp));
+				if (fused)
+					rv_put(e, rv_i(RV_FLOAD, SN_F2, fwidth, rv_ctx(e), voff_d + disp));
+			}
+			switch (h->id) {
+			case C64_H_VFADD: rv_put(e, rv_float(RV_FADD, fmt, 0, SN_F0, SN_F0, SN_F1)); break;
+			case C64_H_VFSUB:
+				rv_put(e, rv_float(RV_FSUB, fmt, 0, SN_F0, SN_F0, SN_F1));
+				if (h->word & (1u << 29))
+					rv_put(e, rv_float(RV_FSGNJ, fmt, 2, SN_F0, SN_F0, SN_F0));
+				break;
+			case C64_H_VFMUL: rv_put(e, rv_float(RV_FMUL, fmt, 0, SN_F0, SN_F0, SN_F1)); break;
+			case C64_H_VFMLA: rv_put(e, rv_r4(RV_MADD, SN_F0, 0, SN_F0, SN_F1, SN_F2, fmt)); break;
+			case C64_H_VFMLS: rv_put(e, rv_r4(RV_NMSUB, SN_F0, 0, SN_F0, SN_F1, SN_F2, fmt)); break;
+			default: e->status = C64_ERR_FORMAT; return;
+			}
+			if (stage)
+				rv_put(e, rv_s(RV_FSTORE, fwidth, R_FRAME, SN_F0,
+								(int)RV_NEON_SCRATCH_OFF + disp));
+			else
+				rv_put(e, rv_s(RV_FSTORE, fwidth, rv_ctx(e), SN_F0, voff_d + disp));
+		}
+		if (stage) {
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
+			if (h->length == 16) {
+				rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + 8));
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + 8));
+			}
+		}
+		if (h->length == 8)
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return;
+	}
 	/* Non-RVV scalar FP ops bail on any non-NX exception (0x1e), so when only
 		NX can be pending in hardware fflags we skip both draining NX and the
 		pipeline-serializing fsflagsi 0 between consecutive FP operations. */
@@ -325,7 +379,7 @@ static bool emit_scalar_neon_bitwise(rv_emitter *e, const c64_helper *h) {
 		for (unsigned c = 0; c < chunks; ++c) {
 			int off = (int)(c * 8u);
 			rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_n + off));
-			if (h->id == C64_H_VORR && n == m) {
+			if (h->id == C64_H_VORR && !(h->word & (1u << 22)) && n == m) {
 				/* Plain MOV Vd, Vn. */
 				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
 				continue;
@@ -333,9 +387,18 @@ static bool emit_scalar_neon_bitwise(rv_emitter *e, const c64_helper *h) {
 			rv_put(e, rv_i(RV_LOAD, R_T1, 3, rv_ctx(e), voff_m + off));
 			if (h->id == C64_H_VAND)
 				rv_alu(e, R_T0, 7, R_T0, R_T1, 0);
-			else if (h->id == C64_H_VORR)
-				rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
-			else if (h->id == C64_H_VEOR)
+			else if (h->id == C64_H_VORR) {
+				if (h->word & (1u << 22)) {
+					if (rv_has(e, C64_ZBB))
+						rv_put(e, rv_scalar(RV_ORN, R_T0, R_T0, R_T1));
+					else {
+						rv_put(e, rv_i(RV_IMM, R_T1, 4, R_T1, -1));
+						rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+					}
+				} else {
+					rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+				}
+			} else if (h->id == C64_H_VEOR)
 				rv_alu(e, R_T0, 4, R_T0, R_T1, 0);
 			else
 				emit_andn(e, R_T0, R_T0, R_T1);
@@ -496,8 +559,12 @@ static bool emit_scalar_neon_move_perm(rv_emitter *e, const c64_helper *h) {
 
 	case C64_H_UMOV: {
 		flush_v_in(e, n);
-		unsigned f3 = h->size == 8 ? 3u : h->size == 4 ? 6u : h->size == 2 ? 5u : 4u;
+		bool sign = !(h->word & (1u << 12));
+		unsigned f3 = sign ? (h->size == 4 ? 2u : h->size == 2 ? 1u : 0u)
+							: (h->size == 8 ? 3u : h->size == 4 ? 6u : h->size == 2 ? 5u : 4u);
 		rv_put(e, rv_i(RV_LOAD, R_T0, f3, rv_ctx(e), voff_n + (int)(h->lane_index * h->size)));
+		if (sign && h->length == 8)
+			rv_extend(e, R_T0, R_T0, 32, false);
 		if (d < 31)
 			rv_v_write_gpr(e, d, R_T0);
 		return true;

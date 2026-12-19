@@ -29,8 +29,6 @@ static void non_rvv_classifier_and_purity(void) {
 	c64_test_begin("non-RVV unified helper classifier, deopt validation, and zero-RVV purity");
 	const unsigned base_flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD;
 	const uint32_t rejected[] = {
-		0x4ee21c20u, /* orn v0.16b, v1.16b, v2.16b (VORR bit22=1) */
-		0x4e0c2c20u, /* smov x0, v1.s[1] (UMOV bit12=0) */
 		0x4e622c20u, /* sqsub v0.8h, v1.8h, v2.8h (bit29=0) */
 		0x6e620c20u, /* uqadd v0.8h, v1.8h, v2.8h (bit13=0) */
 		0x7e622c20u, /* uqsub h0, h1, h2 (scalar bit28=1) */
@@ -58,6 +56,7 @@ static void non_rvv_classifier_and_purity(void) {
 		0x4c402020u, /* ld1 {v0.16b-v3.16b}, [x1] */
 		0x4c007020u, /* st1 {v0.16b}, [x1] */
 		0x4c002020u, /* st1 {v0.16b-v3.16b}, [x1] */
+		0x4ee21c20u, /* orn v0.16b, v1.16b, v2.16b */
 		0x6e22d420u, /* faddp v0.4s, v1.4s, v2.4s */
 		0x6ea2d420u, /* fabd v0.4s, v1.4s, v2.4s */
 		0x6ea1f820u, /* fsqrt v0.4s, v1.4s */

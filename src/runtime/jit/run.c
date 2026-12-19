@@ -35,6 +35,24 @@ static c64_report_view jit_internal_exit(c64_engine *e, uint64_t retired, const 
 	return c64_boundary(e, C64_EXIT_INTERNAL, retired);
 }
 
+void c64_jit_fp_modes(const c64_jit *j, const c64_vm *vm, uint32_t fpcr, bool exact,
+					bool *fast_fp_out, bool *fp_fz_out) {
+	bool fz_only = !exact && (fpcr & ~UINT32_C(0x03000000)) == 0;
+	bool fast_fp = false;
+	if (j->desktop && !exact && !j->exact && fz_only) {
+		static int strict_env = -1;
+		int s = __atomic_load_n(&strict_env, __ATOMIC_RELAXED);
+		if (s < 0) {
+			const char *env = getenv("CRAFT64_STRICT_FP");
+			s = (env && env[0] && env[0] != '0') ? 1 : 0;
+			__atomic_store_n(&strict_env, s, __ATOMIC_RELAXED);
+		}
+		fast_fp = !s && __atomic_load_n(&vm->strict_fp_budget, __ATOMIC_RELAXED) == 0;
+	}
+	*fast_fp_out = fast_fp;
+	*fp_fz_out = !fast_fp && fz_only && fpcr != 0;
+}
+
 static int helper_profile_enabled(void) {
 	static int state = -1;
 	int s = __atomic_load_n(&state, __ATOMIC_RELAXED);
@@ -567,8 +585,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		bool fast_stores = !exact && (open_budget || threaded);
 		bool hi_va = !exact && ((j->desktop && threaded) ||
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
-		bool fp_fz = !exact && e->context.fpcr != 0 &&
-					(e->context.fpcr & ~UINT32_C(0x03000000)) == 0;
+		uint32_t sfp = __atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_RELAXED);
+		if (sfp)
+			__atomic_compare_exchange_n(&e->vm->strict_fp_budget, &sfp, sfp - 1u, true,
+										__ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		bool fp_fz = false, fast_fp = false;
+		c64_jit_fp_modes(j, e->vm, e->context.fpcr, exact, &fast_fp, &fp_fz);
 		static thread_local struct {
 			uint64_t jit_id, pc, mapping_epoch, code_epoch, shared_inval_epoch;
 			unsigned flags;
@@ -580,6 +602,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
 			((j->flags & C64_FP_FZ) != 0) == fp_fz &&
+			((j->flags & C64_FAST_FP) != 0) == fast_fp &&
 			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
@@ -694,6 +717,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				if (use_helper && prof)
 					helper_profile_record(dh.id);
 				if (use_helper && !exact && !prof && dh.id != C64_H_WRITE_FPCR &&
+					dh.id != C64_H_WRITE_FPSR && dh.id != C64_H_READ_FPSR &&
 					!(dh.effects.write_state & C64_H_FPCR) && dh.id != C64_H_IVAU &&
 					dh.id != C64_H_CVAU && dh.id != C64_H_CVAC && dh.id != C64_H_CIVAC) {
 					uint64_t hpc = e->context.pc.value;
@@ -805,6 +829,15 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			retired = (result >> 8) & 255;
 		}
 		total_retired += retired;
+		if (retired >= 4096u) {
+			uint32_t sfp_rem = __atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_RELAXED);
+			if (sfp_rem) {
+				uint64_t step = retired >> 12;
+				uint32_t next = step >= sfp_rem ? 0u : (uint32_t)(sfp_rem - step);
+				__atomic_compare_exchange_n(&e->vm->strict_fp_budget, &sfp_rem, next, true,
+											__ATOMIC_RELAXED, __ATOMIC_RELAXED);
+			}
+		}
 		if (exact) {
 			++stats->trampoline_calls;
 			stats->body_host_instructions += f.body_words + j->trampoline.size / 4;

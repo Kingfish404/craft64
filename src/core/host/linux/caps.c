@@ -62,8 +62,12 @@ c64_host_caps c64_host_capabilities(void) {
 		if ((p.value & ((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) ==
 			((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) /* Zvbc+Zvkned+Zvknha */
 			ext |= C64_ZVCRYPTO;
-		if (p.value & (UINT64_C(1) << 30)) /* Zvfh */
+		if (p.value & (UINT64_C(1) << 27)) /* Zfh */
+			ext |= C64_ZFH;
+		if (p.value & (UINT64_C(1) << 30)) { /* Zvfh */
 			zvfh = true;
+			ext |= C64_ZVFH;
+		}
 		if (p.value & (UINT64_C(1) << 35))
 			isa |= C64_ZICOND;
 		if (p.value & (UINT64_C(1) << 32))
@@ -112,12 +116,12 @@ c64_host_caps c64_host_capabilities(void) {
 		vlenb = 0;
 	}
 	if (!vlenb) {
-		ext &= ~(unsigned)(C64_ZVBB | C64_ZVCRYPTO);
+		ext &= ~(unsigned)(C64_ZVBB | C64_ZVFH | C64_ZVCRYPTO);
 		zvfh = false;
 	}
 	if (override && !strcmp(override, "rva22")) {
 		isa = C64_ZBA | C64_ZBB | C64_ZBS;
-		ext &= ~(unsigned)(C64_ZBC | C64_ZVBB | C64_ZVCRYPTO);
+		ext &= ~(unsigned)(C64_ZBC | C64_ZVBB | C64_ZVFH | C64_ZFH | C64_ZVCRYPTO);
 		zvfh = false;
 	} else if (override && !strcmp(override, "rva23")) {
 		isa = C64_SCALAR_ISA;

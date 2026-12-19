@@ -1051,6 +1051,41 @@ static void unguarded_chained_loop_fault(void) {
 	c64_engine_destroy(e);
 }
 
+static void chain_source_skips_stale_mode_block(void) {
+	c64_test_begin("c64_chain_source skips stale-mode local slot and resolves shared_rx block");
+	/* 0x40000: br x10. 0x40010: fadd s0, s0, s1; svc #0. */
+	const uint32_t prog[] = {0xd61f0140, 0xd503201f, 0xd503201f, 0xd503201f, 0x1e212800, 0xd4000001};
+	c64_engine *e = PROGRAM(prog), *peer;
+	c64_guest_range code_range = {{0x40000}, {4096}};
+	C64_REQUIRE(e && c64_vm_protect(e->vm, code_range, 5) == C64_OK);
+	e->vm->pages[0]->static_code = true;
+	e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(native(e, false, C64_VA_PORTABLE) && c64_engine_attach_thread(e, &peer) == C64_OK);
+	e->jit->desktop = true;
+	peer->jit->desktop = true;
+	/* Populate e's local slot at 0x40010 under strict FP (fast_fp=0), then flip mode to fast_fp=1
+		and compile 0x40010 + 0x40000 on peer so shared_rx holds the fast_fp=1 blocks. */
+	__atomic_store_n(&e->vm->strict_fp_budget, 2048u, __ATOMIC_RELEASE);
+	e->context.pc.value = 0x40010;
+	C64_REQUIRE(run(e, 0).kind == C64_EXIT_SYSCALL);
+	__atomic_store_n(&e->vm->strict_fp_budget, 0u, __ATOMIC_RELEASE);
+	peer->context.pc.value = 0x40010;
+	C64_REQUIRE(run(peer, 0).kind == C64_EXIT_SYSCALL);
+	peer->context.pc.value = 0x40000;
+	peer->context.x[10] = 0x40010;
+	C64_REQUIRE(run(peer, 0).kind == C64_EXIT_SYSCALL);
+	c64_shared_rx_flush_global(e->jit->shared);
+	/* Sync e into fast_fp=1 without replacing e's local slot at 0x40010, then enter 0x40000
+		so e chains into peer's fast_fp=1 shared block at 0x40010 and exits on svc #0. */
+	e->context.pc.value = 0x40000;
+	e->context.x[10] = 0x40010;
+	c64_report_view v = run(e, 0);
+	C64_CHECK(v.kind == C64_EXIT_SYSCALL);
+	c64_jit_block *src = c64_chain_source(e->jit, 0x40010);
+	C64_CHECK(src && (src->key.flags & C64_FAST_FP) == (e->jit->flags & C64_FAST_FP));
+	dispose_pair(peer, e);
+}
+
 void c64_test_chain(void) {
 	layout();
 	compact_jit_metadata_and_chain_meta();
@@ -1083,4 +1118,5 @@ void c64_test_chain(void) {
 	non_arena_links_never_dangle();
 	loop_const_deferred_compare_branch();
 	unguarded_chained_loop_fault();
+	chain_source_skips_stale_mode_block();
 }

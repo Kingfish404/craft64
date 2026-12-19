@@ -81,7 +81,8 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					h.id != C64_H_CLREX && h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&
 					h.id != C64_H_READ_TPIDRRO &&
 					h.id != C64_H_READ_NZCV && h.id != C64_H_WRITE_NZCV &&
-					h.id != C64_H_READ_CNTVCT && h.id != C64_H_HINT && !rv_crypto_form(h.id) &&
+					h.id != C64_H_READ_DCZID && h.id != C64_H_READ_CNTVCT &&
+					h.id != C64_H_HINT && !rv_crypto_form(h.id) &&
 					h.id != C64_H_PRFUM && h.id != C64_H_PRFM_REG &&
 					h.id != C64_H_ADC && h.id != C64_H_ADCS &&
 					h.id != C64_H_SBC && h.id != C64_H_SBCS &&
@@ -89,6 +90,7 @@ bool c64_deopts_valid(const c64_artifact *a) {
 					(pc.value + h.offset) >= c64_aperture_from_flags(a->key.flags))) {
 					bool is_cache = h.id == C64_H_CVAU || h.id == C64_H_CVAC ||
 									h.id == C64_H_CIVAC || h.id == C64_H_IVAU;
+					bool is_zva = h.id == C64_H_ZVA;
 					bool is_load = is_cache || h.id == C64_H_LDAR || h.id == C64_H_LDAPR ||
 									h.id == C64_H_LDAPUR || h.id == C64_H_LDXR ||
 									h.id == C64_H_LDAXR || h.id == C64_H_LDR_LITERAL ||
@@ -104,10 +106,10 @@ bool c64_deopts_valid(const c64_artifact *a) {
 									: 1u;
 					unsigned acc = is_load ? C64_ACCESS_READ : C64_ACCESS_WRITE;
 					unsigned expect_op = is_load ? RV_LOAD
-										: (h.id == C64_H_STLR || h.id == C64_H_STLUR) && h.size < 4
+										: is_zva || ((h.id == C64_H_STLR || h.id == C64_H_STLUR) && h.size < 4)
 											? RV_STORE
 											: RV_AMO;
-					unsigned d_size = is_cache ? 1u : vldr16 ? 8u : h.size;
+					unsigned d_size = is_cache ? 1u : (vldr16 || is_zva) ? 8u : h.size;
 					unsigned expect_size = is_cache ? 1u
 						: ((h.id == C64_H_STXR || h.id == C64_H_STLXR) && h.size < 4) || subword_lse
 							? 4u

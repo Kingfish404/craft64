@@ -24,7 +24,7 @@ Run these GNU Make targets in the repository root.
 | `desktop-test`, `rv64-desktop-test` | Verify multi-threaded `--desktop` runtime (threads, fork/exec, sockets, epoll, inotify, rseq, SysV IPC) on host, RV64GC, and RVA23+RVV. |
 | `mt-test`, `ipc-test`, `shared_rx-test`, `concurrency-test` | Run checksum-verified pthread, IPC, and shared-RX unguard/code-epoch suites across native, host, QEMU AArch64, and RV64 JIT. |
 | `app-build`, `app-test`, `game-test` | Build and compare dynamic applications (Lua, LZ4, xxHash, SQLite, C++17, `dlopen`) and games (DOOM, Vice) across four tiers. |
-| `coremark-test`, `embench-test` | Verify pinned upstream inputs and official self-checks using the translated programs. |
+| `coremark-test`, `embench-test`, `unixbench-test` | Verify pinned upstream inputs and official self-checks using the translated programs. |
 | `neon-test`, `compiler-throughput` | Compare complete kernel output across 11 configurations (incl. RVV `VLEN=128/256/512/1024`), or measure 1/2/8-worker compilation with a deterministic output digest. |
 | `rv64-install`, `rv64-pgo` | Cross-compile or natively build, verify, and deploy to a remote RV64 host (`RV64_HOST`, auto-detecting `rv64gc`/`rva22`/`rva23`), or run profile-guided builds. |
 | `bench` | Build the RVA23 release, compile workloads and write four standalone JSON files. |

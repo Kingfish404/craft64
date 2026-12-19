@@ -323,8 +323,8 @@ include mk/weixin-test.mk
 include mk/concurrency-test.mk
 
 ##@ Cross & Workloads
-.PHONY: coremark-test embench-test
-coremark-test embench-test: cross-build fixtures ## Validate pinned CoreMark and Embench-IoT workloads
+.PHONY: coremark-test embench-test unixbench-test
+coremark-test embench-test unixbench-test: cross-build fixtures ## Validate pinned CoreMark, Embench-IoT and UnixBench workloads
 	@$(MAKE) --no-print-directory -C tests/$(patsubst %-test,%,$@) test \
 		OUT="$(abspath $(BUILD_ROOT)/bench/$(patsubst %-test,%,$@))" AARCH64_CC="$(AARCH64_FIXTURE_CC)" \
 		AARCH64_ROOTFS="$(abspath $(AARCH64_ROOTFS))" CRAFT64_BIN="$(abspath $(BUILD_ROOT)/rv64/craft64)" \

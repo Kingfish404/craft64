@@ -268,8 +268,16 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 			++c->fp_mode_epoch;
 		c->fpcr = (uint32_t)value;
 		break;
-	case C64_H_READ_FPSR: c64_set_gpr(c, h->rd, c->fpsr); break;
-	case C64_H_WRITE_FPSR: c->fpsr = (uint32_t)value; break;
+	case C64_H_READ_FPSR:
+		if (e->vm)
+			__atomic_store_n(&e->vm->strict_fp_budget, 2048u, __ATOMIC_RELAXED);
+		c64_set_gpr(c, h->rd, c->fpsr);
+		break;
+	case C64_H_WRITE_FPSR:
+		if (e->vm)
+			__atomic_store_n(&e->vm->strict_fp_budget, 2048u, __ATOMIC_RELAXED);
+		c->fpsr = (uint32_t)value;
+		break;
 	case C64_H_ZVA: {
 		if (!e->zva_bytes)
 			return C64_EXIT_EXCEPTION;
@@ -278,6 +286,7 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		c64_status status = c64_vm_write(e->vm, block, zeros, e->zva_bytes, fault);
 		if (status != C64_OK)
 			return c64_memory_exit(status);
+		c64_reservation_clear(&e->reservation);
 		break;
 	}
 	case C64_H_IVAU: {

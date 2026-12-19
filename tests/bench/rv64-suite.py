@@ -2,7 +2,7 @@
 """Build and run the CRaft64 physical RV64 cross-translator benchmark suite.
 
 Compares CRaft64 against QEMU, Box64, Felix86, and Native RV64/RVV across
-CoreMark, NEON/RVV, MT, IPC, Sysperf, and (optionally) Embench on any RV64
+CoreMark, UnixBench, NEON/RVV, MT, Sysperf, and (optionally) Embench on any RV64
 Linux host (e.g., SpacemiT K1/K3, SiFive P550, XuanTie C920).
 """
 
@@ -345,53 +345,7 @@ if "mt" in SUITES:
     results["mt"] = mt
     save_partial()
 
-# 5. IPC (tests/ipc, multi-core cluster)
-if "ipc" in SUITES:
-    print(f"\n=== IPC (tests/ipc, CPUs {MULTI_CPUS}) ===", flush=True)
-    ipc_bins = {
-        "craft64": ("craft64", STAGE / "ipc/ipc-aarch64", True),
-        "qemu": ("qemu", STAGE / "ipc/ipc-aarch64", True),
-        "box64": ("box64", STAGE / "ipc/ipc-x86_64", False),
-        "felix86": ("felix86", STAGE / "ipc/ipc-x86_64", False),
-        "native": ("native", STAGE / "ipc/ipc-rv64", False),
-    }
-    ipc = {}
-    for eng, (e, bpath, dsk) in ipc_bins.items():
-        if eng not in ENGINES:
-            continue
-        pipe_v, sock_v, exec_v, pchk, echk = [], [], [], [], []
-        for _ in range(TRIALS):
-            rc, dt, out, err = run_timed(
-                cmd_for(e, bpath, [], cpu=MULTI_CPUS, desktop=dsk),
-                env_for(e, qemu_desktop=dsk),
-                timeout=180,
-            )
-            txt = out.decode(errors="replace")
-            if rc == 0:
-                mp = re.search(r"pipe_mbs=([0-9.]+)\s+checksum=([0-9a-f]+)", txt)
-                ms = re.search(r"epoll_kops=([0-9.]+)\s+checksum=([0-9a-f]+)", txt)
-                me = re.search(r"exec_ops=([0-9.]+)", txt)
-                if mp and ms and me:
-                    pipe_v.append(float(mp.group(1)))
-                    pchk.append(mp.group(2))
-                    sock_v.append(float(ms.group(1)))
-                    echk.append(ms.group(2))
-                    exec_v.append(float(me.group(1)))
-        ipc[eng] = {
-            "pipe_mbs": round(statistics.median(pipe_v), 2) if pipe_v else None,
-            "epoll_kops": round(statistics.median(sock_v), 2) if sock_v else None,
-            "exec_ops": round(statistics.median(exec_v), 2) if exec_v else None,
-            "pipe_chk": pchk[0] if pchk else None,
-            "epoll_chk": echk[0] if echk else None,
-        }
-        print(
-            f"  {eng:8s}: pipe={ipc[eng]['pipe_mbs']} MiB/s  epoll={ipc[eng]['epoll_kops']} kop/s  exec={ipc[eng]['exec_ops']} op/s",
-            flush=True,
-        )
-    results["ipc"] = ipc
-    save_partial()
-
-# 6. Sysperf (tests/sysperf, multi-core cluster)
+# 5. Sysperf (tests/sysperf, multi-core cluster)
 if "sysperf" in SUITES:
     print(f"\n=== Sysperf (tests/sysperf, CPUs {MULTI_CPUS}) ===", flush=True)
     sp_args = ["--quick"] if QUICK else []
@@ -436,6 +390,157 @@ if "sysperf" in SUITES:
         sp[eng]["total_ms"] = tot
         print(f"  {eng:8s}: {len(sp[eng]['cases'])} cases, total={tot} ms, skips={list(skips.keys())}", flush=True)
     results["sysperf"] = sp
+    save_partial()
+
+# 7. UnixBench (tests/unixbench, 12 System Index workloads, 1-copy and multi-copy)
+if "unixbench" in SUITES:
+    import shutil
+    import tempfile as _ub_tmp
+    ub_copies_env = os.environ.get("CRAFT64_UNIXBENCH_COPIES", "")
+    if ub_copies_env:
+        ub_copies = [int(x) for x in ub_copies_env.split(",") if x.strip()]
+    else:
+        ub_copies = [1] if QUICK else ([1, MULTI_COUNT] if MULTI_COUNT > 1 else [1])
+    ub_dur_short = 2 if QUICK else 10
+    ub_dur_med = 3 if QUICK else 30
+    ub_dur_shell = 15 if QUICK else 60
+    ub_shared = STAGE / "unixbench/shared"
+    ub_tests = [
+        ("dhry2reg", "Dhrystone 2 using register variables", "dhry2reg", [str(ub_dur_short)], 116700.0, "lps"),
+        ("whetstone-double", "Double-Precision Whetstone", "whetstone-double", [], 55.0, "MWIPS"),
+        ("execl", "Execl Throughput", "execl", [str(ub_dur_med)], 43.0, "lps"),
+        ("fstime", "File Copy 1024 bufsize 2000 maxblocks", "fstime", ["-c", "-t", str(ub_dur_med), "-d", "@TMP@", "-b", "1024", "-m", "2000"], 3960.0, "KBps"),
+        ("fsbuffer", "File Copy 256 bufsize 500 maxblocks", "fstime", ["-c", "-t", str(ub_dur_med), "-d", "@TMP@", "-b", "256", "-m", "500"], 1655.0, "KBps"),
+        ("fsdisk", "File Copy 4096 bufsize 8000 maxblocks", "fstime", ["-c", "-t", str(ub_dur_med), "-d", "@TMP@", "-b", "4096", "-m", "8000"], 5800.0, "KBps"),
+        ("pipe", "Pipe Throughput", "pipe", [str(ub_dur_short)], 12440.0, "lps"),
+        ("context1", "Pipe-based Context Switching", "context1", [str(ub_dur_short)], 4000.0, "lps"),
+        ("spawn", "Process Creation", "spawn", [str(ub_dur_med)], 126.0, "lps"),
+        ("shell1", "Shell Scripts (1 concurrent)", "looper", [str(ub_dur_shell), "/bin/sh", str(ub_shared / "multi.sh"), "1"], 42.4, "lpm"),
+        ("shell8", "Shell Scripts (8 concurrent)", "looper", [str(ub_dur_shell), "/bin/sh", str(ub_shared / "multi.sh"), "8"], 6.0, "lpm"),
+        ("syscall", "System Call Overhead", "syscall", [str(ub_dur_short)], 15000.0, "lps"),
+    ]
+    ub_engines = {
+        "native": ("native", STAGE / "unixbench/rv64", False),
+        "craft64": ("craft64", STAGE / "unixbench/aarch64", True),
+        "qemu": ("qemu", STAGE / "unixbench/aarch64", True),
+        "box64": ("box64", STAGE / "unixbench/x86_64", False),
+        "felix86": ("felix86", STAGE / "unixbench/x86_64", False),
+    }
+
+    def parse_ub_output(raw_bytes, wall_s):
+        txt = raw_bytes.decode(errors="replace")
+        counts = re.findall(r"^COUNT\|([0-9.]+)\|([0-9.]+)\|(\S+)", txt, re.M)
+        times = re.findall(r"^TIME\|([0-9.]+)", txt, re.M)
+        if not counts:
+            return None
+        val, tbase, unit = float(counts[-1][0]), float(counts[-1][1]), counts[-1][2]
+        elapsed = float(times[-1]) if times else wall_s
+        if elapsed <= 0.0:
+            return None
+        return val, tbase, elapsed, unit
+
+    def run_ub_copies(eng, e, bdir, dsk, tname, prog, raw_args, copies, cpu_spec):
+        # Prevent cross-ISA host-shell cheating on engines without guest /bin/sh execve support.
+        if tname in ("shell1", "shell8") and e in ("qemu", "box64"):
+            return None, "SKIP_NO_GUEST_SH"
+        if tname == "execl" and e == "qemu":
+            return None, "SKIP_NO_QEMU_EXECVE"
+        if tname in ("shell1", "shell8") and e == "craft64" and not (Path(DESKTOP_ROOTFS) / "bin/sh").exists():
+            return None, "SKIP_NO_ROOTFS_SH"
+        if tname in ("shell1", "shell8") and e == "felix86" and not (Path(X86_ROOTFS) / "bin/sh").exists():
+            return None, "SKIP_NO_X86_SH"
+        bpath = bdir / prog
+        if not bpath.exists():
+            return None, "MISSING_BIN"
+        from concurrent.futures import ThreadPoolExecutor
+        timeout_s = max(180, ub_dur_shell * 6)
+        samples = []
+        for _ in range(TRIALS):
+            if prog == "fstime":
+                os.sync()
+            wdirs = []
+            try:
+                def launch_one(ci):
+                    wd = Path(_ub_tmp.mkdtemp(prefix=f"ub-{tname}-{ci}-"))
+                    wdirs.append(wd)
+                    if tname in ("shell1", "shell8"):
+                        shutil.copy2(ub_shared / "sort.src", wd / "sort.src")
+                    args = [str(wd) if a == "@TMP@" else a for a in raw_args]
+                    env = env_for(e, qemu_desktop=dsk)
+                    env["UB_BINDIR"] = str(ub_shared if tname in ("shell1", "shell8") else bdir)
+                    cmd = cmd_for(e, bpath, args, cpu=cpu_spec, desktop=dsk)
+                    t0 = time.monotonic()
+                    p = subprocess.Popen(cmd, env=env, cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+                    try:
+                        out, err = p.communicate(timeout=timeout_s)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.communicate()
+                        return None
+                    wall_s = time.monotonic() - t0
+                    if p.returncode != 0:
+                        return None
+                    return parse_ub_output(out + b"\n" + err, wall_s)
+
+                with ThreadPoolExecutor(max_workers=copies) as ex:
+                    res_list = list(ex.map(launch_one, range(copies)))
+                if all(r is not None for r in res_list):
+                    total_count = sum(r[0] for r in res_list)
+                    tbase = res_list[0][1]
+                    mean_elap = sum(r[2] for r in res_list) / copies
+                    rate = (total_count / (mean_elap / tbase)) if tbase > 0.0 else total_count
+                    if rate > 0.0:
+                        samples.append(rate)
+            finally:
+                for wd in wdirs:
+                    shutil.rmtree(wd, ignore_errors=True)
+        if not samples:
+            return None, "FAIL"
+        return round(statistics.median(samples), 2), "OK"
+
+    ub_res = {"copies": ub_copies, "baselines": {t[0]: {"label": t[1], "baseline": t[4], "unit": t[5]} for t in ub_tests}, "runs": {}}
+    for copies in ub_copies:
+        ckey = f"{copies}C"
+        cpu_spec = SINGLE_CPU if copies == 1 else MULTI_CPUS
+        print(f"\n=== UnixBench System Index ({copies} copy/copies, CPUs {cpu_spec}) ===", flush=True)
+        ub_res["runs"][ckey] = {}
+        for eng, (e, bdir, dsk) in ub_engines.items():
+            if eng not in ENGINES:
+                continue
+            cases = {}
+            idx_all = []
+            idx_bin = []
+            idx_c9 = []
+            for tname, label, prog, raw_args, base, unit in ub_tests:
+                rate, st = run_ub_copies(eng, e, bdir, dsk, tname, prog, raw_args, copies, cpu_spec)
+                idx = round((rate / base) * 10.0, 2) if rate else None
+                cases[tname] = {"score": rate, "index": idx, "unit": unit, "status": st}
+                if rate:
+                    idx_all.append(rate / base)
+                    if tname not in ("shell1", "shell8"):
+                        idx_bin.append(rate / base)
+                    if tname not in ("shell1", "shell8", "execl"):
+                        idx_c9.append(rate / base)
+            sys_idx = round(math.exp(sum(math.log(x) for x in idx_all) / len(idx_all)) * 10.0, 1) if len(idx_all) == len(ub_tests) else None
+            bin_idx = round(math.exp(sum(math.log(x) for x in idx_bin) / len(idx_bin)) * 10.0, 1) if len(idx_bin) == 10 else None
+            c9_idx = round(math.exp(sum(math.log(x) for x in idx_c9) / len(idx_c9)) * 10.0, 1) if len(idx_c9) == 9 else None
+            part_idx = round(math.exp(sum(math.log(x) for x in idx_all) / len(idx_all)) * 10.0, 1) if idx_all else None
+            ub_res["runs"][ckey][eng] = {
+                "cases": cases,
+                "system_index": sys_idx,
+                "binary_index": bin_idx,
+                "common9_index": c9_idx,
+                "partial_index": part_idx,
+                "passed": len(idx_all),
+            }
+            print(
+                f"  {eng:8s} ({ckey}): passed={len(idx_all)}/12  system_index={sys_idx}  binary_index={bin_idx}  common9={c9_idx}  "
+                f"dhry={cases['dhry2reg']['score']}  whet={cases['whetstone-double']['score']}  "
+                f"execl={cases['execl']['score']}  shell1={cases['shell1']['score']}",
+                flush=True,
+            )
+    results["unixbench"] = ub_res
+    save_partial()
 
 out_path = STAGE / "results.json"
 out_path.write_text(json.dumps(results, indent=2))
@@ -451,10 +556,10 @@ def run_local(cmd: list[str], cwd: Path | None = None) -> None:
 def build_local_benchmarks(suites: set[str]) -> None:
 	if "mt" in suites:
 		run_local(["make", "-C", str(REPO_ROOT / "tests/mt"), "all", "x86_64"])
-	if "ipc" in suites:
-		run_local(["make", "-C", str(REPO_ROOT / "tests/ipc"), "all", "x86_64"])
 	if "sysperf" in suites:
 		run_local(["make", "-C", str(REPO_ROOT / "tests/sysperf"), "aarch64", "rv64", "x86_64"])
+	if "unixbench" in suites:
+		run_local(["make", "-C", str(REPO_ROOT / "tests/unixbench"), "all", "x86_64"])
 	if "neon" in suites:
 		run_local([
 			"make", "-C", str(REPO_ROOT / "tests/neon"),
@@ -529,23 +634,6 @@ def print_summary(data: dict) -> None:
 					f"{fmt_ratio(c64, vals['qemu'], True)} | {fmt_ratio(c64, vals['box64'], True)} | {fmt_ratio(c64, vals['felix86'], True)} | {fmt_pct(c64, vals['native'], True)} |"
 				)
 
-	if "ipc" in data:
-		ipc = data["ipc"]
-		print(f"\n#### IPC (tests/ipc, CPUs {mcpus}, higher is better)")
-		print("| Workload | Unit | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
-		print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-		for key, label, unit in [
-			("pipe_mbs", "pipe2 + fork (8 MiB)", "MiB/s"),
-			("epoll_kops", "socketpair + epoll + eventfd (4k)", "kop/s"),
-			("exec_ops", "fork + dup3 + execve (10x)", "op/s"),
-		]:
-			vals = {e: (ipc.get(e) or {}).get(key) for e in ("craft64", "qemu", "box64", "felix86", "native")}
-			c64 = vals["craft64"]
-			print(
-				f"| {label} | {unit} | {c64} | {vals['qemu']} | {vals['box64']} | {vals['felix86']} | {vals['native']} | "
-				f"{fmt_ratio(c64, vals['qemu'], True)} | {fmt_ratio(c64, vals['box64'], True)} | {fmt_ratio(c64, vals['felix86'], True)} | {fmt_pct(c64, vals['native'], True)} |"
-			)
-
 	if "sysperf" in data:
 		sp = data["sysperf"]
 		native_cases = (sp.get("native") or {}).get("cases", {})
@@ -574,17 +662,46 @@ def print_summary(data: dict) -> None:
 			f"**{fmt_ratio(c64t, tots['qemu'])}** | **{fmt_ratio(c64t, tots['box64'])}** | **{fmt_ratio(c64t, tots['felix86'])}** | **{fmt_pct(c64t, tots['native'])}** |"
 		)
 
+	if "unixbench" in data:
+		ub = data["unixbench"]
+		bases = ub.get("baselines", {})
+		def _ubv(v):
+			return "-" if v is None else str(v)
+		for ckey, eruns in (ub.get("runs") or {}).items():
+			print(f"\n#### UnixBench System Index ({ckey}, higher is better)")
+			print("| Workload | Unit | craft64 | QEMU | box64 | felix86 | Native RV64 | vs QEMU | vs box64 | vs felix86 | % Native |")
+			print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+			for tname, binfo in bases.items():
+				vals = {e: (((eruns.get(e) or {}).get("cases") or {}).get(tname) or {}).get("score") for e in ("craft64", "qemu", "box64", "felix86", "native")}
+				c64 = vals["craft64"]
+				print(
+					f"| {binfo['label']} | {binfo['unit']} | {_ubv(c64)} | {_ubv(vals['qemu'])} | {_ubv(vals['box64'])} | {_ubv(vals['felix86'])} | {_ubv(vals['native'])} | "
+					f"{fmt_ratio(c64, vals['qemu'], True)} | {fmt_ratio(c64, vals['box64'], True)} | {fmt_ratio(c64, vals['felix86'], True)} | {fmt_pct(c64, vals['native'], True)} |"
+				)
+			for idx_key, idx_label in (
+				("common9_index", "Common Binary Index (9 tests)"),
+				("binary_index", "Binary Index (10 tests)"),
+				("system_index", "System Benchmarks Index (12 tests)"),
+			):
+				vals = {e: (eruns.get(e) or {}).get(idx_key) for e in ("craft64", "qemu", "box64", "felix86", "native")}
+				c64 = vals["craft64"]
+				print(
+					f"| **{idx_label}** | index | **{_ubv(c64)}** | **{_ubv(vals['qemu'])}** | **{_ubv(vals['box64'])}** | **{_ubv(vals['felix86'])}** | **{_ubv(vals['native'])}** | "
+					f"**{fmt_ratio(c64, vals['qemu'], True)}** | **{fmt_ratio(c64, vals['box64'], True)}** | **{fmt_ratio(c64, vals['felix86'], True)}** | **{fmt_pct(c64, vals['native'], True)}** |"
+				)
+
 
 def main() -> int:
 	ap = argparse.ArgumentParser(description="Run CRaft64 physical RV64 cross-translator benchmarks.")
 	ap.add_argument("--host", default=os.environ.get("RV64_HOST", ""),
 					help="SSH host for physical RV64 board (or set RV64_HOST)")
-	ap.add_argument("--suites", default="coremark,neon,mt,ipc,sysperf", help="Comma-separated suites (coremark,neon,embench,mt,ipc,sysperf)")
+	ap.add_argument("--suites", default="coremark,unixbench,neon,mt,sysperf", help="Comma-separated suites (coremark,unixbench,embench,neon,mt,sysperf)")
 	ap.add_argument("--engines", default="craft64,qemu,box64,felix86,native", help="Comma-separated engines (craft64,qemu,box64,felix86,native)")
 	ap.add_argument("--trials", type=int, default=3, help="Trials per benchmark (default: 3)")
 	ap.add_argument("--quick", action="store_true", help="Short smoke mode")
 	ap.add_argument("--no-build", action="store_true", help="Skip local benchmark compilation")
 	ap.add_argument("--mt-iters", default="", help="Override tests/mt compute iterations")
+	ap.add_argument("--unixbench-copies", default="", help="Comma-separated UnixBench copy counts (default: 1,<multi-cpus>)")
 	ap.add_argument("--single-cpu", default="", help="Pin single-core runs to this CPU ID (default: auto)")
 	ap.add_argument("--multi-cpus", default="", help="Pin multi-core runs to this CPU list/range (default: auto)")
 	ap.add_argument("--out", default=str(REPO_ROOT / "build/bench/rv64-suite-results.json"), help="Local JSON output path")
@@ -603,13 +720,11 @@ def main() -> int:
 		runner_path.write_text(REMOTE_RUNNER)
 		runner_path.chmod(0o755)
 
-		run_local(["ssh", args.host, f"rm -rf {remote_stage} && mkdir -p {remote_stage}/mt {remote_stage}/ipc {remote_stage}/sysperf {remote_stage}/neon {remote_stage}/x86_64-libs"])
+		run_local(["ssh", args.host, f"rm -rf {remote_stage} && mkdir -p {remote_stage}/mt {remote_stage}/sysperf {remote_stage}/neon {remote_stage}/x86_64-libs {remote_stage}/unixbench/aarch64 {remote_stage}/unixbench/rv64 {remote_stage}/unixbench/x86_64 {remote_stage}/unixbench/shared"])
 		run_local(["scp", "-q", str(runner_path), f"{args.host}:{remote_stage}/run_remote.py"])
 
 		if "mt" in suites:
 			run_local(["scp", "-q", *[str(REPO_ROOT / f"build/bench/mt/mt-{a}") for a in ("aarch64", "rv64", "x86_64")], f"{args.host}:{remote_stage}/mt/"])
-		if "ipc" in suites:
-			run_local(["scp", "-q", *[str(REPO_ROOT / f"build/bench/ipc/ipc-{a}") for a in ("aarch64", "rv64", "x86_64")], f"{args.host}:{remote_stage}/ipc/"])
 		if "sysperf" in suites:
 			run_local(["scp", "-q", *[str(REPO_ROOT / f"build/bench/sysperf/sysperf-{a}") for a in ("aarch64", "rv64", "x86_64")], f"{args.host}:{remote_stage}/sysperf/"])
 			x86_libs = [
@@ -629,11 +744,19 @@ def main() -> int:
 				run_local(["scp", "-q", *[str(f) for f in lib_stage.iterdir()], f"{args.host}:{remote_stage}/x86_64-libs/"])
 		if "neon" in suites:
 			run_local(["scp", "-q", *[str(REPO_ROOT / f"build/neon/{b}") for b in ("guest-long", "guest-steady", "native-long", "native-steady")], f"{args.host}:{remote_stage}/neon/"])
+		if "unixbench" in suites:
+			ub_root = REPO_ROOT / "build/bench/unixbench"
+			for sub in ("aarch64", "rv64", "x86_64", "shared"):
+				files = sorted(str(p) for p in (ub_root / sub).iterdir() if p.is_file())
+				if files:
+					run_local(["scp", "-q", *files, f"{args.host}:{remote_stage}/unixbench/{sub}/"])
 
 	try:
 		env_parts = []
 		if args.mt_iters:
 			env_parts.append(f"CRAFT64_MT_ITERS={shlex.quote(args.mt_iters)}")
+		if args.unixbench_copies:
+			env_parts.append(f"CRAFT64_UNIXBENCH_COPIES={shlex.quote(args.unixbench_copies)}")
 		if args.single_cpu:
 			env_parts.append(f"CRAFT64_BENCH_SINGLE_CPU={shlex.quote(args.single_cpu)}")
 		if args.multi_cpus:

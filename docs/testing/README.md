@@ -13,7 +13,7 @@ CRaft64 treats translation correctness, signal-safe fault recovery, W^X integrit
 | **5. Multi-Tier RV64 Matrix** | Cross-compiled unit, desktop, and smoke suites verified across RV64GC, RVA22 (`Zba`/`Zbb`/`Zbs`), RVA23 (`Zicond`), and RVV 1.0 (`VLEN=128` and `VLEN=256`), plus offline native RV64 kits | `rv64-test`, `rv64-desktop-test`, `rv64-kit` |
 | **6. Formal Verification** | 62 dual-solver (`z3` + `cvc5`) `QF_BV` SMT proofs covering flags, lowering, memory/TLB safety, RVV/NEON identities, encodings, and lock-free concurrency, plus exhaustive C23 implementation bridge checks | `formal` |
 | **7. Fuzzing** | 5 Clang libFuzzer targets under ASan+UBSan and a multi-threaded native RV64 differential fuzzer covering expanded scalar/FP/NEON/atomic/crypto pools, multi-block CFGs, and concurrent shared-JIT threads | `fuzz-smoke`, `rv64-fuzz-smoke` |
-| **8. Benchmarks & Hygiene** | Micro-benchmarks, CoreMark, Embench, NEON/RVV, syscall latency (`sysperf`), paired A/B comparisons, tab-indentation/link/contract/privacy audits | `bench`, `doc-check` |
+| **8. Benchmarks & Hygiene** | Micro-benchmarks, CoreMark, Embench, UnixBench, NEON/RVV, syscall latency (`sysperf`), paired A/B comparisons, tab-indentation/link/contract/privacy audits | `bench`, `unixbench-test`, `doc-check` |
 
 ## Directory Layout (`tests/`)
 
@@ -24,10 +24,10 @@ CRaft64 treats translation correctness, signal-safe fault recovery, W^X integrit
 | `tests/integration/` | End-to-end runners for packaged RV64 smoke (`rv64-smoke.sh`) and wire-artifact cross-version verification (`wire.sh`) |
 | `tests/formal/` | Dual-solver Z3 + cvc5 SMT-LIB2 theorem prover (`prove.py`) and exhaustive C23 implementation invariant checker (`check_impl.c`) |
 | `tests/fuzz/` | Five Clang libFuzzer harnesses, shared structured AArch64/CFG generator (`fuzz_gen.h`), native RV64 differential/MT fuzzer (`rv64_diff_fuzz.c`), and fleet orchestrator (`fleet.sh`) |
-| `tests/bench/` | Reproducible benchmark runners (`rv64-suite.py`, `measure.py`, `scalar-pairs.py`) |
+| `tests/bench/` | Reproducible benchmark runners (`rv64-suite.py`, `measure.py`) |
 | `tests/concurrency/` | Multi-threaded desktop concurrency, futex, signal, and `fork`/`exec` stress tests |
 | `tests/apps/`, `tests/games/`, `tests/weixin/` | Desktop application, FEX/game, and runtime compatibility smoke scripts |
-| `tests/coremark/`, `tests/embench/`, `tests/neon/`, `tests/sysperf/` | Guest AArch64 benchmark workloads (CPU, vector, and syscall/IPC latency) |
+| `tests/coremark/`, `tests/embench/`, `tests/unixbench/`, `tests/neon/`, `tests/sysperf/` | Guest AArch64 benchmark workloads (CPU, OS/system index, vector, and syscall/IPC latency) |
 | `tests/ipc/`, `tests/mt/`, `tests/compiler/` | Targeted integration fixtures for worker IPC, threading, and AOT/JIT compilation |
 | `tests/fixtures/` | Cross-compiled AArch64 ELF and raw instruction fixtures consumed by unit, oracle, and integration suites |
 | `tests/cli.sh` | CLI option, environment variable, AOT cache, and exit-status integration tests |

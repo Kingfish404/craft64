@@ -311,7 +311,8 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		/* FCVTL/N use length to select the half. All four stay in Q registers. */
 		bool is_128 = has_rvv && (native_crypto || (h.count && h.size == 16) ||
 						(!h.count && (h.length == 16 || h.id == C64_H_VFP_PRECISION) &&
-						rv_vector_form(&h) && !rv_v_scalar_fp_form(&h)));
+						(rv_vector_form(&h) || (rv_has(e, C64_ZVFH) && rv_zvfh_form(&h))) &&
+						!rv_v_scalar_fp_form(&h)));
 		if (is_128) {
 			vec_read |= h.effects.read_vec;
 			/* A preceding indexed load already made its Q register dirty.
@@ -347,7 +348,10 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 					sfp_f32 |= bit;
 			}
 		} else if (!h.count && rv_v_scalar_fp_form(&h) && h.id != C64_H_INS_GPR &&
-					h.id != C64_H_INS_ELEMENT && h.id != C64_H_FCSEL && h.id != C64_H_FCCMP) {
+					h.id != C64_H_INS_ELEMENT && h.id != C64_H_FCSEL && h.id != C64_H_FCCMP &&
+					h.id != C64_H_HIGH_TO_X && h.id != C64_H_X_TO_HIGH &&
+					h.id != C64_H_FADDP_SCALAR && h.id != C64_H_VFMUL_ELEM &&
+					h.id != C64_H_VFMLA_ELEM && h.id != C64_H_VFMLS_ELEM) {
 			if (h.id == C64_H_FCVT_TO_S) {
 				uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
 				sfp_live_in |= rb & ~sfp_written;
@@ -379,7 +383,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 					sfp_f64 |= rv | wv;
 				else
 					sfp_f32 |= rv | wv;
-				if (rv_sfp_batchable(h.id) && i + 1 < u->instructions &&
+				if (!rv_has(e, C64_FAST_FP) && rv_sfp_batchable(h.id) && i + 1 < u->instructions &&
 					u->origins[i + 1].opcode == C64_OP_SIMD) {
 					c64_helper nh = {0};
 					if (rv_classify_helper(u->origins[i + 1].word, &nh) &&
@@ -392,7 +396,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			sfp_bad |= h.effects.read_vec | h.effects.write_vec;
 		}
 	}
-	e->loop_defers_fflags = !reads_fpsr;
+	e->loop_defers_fflags = !reads_fpsr && !rv_has(e, C64_FAST_FP);
 	if (has_vxsat && !reads_fpsr) {
 		e->loop_defers_vxsat = true;
 		rv_put(e, rv_csr(0, 5, 0, 0x009)); /* clear vxsat once before loop entry */
