@@ -100,6 +100,7 @@ typedef struct {
 		bool sync_exit, flush_fflags, flush_vxsat, defer_flag, saved_nx, replay_fail;
 		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
 	} vec_cold[C64_BLOCK_INSNS];
+	uint16_t sve_p_checked[8];
 	uint32_t last[RV_VALUES], uses[RV_VALUES];
 	struct rv_pattern {
 		rv_scalar_op op;

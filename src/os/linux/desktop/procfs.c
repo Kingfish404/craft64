@@ -224,10 +224,16 @@ static int guest_cpuinfo(void) {
 	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
 	bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
 								!strcmp(base_env, "true"));
+	const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
+	bool want_sve =
+		sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
 	const char *features = baseline
 		? "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp"
-		: "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
-		"sve dit uscat ilrcpc flagm sb sve2 flagm2 frint svei8mm svebf16 i8mm bf16 rng mops hbc";
+		: want_sve
+			? "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
+				"sve dit uscat ilrcpc flagm sb sve2 flagm2 frint svei8mm svebf16 i8mm bf16 rng mops hbc"
+			: "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
+				"dit uscat ilrcpc flagm sb flagm2 frint i8mm bf16 rng mops hbc";
 	for (long i = 0; i < ncpu; ++i) {
 		fprintf(f,
 				"processor\t: %ld\n"

@@ -41,7 +41,7 @@ static uint32_t available_cpus(void) {
 
 c64_host_caps c64_host_capabilities(void) {
 	unsigned isa = 0, ext = 0, vlenb = 0;
-	bool fast_lui_mem = false;
+	bool fast_lui_mem = false, zvfh = false;
 #if defined(__riscv)
 	bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
 #endif
@@ -62,6 +62,8 @@ c64_host_caps c64_host_capabilities(void) {
 		if ((p.value & ((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) ==
 			((UINT64_C(1) << 18) | (UINT64_C(1) << 21) | (UINT64_C(1) << 22))) /* Zvbc+Zvkned+Zvknha */
 			ext |= C64_ZVCRYPTO;
+		if (p.value & (UINT64_C(1) << 30)) /* Zvfh */
+			zvfh = true;
 		if (p.value & (UINT64_C(1) << 35))
 			isa |= C64_ZICOND;
 		if (p.value & (UINT64_C(1) << 32))
@@ -109,11 +111,14 @@ c64_host_caps c64_host_capabilities(void) {
 		ext = 0;
 		vlenb = 0;
 	}
-	if (!vlenb)
+	if (!vlenb) {
 		ext &= ~(unsigned)(C64_ZVBB | C64_ZVCRYPTO);
+		zvfh = false;
+	}
 	if (override && !strcmp(override, "rva22")) {
 		isa = C64_ZBA | C64_ZBB | C64_ZBS;
 		ext &= ~(unsigned)(C64_ZBC | C64_ZVBB | C64_ZVCRYPTO);
+		zvfh = false;
 	} else if (override && !strcmp(override, "rva23")) {
 		isa = C64_SCALAR_ISA;
 	}
@@ -123,6 +128,7 @@ c64_host_caps c64_host_capabilities(void) {
 							.vlenb = vlenb,
 							.probed_isa = probed,
 							.available_cpus = available_cpus(),
-							.fast_lui_mem = fast_lui_mem};
+							.fast_lui_mem = fast_lui_mem,
+							.zvfh = zvfh};
 }
 #endif

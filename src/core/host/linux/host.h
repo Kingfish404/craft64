@@ -9,7 +9,7 @@ enum {
 
 typedef struct {
 	uint32_t available_cpus, scalar_isa, probed_isa, ext_isa, vlenb;
-	bool fast_lui_mem;
+	bool fast_lui_mem, zvfh;
 } c64_host_caps;
 
 c64_host_caps c64_host_capabilities(void);

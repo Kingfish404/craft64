@@ -69,6 +69,13 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			return false;
 		c64_helper h;
 		if (c64_helper_classify(a->key.source[i], &h)) {
+			c64_helper nh;
+			unsigned pg;
+			uint16_t pmask;
+			if (rv_sve_as_neon(&h, &nh, &pg, &pmask) &&
+				(a->key.flags & (C64_CHAIN | C64_DIRECT_VA | C64_GUARD)) ==
+					(C64_CHAIN | C64_DIRECT_VA | C64_GUARD))
+				h = nh;
 			if (rv_atomic_form(&h, a->key.flags)) {
 				if (h.id != C64_H_DMB && h.id != C64_H_DSB && h.id != C64_H_ISB &&
 					h.id != C64_H_CLREX && h.id != C64_H_READ_TLS && h.id != C64_H_WRITE_TLS &&

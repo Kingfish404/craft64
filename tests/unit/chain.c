@@ -629,6 +629,30 @@ static void exclusive_mixed_paths(void) {
 		C64_CHECK(c64_vm_read(e->vm, 0x20000, buf, 4, nullptr) == C64_OK && c64_load_le32(buf) == after);
 		c64_engine_destroy(e);
 	}
+	/* TBI0-tagged LDXRB/STXRB matches untagged exclusive_address; bit-55-set address does not. */
+	{
+		const uint32_t tbi[] = {0x085f7c40u, 0x08117c41u, 0xd4000001u}; /* ldxrb w0,[x2]; stxrb w17,w1,[x2]; svc */
+		c64_engine *e = PROGRAM(tbi);
+		C64_REQUIRE(e && data_page(e) && write_word(e, 0x20000, 0x11223344u) && native(e, false, C64_VA_BIASED));
+		e->context.x[1] = 0x7au;
+		e->context.x[2] = UINT64_C(0x8000000000020001);
+		e->context.x[17] = 99u;
+		C64_CHECK(run(e, 16).kind == C64_EXIT_SYSCALL && e->context.x[0] == 0x33u && !e->context.x[17]);
+		uint8_t buf[4] = {0};
+		C64_CHECK(c64_vm_read(e->vm, 0x20000, buf, 4, nullptr) == C64_OK && buf[1] == 0x7au);
+		/* Now seed a valid monitor at 0x20001, then attempt STXRB with bit 55 set: must return status=1. */
+		e->context.pc.value = 0x40004;
+		e->reservation.size = 1;
+		e->reservation.value = 0x7au;
+		e->reservation.epoch = e->vm->mutation;
+		e->context.exclusive_address = 0x20001;
+		e->context.x[1] = 0x55u;
+		e->context.x[2] = UINT64_C(0x0080000000020001);
+		e->context.x[17] = 0u;
+		C64_CHECK(run(e, 16).kind == C64_EXIT_SYSCALL && e->context.x[17] == 1u);
+		C64_CHECK(c64_vm_read(e->vm, 0x20000, buf, 4, nullptr) == C64_OK && buf[1] == 0x7au);
+		c64_engine_destroy(e);
+	}
 }
 static uint64_t host_callback_driver(uint64_t (*cb)(uint64_t, uint64_t), uint64_t a, uint64_t b) {
 	return cb ? cb(a, b) + 100u : 0u;

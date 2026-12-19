@@ -127,6 +127,13 @@ c64_report_view c64_interpret(c64_engine *e, const c64_ir *u, c64_arena *scratch
 	return c64_interpret_verified(e, u, scratch, budget);
 }
 
+c64_exit_kind c64_execute_helper_fast(c64_engine *e, const c64_helper *helper, c64_fault *fault) {
+	c64_exit_kind kind = c64_helper_execute_verified(&e->exec, helper, fault);
+	if (kind == C64_EXIT_BLOCK)
+		e->context.pc.value += 4;
+	return kind;
+}
+
 c64_report_view c64_execute_helper(c64_engine *e, const c64_helper *helper) {
 	c64_guest_pc pc = e->context.pc;
 	c64_fault fault = {0};
@@ -137,6 +144,10 @@ c64_report_view c64_execute_helper(c64_engine *e, const c64_helper *helper) {
 		c64_boundary(e, kind, (kind == C64_EXIT_BLOCK || kind == C64_EXIT_BRANCH) ? 1u : 0u);
 	exit.fault = fault;
 	return c64_instruction_exit(exit, pc, helper->word);
+}
+
+void c64_interp_set_fp_caps(bool rvv, bool zvfh) {
+	c64_fp_set_caps(rvv, zvfh);
 }
 
 void c64_interp_crypto(c64_engine *e, uint32_t word, c64_helper_id id) {

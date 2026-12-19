@@ -73,7 +73,7 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&
-				c64_helper_classify(u->origins[i].word, &h) &&
+				rv_classify_helper(u->origins[i].word, &h) &&
 				((!h.load && h.count > 1) || (strict_align && h.count && h.size > 1)) &&
 				h.rn == 31 && !h.register_post && h.address_mode != C64_ADDR_REGISTER) {
 				unsigned req = (!h.load && h.count > 1)

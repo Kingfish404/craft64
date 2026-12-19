@@ -93,6 +93,11 @@ static c64_status acquire_trampoline(c64_jit *j) {
 	return C64_OK;
 }
 
+static uint64_t next_jit_instance_id(void) {
+	static uint64_t seq = 1;
+	return __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+}
+
 static bool alloc_cache(c64_jit *j, unsigned sets, unsigned ways) {
 	size_t total = (size_t)sets * ways;
 	j->set_count = sets;
@@ -122,6 +127,7 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 		c64_jit_destroy(j);
 		return C64_ERR_NOMEM;
 	}
+	j->instance_id = next_jit_instance_id();
 	uint64_t avail = c64_host_memory_available();
 	j->max_sets = avail >= (UINT64_C(4) << 30) ? C64_CACHE_SETS * 2u : C64_CACHE_SETS;
 	j->is_worker = false;
@@ -148,6 +154,7 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	j->use_memo = run->cache_mode != C64_CACHE_OFF;
 	j->va_mode = run->va_mode;
 	c64_host_caps caps = c64_host_capabilities();
+	c64_interp_set_fp_caps(caps.vlenb >= C64_RVV_MIN_VLENB, caps.zvfh);
 	j->isa = caps.scalar_isa | caps.ext_isa | (caps.vlenb ? C64_RVV : 0u) |
 			(caps.fast_lui_mem ? C64_FAST_LUI_MEM : 0u);
 	if (!c64_signals_enable())
@@ -240,6 +247,7 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 		c64_jit_destroy(j);
 		return C64_ERR_NOMEM;
 	}
+	j->instance_id = next_jit_instance_id();
 	j->max_sets = sets;
 	j->is_worker = true;
 	j->exact = parent->exact;
@@ -336,6 +344,89 @@ c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *b, unsigned count, c64
 		*out = p;
 	}
 	return st;
+}
+
+static bool burst_step_scalar(c64_engine *e, uint64_t pc) {
+	c64_vm *vm = e->vm;
+	if (!vm->direct.mapping || !vm->direct.permissions || (pc & 3u) != 0 ||
+		pc >= c64_vm_aperture(vm))
+		return false;
+	if ((__atomic_load_n(&vm->direct.permissions[pc >> 12], __ATOMIC_ACQUIRE) &
+		(C64_PERM_EXEC | C64_PERM_READ)) != (C64_PERM_EXEC | C64_PERM_READ))
+		return false;
+	uint32_t w;
+	memcpy(&w, (const void *)(vm->direct.bias + pc), sizeof(w));
+	c64_guest_context *c = &e->context;
+	if ((w & 0xff800000u) == 0x91000000u) { /* ADD Xd, Xn, #imm12{, LSL #12} */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		if (rd >= 31u || rn >= 31u)
+			return false;
+		uint64_t imm = (uint64_t)((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
+		c->x[rd] = c->x[rn] + imm;
+		c->pc.value = pc + 4u;
+		return true;
+	}
+	if ((w & 0xff800000u) == 0xd1000000u) { /* SUB Xd, Xn, #imm12{, LSL #12} */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		if (rd >= 31u || rn >= 31u)
+			return false;
+		uint64_t imm = (uint64_t)((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
+		c->x[rd] = c->x[rn] - imm;
+		c->pc.value = pc + 4u;
+		return true;
+	}
+	if ((w & 0xffe00000u) == 0x8b000000u) { /* ADD Xd, Xn, Xm{, LSL #imm6} */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+		unsigned imm6 = (w >> 10) & 63u;
+		if (rd >= 31u || rn >= 31u || rm >= 31u)
+			return false;
+		c->x[rd] = c->x[rn] + (c->x[rm] << imm6);
+		c->pc.value = pc + 4u;
+		return true;
+	}
+	if ((w & 0xffe00000u) == 0xeb000000u || (w & 0xff800000u) == 0xf1000000u) { /* SUBS / CMP */
+		bool is_imm = (w & 0xff800000u) == 0xf1000000u;
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		if (rn >= 31u)
+			return false;
+		uint64_t a = c->x[rn], b;
+		if (is_imm) {
+			b = (uint64_t)((w >> 10) & 0xfffu) << (((w >> 22) & 1u) ? 12u : 0u);
+		} else {
+			unsigned rm = (w >> 16) & 31u;
+			if (rm >= 31u)
+				return false;
+			b = c->x[rm] << ((w >> 10) & 63u);
+		}
+		uint64_t r = a - b;
+		uint32_t nzcv = 0;
+		if (r >> 63)
+			nzcv |= 0x80000000u;
+		if (!r)
+			nzcv |= 0x40000000u;
+		if (a >= b)
+			nzcv |= 0x20000000u;
+		if (((a ^ b) & (a ^ r)) >> 63)
+			nzcv |= 0x10000000u;
+		c->nzcv = nzcv;
+		if (rd < 31u)
+			c->x[rd] = r;
+		c->pc.value = pc + 4u;
+		return true;
+	}
+	if ((w & 0xff000010u) == 0x54000000u) { /* B.cond */
+		c64_condition cond = (c64_condition)(w & 15u);
+		int64_t off = (int64_t)c64_sign_extend((w >> 5) & 0x7ffffu, 19u) * 4;
+		if (c64_condition_holds(cond, c->nzcv)) {
+			if (off < -4096 || off > 4096)
+				return false;
+			c->pc.value = pc + (uint64_t)off;
+		} else {
+			c->pc.value = pc + 4u;
+		}
+		return true;
+	}
+	return false;
 }
 
 static c64_report_view fallback(c64_jit *j, c64_report_view v, bool helper) {
@@ -478,6 +569,11 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
 		bool fp_fz = !exact && e->context.fpcr != 0 &&
 					(e->context.fpcr & ~UINT32_C(0x03000000)) == 0;
+		static thread_local struct {
+			uint64_t jit_id, pc, mapping_epoch, code_epoch, shared_inval_epoch;
+			unsigned flags;
+			c64_helper h;
+		} neg_cache[512];
 		if (!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
@@ -495,6 +591,66 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				entry = ce->entry;
 				if (c64_shared_rx_has_pending(j->shared))
 					c64_shared_rx_flush_pending(j->shared);
+			} else if (!ce && !prof &&
+						j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared)) {
+				unsigned nslot = (unsigned)((pc >> 2) & 511u);
+				if (neg_cache[nslot].jit_id == j->instance_id && neg_cache[nslot].pc == pc &&
+					neg_cache[nslot].mapping_epoch == j->mapping_epoch &&
+					neg_cache[nslot].code_epoch == j->code_epoch &&
+					neg_cache[nslot].shared_inval_epoch == j->shared_inval_epoch &&
+					neg_cache[nslot].flags == j->flags) {
+					unsigned scalar_streak = 0;
+					for (unsigned burst = 0; burst < 256u; ++burst) {
+						c64_guest_pc hpc = e->context.pc;
+						c64_fault hfault = {0};
+						c64_exit_kind hk =
+							c64_execute_helper_fast(e, &neg_cache[nslot].h, &hfault);
+						if (hk == C64_EXIT_BLOCK) {
+							++total_retired;
+							if (!open_budget && total_retired >= limit)
+								return c64_instruction_exit(c64_boundary(e, hk, total_retired),
+															hpc, neg_cache[nslot].h.word);
+						} else if (hk == C64_EXIT_BRANCH) {
+							++total_retired;
+							if (!open_budget && total_retired >= limit)
+								return c64_instruction_exit(c64_boundary(e, hk, total_retired),
+															hpc, neg_cache[nslot].h.word);
+							break;
+						} else {
+							c64_report_view v = c64_boundary(e, hk, total_retired);
+							v.fault = hfault;
+							return c64_instruction_exit(v, hpc, neg_cache[nslot].h.word);
+						}
+						if (__atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE) != j->code_epoch)
+							break;
+						scalar_streak = 0;
+						uint64_t npc = e->context.pc.value;
+						for (;;) {
+							nslot = (unsigned)((npc >> 2) & 511u);
+							if (neg_cache[nslot].jit_id == j->instance_id &&
+								neg_cache[nslot].pc == npc &&
+								neg_cache[nslot].mapping_epoch == j->mapping_epoch &&
+								neg_cache[nslot].code_epoch == j->code_epoch &&
+								neg_cache[nslot].shared_inval_epoch == j->shared_inval_epoch &&
+								neg_cache[nslot].flags == j->flags)
+								break;
+							if (scalar_streak >= 8u || c64_interrupt_pending() ||
+								(!open_budget && total_retired >= limit) ||
+								!burst_step_scalar(e, npc)) {
+								burst = 256u;
+								break;
+							}
+							++total_retired;
+							++scalar_streak;
+							npc = e->context.pc.value;
+							if (!open_budget && total_retired >= limit) {
+								burst = 256u;
+								break;
+							}
+						}
+					}
+					continue;
+				}
 			}
 		}
 		if (!entry) {
@@ -536,6 +692,19 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				}
 				if (use_helper && prof)
 					helper_profile_record(dh.id);
+				if (use_helper && !exact && !prof && dh.id != C64_H_WRITE_FPCR &&
+					!(dh.effects.write_state & C64_H_FPCR) && dh.id != C64_H_IVAU &&
+					dh.id != C64_H_CVAU && dh.id != C64_H_CVAC && dh.id != C64_H_CIVAC) {
+					uint64_t hpc = e->context.pc.value;
+					unsigned nslot = (unsigned)((hpc >> 2) & 511u);
+					neg_cache[nslot].jit_id = j->instance_id;
+					neg_cache[nslot].pc = hpc;
+					neg_cache[nslot].mapping_epoch = j->mapping_epoch;
+					neg_cache[nslot].code_epoch = j->code_epoch;
+					neg_cache[nslot].shared_inval_epoch = j->shared_inval_epoch;
+					neg_cache[nslot].flags = j->flags;
+					neg_cache[nslot].h = dh;
+				}
 				c64_report_view v =
 					fallback(j, use_helper ? c64_execute_helper(e, &dh) : c64_interp_step(e),
 							use_helper);

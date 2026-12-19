@@ -231,18 +231,22 @@ int64_t c64_mmap(c64_process *p, const uint64_t a[6]) {
 			if ((high_shared || (reserve && !addr && size > ap))) {
 				if (!c64_free_range(p, ap, size, &addr))
 					return -C64_ENOMEM;
-			} else if (!addr || !round_page(addr, &addr) || !c64_free_range(p, addr, size, &addr)) {
-				uint64_t start = p->mmap_cursor;
-				if (!c64_free_range(p, start, size, &addr))
-					return -C64_ENOMEM;
+			} else {
+				if (!addr || !round_page(addr, &addr) || !c64_free_range(p, addr, size, &addr)) {
+					uint64_t start = p->mmap_cursor;
+					if (!c64_free_range(p, start, size, &addr))
+						return -C64_ENOMEM;
+				}
 				/* Keep desktop mappings (including V8/PartitionAlloc cages and shared
 					compositor/Mojo buffers) inside the Direct-VA aperture by reclaiming
-					freed gaps in [mmap_floor, ap) before spilling above it. */
-				if (p->desktop && size < ap && addr >= ap) {
+					freed gaps in [mmap_floor, ap) before spilling above it, and never
+					let a non-fixed mapping straddle the aperture boundary. */
+				if (p->desktop && size < ap && addr > ap - size) {
 					uint64_t low;
-					if (c64_free_range(p, p->mmap_floor, size, &low) &&
-						low <= ap - size)
+					if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
 						addr = low;
+					else if (addr < ap && !c64_free_range(p, ap, size, &addr))
+						return -C64_ENOMEM;
 				}
 			}
 		}
@@ -453,11 +457,21 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
 		} else if (c64_free_range(p, addr + old, size - old, &dst) && dst == addr + old) {
 			c64_sparse_set(p, dst, addr + size, sperm);
 			return (int64_t)addr;
-		} else if (!a[3] || !c64_free_range(p, p->mmap_cursor, size, &dst))
+		} else if (!a[3] || !c64_free_range(p, p->mmap_cursor, size, &dst)) {
 			return -C64_ENOMEM;
+		} else if (p->desktop) {
+			const uint64_t ap = c64_vm_aperture(p->vm);
+			if (size < ap && dst > ap - size) {
+				uint64_t low;
+				if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
+					dst = low;
+				else if (dst < ap && !c64_free_range(p, ap, size, &dst))
+					return -C64_ENOMEM;
+			}
+		}
 		c64_sparse_edit(p, addr, addr + old, false);
 		c64_sparse_set(p, dst, dst + size, sperm);
-		if (!fixed)
+		if (!fixed && (!p->desktop || dst + size <= c64_vm_aperture(p->vm)))
 			p->mmap_cursor = dst + size;
 		return (int64_t)dst;
 	}
@@ -499,6 +513,16 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
 		}
 		if (!a[3] || !c64_free_range(p, p->mmap_cursor, size, &dst))
 			return -C64_ENOMEM;
+		if (p->desktop) {
+			const uint64_t ap = c64_vm_aperture(p->vm);
+			if (size < ap && dst > ap - size) {
+				uint64_t low;
+				if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
+					dst = low;
+				else if (dst < ap && !c64_free_range(p, ap, size, &dst))
+					return -C64_ENOMEM;
+			}
+		}
 	}
 	if (!(perm & C64_PERM_READ))
 		return -C64_EACCES;
@@ -524,7 +548,7 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
 		return -C64_EFAULT;
 	if (fixed)
 		c64_sparse_edit(p, dst, dst + size, false);
-	else
+	else if (!p->desktop || dst + size <= c64_vm_aperture(p->vm))
 		p->mmap_cursor = dst + size;
 	return (int64_t)dst;
 }

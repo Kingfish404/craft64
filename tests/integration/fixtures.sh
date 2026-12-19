@@ -13,7 +13,7 @@ run() (
 	label=$1
 	shift
 	status=0
-	env -i CRAFT64_FIXTURE='stack bytes' "$@" </dev/null >"$work/$label.out" 2>"$work/$label.err" || status=$?
+	env -i CRAFT64_FIXTURE='stack bytes' ${extra_env:+"$extra_env"} "$@" </dev/null >"$work/$label.out" 2>"$work/$label.err" || status=$?
 	printf '%s\n' "$status" >"$work/$label.status"
 )
 while IFS= read -r fixture; do
@@ -21,13 +21,14 @@ while IFS= read -r fixture; do
 	status=0
 	: >"$work/golden.out"
 	: >"$work/golden.err"
+	extra_env=
 	case "$fixture" in
 		hello|hello-pie) printf 'hello\n' >"$work/golden.out" ;;
 		hello-c) printf 'hello from C\n' >"$work/golden.out" ;;
 		hello-stdio|hello-stdio-exec|hello-stdio-static|hello-stdio-static-pie) printf 'Hello, World!\n' >"$work/golden.out" ;;
 		auxv) printf 'auxv ok\n' >"$work/golden.out" ;;
 		abi) printf 'abi ok\n' >"$work/golden.out"; printf 'abi stderr\n' >"$work/golden.err" ;;
-		armv9) printf 'armv9 ok\n' >"$work/golden.out" ;;
+		armv9) printf 'armv9 ok\n' >"$work/golden.out"; extra_env='CRAFT64_HWCAP_SVE=1' ;;
 		exit-42) status=42 ;;
 		memory) status=23 ;;
 		tls_atomic) ;;

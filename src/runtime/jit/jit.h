@@ -171,6 +171,7 @@ typedef struct c64_jit {
 	uint64_t shared_inval_epoch;
 	c64_jit_block shared_scratch;
 	uint64_t unguard_rebind_epoch;
+	uint64_t instance_id;
 	uint64_t unguarded_pcs[1u << C64_UNGUARD_SET_BITS][C64_UNGUARD_WAYS];
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&

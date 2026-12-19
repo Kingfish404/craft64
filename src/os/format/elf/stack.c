@@ -189,8 +189,20 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
 	bool hwcap_baseline =
 		base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") || !strcmp(base_env, "true"));
-	uint64_t hwcap = hwcap_baseline ? UINT64_C(0x0012f9fb) : UINT64_C(0x2f52f9fb);
-	uint64_t hwcap2 = hwcap_baseline ? UINT64_C(0) : UINT64_C(0x180000017382);
+	const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
+	bool want_sve =
+		sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
+	/* In --desktop mode (image->vdso != 0), omit SVE/SVE2 from AT_HWCAP by default
+		so runtime libraries dispatch to CRaft64's JIT-lowered 128-bit NEON+DotProd+I8MM
+		paths instead of 128-bit SVE (same VL, slower interpreter fallbacks). Set
+		CRAFT64_HWCAP_SVE=1 to advertise SVE/SVE2 in --desktop mode. */
+	bool hide_sve = image->vdso != 0 && !want_sve;
+	uint64_t hwcap = hwcap_baseline ? UINT64_C(0x0012f9fb)
+									: hide_sve ? (UINT64_C(0x2f52f9fb) & ~UINT64_C(0x00400000))
+												: UINT64_C(0x2f52f9fb);
+	uint64_t hwcap2 = hwcap_baseline ? UINT64_C(0)
+									: hide_sve ? (UINT64_C(0x180000017382) & ~UINT64_C(0x1202))
+												: UINT64_C(0x180000017382);
 	const uint64_t aux[] = {3,  image->phdr,
 							4,  56,
 							5,  image->phnum,

@@ -9,7 +9,7 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!c64_helper_classify(u->origins[i].word, &h))
+		if (!rv_classify_helper(u->origins[i].word, &h))
 			continue;
 		if (h.count) {
 			bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
@@ -564,7 +564,7 @@ static unsigned scalar_batch_end(rv_emitter *e, const c64_helper *h, unsigned i)
 		dsts |= writes;
 		if (!e->f_reg[op->rd] || ++k == e->unit->instructions || e->diamond_join[k] ||
 			e->unit->origins[k].opcode != C64_OP_SIMD ||
-			!c64_helper_classify(e->unit->origins[k].word, &next))
+			!rv_classify_helper(e->unit->origins[k].word, &next))
 			break;
 		op = &next;
 	}

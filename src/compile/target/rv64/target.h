@@ -208,6 +208,17 @@ bool rv_v_scalar_fp_form(const c64_helper *h);
 bool rv_v_scalar_mem_form(const c64_helper *h);
 bool rv_v_scalar_neon_form(const c64_helper *h);
 rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags);
+bool rv_sve_as_neon(const c64_helper *h, c64_helper *out, unsigned *pg, uint16_t *pmask);
+static inline bool rv_classify_helper(uint32_t word, c64_helper *h) {
+	if (!c64_helper_classify(word, h))
+		return false;
+	c64_helper nh;
+	unsigned pg;
+	uint16_t pmask;
+	if (rv_sve_as_neon(h, &nh, &pg, &pmask))
+		*h = nh;
+	return true;
+}
 static inline bool rv_crypto_form(c64_helper_id id) {
 	return id == C64_H_AES_ED || id == C64_H_AES_MC || id == C64_H_PMULL_64 ||
 			id == C64_H_SHA256_3 || id == C64_H_SHA1_3 || id == C64_H_SHA_2;

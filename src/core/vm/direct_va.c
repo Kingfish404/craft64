@@ -212,8 +212,8 @@ void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions)
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (range.size.value > ap - range.start.value ||
-		mprotect((void *)(d->bias + range.start.value), range.size.value, host_protection(permissions)))
+	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
+	if (mprotect((void *)(d->bias + range.start.value), len, host_protection(permissions)))
 		c64_direct_close(vm, true);
 }
 
@@ -222,16 +222,16 @@ static void direct_map_impl(c64_vm *vm, c64_guest_range range, unsigned permissi
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (d->fd < 0 || range.size.value > ap - range.start.value ||
-		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
+	if (d->fd < 0 || (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
 	}
+	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
 	if (zero &&
 		fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)range.start.value,
-					(off_t)range.size.value) != 0)
-		memset(d->alias + range.start.value, 0, range.size.value);
-	if (mmap((void *)(d->bias + range.start.value), range.size.value, host_protection(permissions),
+					(off_t)len) != 0)
+		memset(d->alias + range.start.value, 0, len);
+	if (mmap((void *)(d->bias + range.start.value), len, host_protection(permissions),
 			MAP_SHARED | MAP_FIXED, d->fd, (off_t)range.start.value) == MAP_FAILED)
 		c64_direct_close(vm, true);
 }
@@ -264,13 +264,13 @@ void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissio
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (fd < 0 || range.size.value > ap - range.start.value ||
-		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
+	if (fd < 0 || (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
 	}
+	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
 	int prot = host_protection(permissions);
-	if (mmap((void *)(d->bias + range.start.value), range.size.value, prot,
+	if (mmap((void *)(d->bias + range.start.value), len, prot,
 			MAP_SHARED | MAP_FIXED, fd, (off_t)offset) == MAP_FAILED)
 		c64_direct_close(vm, true);
 }
@@ -281,13 +281,13 @@ void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissi
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (fd < 0 || range.size.value > ap - range.start.value ||
-		(!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
+	if (fd < 0 || (!(d->flags & C64_BIASED) && range.start.value < HEAD)) {
 		c64_direct_close(vm, true);
 		return;
 	}
+	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
 	int prot = host_protection(permissions);
-	if (mmap((void *)(d->bias + range.start.value), range.size.value, prot,
+	if (mmap((void *)(d->bias + range.start.value), len, prot,
 			MAP_PRIVATE | MAP_FIXED, fd, (off_t)offset) == MAP_FAILED)
 		c64_direct_close(vm, true);
 }
@@ -396,20 +396,17 @@ void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
 		return;
-	if (range.size.value > ap - range.start.value) {
-		c64_direct_close(vm, true);
-		return;
-	}
-	if (mmap((void *)(d->bias + range.start.value), range.size.value, PROT_NONE,
+	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
+	if (mmap((void *)(d->bias + range.start.value), len, PROT_NONE,
 			MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
 		c64_direct_close(vm, true);
 		return;
 	}
 	if (d->fd >= 0) {
-		(void)mmap(d->alias + range.start.value, range.size.value, PROT_READ | PROT_WRITE,
+		(void)mmap(d->alias + range.start.value, len, PROT_READ | PROT_WRITE,
 					MAP_SHARED | MAP_FIXED, d->fd, (off_t)range.start.value);
 		(void)fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)range.start.value,
-						(off_t)range.size.value);
+						(off_t)len);
 	}
 }
 

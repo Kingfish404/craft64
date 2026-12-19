@@ -1,5 +1,89 @@
 #include "isa/aarch64/exec/sve/internal.h"
 
+static uint16_t sve_all_mask(unsigned esz) {
+	return esz == 1u ? 0xffffu : esz == 2u ? 0x5555u : esz == 4u ? 0x1111u : 0x0101u;
+}
+
+static bool sve_read_fast(c64_vm *vm, uint64_t addr, uint8_t *dst, size_t len) {
+	if (!vm || vm->remote || !vm->direct.mapping || !vm->direct.permissions)
+		return false;
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+	if (!c64_vm_gate_held && threaded)
+		return false;
+	uint64_t ua = c64_vm_untag(addr);
+	uint64_t ap = c64_vm_aperture(vm);
+	if (len > ap || ua > ap - len)
+		return false;
+	uint64_t first = ua >> 12, last = (ua + len - 1u) >> 12;
+	for (uint64_t pg = first; pg <= last; ++pg)
+		if (!(__atomic_load_n(&vm->direct.permissions[pg], __ATOMIC_ACQUIRE) & C64_PERM_READ))
+			return false;
+	const uint8_t *src = (const uint8_t *)(vm->direct.bias + ua);
+	if (threaded && (len == 1u || len == 2u || len == 4u || len == 8u) &&
+		(((uintptr_t)src & (len - 1u)) == 0)) {
+		if (len == 8u) {
+			uint64_t v = __atomic_load_n((const uint64_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 8);
+		} else if (len == 4u) {
+			uint32_t v = __atomic_load_n((const uint32_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 4);
+		} else if (len == 2u) {
+			uint16_t v = __atomic_load_n((const uint16_t *)src, __ATOMIC_RELAXED);
+			memcpy(dst, &v, 2);
+		} else {
+			dst[0] = __atomic_load_n(src, __ATOMIC_RELAXED);
+		}
+	} else {
+		memcpy(dst, src, len);
+	}
+	return true;
+}
+
+static bool sve_write_fast(c64_vm *vm, uint64_t addr, const uint8_t *src, size_t len) {
+	if (!vm || vm->remote || vm->has_aliased || !vm->direct.mapping || !vm->direct.permissions)
+		return false;
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+	if (!c64_vm_gate_held && threaded)
+		return false;
+	uint64_t ua = c64_vm_untag(addr);
+	uint64_t ap = c64_vm_aperture(vm);
+	if (len > ap || ua > ap - len)
+		return false;
+	uint64_t first = ua >> 12, last = (ua + len - 1u) >> 12;
+	for (uint64_t pg = first; pg <= last; ++pg)
+		if ((__atomic_load_n(&vm->direct.permissions[pg], __ATOMIC_ACQUIRE) &
+			(C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE)
+			return false;
+	if (__atomic_load_n(&vm->mutation, __ATOMIC_RELAXED) == UINT64_MAX)
+		return false;
+	uint64_t mut = __atomic_add_fetch(&vm->mutation, 1u, __ATOMIC_RELAXED);
+	uint8_t *dst = (uint8_t *)(vm->direct.bias + ua);
+	if (threaded && (len == 1u || len == 2u || len == 4u || len == 8u) &&
+		(((uintptr_t)dst & (len - 1u)) == 0)) {
+		if (len == 8u) {
+			uint64_t v;
+			memcpy(&v, src, 8);
+			__atomic_store_n((uint64_t *)dst, v, __ATOMIC_RELAXED);
+		} else if (len == 4u) {
+			uint32_t v;
+			memcpy(&v, src, 4);
+			__atomic_store_n((uint32_t *)dst, v, __ATOMIC_RELAXED);
+		} else if (len == 2u) {
+			uint16_t v;
+			memcpy(&v, src, 2);
+			__atomic_store_n((uint16_t *)dst, v, __ATOMIC_RELAXED);
+		} else {
+			__atomic_store_n(dst, src[0], __ATOMIC_RELAXED);
+		}
+	} else {
+		memcpy(dst, src, len);
+	}
+	if (vm->direct.generations)
+		for (uint64_t pg = first; pg <= last; ++pg)
+			__atomic_store_n(&vm->direct.generations[pg], mut, __ATOMIC_RELEASE);
+	return true;
+}
+
 static uint64_t sve_load_elem(const uint8_t *buf, unsigned msz, bool sign_ext) {
 	uint64_t v = 0;
 	for (unsigned b = 0; b < msz; ++b)
@@ -47,29 +131,35 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 		if (is_z) {
 			uint8_t buf[16];
 			if (is_load) {
-				if (c64_vm_read(e->vm, addr, buf, 16u, fault) != C64_OK)
+				if (!sve_read_fast(e->vm, addr, buf, 16u) &&
+					c64_vm_read(e->vm, addr, buf, 16u, fault) != C64_OK)
 					return C64_EXIT_FAULT;
 				c->v[rd] = (c64_vector128){c64_load_le64(buf), c64_load_le64(buf + 8)};
 			} else {
 				c64_store_le64(buf, c->v[rd].lo);
 				c64_store_le64(buf + 8, c->v[rd].hi);
-				c64_status st = c64_vm_write(e->vm, addr, buf, 16u, fault);
-				if (st != C64_OK)
-					return c64_memory_exit(st);
+				if (!sve_write_fast(e->vm, addr, buf, 16u)) {
+					c64_status st = c64_vm_write(e->vm, addr, buf, 16u, fault);
+					if (st != C64_OK)
+						return c64_memory_exit(st);
+				}
 			}
 		} else {
 			uint8_t buf[2];
 			if (is_load) {
-				if (c64_vm_read(e->vm, addr, buf, 2u, fault) != C64_OK)
+				if (!sve_read_fast(e->vm, addr, buf, 2u) &&
+					c64_vm_read(e->vm, addr, buf, 2u, fault) != C64_OK)
 					return C64_EXIT_FAULT;
 				e->sve_p[rd & 15u] = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
 			} else {
 				uint16_t p = e->sve_p[rd & 15u];
 				buf[0] = (uint8_t)(p & 0xffu);
 				buf[1] = (uint8_t)(p >> 8);
-				c64_status st = c64_vm_write(e->vm, addr, buf, 2u, fault);
-				if (st != C64_OK)
-					return c64_memory_exit(st);
+				if (!sve_write_fast(e->vm, addr, buf, 2u)) {
+					c64_status st = c64_vm_write(e->vm, addr, buf, 2u, fault);
+					if (st != C64_OK)
+						return c64_memory_exit(st);
+				}
 			}
 		}
 		return C64_EXIT_BLOCK;
@@ -98,7 +188,9 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 		c64_vector128 res = {0};
 		if (any) {
 			uint8_t buf[8] = {0};
-			if (c64_vm_read(e->vm, *c64_base_reg(c, rn) + imm, buf, msz, fault) != C64_OK)
+			uint64_t ea = *c64_base_reg(c, rn) + imm;
+			if (!sve_read_fast(e->vm, ea, buf, msz) &&
+				c64_vm_read(e->vm, ea, buf, msz, fault) != C64_OK)
 				return C64_EXIT_FAULT;
 			uint64_t v = sve_load_elem(buf, msz, sign_ext);
 			for (unsigned i = 0; i < count; ++i)
@@ -181,6 +273,28 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 				addr = base + (c64_gpr(c, rm) * dt.msz);
 			}
 			uint16_t p = e->sve_p[pg];
+			if (!is_nf && !is_ff && (p & sve_all_mask(dt.esz)) == sve_all_mask(dt.esz)) {
+				size_t nbytes = (size_t)count * dt.msz;
+				uint8_t bulk[16];
+				if (sve_read_fast(e->vm, addr, bulk, nbytes) ||
+					c64_vm_read(e->vm, addr, bulk, nbytes, fault) == C64_OK) {
+					if (dt.msz == dt.esz) {
+						c->v[rd] = (c64_vector128){c64_load_le64(bulk), c64_load_le64(bulk + 8)};
+					} else if (dt.msz == 1u && dt.esz == 2u && !dt.sign_ext) {
+						uint64_t lo = (uint64_t)bulk[0] | ((uint64_t)bulk[1] << 16) |
+									((uint64_t)bulk[2] << 32) | ((uint64_t)bulk[3] << 48);
+						uint64_t hi = (uint64_t)bulk[4] | ((uint64_t)bulk[5] << 16) |
+									((uint64_t)bulk[6] << 32) | ((uint64_t)bulk[7] << 48);
+						c->v[rd] = (c64_vector128){lo, hi};
+					} else {
+						c64_vector128 res = {0};
+						for (unsigned i = 0; i < count; ++i)
+							z_put(&res, i, dt.esz, sve_load_elem(bulk + i * dt.msz, dt.msz, dt.sign_ext));
+						c->v[rd] = res;
+					}
+					return C64_EXIT_BLOCK;
+				}
+			}
 			c64_vector128 res = {0};
 			bool faulted = false;
 			bool first_active = true;
@@ -263,6 +377,24 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 			else
 				addr += c64_gpr(c, rm) * esz;
 			uint16_t p = e->sve_p[pg];
+			if ((p & sve_all_mask(esz)) == sve_all_mask(esz)) {
+				uint8_t bulk[64];
+				if (sve_read_fast(e->vm, addr, bulk, 16u * nreg) ||
+					c64_vm_read(e->vm, addr, bulk, 16u * nreg, fault) == C64_OK) {
+					if (nreg == 1u) {
+						c->v[rd] = (c64_vector128){c64_load_le64(bulk), c64_load_le64(bulk + 8)};
+						return C64_EXIT_BLOCK;
+					}
+					c64_vector128 res[4] = {{0}};
+					for (unsigned i = 0; i < count; ++i)
+						for (unsigned r = 0; r < nreg; ++r)
+							z_put(&res[r], i, esz,
+									sve_load_elem(bulk + (i * nreg + r) * esz, esz, false));
+					for (unsigned r = 0; r < nreg; ++r)
+						c->v[(rd + r) & 31u] = res[r];
+					return C64_EXIT_BLOCK;
+				}
+			}
 			c64_vector128 res[4] = {{0}};
 			for (unsigned i = 0; i < count; ++i) {
 				if (!p_active(p, i, esz))
@@ -392,6 +524,30 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 			else
 				addr += c64_gpr(c, rm) * dt.msz;
 			uint16_t p = e->sve_p[pg];
+			if ((p & sve_all_mask(dt.esz)) == sve_all_mask(dt.esz)) {
+				size_t nbytes = (size_t)count * dt.msz;
+				uint8_t bulk[16];
+				if (dt.msz == dt.esz) {
+					c64_store_le64(bulk, c->v[rd].lo);
+					c64_store_le64(bulk + 8, c->v[rd].hi);
+				} else if (dt.msz == 1u && dt.esz == 2u) {
+					uint64_t lo = c->v[rd].lo, hi = c->v[rd].hi;
+					bulk[0] = (uint8_t)lo;
+					bulk[1] = (uint8_t)(lo >> 16);
+					bulk[2] = (uint8_t)(lo >> 32);
+					bulk[3] = (uint8_t)(lo >> 48);
+					bulk[4] = (uint8_t)hi;
+					bulk[5] = (uint8_t)(hi >> 16);
+					bulk[6] = (uint8_t)(hi >> 32);
+					bulk[7] = (uint8_t)(hi >> 48);
+				} else {
+					for (unsigned i = 0; i < count; ++i)
+						sve_store_elem(bulk + i * dt.msz, z_lane(c->v[rd], i, dt.esz), dt.msz);
+				}
+				if (sve_write_fast(e->vm, addr, bulk, nbytes) ||
+					c64_vm_write(e->vm, addr, bulk, nbytes, fault) == C64_OK)
+					return C64_EXIT_BLOCK;
+			}
 			for (unsigned i = 0; i < count; ++i) {
 				if (!p_active(p, i, dt.esz))
 					continue;
@@ -423,6 +579,21 @@ c64_exit_kind c64_sve_dispatch_mem(c64_exec_state *e, c64_helper *h, uint32_t w,
 			else
 				addr += c64_gpr(c, rm) * esz;
 			uint16_t p = e->sve_p[pg];
+			if ((p & sve_all_mask(esz)) == sve_all_mask(esz)) {
+				uint8_t bulk[64];
+				if (nreg == 1u) {
+					c64_store_le64(bulk, c->v[rd].lo);
+					c64_store_le64(bulk + 8, c->v[rd].hi);
+				} else {
+					for (unsigned i = 0; i < count; ++i)
+						for (unsigned r = 0; r < nreg; ++r)
+							sve_store_elem(bulk + (i * nreg + r) * esz,
+											z_lane(c->v[(rd + r) & 31u], i, esz), esz);
+				}
+				if (sve_write_fast(e->vm, addr, bulk, 16u * nreg) ||
+					c64_vm_write(e->vm, addr, bulk, 16u * nreg, fault) == C64_OK)
+					return C64_EXIT_BLOCK;
+			}
 			for (unsigned i = 0; i < count; ++i) {
 				if (!p_active(p, i, esz))
 					continue;

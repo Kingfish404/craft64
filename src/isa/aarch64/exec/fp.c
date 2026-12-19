@@ -55,23 +55,18 @@ static double unpack64(uint64_t u) {
 	memcpy(&v, &u, 8);
 	return v;
 }
-static uint64_t fp16_to_f64_bits(uint64_t h) {
-	uint64_t sign = (h & 0x8000u) << 48;
+static inline uint64_t fp16_to_f64_bits(uint64_t h) {
 	unsigned exp = (unsigned)((h >> 10) & 0x1fu);
+	if (exp - 1u < 30u)
+		return ((h & 0x8000u) << 48) | (((h & 0x7fffu) + (1008u << 10)) << 42);
+	uint64_t sign = (h & 0x8000u) << 48;
 	uint64_t frac = h & 0x3ffu;
 	if (exp == 0x1fu)
 		return sign | UINT64_C(0x7ff0000000000000) | (frac << 42);
-	if (!exp) {
-		if (!frac)
-			return sign;
-		int e = -14;
-		while (!(frac & 0x400u)) {
-			frac <<= 1;
-			--e;
-		}
-		return sign | ((uint64_t)(e + 1023) << 52) | ((frac & 0x3ffu) << 42);
-	}
-	return sign | ((uint64_t)(exp - 15u + 1023u) << 52) | (frac << 42);
+	if (!frac)
+		return sign;
+	unsigned lz = (unsigned)__builtin_clz((unsigned)frac) - 21u;
+	return sign | ((uint64_t)(1009u - lz) << 52) | (((frac << lz) & 0x3ffu) << 42);
 }
 static double number(uint64_t u, unsigned size) {
 	if (size == 2)
@@ -234,6 +229,59 @@ uint64_t c64_fp_arithmetic(c64_guest_context *c, c64_helper_id id, unsigned size
 		uint64_t da = fused ? fp16_to_f64_bits(addend) : 0;
 		bool exact_in_f64 = id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL ||
 							id == C64_H_FNMUL;
+#if defined(__riscv)
+		/* Finite FP16 inputs promoted to double are exact for add/sub/mul, and
+			exact for FMA whenever product and addend exponents are within [-20, 30]
+			(<= 43-bit span <= 53-bit significand). Static RNE avoids all fcsr CSR
+			flushes and leaves host frm and fflags untouched. */
+		if (guest_round(c) == 0u && (n & 0x7c00u) != 0x7c00u && (m & 0x7c00u) != 0x7c00u &&
+			(exact_in_f64 || (fused && (addend & 0x7c00u) != 0x7c00u))) {
+			bool fast = exact_in_f64;
+			if (fused) {
+				uint64_t an = dn & UINT64_C(0x7fffffffffffffff);
+				uint64_t am = dm & UINT64_C(0x7fffffffffffffff);
+				uint64_t aa = da & UINT64_C(0x7fffffffffffffff);
+				if (!an || !am || !aa) {
+					fast = true;
+				} else {
+					int diff = (int)((an >> 52) + (am >> 52)) - 1023 - (int)(aa >> 52);
+					fast = diff >= -20 && diff <= 30;
+				}
+			}
+			if (fast) {
+				double x = unpack64(dn), y = unpack64(dm), v;
+				if (id == C64_H_FADD)
+					__asm__("fadd.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+				else if (id == C64_H_FSUB)
+					__asm__("fsub.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+				else if (id == C64_H_FMUL || id == C64_H_FNMUL)
+					__asm__("fmul.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+				else {
+					double z = unpack64(da);
+					__asm__("fmadd.d %0, %1, %2, %3, rne" : "=f"(v) : "f"(x), "f"(y), "f"(z));
+				}
+				uint64_t d = pack64(v);
+				unsigned dexp = (unsigned)((d >> 52) & 0x7ffu);
+				uint64_t res;
+				if (dexp >= 1009u && dexp <= 1037u) {
+					uint64_t rem = d & UINT64_C(0x3ffffffffff);
+					uint64_t frac = (d >> 42) & 0x3ffu;
+					uint64_t half = UINT64_C(1) << 41;
+					uint64_t inc = (rem > half || (rem == half && (frac & 1u))) ? 1u : 0u;
+					if (rem)
+						c->fpsr |= IXC;
+					res = ((d >> 48) & 0x8000u) | ((((uint64_t)(dexp - 1008u) << 10) | frac) + inc);
+				} else if ((d & UINT64_C(0x7fffffffffffffff)) == 0) {
+					res = (d >> 48) & 0x8000u;
+				} else {
+					res = double_to_fp16(c, d);
+				}
+				if (id == C64_H_FNMUL)
+					res ^= 0x8000u;
+				return res;
+			}
+		}
+#endif
 		c64_fp_env saved;
 		enter_fp(c, &saved);
 		if (!exact_in_f64)
@@ -295,6 +343,355 @@ uint64_t c64_fp_arithmetic(c64_guest_context *c, c64_helper_id id, unsigned size
 	if (id == C64_H_FNMUL)
 		result ^= f.sign;
 	return finish(c, result, f, raised);
+}
+
+#if defined(__riscv)
+static bool fp_rvv_enabled, fp_zvfh_enabled;
+
+static inline bool fp16_vec_has_special(c64_vector128 v) {
+	uint64_t e0 = v.lo & UINT64_C(0x7c007c007c007c00);
+	uint64_t e1 = v.hi & UINT64_C(0x7c007c007c007c00);
+	return (((e0 + UINT64_C(0x0400040004000400)) |
+			(e1 + UINT64_C(0x0400040004000400))) &
+			UINT64_C(0x8000800080008000)) != 0;
+}
+
+static inline bool fp16_vec_has_min_normal(c64_vector128 v) {
+	uint64_t x0 = (v.lo & UINT64_C(0x7fff7fff7fff7fff)) ^ UINT64_C(0x0400040004000400);
+	uint64_t x1 = (v.hi & UINT64_C(0x7fff7fff7fff7fff)) ^ UINT64_C(0x0400040004000400);
+	uint64_t z0 = (x0 - UINT64_C(0x0001000100010001)) & ~x0 & UINT64_C(0x8000800080008000);
+	uint64_t z1 = (x1 - UINT64_C(0x0001000100010001)) & ~x1 & UINT64_C(0x8000800080008000);
+	return (z0 | z1) != 0;
+}
+
+static bool fp16_vec_zvfh(c64_guest_context *c, c64_helper_id id, c64_vector128 *res,
+						c64_vector128 vn, c64_vector128 vm, c64_vector128 va,
+						uint8_t lane_mask, bool fused) {
+	if (!lane_mask)
+		return true;
+	if (fp16_vec_has_special(vn) || fp16_vec_has_special(vm) ||
+		(fused && fp16_vec_has_special(va)))
+		return false;
+	bool full = (lane_mask == 0xffu);
+	if (!full && fused && (va.lo != res->lo || va.hi != res->hi))
+		return false;
+	c64_vector128 tmp = fused ? va : *res;
+	unsigned old_fcsr, new_ff;
+	__asm__ volatile("frcsr %0" : "=r"(old_fcsr));
+	if (old_fcsr)
+		__asm__ volatile("fscsr zero" ::: "memory");
+#define ZVFH_UNMASKED(op) \
+	__asm__ volatile(".option push\n.option arch, +v, +zvfh\n" \
+					"vsetivli zero, 8, e16, m1, ta, ma\n" \
+					"vle16.v v1, (%1)\nvle16.v v2, (%2)\n" \
+					op "\nvse16.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm) : "memory")
+#define ZVFH_FMA_UNMASKED(op) \
+	__asm__ volatile(".option push\n.option arch, +v, +zvfh\n" \
+					"vsetivli zero, 8, e16, m1, ta, ma\n" \
+					"vle16.v v3, (%0)\nvle16.v v1, (%1)\nvle16.v v2, (%2)\n" \
+					op "\nvse16.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm) : "memory")
+#define ZVFH_MASKED(op) \
+	__asm__ volatile(".option push\n.option arch, +v, +zvfh\n" \
+					"vsetivli zero, 8, e16, m1, tu, mu\n" \
+					"vlm.v v0, (%3)\nvle16.v v3, (%0)\nvle16.v v1, (%1)\nvle16.v v2, (%2)\n" \
+					op "\nvse16.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm), "r"(&lane_mask) : "memory")
+	if (full) {
+		switch (id) {
+		case C64_H_FADD: ZVFH_UNMASKED("vfadd.vv v3, v1, v2"); break;
+		case C64_H_FSUB: ZVFH_UNMASKED("vfsub.vv v3, v1, v2"); break;
+		case C64_H_FMUL: ZVFH_UNMASKED("vfmul.vv v3, v1, v2"); break;
+		case C64_H_FMADD: ZVFH_FMA_UNMASKED("vfmacc.vv v3, v1, v2"); break;
+		case C64_H_FMSUB: ZVFH_FMA_UNMASKED("vfnmsac.vv v3, v1, v2"); break;
+		case C64_H_FNMADD: ZVFH_FMA_UNMASKED("vfnmacc.vv v3, v1, v2"); break;
+		case C64_H_FNMSUB: ZVFH_FMA_UNMASKED("vfmsac.vv v3, v1, v2"); break;
+		default: break;
+		}
+	} else {
+		switch (id) {
+		case C64_H_FADD: ZVFH_MASKED("vfadd.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FSUB: ZVFH_MASKED("vfsub.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMUL: ZVFH_MASKED("vfmul.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMADD: ZVFH_MASKED("vfmacc.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMSUB: ZVFH_MASKED("vfnmsac.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FNMADD: ZVFH_MASKED("vfnmacc.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FNMSUB: ZVFH_MASKED("vfmsac.vv v3, v1, v2, v0.t"); break;
+		default: break;
+		}
+	}
+#undef ZVFH_UNMASKED
+#undef ZVFH_FMA_UNMASKED
+#undef ZVFH_MASKED
+	__asm__ volatile("frflags %0" : "=r"(new_ff));
+	if (old_fcsr)
+		__asm__ volatile("fscsr %0" :: "r"(old_fcsr) : "memory");
+	else if (new_ff)
+		__asm__ volatile("fsflags zero" ::: "memory");
+	if ((new_ff & 0x1au) || ((new_ff & 1u) && fp16_vec_has_min_normal(tmp)))
+		return false;
+	if (new_ff & 4u)
+		c->fpsr |= OFC;
+	if (new_ff & 1u)
+		c->fpsr |= IXC;
+	*res = tmp;
+	return true;
+}
+#endif
+
+void c64_fp_set_caps(bool rvv, bool zvfh) {
+#if defined(__riscv)
+	__atomic_store_n(&fp_rvv_enabled, rvv, __ATOMIC_RELEASE);
+	__atomic_store_n(&fp_zvfh_enabled, zvfh, __ATOMIC_RELEASE);
+#else
+	(void)rvv;
+	(void)zvfh;
+#endif
+}
+
+void c64_fp16_vec_arith(c64_guest_context *c, c64_helper_id id, c64_vector128 *res,
+						c64_vector128 vn, c64_vector128 vm, c64_vector128 va, uint8_t lane_mask) {
+	bool fused = id == C64_H_FMADD || id == C64_H_FMSUB || id == C64_H_FNMADD || id == C64_H_FNMSUB;
+#if defined(__riscv)
+	if (guest_round(c) == 0u && !(c->fpcr & FZ16) &&
+		(fused || id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL)) {
+		if (__atomic_load_n(&fp_zvfh_enabled, __ATOMIC_ACQUIRE) &&
+			fp16_vec_zvfh(c, id, res, vn, vm, va, lane_mask, fused))
+			return;
+		uint16_t a[8], b[8], d[8], out[8];
+		memcpy(a, &vn, 16);
+		memcpy(b, &vm, 16);
+		memcpy(d, &va, 16);
+		memcpy(out, res, 16);
+		uint64_t any_inexact = 0;
+		for (unsigned k = 0; k < 8u; ++k) {
+			if (lane_mask != 0xffu && !(lane_mask & (1u << k)))
+				continue;
+			uint64_t n = a[k], m = b[k], add = fused ? d[k] : 0u;
+			if ((n & 0x7c00u) != 0x7c00u && (m & 0x7c00u) != 0x7c00u &&
+				(!fused || (add & 0x7c00u) != 0x7c00u)) {
+				uint64_t sn = (id == C64_H_FMSUB || id == C64_H_FNMADD) ? (n ^ 0x8000u) : n;
+				uint64_t sa = (id == C64_H_FNMSUB || id == C64_H_FNMADD) ? (add ^ 0x8000u) : add;
+				uint64_t dn = fp16_to_f64_bits(sn);
+				uint64_t dm = fp16_to_f64_bits(m);
+				uint64_t da = fused ? fp16_to_f64_bits(sa) : 0u;
+				bool fast = !fused;
+				if (fused) {
+					unsigned en = (unsigned)((n >> 10) & 31u);
+					unsigned em = (unsigned)((m >> 10) & 31u);
+					unsigned ea = (unsigned)((add >> 10) & 31u);
+					if (en && em && ea) {
+						int diff = (int)(en + em) - 15 - (int)ea;
+						fast = diff >= -20 && diff <= 30;
+					} else {
+						uint64_t an = dn & UINT64_C(0x7fffffffffffffff);
+						uint64_t am = dm & UINT64_C(0x7fffffffffffffff);
+						uint64_t aa = da & UINT64_C(0x7fffffffffffffff);
+						if (!an || !am || !aa)
+							fast = true;
+						else {
+							int diff = (int)((an >> 52) + (am >> 52)) - 1023 - (int)(aa >> 52);
+							fast = diff >= -20 && diff <= 30;
+						}
+					}
+				}
+				if (fast) {
+					double x = unpack64(dn), y = unpack64(dm), v;
+					if (id == C64_H_FADD)
+						__asm__("fadd.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+					else if (id == C64_H_FSUB)
+						__asm__("fsub.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+					else if (id == C64_H_FMUL)
+						__asm__("fmul.d %0, %1, %2, rne" : "=f"(v) : "f"(x), "f"(y));
+					else {
+						double z = unpack64(da);
+						__asm__("fmadd.d %0, %1, %2, %3, rne" : "=f"(v) : "f"(x), "f"(y), "f"(z));
+					}
+					uint64_t r = pack64(v);
+					unsigned dexp = (unsigned)((r >> 52) & 0x7ffu);
+					if (dexp >= 1009u && dexp <= 1037u) {
+						uint64_t rem = r & UINT64_C(0x3ffffffffff);
+						uint64_t frac = (r >> 42) & 0x3ffu;
+						uint64_t half = UINT64_C(1) << 41;
+						uint64_t inc = (rem > half || (rem == half && (frac & 1u))) ? 1u : 0u;
+						any_inexact |= rem;
+						out[k] = (uint16_t)(((r >> 48) & 0x8000u) |
+											((((uint64_t)(dexp - 1008u) << 10) | frac) + inc));
+					} else if ((r & UINT64_C(0x7fffffffffffffff)) == 0) {
+						out[k] = (uint16_t)((r >> 48) & 0x8000u);
+					} else {
+						out[k] = (uint16_t)double_to_fp16(c, r);
+					}
+					continue;
+				}
+			}
+			out[k] = (uint16_t)c64_fp_arithmetic(c, id, 2u, n, m, add);
+		}
+		if (any_inexact)
+			c->fpsr |= IXC;
+		memcpy(res, out, 16);
+		return;
+	}
+#endif
+	uint16_t a[8], b[8], d[8], out[8];
+	memcpy(a, &vn, 16);
+	memcpy(b, &vm, 16);
+	memcpy(d, &va, 16);
+	memcpy(out, res, 16);
+	for (unsigned k = 0; k < 8u; ++k)
+		if (lane_mask & (1u << k))
+			out[k] = (uint16_t)c64_fp_arithmetic(c, id, 2u, a[k], b[k], fused ? d[k] : 0u);
+	memcpy(res, out, 16);
+}
+
+#if defined(__riscv)
+static inline bool fp32_vec_has_special(c64_vector128 v) {
+	uint64_t e0 = v.lo & UINT64_C(0x7f8000007f800000);
+	uint64_t e1 = v.hi & UINT64_C(0x7f8000007f800000);
+	return (((e0 + UINT64_C(0x0080000000800000)) |
+			(e1 + UINT64_C(0x0080000000800000))) &
+			UINT64_C(0x8000000080000000)) != 0;
+}
+
+static bool fp32_vec_rvv(c64_guest_context *c, c64_helper_id id, c64_vector128 *res,
+						c64_vector128 vn, c64_vector128 vm, c64_vector128 va,
+						uint8_t lane_mask, bool fused) {
+	if (!lane_mask)
+		return true;
+	if (fp32_vec_has_special(vn) || fp32_vec_has_special(vm) ||
+		(fused && fp32_vec_has_special(va)))
+		return false;
+	bool full = (lane_mask == 0x0fu);
+	if (!full && fused && (va.lo != res->lo || va.hi != res->hi))
+		return false;
+	c64_vector128 tmp = fused ? va : *res;
+	unsigned old_fcsr, new_ff;
+	__asm__ volatile("frcsr %0" : "=r"(old_fcsr));
+	if (old_fcsr)
+		__asm__ volatile("fscsr zero" ::: "memory");
+#define RVV32_BIN(op) \
+	__asm__ volatile(".option push\n.option arch, +v\n" \
+					"vsetivli zero, 4, e32, m1, ta, ma\n" \
+					"vle32.v v1, (%1)\nvle32.v v2, (%2)\n" \
+					op "\nvse32.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm) : "memory")
+#define RVV32_FMA(op) \
+	__asm__ volatile(".option push\n.option arch, +v\n" \
+					"vsetivli zero, 4, e32, m1, ta, ma\n" \
+					"vle32.v v3, (%0)\nvle32.v v1, (%1)\nvle32.v v2, (%2)\n" \
+					op "\nvse32.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm) : "memory")
+#define RVV32_MASK(op) \
+	__asm__ volatile(".option push\n.option arch, +v\n" \
+					"vsetivli zero, 4, e32, m1, tu, mu\n" \
+					"vlm.v v0, (%3)\nvle32.v v3, (%0)\nvle32.v v1, (%1)\nvle32.v v2, (%2)\n" \
+					op "\nvse32.v v3, (%0)\n.option pop" \
+					:: "r"(&tmp), "r"(&vn), "r"(&vm), "r"(&lane_mask) : "memory")
+	if (full) {
+		switch (id) {
+		case C64_H_FADD: RVV32_BIN("vfadd.vv v3, v1, v2"); break;
+		case C64_H_FSUB: RVV32_BIN("vfsub.vv v3, v1, v2"); break;
+		case C64_H_FMUL: RVV32_BIN("vfmul.vv v3, v1, v2"); break;
+		case C64_H_FMADD: RVV32_FMA("vfmacc.vv v3, v1, v2"); break;
+		case C64_H_FMSUB: RVV32_FMA("vfnmsac.vv v3, v1, v2"); break;
+		case C64_H_FNMADD: RVV32_FMA("vfnmacc.vv v3, v1, v2"); break;
+		case C64_H_FNMSUB: RVV32_FMA("vfmsac.vv v3, v1, v2"); break;
+		default: break;
+		}
+	} else {
+		switch (id) {
+		case C64_H_FADD: RVV32_MASK("vfadd.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FSUB: RVV32_MASK("vfsub.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMUL: RVV32_MASK("vfmul.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMADD: RVV32_MASK("vfmacc.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FMSUB: RVV32_MASK("vfnmsac.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FNMADD: RVV32_MASK("vfnmacc.vv v3, v1, v2, v0.t"); break;
+		case C64_H_FNMSUB: RVV32_MASK("vfmsac.vv v3, v1, v2, v0.t"); break;
+		default: break;
+		}
+	}
+#undef RVV32_BIN
+#undef RVV32_FMA
+#undef RVV32_MASK
+	__asm__ volatile("frflags %0" : "=r"(new_ff));
+	if (old_fcsr)
+		__asm__ volatile("fscsr %0" :: "r"(old_fcsr) : "memory");
+	else if (new_ff)
+		__asm__ volatile("fsflags zero" ::: "memory");
+	bool min_norm = (new_ff & 1u) != 0 &&
+					(((tmp.lo & 0x7fffffffu) == 0x00800000u) ||
+					(((tmp.lo >> 32) & 0x7fffffffu) == 0x00800000u) ||
+					((tmp.hi & 0x7fffffffu) == 0x00800000u) ||
+					(((tmp.hi >> 32) & 0x7fffffffu) == 0x00800000u));
+	if ((new_ff & 0x1au) || min_norm)
+		return false;
+	if (new_ff & 4u)
+		c->fpsr |= OFC;
+	if (new_ff & 1u)
+		c->fpsr |= IXC;
+	*res = tmp;
+	return true;
+}
+#endif
+
+void c64_fp32_vec_arith(c64_guest_context *c, c64_helper_id id, c64_vector128 *res,
+						c64_vector128 vn, c64_vector128 vm, c64_vector128 va, uint8_t lane_mask) {
+	bool fused = id == C64_H_FMADD || id == C64_H_FMSUB || id == C64_H_FNMADD || id == C64_H_FNMSUB;
+	bool fz = (c->fpcr & FZ) != 0;
+#if defined(__riscv)
+	if (guest_round(c) == 0u && !fz &&
+		(fused || id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL) &&
+		__atomic_load_n(&fp_rvv_enabled, __ATOMIC_ACQUIRE) &&
+		fp32_vec_rvv(c, id, res, vn, vm, va, lane_mask, fused))
+		return;
+#endif
+	uint32_t a[4], b[4], d[4], out[4];
+	memcpy(a, &vn, 16);
+	memcpy(b, &vm, 16);
+	memcpy(d, &va, 16);
+	memcpy(out, res, 16);
+	bool ok = (fused || id == C64_H_FADD || id == C64_H_FSUB || id == C64_H_FMUL);
+	for (unsigned k = 0; ok && k < 4u; ++k) {
+		if (!(lane_mask & (1u << k)))
+			continue;
+		uint32_t u0 = a[k] & 0x7fffffffu, u1 = b[k] & 0x7fffffffu, u2 = fused ? (d[k] & 0x7fffffffu) : 0u;
+		if (u0 >= 0x7f800000u || u1 >= 0x7f800000u || u2 >= 0x7f800000u)
+			ok = false;
+		else if (fz && ((u0 && u0 < 0x00800000u) || (u1 && u1 < 0x00800000u) ||
+						(u2 && u2 < 0x00800000u)))
+			ok = false;
+	}
+	if (ok) {
+		c64_fp_env saved;
+		enter_fp(c, &saved);
+		bool slow = false;
+		for (unsigned k = 0; k < 4u; ++k) {
+			if (!(lane_mask & (1u << k)))
+				continue;
+			uint32_t sn = (id == C64_H_FMSUB || id == C64_H_FNMADD) ? (a[k] ^ 0x80000000u) : a[k];
+			uint32_t sa = (id == C64_H_FNMSUB || id == C64_H_FNMADD) ? (d[k] ^ 0x80000000u) : d[k];
+			uint32_t r = (uint32_t)host_arithmetic(id, 4u, sn, b[k], sa);
+			uint32_t mag = r & 0x7fffffffu;
+			if (mag >= 0x7f800000u || (mag && mag <= 0x00800000u)) {
+				slow = true;
+				break;
+			}
+			out[k] = r;
+		}
+		uint32_t raised = exceptions();
+		leave_fp(&saved);
+		if (!slow && !(raised & (IOC | DZC | OFC | UFC))) {
+			c->fpsr |= raised;
+			memcpy(res, out, 16);
+			return;
+		}
+		memcpy(out, res, 16);
+	}
+	for (unsigned k = 0; k < 4u; ++k)
+		if (lane_mask & (1u << k))
+			out[k] = (uint32_t)c64_fp_arithmetic(c, id, 4u, a[k], b[k], fused ? d[k] : 0u);
+	memcpy(res, out, 16);
 }
 
 static unsigned fraction_bits(unsigned size) {
@@ -386,6 +783,20 @@ uint64_t c64_fp_precision(c64_guest_context *c, unsigned size, unsigned dest, ui
 }
 
 static uint64_t double_to_fp16(c64_guest_context *c, uint64_t dbits) {
+	if (guest_round(c) == 0u) {
+		unsigned dexp = (unsigned)((dbits >> 52) & 0x7ffu);
+		if (dexp >= 1009u && dexp <= 1037u) {
+			uint64_t rem = dbits & UINT64_C(0x3ffffffffff);
+			uint64_t frac = (dbits >> 42) & 0x3ffu;
+			uint64_t half = UINT64_C(1) << 41;
+			uint64_t inc = (rem > half || (rem == half && (frac & 1u))) ? 1u : 0u;
+			if (rem)
+				c->fpsr |= IXC;
+			return ((dbits >> 48) & 0x8000u) | ((((uint64_t)(dexp - 1008u) << 10) | frac) + inc);
+		}
+		if ((dbits & UINT64_C(0x7fffffffffffffff)) == 0)
+			return (dbits >> 48) & 0x8000u;
+	}
 	bool negative = (dbits >> 63) != 0;
 	uint64_t sign = negative ? 0x8000u : 0u;
 	uint64_t exp = (dbits >> 52) & 0x7ffu;

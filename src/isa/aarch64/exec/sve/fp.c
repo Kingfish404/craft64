@@ -1,5 +1,23 @@
 #include "isa/aarch64/exec/sve/internal.h"
 
+static uint8_t sve_h_mask(uint16_t p) {
+	if ((p & 0x5555u) == 0x5555u)
+		return 0xffu;
+	unsigned up = p;
+	uint8_t m = 0;
+	for (unsigned i = 0; i < 8u; ++i)
+		if ((up >> (2u * i)) & 1u)
+			m |= (uint8_t)(1u << i);
+	return m;
+}
+
+static uint8_t sve_s_mask(uint16_t p) {
+	if ((p & 0x1111u) == 0x1111u)
+		return 0x0fu;
+	return (uint8_t)(((p & 1u) ? 1u : 0u) | ((p & 16u) ? 2u : 0u) |
+					((p & 256u) ? 4u : 0u) | ((p & 4096u) ? 8u : 0u));
+}
+
 static uint64_t sve_fp_arith(c64_guest_context *c, c64_helper_id fop, unsigned esz,
 							uint64_t a, uint64_t b, uint64_t d) {
 	return c64_fp_arithmetic(c, fop, esz, a, b, d);
@@ -34,6 +52,50 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 	unsigned count = 16u / esz;
 
 	(void)c; (void)rd; (void)rn; (void)rm; (void)pg; (void)sz_bits; (void)esz; (void)count;
+	bool is_f32_f64 = (esz == 4u || esz == 8u);
+	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
+
+	/* Hot path first: Predicated FP FMA (FMLA/FMLS/FNMLA/FNMLS/FMAD/FMSB/FNMAD/FNMSB) */
+	if ((w & 0xff200000u) == 0x65200000u && is_fp) {
+		unsigned op3 = (w >> 13) & 7u;
+		*ok = true;
+		if (!e) {
+			h->effects.read_vec |= vec_bit(rd) | vec_bit(rn) | vec_bit(rm);
+			h->effects.write_vec |= vec_bit(rd);
+			h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
+			h->effects.write_state |= C64_H_FPSR;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		static const c64_helper_id fma_ops[4] = {C64_H_FMADD, C64_H_FMSUB, C64_H_FNMSUB,
+												C64_H_FNMADD};
+		bool is_mad = (op3 >= 4u);
+		c64_helper_id fop = fma_ops[op3 & 3u];
+		c64_vector128 vd = c->v[rd], vn = c->v[rn], vm = c->v[rm], res = vd;
+		uint16_t p = e->sve_p[pg];
+		if (esz == 2u) {
+			c64_fp16_vec_arith(c, fop, &res, is_mad ? vd : vn, is_mad ? vn : vm, is_mad ? vm : vd,
+								sve_h_mask(p));
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		if (esz == 4u) {
+			c64_fp32_vec_arith(c, fop, &res, is_mad ? vd : vn, is_mad ? vn : vm, is_mad ? vm : vd,
+								sve_s_mask(p));
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		for (unsigned i = 0; i < count; ++i) {
+			if (!p_active(p, i, esz))
+				continue;
+			uint64_t d = z_lane(vd, i, esz), n = z_lane(vn, i, esz), m = z_lane(vm, i, esz);
+			uint64_t r = is_mad ? c64_fp_arithmetic(c, fop, esz, d, n, m)
+								: c64_fp_arithmetic(c, fop, esz, n, m, d);
+			z_put(&res, i, esz, r);
+		}
+		c->v[rd] = res;
+		{ *out = C64_EXIT_BLOCK; return true; }
+	}
+
 	/* 1. SVE BF16: BFDOT, BFDOT_ELEM, BFMMLA, BFMLALB/T, BFCVT, BFCVTNT */
 	if ((w & 0xffe0fc00u) == 0x64608000u) { /* BFDOT vec */
 		*ok = true;
@@ -156,10 +218,6 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
 
-	/* Require H, S or D for remaining FP ops */
-	bool is_f32_f64 = (esz == 4u || esz == 8u);
-	bool is_fp = (esz == 2u || esz == 4u || esz == 8u);
-
 	/* 2. Unpredicated FP binary: FADD/FSUB/FMUL/FTSMUL/FRECPS/FRSQRTS (0x65000000) */
 	if ((w & 0xff20fc00u) == 0x65000c00u && is_fp) { /* FTSMUL */
 		*ok = true;
@@ -246,6 +304,18 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
 		c64_vector128 vn = c->v[rn], vm = c->v[rm], res = {0};
+		if (esz == 2u && op <= 2u) {
+			static const c64_helper_id bin_ops[3] = {C64_H_FADD, C64_H_FSUB, C64_H_FMUL};
+			c64_fp16_vec_arith(c, bin_ops[op], &res, vn, vm, res, 0xffu);
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		if (esz == 4u && op <= 2u) {
+			static const c64_helper_id bin_ops[3] = {C64_H_FADD, C64_H_FSUB, C64_H_FMUL};
+			c64_fp32_vec_arith(c, bin_ops[op], &res, vn, vm, res, 0x0fu);
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
 		for (unsigned i = 0; i < count; ++i) {
 			uint64_t a = z_lane(vn, i, esz), b = z_lane(vm, i, esz), r;
 			if (op <= 2u)
@@ -273,6 +343,20 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		}
 		c64_vector128 vd = c->v[rd], vn = c->v[rn], res = vd;
 		uint16_t p = e->sve_p[pg];
+		if (esz == 2u && op <= 3u) {
+			static const c64_helper_id bin_ops[4] = {C64_H_FADD, C64_H_FSUB, C64_H_FMUL, C64_H_FSUB};
+			c64_fp16_vec_arith(c, bin_ops[op], &res, op == 3u ? vn : vd, op == 3u ? vd : vn, res,
+								sve_h_mask(p));
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		if (esz == 4u && op <= 3u) {
+			static const c64_helper_id bin_ops[4] = {C64_H_FADD, C64_H_FSUB, C64_H_FMUL, C64_H_FSUB};
+			c64_fp32_vec_arith(c, bin_ops[op], &res, op == 3u ? vn : vd, op == 3u ? vd : vn, res,
+								sve_s_mask(p));
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
 		for (unsigned i = 0; i < count; ++i)
 			if (p_active(p, i, esz))
 				z_put(&res, i, esz, sve_fp_bin(c, op, esz, z_lane(vd, i, esz), z_lane(vn, i, esz)));
@@ -303,35 +387,6 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}
 
-	/* 4. Predicated FP FMA: FMLA/FMLS/FNMLA/FNMLS/FMAD/FMSB/FNMAD/FNMSB (0x65200000) */
-	if ((w & 0xff200000u) == 0x65200000u && is_fp) {
-		unsigned op3 = (w >> 13) & 7u;
-		*ok = true;
-		if (!e) {
-			h->effects.read_vec |= vec_bit(rd) | vec_bit(rn) | vec_bit(rm);
-			h->effects.write_vec |= vec_bit(rd);
-			h->effects.read_state |= C64_H_FPCR | C64_H_FPSR;
-			h->effects.write_state |= C64_H_FPSR;
-			{ *out = C64_EXIT_BLOCK; return true; }
-		}
-		static const c64_helper_id fma_ops[4] = {C64_H_FMADD, C64_H_FMSUB, C64_H_FNMSUB,
-												C64_H_FNMADD};
-		bool is_mad = (op3 >= 4u);
-		c64_helper_id fop = fma_ops[op3 & 3u];
-		c64_vector128 vd = c->v[rd], vn = c->v[rn], vm = c->v[rm], res = vd;
-		uint16_t p = e->sve_p[pg];
-		for (unsigned i = 0; i < count; ++i) {
-			if (!p_active(p, i, esz))
-				continue;
-			uint64_t d = z_lane(vd, i, esz), n = z_lane(vn, i, esz), m = z_lane(vm, i, esz);
-			uint64_t r = is_mad ? c64_fp_arithmetic(c, fop, esz, d, n, m)
-								: c64_fp_arithmetic(c, fop, esz, n, m, d);
-			z_put(&res, i, esz, r);
-		}
-		c->v[rd] = res;
-		{ *out = C64_EXIT_BLOCK; return true; }
-	}
-
 	/* 5. Indexed FMUL/FMLA/FMLS (0x64200000 / 0x64202000) for .H, .S, .D */
 	if (((w & 0xff20f800u) == 0x64200000u || (w & 0xff20fc00u) == 0x64202000u) &&
 		(is_f32_f64 || (sz_bits <= 1u))) {
@@ -354,6 +409,20 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		c64_vector128 vd = c->v[rd], vn = c->v[rn], vm = c->v[zm_reg], res = {0};
 		uint64_t elem = z_lane(vm, idx, fesz);
 		c64_helper_id fop = is_mul ? C64_H_FMUL : (is_sub ? C64_H_FMSUB : C64_H_FMADD);
+		if (fesz == 2u) {
+			uint64_t rep = (uint16_t)elem * UINT64_C(0x0001000100010001);
+			c64_vector128 velem = {rep, rep};
+			c64_fp16_vec_arith(c, fop, &res, vn, velem, vd, 0xffu);
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
+		if (fesz == 4u) {
+			uint64_t rep = (uint32_t)elem | ((uint64_t)(uint32_t)elem << 32);
+			c64_vector128 velem = {rep, rep};
+			c64_fp32_vec_arith(c, fop, &res, vn, velem, vd, 0x0fu);
+			c->v[rd] = res;
+			{ *out = C64_EXIT_BLOCK; return true; }
+		}
 		for (unsigned i = 0; i < fcnt; ++i)
 			z_put(&res, i, fesz,
 					sve_fp_arith(c, fop, fesz, z_lane(vn, i, fesz), elem, z_lane(vd, i, fesz)));

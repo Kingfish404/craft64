@@ -775,7 +775,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		i + 1u < e->unit->instructions && !e->diamond_join[i + 1u] &&
 		e->unit->origins[i + 1u].opcode == C64_OP_SIMD) {
 		c64_helper next_h;
-		if (c64_helper_classify(e->unit->origins[i + 1u].word, &next_h) &&
+		if (rv_classify_helper(e->unit->origins[i + 1u].word, &next_h) &&
 			rv_vector_form(&next_h) && next_h.length == 16 && next_h.rd == d &&
 			(next_h.id == C64_H_XTN || next_h.id == C64_H_SHRN || next_h.id == C64_H_ADDHN ||
 			next_h.id == C64_H_QXTN || next_h.id == C64_H_QSHRN) &&

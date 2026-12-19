@@ -307,7 +307,194 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	}
 }
 
+static uint16_t rv_sve_all_mask(unsigned esz) {
+	return esz == 1u ? 0xffffu : esz == 2u ? 0x5555u : esz == 4u ? 0x1111u : 0x0101u;
+}
+
+bool rv_sve_as_neon(const c64_helper *h, c64_helper *out, unsigned *pg, uint16_t *pmask) {
+	if (h->id != C64_H_SVE_FP && h->id != C64_H_SVE_INT &&
+		h->id != C64_H_SVE_LOAD && h->id != C64_H_SVE_STORE)
+		return false;
+	uint32_t w = h->word;
+	unsigned rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+	c64_helper nh = {.features = h->features, .effects = h->effects, .rd = (uint8_t)rd};
+	*pg = 8u;
+	*pmask = 0u;
+	if (h->id == C64_H_SVE_FP) {
+		unsigned sz_bits = (w >> 22) & 3u;
+		unsigned esz = 1u << sz_bits;
+		if (esz != 4u && esz != 8u)
+			return false;
+		nh.size = (uint8_t)esz;
+		nh.length = 16u;
+		if ((w & 0xff20e000u) == 0x65000000u) { /* Unpredicated FADD/FSUB/FMUL */
+			unsigned op = (w >> 10) & 7u;
+			if (op > 2u)
+				return false;
+			static const c64_helper_id ids[3] = {C64_H_VFADD, C64_H_VFSUB, C64_H_VFMUL};
+			nh.id = ids[op];
+			nh.rn = (uint8_t)rn;
+			nh.rm = (uint8_t)rm;
+			*out = nh;
+			return true;
+		}
+		if ((w & 0xff200000u) == 0x65200000u) { /* Predicated FMLA/FMLS */
+			unsigned op3 = (w >> 13) & 7u;
+			if (op3 > 1u)
+				return false;
+			nh.id = op3 == 0u ? C64_H_VFMLA : C64_H_VFMLS;
+			nh.rn = (uint8_t)rn;
+			nh.rm = (uint8_t)rm;
+			*pg = (w >> 10) & 7u;
+			*pmask = rv_sve_all_mask(esz);
+			*out = nh;
+			return true;
+		}
+		if ((w & 0xff30e000u) == 0x65008000u) { /* Predicated FADD/FSUB/FMUL/FSUBR/FMAXNM/FMINNM */
+			unsigned op = (w >> 16) & 15u;
+			if (op > 5u)
+				return false;
+			static const c64_helper_id ids[6] = {
+				C64_H_VFADD, C64_H_VFSUB, C64_H_VFMUL, C64_H_VFSUB,
+				C64_H_VFP_MINMAXNM, C64_H_VFP_MINMAXNM};
+			nh.id = ids[op];
+			nh.rn = (uint8_t)(op == 3u ? rn : rd);
+			nh.rm = (uint8_t)(op == 3u ? rd : rn);
+			nh.word = op == 5u ? (1u << 23) : 0u;
+			*pg = (w >> 10) & 7u;
+			*pmask = rv_sve_all_mask(esz);
+			*out = nh;
+			return true;
+		}
+		if ((w & 0xff20f800u) == 0x64200000u || (w & 0xff20fc00u) == 0x64202000u) { /* Indexed */
+			bool is_mul = (w & (1u << 13)) != 0;
+			bool is_sub = !is_mul && ((w & (1u << 10)) != 0);
+			nh.id = is_mul ? C64_H_VFMUL_ELEM : is_sub ? C64_H_VFMLS_ELEM : C64_H_VFMLA_ELEM;
+			nh.rn = (uint8_t)rn;
+			nh.rm = (uint8_t)(esz == 8u ? ((w >> 16) & 15u) : ((w >> 16) & 7u));
+			nh.lane_index = (uint8_t)(esz == 8u ? ((w >> 20) & 1u) : ((w >> 19) & 3u));
+			*out = nh;
+			return true;
+		}
+		return false;
+	}
+	if (h->id == C64_H_SVE_INT) {
+		if ((w & 0xff20fc00u) == 0x04203000u) { /* Unpredicated AND/ORR/EOR */
+			unsigned sz_bits = (w >> 22) & 3u;
+			if (sz_bits > 2u)
+				return false;
+			static const c64_helper_id ids[3] = {C64_H_VAND, C64_H_VORR, C64_H_VEOR};
+			nh.id = ids[sz_bits];
+			nh.rn = (uint8_t)rn;
+			nh.rm = (uint8_t)rm;
+			nh.size = 1u;
+			nh.length = 16u;
+			*out = nh;
+			return true;
+		}
+		return false;
+	}
+	unsigned top = w >> 29;
+	if ((w & 0xffc0e000u) == 0x85804000u || (w & 0xffc0e000u) == 0xe5804000u) { /* LDR/STR Zt */
+		unsigned imm9_u = (((w >> 16) & 63u) << 3) | ((w >> 10) & 7u);
+		int64_t imm9 = (int64_t)c64_sign_extend(imm9_u, 9u);
+		nh.id = C64_H_V_UNSCALED;
+		nh.rn = (uint8_t)rn;
+		nh.count = 1u;
+		nh.size = 16u;
+		nh.load = (top == 4u);
+		nh.address_mode = C64_ADDR_OFFSET;
+		nh.offset = (uint64_t)(imm9 * 16);
+		*out = nh;
+		return true;
+	}
+	if ((w & 0xfe408000u) == 0x84408000u) { /* LD1RW/D same-size */
+		unsigned a = (w >> 23) & 3u, b = (w >> 13) & 3u;
+		if (a != b || a < 2u)
+			return false;
+		unsigned esz = 1u << a;
+		nh.id = C64_H_LD1R;
+		nh.rn = (uint8_t)rn;
+		nh.count = 1u;
+		nh.size = (uint8_t)esz;
+		nh.length = 16u;
+		nh.load = true;
+		nh.address_mode = C64_ADDR_OFFSET;
+		nh.offset = (uint64_t)((w >> 16) & 63u) * esz;
+		*pg = (w >> 10) & 7u;
+		*pmask = rv_sve_all_mask(esz);
+		*out = nh;
+		return true;
+	}
+	if (top == 5u || top == 7u) {
+		unsigned op3 = (w >> 13) & 7u;
+		unsigned dtype = (w >> 21) & 15u;
+		bool is_load = (top == 5u);
+		bool is_imm = is_load ? (op3 == 5u && !(w & (1u << 20))) : (op3 == 7u && !(w & (1u << 20)));
+		bool is_reg = (op3 == 2u && rm != 31u);
+		if ((is_imm || is_reg) && (dtype == 10u || dtype == 15u)) {
+			unsigned shift = dtype / 5u;
+			unsigned esz = 1u << shift;
+			nh.rn = (uint8_t)rn;
+			nh.count = 1u;
+			nh.size = 16u;
+			nh.load = is_load;
+			if (is_imm) {
+				int64_t imm4 = (int64_t)c64_sign_extend((w >> 16) & 15u, 4u);
+				nh.id = C64_H_V_UNSCALED;
+				nh.address_mode = C64_ADDR_OFFSET;
+				nh.offset = (uint64_t)(imm4 * 16);
+			} else {
+				nh.id = C64_H_V_INDEXED;
+				nh.rm = (uint8_t)rm;
+				nh.shift = (uint8_t)shift;
+				nh.address_mode = C64_ADDR_REGISTER;
+				nh.word = 3u << 13;
+			}
+			*pg = (w >> 10) & 7u;
+			*pmask = rv_sve_all_mask(esz);
+			*out = nh;
+			return true;
+		}
+		bool nt_imm = (op3 == 7u && ((w & (1u << 20)) != 0));
+		bool nt_reg = is_load ? (op3 == 6u && rm != 31u) : (op3 == 3u && rm != 31u);
+		if ((nt_imm || nt_reg) && (((w >> 21) & 3u) == 0u) && (((w >> 23) & 3u) >= 2u)) { /* LDNT1/STNT1 W/D */
+			unsigned shift = (w >> 23) & 3u;
+			unsigned esz = 1u << shift;
+			nh.rn = (uint8_t)rn;
+			nh.count = 1u;
+			nh.size = 16u;
+			nh.load = is_load;
+			if (nt_imm) {
+				int64_t imm4 = (int64_t)c64_sign_extend((w >> 16) & 15u, 4u);
+				nh.id = C64_H_V_UNSCALED;
+				nh.address_mode = C64_ADDR_OFFSET;
+				nh.offset = (uint64_t)(imm4 * 16);
+			} else {
+				nh.id = C64_H_V_INDEXED;
+				nh.rm = (uint8_t)rm;
+				nh.shift = (uint8_t)shift;
+				nh.address_mode = C64_ADDR_REGISTER;
+				nh.word = 3u << 13;
+			}
+			*pg = (w >> 10) & 7u;
+			*pmask = rv_sve_all_mask(esz);
+			*out = nh;
+			return true;
+		}
+	}
+	return false;
+}
+
 rv_helper_kind rv_helper_lowering(const c64_helper *h, unsigned flags) {
+	c64_helper nh;
+	unsigned pg;
+	uint16_t pmask;
+	if (rv_sve_as_neon(h, &nh, &pg, &pmask)) {
+		if (!(flags & C64_CHAIN) || !(flags & C64_DIRECT_VA) || !(flags & C64_GUARD))
+			return RV_HL_UNSUPPORTED;
+		h = &nh;
+	}
 	if (rv_atomic_form(h, flags))
 		return RV_HL_ATOMIC_SYS;
 	if (!(flags & C64_CHAIN))

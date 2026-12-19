@@ -413,7 +413,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			for (uint32_t i = 0; u->vector_prefix && i < u->instructions && !has_atomic; ++i) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
-					c64_helper_classify(u->origins[i].word, &h)) {
+					rv_classify_helper(u->origins[i].word, &h)) {
 					if (rv_atomic_form(&h, e->art->key.flags))
 						has_atomic = true;
 					else if (h.count && !h.load)

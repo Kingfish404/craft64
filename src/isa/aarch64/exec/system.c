@@ -97,15 +97,20 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
 		bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
 									!strcmp(base_env, "true"));
+		const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
+		bool want_sve =
+			sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
+		bool hide_sve = e->wall_clock_counter && !want_sve;
 		unsigned crm = (h->word >> 8) & 7u, op2 = (h->word >> 5) & 7u;
 		uint64_t id = 0;
 		if (crm == 0 && op2 == 0)
 			id = 0x410fd400u; /* MIDR_EL1: ARMv9 Neoverse-V1 / Cortex-A710 compatible */
 		else if (crm == 4 && op2 == 0)
-			id = baseline ? 0 : ((UINT64_C(1) << 32) | (UINT64_C(1) << 48));
-		/* ID_AA64PFR0_EL1: SVE=1, DIT=1 */
+			id = baseline ? 0 : ((hide_sve ? UINT64_C(0) : (UINT64_C(1) << 32)) | (UINT64_C(1) << 48));
+		/* ID_AA64PFR0_EL1: SVE=1 (when advertised), DIT=1 */
 		else if (crm == 4 && op2 == 4)
-			id = baseline ? 0 : (UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44));
+			id = (baseline || hide_sve) ? 0
+										: (UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44));
 		/* ID_AA64ZFR0_EL1: SVEver=1 (SVE2), BF16=1, I8MM=1 */
 		else if (crm == 6 && op2 == 0) {
 			id = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) | (UINT64_C(1) << 12) |

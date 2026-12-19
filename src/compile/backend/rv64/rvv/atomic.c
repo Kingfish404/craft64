@@ -258,6 +258,12 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 	}
 
 	if (h->id == C64_H_STXR || h->id == C64_H_STLXR) {
+		/* AArch64 EL0 TBI0: clear bits [63:56] when bit 55 == 0 before matching
+			the untagged exclusive_address (mirrors c64_vm_untag). */
+		rv_shift_i(e, R_T1, R_A1, 8, C64_SHIFT_LSL);
+		uint32_t keep_tag = rv_edge(e, rv_b(4, R_T1, 0, 0)); /* bltz */
+		rv_shift_i(e, R_A1, R_T1, 8, C64_SHIFT_LSR);
+		rv_bind(e, keep_tag, rv_offset(e));
 		/* AArch64 STXR/STLXR checks the exclusive monitor before probing memory:
 			a mismatch clears the monitor and returns status=1 without faulting. */
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, reservation)));

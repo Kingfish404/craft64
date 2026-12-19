@@ -1,4 +1,6 @@
 #include "compile/backend/rv64/rvv/internal.h"
+#include "core/abi/exec_state.h"
+#include <string.h>
 
 void rv_v_reset_vtype(rv_emitter *e) {
 	e->q_size = 0;
@@ -320,6 +322,7 @@ void rv_vector_flush(rv_emitter *e) {
 	e->q_loaded = 0;
 	rv_v_reset_vtype(e);
 	e->f_loaded = 0;
+	memset(e->sve_p_checked, 0, sizeof(e->sve_p_checked));
 }
 void rv_v_load(rv_emitter *e, unsigned q) {
 	if (!(e->q_loaded & rv_v_bit(q))) {
@@ -464,12 +467,33 @@ void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra) {
 
 
 void rv_vector_emit(rv_emitter *e, unsigned i) {
+	if (e->diamond_join[i])
+		memset(e->sve_p_checked, 0, sizeof(e->sve_p_checked));
 	c64_helper h;
 	if (!c64_helper_classify(e->unit->origins[i].word, &h)) {
 		e->status = C64_ERR_FORMAT;
 		return;
 	}
 	rv_helper_kind kind = rv_helper_lowering(&h, e->art->key.flags);
+	c64_helper nh;
+	unsigned pg;
+	uint16_t pmask;
+	if (kind != RV_HL_UNSUPPORTED && rv_sve_as_neon(&h, &nh, &pg, &pmask)) {
+		if (pg < 8u && (e->sve_p_checked[pg] & pmask) != pmask) {
+			static_assert(offsetof(c64_exec_state, context) == 0);
+			static_assert(offsetof(c64_exec_state, sve_p) + 16 < 2048);
+			struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+			if (!vc)
+				return;
+			rv_put(e, rv_i(RV_LOAD, R_T0, 5, rv_ctx(e),
+							(int)(offsetof(c64_exec_state, sve_p) + 2u * pg)));
+			rv_li(e, R_T1, pmask);
+			rv_alu(e, R_T0, 7, R_T0, R_T1, 0);
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, R_T1, 0));
+			e->sve_p_checked[pg] |= pmask;
+		}
+		h = nh;
+	}
 	switch (kind) {
 	case RV_HL_ATOMIC_SYS:
 		rv_v_atomic_emit(e, &h, i);
