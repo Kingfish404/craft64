@@ -44,36 +44,82 @@ typedef struct {
 	uint32_t flags, reserved;
 } guest_msg;
 
-static int rights(c64_process *p, c64_desktop_call *sender, struct msghdr *msg, bool cloexec,
-					int installed[253], size_t *count) {
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 4
+#endif
+
+typedef struct {
+	int slot;
+	c64_file *file;
+	bool cloexec;
+} pending_cmsg_fd;
+
+static int rights_reserve(c64_process *p, c64_desktop_call *sender, struct msghdr *msg,
+							bool cloexec, pending_cmsg_fd pending[254], size_t *count) {
 	int error = 0;
 	for (struct cmsghdr *h = CMSG_FIRSTHDR(msg); h; h = CMSG_NXTHDR(msg, h)) {
 		size_t left = msg->msg_controllen - (size_t)((char *)h - (char *)msg->msg_control);
 		if (h->cmsg_len < CMSG_LEN(0) || h->cmsg_len > left)
 			return -EINVAL;
-		if (h->cmsg_type != SCM_RIGHTS || h->cmsg_level != SOL_SOCKET)
+		if (h->cmsg_level != SOL_SOCKET)
+			continue;
+		bool is_rights = h->cmsg_type == SCM_RIGHTS;
+		bool is_pidfd = !sender && h->cmsg_type == SCM_PIDFD;
+		if (!is_rights && !is_pidfd)
 			continue;
 		size_t n = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		if (is_pidfd && n > 1)
+			n = 1;
 		int *fds = (int *)(void *)CMSG_DATA(h);
 		for (size_t j = 0; j < n; ++j) {
 			if (sender) {
 				fds[j] = c64_desktop_fd(sender, (unsigned)fds[j]);
 				if (fds[j] < 0)
 					return -EBADF;
-			} else if (error || *count >= 253) {
+			} else if (error || *count >= 254) {
 				close(fds[j]);
 				if (!error)
 					error = -EMFILE;
 			} else {
-				fds[j] = c64_desktop_install_locked(p, fds[j], cloexec, 0);
-				if (fds[j] < 0)
-					error = fds[j];
-				else
-					installed[(*count)++] = fds[j];
+				int host_fd = fds[j];
+				c64_file *file = c64_desktop_make_file(host_fd);
+				if (!file) {
+					close(host_fd);
+					error = -ENOMEM;
+					continue;
+				}
+				int slot = c64_fd_reserve(p, 0);
+				if (slot < 0) {
+					free(file);
+					close(host_fd);
+					error = slot;
+				} else {
+					fds[j] = slot;
+					pending[(*count)++] = (pending_cmsg_fd){slot, file, is_pidfd ? true : cloexec};
+				}
 			}
 		}
 	}
 	return error;
+}
+
+static void rights_finish(c64_process *p, pending_cmsg_fd pending[254], size_t count, bool commit) {
+	if (!count)
+		return;
+	pthread_mutex_lock(&p->fd_lock);
+	for (size_t i = 0; i < count; ++i) {
+		if (commit)
+			c64_fd_commit(p, (unsigned)pending[i].slot, pending[i].file, pending[i].cloexec);
+		else
+			c64_fd_cancel(p, (unsigned)pending[i].slot);
+	}
+	pthread_mutex_unlock(&p->fd_lock);
+	if (!commit) {
+		for (size_t i = 0; i < count; ++i) {
+			close(pending[i].file->host);
+			free(pending[i].file);
+		}
+	}
 }
 
 /* Connected IPC sockets often reserve space for SCM_RIGHTS on every read.
@@ -123,11 +169,11 @@ bool c64_desktop_fast_recvmsg(c64_process *p, c64_thread *t, c64_engine *e) {
 		g.controllen = msg.msg_controllen;
 		if (release)
 			header = c64_fast_direct_ptr(p->vm, a[1], sizeof(g), true);
-		int installed[253];
+		pending_cmsg_fd pending[254];
 		size_t n = 0;
 		if (g.controllen) {
 			pthread_mutex_lock(&p->fd_lock);
-			int err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &n);
+			int err = rights_reserve(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, pending, &n);
 			pthread_mutex_unlock(&p->fd_lock);
 			if (err) {
 				rc = err;
@@ -143,12 +189,7 @@ bool c64_desktop_fast_recvmsg(c64_process *p, c64_thread *t, c64_engine *e) {
 			memcpy(header, &g, sizeof(g));
 		else if (rc >= 0 && c64_copyout(p, a[1], &g, sizeof(g)))
 			rc = -EFAULT;
-		if (rc < 0 && n) {
-			pthread_mutex_lock(&p->fd_lock);
-			while (n)
-				(void)c64_fd_close(p, (unsigned)installed[--n]);
-			pthread_mutex_unlock(&p->fd_lock);
-		}
+		rights_finish(p, pending, n, rc >= 0);
 		c64_fast_clear_reservation(p->vm);
 	}
 	a[0] = (uint64_t)rc;
@@ -200,14 +241,14 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 						.msg_iovlen = use_direct ? direct_cnt : 1,
 						.msg_control = ctrl,
 						.msg_controllen = g.controllen};
-	int installed[253];
+	pending_cmsg_fd pending[254];
 	size_t count = 0;
 	if (g.controllen && !ctrl)
 		ret = -ENOMEM;
 	else if (send && g.controllen && !c64_desktop_read(p, g.control, ctrl, g.controllen))
 		ret = -EFAULT;
 	else if (send) {
-		ret = g.controllen ? rights(p, c, &msg, false, installed, &count) : 0;
+		ret = g.controllen ? rights_reserve(p, c, &msg, false, pending, &count) : 0;
 		if (!ret)
 			C64_RETRY_INTR(ret, p, sendmsg(fd, &msg, (int)a[2]));
 	} else {
@@ -216,7 +257,8 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 			int err = 0;
 			if (msg.msg_controllen > 0) {
 				pthread_mutex_lock(&p->fd_lock);
-				err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &count);
+				err = rights_reserve(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, pending,
+									&count);
 				pthread_mutex_unlock(&p->fd_lock);
 			}
 			size_t namebytes = msg.msg_namelen < namelen ? msg.msg_namelen : namelen;
@@ -232,12 +274,7 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 				ret = -EFAULT;
 			else if (use_direct && ret > 0)
 				c64_desktop_direct_io_finish_write(p);
-			if (ret < 0 && count) {
-				pthread_mutex_lock(&p->fd_lock);
-				while (count)
-					(void)c64_fd_close(p, (unsigned)installed[--count]);
-				pthread_mutex_unlock(&p->fd_lock);
-			}
+			rights_finish(p, pending, count, ret >= 0);
 		}
 	}
 	if (ctrl_heap)
@@ -275,30 +312,37 @@ static int64_t mmessage(c64_desktop_call *c, int fd, const uint64_t a[6], bool s
 	uint32_t done = 0;
 	int64_t err = 0;
 	for (; done < vlen; ++done) {
+		uint64_t call_flags = msg_flags;
 		if (has_timeout && !(msg_flags & MSG_DONTWAIT)) {
 			uint64_t elapsed = c64_monotonic_ns() - start_ns;
 			if (elapsed >= total_ns) {
 				rem_ts = (struct timespec){0, 0};
-				err = -EAGAIN;
-				break;
-			}
-			uint64_t left = total_ns - elapsed;
-			rem_ts.tv_sec = (time_t)(left / UINT64_C(1000000000));
-			rem_ts.tv_nsec = (long)(left % UINT64_C(1000000000));
-			struct pollfd pfd = {.fd = fd, .events = POLLIN};
-			int64_t pr;
-			for (;;) {
-				pr = c64_host_result(syscall(SYS_ppoll, &pfd, 1, &rem_ts, nullptr, 0));
-				if (pr != -EINTR || c64_interrupt_requested(p))
+				/* Linux still consumes already-queued data when timeout is zero. */
+				if (done == 0 && total_ns == 0) {
+					call_flags |= MSG_DONTWAIT;
+				} else {
+					err = -EAGAIN;
 					break;
-			}
-			if (pr <= 0) {
-				err = pr == 0 ? -EAGAIN : pr;
-				break;
+				}
+			} else {
+				uint64_t left = total_ns - elapsed;
+				rem_ts.tv_sec = (time_t)(left / UINT64_C(1000000000));
+				rem_ts.tv_nsec = (long)(left % UINT64_C(1000000000));
+				struct pollfd pfd = {.fd = fd, .events = POLLIN};
+				int64_t pr;
+				for (;;) {
+					pr = c64_host_result(syscall(SYS_ppoll, &pfd, 1, &rem_ts, nullptr, 0));
+					if (pr != -EINTR || c64_interrupt_requested(p))
+						break;
+				}
+				if (pr <= 0) {
+					err = pr == 0 ? -EAGAIN : pr;
+					break;
+				}
 			}
 		}
 		uint64_t addr = a[1] + (uint64_t)done * sizeof(guest_mmsg);
-		uint64_t ma[6] = {a[0], addr, msg_flags, 0, 0, 0};
+		uint64_t ma[6] = {a[0], addr, call_flags, 0, 0, 0};
 		int64_t r = message(c, fd, ma, send);
 		if (r < 0) {
 			err = r;

@@ -193,7 +193,7 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 		return nullptr;
 	c64_vm *vm = f->vm;
 	c64_page *p = c64_translate_page(vm, addr / C64_PAGE_SIZE);
-	if (!p || !(p->permissions & (store ? C64_PERM_WRITE : C64_PERM_READ)))
+	if (!p || p->may_bus || !(p->permissions & (store ? C64_PERM_WRITE : C64_PERM_READ)))
 		return nullptr;
 	if (store && (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC) ||
 				!c64_page_materialize(vm, p)))

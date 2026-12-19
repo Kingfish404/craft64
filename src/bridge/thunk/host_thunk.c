@@ -290,7 +290,7 @@ void *c64_thunk_g2h(c64_native_frame *f, uint64_t guest_addr, size_t len, bool w
 	uint8_t *base = nullptr;
 	for (size_t i = 0; i < count; ++i) {
 		c64_page *p = vm->pages[idx + i];
-		if (p->number != first_num + i)
+		if (p->number != first_num + i || p->may_bus)
 			return nullptr;
 		if (write) {
 			if ((p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE ||

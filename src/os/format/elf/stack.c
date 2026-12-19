@@ -1,10 +1,9 @@
 #include "os/format/elf/elf.h"
+#include "core/abi/aarch64_caps.h"
 #include "core/base/endian.h"
 #include "core/vm/vm.h"
 #include <stdlib.h>
 #include <string.h>
-
-#define ARGS_BOTTOM (C64_STACK_TOP - C64_STACK_ARGS)
 
 static uint32_t elf_sysv_hash(const char *name) {
 	uint32_t h = 0;
@@ -139,18 +138,18 @@ static void build_vdso_page(uint8_t page[C64_PAGE_SIZE]) {
 
 /* Pointer words are written in their final order, while each string vector
 	grows down from the top of the stack in reverse order. */
-static c64_status strings(uint8_t *page, size_t *cursor, const c64_byte_span *v, size_t count,
-							uint8_t *pointers) {
+static c64_status strings(uint8_t *page, uint64_t args_bottom, size_t *cursor,
+							const c64_byte_span *v, size_t count, uint8_t *pointers) {
 	while (count) {
 		c64_byte_span s = v[--count];
-		if (s.size >= *cursor)
+		if (s.size >= C64_STACK_STR_MAX || s.size >= *cursor)
 			return C64_ERR_CAPACITY;
 		if (s.size && (!s.data || memchr(s.data, 0, s.size)))
 			return C64_ERR_ARGUMENT;
 		*cursor -= s.size + 1;
 		if (s.size)
 			memcpy(page + *cursor, s.data, s.size);
-		c64_store_le64(pointers + 8 * count, ARGS_BOTTOM + *cursor);
+		c64_store_le64(pointers + 8 * count, args_bottom + *cursor);
 	}
 	return C64_OK;
 }
@@ -160,49 +159,69 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 						const uint8_t random[16], uint64_t *sp, uint64_t *random_address) {
 	if (!vm || !image || !args || !argc || (envc && !env) || !random || !sp || !random_address)
 		return C64_ERR_ARGUMENT;
-	if (argc > C64_STACK_ARGS / 8 || envc > C64_STACK_ARGS / 8 ||
-		argc + envc + 43 > C64_STACK_ARGS / 8)
+	if (argc > C64_STACK_ARGS_MAX / 8 || envc > C64_STACK_ARGS_MAX / 8 ||
+		argc + envc + 43 > C64_STACK_ARGS_MAX / 8)
 		return C64_ERR_CAPACITY;
 	size_t words = 43 + argc + envc;
-	uint8_t *stack = calloc(1, C64_STACK_ARGS), *vec = calloc(words, 8);
+	size_t execfn_len = (image->execfn && image->execfn[0]) ? strlen(image->execfn) : 0;
+	if (execfn_len >= C64_STACK_STR_MAX)
+		return C64_ERR_CAPACITY;
+	size_t str_bytes = 24 + (execfn_len ? execfn_len + 1 : 0);
+	for (size_t i = 0; i < argc; ++i) {
+		if (args[i].size >= C64_STACK_STR_MAX || args[i].size + 1 > C64_STACK_ARGS_MAX - str_bytes)
+			return C64_ERR_CAPACITY;
+		str_bytes += args[i].size + 1;
+	}
+	for (size_t i = 0; i < envc; ++i) {
+		if (env[i].size >= C64_STACK_STR_MAX || env[i].size + 1 > C64_STACK_ARGS_MAX - str_bytes)
+			return C64_ERR_CAPACITY;
+		str_bytes += env[i].size + 1;
+	}
+	size_t vec_bytes = words * 8;
+	if (vec_bytes + 16 > C64_STACK_ARGS_MAX - str_bytes)
+		return C64_ERR_CAPACITY;
+	size_t need = str_bytes + vec_bytes + 16;
+	size_t args_cap = need <= C64_STACK_ARGS ? C64_STACK_ARGS
+											: ((need + C64_PAGE_SIZE - 1) & ~(size_t)(C64_PAGE_SIZE - 1));
+	uint64_t args_bottom = C64_STACK_TOP - args_cap;
+	uint8_t *stack = calloc(1, args_cap), *vec = calloc(words, 8);
 	c64_status st = C64_ERR_NOMEM;
 	c64_vm *staged = nullptr;
 	if (!stack || !vec)
 		goto done;
-	size_t pos = C64_STACK_ARGS;
+	size_t pos = args_cap;
 	c64_store_le64(vec, argc);
-	st = strings(stack, &pos, args, argc, vec + 8);
+	st = strings(stack, args_bottom, &pos, args, argc, vec + 8);
 	if (st == C64_OK)
-		st = strings(stack, &pos, env, envc, vec + 8 * (argc + 2));
+		st = strings(stack, args_bottom, &pos, env, envc, vec + 8 * (argc + 2));
 	if (st != C64_OK)
 		goto done;
+	uint64_t execfn_ptr = c64_load_le64(vec + 8);
+	if (execfn_len) {
+		if (pos < execfn_len + 1) {
+			st = C64_ERR_CAPACITY;
+			goto done;
+		}
+		pos -= execfn_len + 1;
+		memcpy(stack + pos, image->execfn, execfn_len);
+		execfn_ptr = args_bottom + pos;
+	}
 	if (pos < 24 + words * 8 + 15) {
 		st = C64_ERR_CAPACITY;
 		goto done;
 	}
 	pos -= 8;
 	memcpy(stack + pos, "aarch64", 8);
-	uint64_t platform = ARGS_BOTTOM + pos;
+	uint64_t platform = args_bottom + pos;
 	pos -= 16;
 	memcpy(stack + pos, random, 16);
-	uint64_t random_ptr = ARGS_BOTTOM + pos;
-	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
-	bool hwcap_baseline =
-		base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") || !strcmp(base_env, "true"));
-	const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
-	bool want_sve =
-		sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
-	/* In --desktop mode (image->vdso != 0), omit SVE/SVE2 from AT_HWCAP by default
-		so runtime libraries dispatch to CRaft64's JIT-lowered 128-bit NEON+DotProd+I8MM
-		paths instead of 128-bit SVE (same VL, slower interpreter fallbacks). Set
-		CRAFT64_HWCAP_SVE=1 to advertise SVE/SVE2 in --desktop mode. */
-	bool hide_sve = image->vdso != 0 && !want_sve;
-	uint64_t hwcap = hwcap_baseline ? UINT64_C(0x0012f9fb)
-									: hide_sve ? (UINT64_C(0x2f52f9fb) & ~UINT64_C(0x00400000))
-												: UINT64_C(0x2f52f9fb);
-	uint64_t hwcap2 = hwcap_baseline ? UINT64_C(0)
-									: hide_sve ? (UINT64_C(0x180000017382) & ~UINT64_C(0x1202))
-												: UINT64_C(0x180000017382);
+	uint64_t random_ptr = args_bottom + pos;
+	c64_aarch64_caps caps = c64_aarch64_caps_resolve(image->desktop_hwcap || image->vdso != 0);
+	uint64_t uid = image->use_creds ? image->uid : 0;
+	uint64_t euid = image->use_creds ? image->euid : 0;
+	uint64_t gid = image->use_creds ? image->gid : 0;
+	uint64_t egid = image->use_creds ? image->egid : 0;
+	uint64_t secure = image->use_creds && (uid != euid || gid != egid) ? 1u : 0u;
 	const uint64_t aux[] = {3,  image->phdr,
 							4,  56,
 							5,  image->phnum,
@@ -210,17 +229,17 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 							7,  image->base,
 							8,  0,
 							9,  image->entry,
-							11, 0,
-							12, 0,
-							13, 0,
-							14, 0,
-							16, hwcap,
+							11, uid,
+							12, euid,
+							13, gid,
+							14, egid,
+							16, caps.hwcap,
 							17, 100,
-							23, 0,
+							23, secure,
 							25, random_ptr,
-							26, hwcap2,
+							26, caps.hwcap2,
 							15, platform,
-							31, c64_load_le64(vec + 8),
+							31, execfn_ptr,
 							33, image->vdso,
 							0,  0};
 	static_assert(sizeof(aux) == 40 * 8);
@@ -230,15 +249,16 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 	memcpy(stack + pos, vec, words * 8);
 	st = c64_vm_create(48, &staged);
 	if (st == C64_OK) {
+		unsigned stack_perm = C64_PERM_READ | C64_PERM_WRITE | (image->stack_exec ? C64_PERM_EXEC : 0u);
 		uint64_t stack_bottom = C64_STACK_TOP - C64_STACK_SIZE;
-		uint64_t args_page = (ARGS_BOTTOM + pos) & ~UINT64_C(4095);
+		uint64_t args_page = (args_bottom + pos) & ~UINT64_C(4095);
 		if (args_page > stack_bottom)
 			st = c64_vm_map_zero_slim(staged,
 										(c64_guest_range){{stack_bottom}, {args_page - stack_bottom}},
-										C64_PERM_READ | C64_PERM_WRITE);
+										stack_perm);
 		if (st == C64_OK)
 			st = c64_vm_map(staged, (c64_guest_range){{args_page}, {C64_STACK_TOP - args_page}},
-							C64_PERM_READ | C64_PERM_WRITE);
+							stack_perm);
 		if (st == C64_OK) {
 			/* Mark the initial stack as a private anonymous mapping so musl's
 				pthread_getattr_np() mremap() stack-extent probe succeeds. */
@@ -247,7 +267,7 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 		}
 	}
 	if (st == C64_OK)
-		st = c64_vm_write(staged, ARGS_BOTTOM + pos, stack + pos, C64_STACK_ARGS - pos, nullptr);
+		st = c64_vm_write(staged, args_bottom + pos, stack + pos, args_cap - pos, nullptr);
 	if (st == C64_OK && image->vdso) {
 		uint8_t vdso_page[C64_PAGE_SIZE];
 		build_vdso_page(vdso_page);
@@ -267,7 +287,7 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 	if (st == C64_OK)
 		st = c64_vm_install(vm, staged, false);
 	if (st == C64_OK) {
-		*sp = ARGS_BOTTOM + pos;
+		*sp = args_bottom + pos;
 		*random_address = random_ptr;
 	}
 done:

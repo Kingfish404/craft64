@@ -22,7 +22,7 @@ bool c64_control_decode(const uint8_t in[static C64_CONTROL_BYTES], c64_control 
 	uint64_t generation = c64_load_le64(in + 16), id = c64_load_le64(in + 24);
 	uint32_t length = c64_load_le32(in + 32), status = c64_load_le32(in + 36), reply = c64_load_le32(in + 40);
 	if (channel > C64_FINALIZE || c64_load_le32(in + 8) != 1 || !generation || !id ||
-		length > C64_PACKET_MAX || status > C64_ERR_CANCELLED || reply > 1 ||
+		length > C64_PACKET_MAX || status > C64_ERR_BUS || reply > 1 ||
 		(!reply && status) || c64_load_le32(in + 44))
 		return false;
 	*size = length;

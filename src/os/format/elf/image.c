@@ -97,7 +97,8 @@ c64_status c64_elf_map_fd(c64_vm *vm, const c64_elf *main, int main_fd, const c6
 									.phdr = main->phdr,
 									.heap = main->end,
 									.mmap_base = c64_elf_mmap_base(main->end, interp ? interp->end : 0),
-									.phnum = main->phnum};
+									.phnum = main->phnum,
+									.stack_exec = main->stack_exec};
 		return st;
 	}
 	c64_status st = elf_map_one(vm, main, main_fd);
@@ -110,7 +111,8 @@ c64_status c64_elf_map_fd(c64_vm *vm, const c64_elf *main, int main_fd, const c6
 								.phdr = main->phdr,
 								.heap = main->end,
 								.mmap_base = c64_elf_mmap_base(main->end, interp ? interp->end : 0),
-								.phnum = main->phnum};
+								.phnum = main->phnum,
+								.stack_exec = main->stack_exec};
 	return st;
 }
 

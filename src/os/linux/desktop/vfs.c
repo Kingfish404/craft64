@@ -1,201 +1,24 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
 #include "core/base/endian.h"
 #ifdef __linux__
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/fs.h>
 #include <linux/openat2.h>
-#include <linux/random.h>
-#include <net/if.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
-#include <termios.h>
 #include <unistd.h>
-
-struct c64_drm_create_dumb {
-	uint32_t height, width, bpp, flags, handle, pitch;
-	uint64_t size;
-};
-
-struct c64_drm_map_dumb {
-	uint32_t handle, pad;
-	uint64_t offset;
-};
-
-struct c64_drm_get_cap {
-	uint64_t capability, value;
-};
-
-struct c64_drm_prime {
-	uint32_t handle, flags;
-	int32_t fd;
-};
-
-struct c64_drm_gem_close {
-	uint32_t handle, pad;
-};
-
-struct c64_drm_version {
-	int32_t major, minor, patchlevel;
-	struct {
-		uint64_t length, address;
-	} strings[3];
-};
-
-static_assert(sizeof(struct c64_drm_create_dumb) == 32);
-static_assert(sizeof(struct c64_drm_map_dumb) == 16);
-static_assert(sizeof(struct c64_drm_get_cap) == 16);
-static_assert(sizeof(struct c64_drm_prime) == 12);
-static_assert(sizeof(struct c64_drm_gem_close) == 8);
-static_assert(sizeof(struct c64_drm_version) == 64);
-
-#define C64_DRM_CREATE_DUMB _IOWR('d', 0xb2, struct c64_drm_create_dumb)
-#define C64_DRM_MAP_DUMB _IOWR('d', 0xb3, struct c64_drm_map_dumb)
-#define C64_DRM_DESTROY_DUMB _IOWR('d', 0xb4, uint32_t)
-#define C64_DRM_GET_CAP _IOWR('d', 0x0c, struct c64_drm_get_cap)
-#define C64_DRM_VERSION _IOWR('d', 0x00, struct c64_drm_version)
-#define C64_DRM_GEM_CLOSE _IOW('d', 0x09, struct c64_drm_gem_close)
-#define C64_DRM_PRIME_HANDLE_TO_FD _IOWR('d', 0x2d, struct c64_drm_prime)
-#define C64_DRM_PRIME_FD_TO_HANDLE _IOWR('d', 0x2e, struct c64_drm_prime)
-
-static int64_t drm_version_ioctl(c64_process *p, int fd, uint64_t addr) {
-	struct c64_drm_version guest, host = {0};
-	char strings[3][256];
-	if (!c64_desktop_read(p, addr, &guest, sizeof(guest)))
-		return -EFAULT;
-	for (size_t index = 0; index < 3; ++index) {
-		if (!guest.strings[index].address || !guest.strings[index].length)
-			continue;
-		host.strings[index].address = (uintptr_t)strings[index];
-		host.strings[index].length = guest.strings[index].length < sizeof(strings[index])
-			? guest.strings[index].length : sizeof(strings[index]);
-	}
-	if (ioctl(fd, C64_DRM_VERSION, &host) < 0)
-		return -errno;
-	for (size_t index = 0; index < 3; ++index) {
-		uint64_t length = host.strings[index].length < guest.strings[index].length
-			? host.strings[index].length : guest.strings[index].length;
-		if (guest.strings[index].address && length) {
-			if (length > sizeof(strings[index]))
-				return -EOVERFLOW;
-			if (c64_copyout(p, guest.strings[index].address, strings[index], (size_t)length))
-				return -EFAULT;
-		}
-		guest.strings[index].length = host.strings[index].length;
-	}
-	guest.major = host.major;
-	guest.minor = host.minor;
-	guest.patchlevel = host.patchlevel;
-	return c64_copyout(p, addr, &guest, sizeof(guest)) ? -EFAULT : 0;
-}
-
-static bool drm_trace_enabled(void) {
-	static int cached = -1;
-	int value = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-	if (value < 0) {
-		const char *env = getenv("CRAFT64_GFX_TRACE");
-		value = env && (!strcmp(env, "1") || !strcmp(env, "2") ||
-						!strcmp(env, "true") || !strcmp(env, "all"))
-			? 1 : 0;
-		__atomic_store_n(&cached, value, __ATOMIC_RELAXED);
-	}
-	return value != 0;
-}
-
-static int64_t drm_prime_ioctl(c64_desktop_call *c, int fd, unsigned long request, uint64_t addr) {
-	struct c64_drm_prime data;
-	if (!c64_desktop_read(c->p, addr, &data, sizeof(data)))
-		return -EFAULT;
-	if (request == C64_DRM_PRIME_FD_TO_HANDLE) {
-		int32_t guest_fd = data.fd;
-		int host_fd = c64_desktop_fd(c, (uint64_t)(uint32_t)guest_fd);
-		if (host_fd < 0)
-			return -EBADF;
-		data.fd = host_fd;
-		if (ioctl(fd, request, &data) < 0)
-			return -errno;
-		data.fd = guest_fd;
-		return c64_copyout(c->p, addr, &data, sizeof(data));
-	}
-	uint32_t guest_flags = data.flags;
-	data.flags |= O_CLOEXEC;
-	bool trace = drm_trace_enabled();
-	if (ioctl(fd, request, &data) < 0) {
-		int error = errno;
-		if (trace)
-			fprintf(stderr, "[c64-drm] PRIME export handle=%u flags=%#x errno=%d\n",
-				data.handle, guest_flags, error);
-		return -error;
-	}
-	c64_process *p = c->p;
-	pthread_mutex_lock(&p->fd_lock);
-	int guest_fd = c64_desktop_install_locked(p, data.fd, (guest_flags & O_CLOEXEC) != 0, 0);
-	c64_file *exported = guest_fd < 0 ? nullptr : c64_fd_get(p, (unsigned)guest_fd);
-	if (exported)
-		__atomic_add_fetch(&exported->refs, 1, __ATOMIC_RELAXED);
-	pthread_mutex_unlock(&p->fd_lock);
-	if (guest_fd < 0)
-		return guest_fd;
-	data.fd = guest_fd;
-	data.flags = guest_flags;
-	int64_t result = c64_copyout(p, addr, &data, sizeof(data));
-	if (trace)
-		fprintf(stderr, "[c64-drm] PRIME export handle=%u flags=%#x guest=%d copyout=%ld\n",
-			data.handle, guest_flags, guest_fd, (long)result);
-	if (result < 0) {
-		pthread_mutex_lock(&p->fd_lock);
-		if (c64_fd_get(p, (unsigned)guest_fd) == exported)
-			(void)c64_fd_close(p, (unsigned)guest_fd);
-		pthread_mutex_unlock(&p->fd_lock);
-	}
-	c64_file_release(p, exported);
-	return result;
-}
-
-static int64_t drm_buffer_ioctl(c64_desktop_call *c, int fd, unsigned long request, uint64_t addr) {
-	c64_process *p = c->p;
-	struct stat dev;
-	if (fstat(fd, &dev) < 0)
-		return -errno;
-	if (!S_ISCHR(dev.st_mode) || major(dev.st_rdev) != 226)
-		return -ENOTTY;
-	if (request == C64_DRM_VERSION)
-		return drm_version_ioctl(p, fd, addr);
-	if (request == C64_DRM_PRIME_HANDLE_TO_FD || request == C64_DRM_PRIME_FD_TO_HANDLE)
-		return drm_prime_ioctl(c, fd, request, addr);
-	union {
-		struct c64_drm_create_dumb create;
-		struct c64_drm_map_dumb map;
-		struct c64_drm_get_cap cap;
-		struct c64_drm_gem_close close_gem;
-		uint32_t destroy;
-	} data = {0};
-	size_t size = _IOC_SIZE(request);
-	if (!c64_desktop_read(p, addr, &data, size))
-		return -EFAULT;
-	int result = ioctl(fd, request, &data);
-	if (result < 0)
-		return -errno;
-	if (!(_IOC_DIR(request) & _IOC_READ))
-		return result;
-	if (!c64_copyout(p, addr, &data, size))
-		return result;
-	if (request == C64_DRM_CREATE_DUMB)
-		(void)ioctl(fd, C64_DRM_DESTROY_DUMB, &data.create.handle);
-	return -EFAULT;
-}
 
 static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) {
 	c64_process *p = c->p;
@@ -239,7 +62,10 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 	case 291: {
 		struct statx record;
 		static_assert(sizeof(record) == 256);
-		if (statx(dir, path, (int)a[2], (unsigned)a[3], &record) < 0)
+		int sflags = (int)a[2];
+		if (c->scratch_fd >= 0)
+			sflags &= ~AT_SYMLINK_NOFOLLOW;
+		if (statx(dir, path, sflags, (unsigned)a[3], &record) < 0)
 			return -errno;
 		if (S_ISDIR(record.stx_mode) && record.stx_nlink > 3) {
 			struct stat task;
@@ -261,7 +87,8 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 		bool empty = nr == 79 && !*path && (a[3] & AT_EMPTY_PATH);
 		if (empty && dir != AT_FDCWD)
 			return dir < 0 ? -EBADF : c64_fd_metadata(p, dir, false, a[2], false);
-		int fd = openat(dir, empty ? "." : path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+		int fd = openat(dir, empty ? "." : path,
+						O_PATH | O_CLOEXEC | ((follow || c->scratch_fd >= 0) ? 0 : O_NOFOLLOW));
 		if (fd < 0)
 			return -errno;
 		int64_t ret =
@@ -285,10 +112,16 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 		return c64_host_result(fchmodat(dir, path, (mode_t)a[2], 0));
 	case 54:
 		return c64_host_result(fchownat(dir, path, (uid_t)a[2], (gid_t)a[3], (int)a[4]));
-	case 56:
-		return c64_desktop_install(
-			p, openat(dir, path, c64_open_flags((unsigned)a[2]) | O_CLOEXEC, (mode_t)a[3]),
-			(a[2] & C64_O_CLOEXEC) != 0, 0);
+	case 56: {
+		int oflags = c64_open_flags((unsigned)a[2]) | O_CLOEXEC;
+		if (c->scratch_fd >= 0) {
+			if (oflags & O_DIRECTORY)
+				return -ENOTDIR;
+			oflags &= ~O_NOFOLLOW;
+		}
+		return c64_desktop_install(p, openat(dir, path, oflags, (mode_t)a[3]),
+									(a[2] & C64_O_CLOEXEC) != 0, 0);
+	}
 	case 78: {
 		if ((int64_t)a[3] <= 0)
 			return -EINVAL;
@@ -513,13 +346,37 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		return -ENOSYS;
 #endif
 	}
+	case 463: /* setxattrat */
+	case 464: /* getxattrat */
+	case 465: /* listxattrat */
+	case 466: /* removexattrat */
+		return c64_desktop_xattrat(c, nr, a);
 	case 262: { /* fanotify_init(flags, event_f_flags) */
 #ifdef SYS_fanotify_init
 		unsigned flags = (unsigned)a[0];
 		unsigned ev_flags = (unsigned)c64_open_flags((unsigned)a[1]);
 		int host_fd =
 			(int)syscall(SYS_fanotify_init, flags | 1u /* FAN_CLOEXEC */, ev_flags | O_CLOEXEC);
-		return c64_desktop_install(p, host_fd, (flags & 1u) != 0, 0);
+		if (host_fd < 0)
+			return -errno;
+		c64_file *f = c64_desktop_make_file(host_fd);
+		if (!f) {
+			close(host_fd);
+			return -ENOMEM;
+		}
+		f->fanotify_fd = true;
+		f->flags = (unsigned)a[1];
+		pthread_mutex_lock(&p->fd_lock);
+		int slot = c64_fd_reserve(p, 0);
+		if (slot >= 0)
+			c64_fd_commit(p, (unsigned)slot, f, (flags & 1u) != 0);
+		pthread_mutex_unlock(&p->fd_lock);
+		if (slot < 0) {
+			free(f);
+			close(host_fd);
+			return slot;
+		}
+		return slot;
 #else
 		return -ENOSYS;
 #endif
@@ -664,7 +521,19 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			.mode = how.mode,
 			.resolve = how.resolve,
 		};
+		/* Synthetic virtual procfs files are staged via memfd in c->scratch_fd and
+			passed as /proc/self/fd/N; strip RESOLVE_NO_MAGICLINKS/NO_SYMLINKS/IN_ROOT
+			so regular virtual files open normally. */
+		if (c->scratch_fd >= 0) {
+			if (host_how.flags & O_DIRECTORY)
+				return -ENOTDIR;
+			host_how.flags &= ~(uint64_t)O_NOFOLLOW;
+			host_how.resolve &= ~(uint64_t)(RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS |
+											RESOLVE_IN_ROOT | RESOLVE_BENEATH | RESOLVE_NO_XDEV);
+		}
 		int open_fd = (int)syscall(SYS_openat2, dir, path, &host_how, sizeof(host_how));
+		if (open_fd < 0 && errno == ENOSYS && !host_how.resolve)
+			open_fd = openat(dir, path, (int)host_how.flags, (mode_t)host_how.mode);
 		return c64_desktop_install(p, open_fd, (how.flags & C64_O_CLOEXEC) != 0, 0);
 #else
 		return -ENOSYS;
@@ -703,6 +572,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 82:
 	case 83:
 	case 84:
+		fd = c64_desktop_fd(c, a[0]);
+		break;
 	case 44:
 	case 80: {
 		fd = c64_desktop_fd(c, a[0]);
@@ -749,12 +620,16 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		uint64_t pages = len / C64_PAGE_SIZE;
 		uint64_t first_pg = a[0] / C64_PAGE_SIZE;
 		bool ok = true;
+		int64_t sync_err = 0;
 		for (uint64_t k = 0; k < pages; ++k) {
 			uint64_t pg = first_pg + k;
 			c64_page *page = c64_translate_page(p->vm, pg);
 			if (page) {
-				if ((a[2] & MS_SYNC) && c64_page_shared(page) && page->shared_host)
-					(void)msync(page->shared_host, C64_PAGE_SIZE, MS_SYNC);
+				if ((a[2] & MS_SYNC) && c64_page_shared(page) && page->shared_host &&
+					msync(page->shared_host, C64_PAGE_SIZE, MS_SYNC) < 0) {
+					sync_err = -errno;
+					break;
+				}
 			} else {
 				uint64_t va = pg * C64_PAGE_SIZE;
 				size_t si = c64_sparse_next(p, va);
@@ -767,7 +642,7 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		c64_vm_rdunlock(p->vm);
 		if (entered)
 			c64_gate_leave_shared(t);
-		return ok ? 0 : -ENOMEM;
+		return sync_err ? sync_err : ok ? 0 : -ENOMEM;
 	}
 	case 228: /* mlock */
 	case 229: /* munlock */
@@ -859,45 +734,63 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 222:
 	case 226:
 	case 233:
-	case 288: { /* pkey_mprotect */
+	case 288: /* pkey_mprotect */
+	case 462: { /* mseal */
 		if (nr == 288 && (int)a[3] != -1)
 			return -EINVAL;
 		bool is_protect = nr == 226 || nr == 288;
-		if (is_protect && !(p->mdwe_flags & 1u) && !(a[0] % C64_PAGE_SIZE) &&
-			a[0] < p->vm->limit && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1) &&
+		bool threaded = __atomic_load_n(&p->vm->threaded, __ATOMIC_ACQUIRE);
+		if (is_protect && !threaded && !(__atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE) & 1u) &&
+			!(a[0] % C64_PAGE_SIZE) && a[0] < p->vm->limit &&
+			a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1) &&
 			!(a[2] & ~(UINT64_C(7) | UINT64_C(0x18))) && !(a[2] & 4u)) {
 			uint64_t psize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
-			if (!psize ||
-				c64_vm_protect_fast(p->vm, (c64_guest_range){{a[0]}, {psize}},
-									(unsigned)(a[2] & 7u)) == C64_OK)
+			if (!psize)
 				return 0;
+			if (!c64_vma_range_sealed(p, a[0], a[0] + psize) &&
+				c64_vm_protect_fast(p->vm, (c64_guest_range){{a[0]}, {psize}},
+									(unsigned)(a[2] & 7u)) == C64_OK) {
+				(void)c64_vma_set_perm(p, a[0], a[0] + psize, (uint8_t)(a[2] & 7u));
+				return 0;
+			}
 		}
 		if (nr == 233 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1)) {
 			uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
 			bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 12 && a[2] <= 17) ||
 							(a[2] >= 20 && a[2] <= 23) || a[2] == 25;
-			if ((advisory || a[2] == 4 || a[2] == 24) &&
+			bool mut_safe = !threaded && (a[2] == 4 || a[2] == 24) &&
+							!c64_vma_range_sealed(p, a[0], a[0] + msize) &&
+							!c64_vma_range_has_file_or_shared(p, a[0], a[0] + msize);
+			if ((advisory || mut_safe) &&
 				c64_vm_madvise_fast(p->vm, (c64_guest_range){{a[0]}, {msize}}, advisory) == C64_OK)
 				return 0;
 		}
 		bool need_fd = nr == 222 && !(a[3] & 0x20u); /* File-backed mmap only. */
-		c64_gate_exclusive(p);
-		if (need_fd)
+		c64_file *mmap_file = nullptr;
+		if (need_fd) {
 			pthread_mutex_lock(&p->fd_lock);
+			mmap_file = c64_fd_get(p, a[4]);
+			if (mmap_file)
+				__atomic_add_fetch(&mmap_file->refs, 1, __ATOMIC_RELAXED);
+			pthread_mutex_unlock(&p->fd_lock);
+		}
+		c64_gate_exclusive(p);
 		int64_t ret;
 		if (nr == 214)
 			ret = c64_brk(p, a[0]);
 		else if (nr == 216)
 			ret = c64_mremap(p, a);
 		else if (nr == 222)
-			ret = c64_mmap(p, a);
+			ret = c64_mmap_pinned(p, a, mmap_file);
 		else if (nr == 233)
 			ret = c64_madvise(p, a);
+		else if (nr == 462)
+			ret = c64_mseal(p, a);
 		else
 			ret = c64_page_call(p, a, is_protect);
-		if (need_fd)
-			pthread_mutex_unlock(&p->fd_lock);
 		c64_gate_release(p);
+		if (mmap_file)
+			c64_file_release(p, mmap_file);
 		return ret;
 	}
 	default:
@@ -919,221 +812,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	switch (nr) {
 	case 25:
 		return control(c, fd, a);
-	case 29: {
-		/* Linux sys_ioctl takes unsigned int cmd; musl sign-extends bit-31 _IOR/_IOWR opcodes. */
-		unsigned long op = (uint32_t)a[1];
-		if (c64_desktop_is_v4l2_ioctl(op))
-			return c64_desktop_v4l2_ioctl(c, fd, op, a[2]);
-		if (op == C64_DRM_VERSION || op == C64_DRM_CREATE_DUMB || op == C64_DRM_MAP_DUMB ||
-			op == C64_DRM_DESTROY_DUMB || op == C64_DRM_GET_CAP || op == C64_DRM_GEM_CLOSE ||
-			op == C64_DRM_PRIME_HANDLE_TO_FD || op == C64_DRM_PRIME_FD_TO_HANDLE)
-			return drm_buffer_ioctl(c, fd, op, a[2]);
-		if (op == SIOCGIFCONF) {
-			struct ifconf ifc;
-			static_assert(sizeof(ifc) == 16);
-			if (!c64_desktop_read(p, a[2], &ifc, sizeof(ifc)))
-				return -EFAULT;
-			uint64_t guest_buf = (uint64_t)(uintptr_t)ifc.ifc_buf;
-			if (guest_buf == 0) {
-				struct ifconf host_ifc = {.ifc_len = 0, .ifc_buf = nullptr};
-				if (ioctl(fd, op, &host_ifc) < 0)
-					return -errno;
-				ifc.ifc_len = host_ifc.ifc_len;
-				return c64_copyout(p, a[2], &ifc, sizeof(ifc));
-			}
-			if (ifc.ifc_len < 0)
-				return -EINVAL;
-			size_t cap = (size_t)ifc.ifc_len;
-			if (cap > (1u << 20))
-				cap = 1u << 20;
-			char dummy = 0;
-			char *buf = cap ? malloc(cap) : &dummy;
-			if (cap && !buf)
-				return -ENOMEM;
-			struct ifconf host_ifc = {.ifc_len = (int)cap, .ifc_buf = buf};
-			int rc = ioctl(fd, op, &host_ifc);
-			int err = errno;
-			if (rc < 0) {
-				if (cap)
-					free(buf);
-				return -err;
-			}
-			int64_t out = 0;
-			size_t copy_n = host_ifc.ifc_len > 0 ? (size_t)host_ifc.ifc_len : 0;
-			if (copy_n > cap)
-				copy_n = cap;
-			if (copy_n > 0)
-				out = c64_copyout(p, guest_buf, buf, copy_n);
-			if (cap)
-				free(buf);
-			if (out < 0)
-				return out;
-			ifc.ifc_len = (int)copy_n;
-			return c64_copyout(p, a[2], &ifc, sizeof(ifc));
-		}
-		if (op == SIOCGIFNAME || op == SIOCGIFINDEX || op == SIOCGIFFLAGS || op == SIOCGIFMTU ||
-			op == SIOCGIFADDR || op == SIOCGIFDSTADDR || op == SIOCGIFBRDADDR ||
-			op == SIOCGIFNETMASK || op == SIOCGIFHWADDR || op == SIOCGIFMETRIC ||
-			op == SIOCGIFTXQLEN) {
-			struct ifreq req;
-			static_assert(sizeof(req) == 40);
-			if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
-				return -EFAULT;
-			if (ioctl(fd, op, &req) < 0)
-				return -errno;
-			return c64_copyout(p, a[2], &req, sizeof(req));
-		}
-		if (op == FIOCLEX || op == FIONCLEX) {
-			pthread_mutex_lock(&p->fd_lock);
-			c64_fd_slot *slot = a[0] < C64_FD_LIMIT ? &c64_fd_slots(p)[a[0]] : nullptr;
-			int64_t ret = -EBADF;
-			if (slot && slot->file) {
-				slot->cloexec = op == FIOCLEX;
-				ret = 0;
-			}
-			pthread_mutex_unlock(&p->fd_lock);
-			return ret;
-		}
-#ifdef TIOCGPTPEER
-		if (op == TIOCGPTPEER) {
-			int flags = c64_open_flags((unsigned)a[2]);
-			int peer = ioctl(fd, TIOCGPTPEER, flags | O_CLOEXEC);
-			if (peer < 0)
-				return -errno;
-			int guest_fd = c64_desktop_install(p, peer, (a[2] & C64_O_CLOEXEC) != 0, 0);
-			return guest_fd;
-		}
-#endif
-#ifdef FICLONE
-		if (op == FICLONE) {
-			int src = c64_desktop_fd(c, a[2]);
-			if (src < 0)
-				return -EBADF;
-			return c64_host_result(ioctl(fd, FICLONE, src));
-		}
-#endif
-#ifdef FICLONERANGE
-		if (op == FICLONERANGE) {
-			struct file_clone_range r = {0};
-			if (!c64_desktop_read(p, a[2], &r, sizeof(r)))
-				return -EFAULT;
-			int src = c64_desktop_fd(c, (uint64_t)r.src_fd);
-			if (src < 0)
-				return -EBADF;
-			r.src_fd = src;
-			return c64_host_result(ioctl(fd, FICLONERANGE, &r));
-		}
-#endif
-		if (op == 0xc0086202UL) { /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */
-			struct {
-				uint32_t flags;
-				int32_t fd;
-			} req = {0};
-			if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
-				return -EFAULT;
-			if (ioctl(fd, op, &req) < 0)
-				return -errno;
-			int guest_fd = c64_desktop_install(p, req.fd, true, 0);
-			if (guest_fd < 0)
-				return guest_fd;
-			req.fd = guest_fd;
-			if (c64_copyout(p, a[2], &req, sizeof(req))) {
-				pthread_mutex_lock(&p->fd_lock);
-				(void)c64_fd_close(p, (unsigned)guest_fd);
-				pthread_mutex_unlock(&p->fd_lock);
-				return -EFAULT;
-			}
-			return 0;
-		}
-		if (op == 0x40086203UL) { /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */
-			struct {
-				uint32_t flags;
-				int32_t fd;
-			} req = {0};
-			if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
-				return -EFAULT;
-			int hfd = c64_desktop_fd(c, (uint64_t)(unsigned)req.fd);
-			if (hfd < 0)
-				return -EBADF;
-			req.fd = hfd;
-			return c64_host_result(ioctl(fd, op, &req));
-		}
-		if (_IOC_TYPE(op) == 'E') { /* EVDEV input devices (char major 13) */
-			struct stat st;
-			if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 13u) {
-				size_t sz = _IOC_SIZE(op);
-				unsigned dir = _IOC_DIR(op);
-				if (dir == _IOC_NONE)
-					return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
-				if (sz <= 1024u) {
-					alignas(8) uint8_t ebuf[1024] = {0};
-					if ((dir & _IOC_WRITE) && sz && !c64_desktop_read(p, a[2], ebuf, sz))
-						return -EFAULT;
-					int rc = ioctl(fd, op, ebuf);
-					if (rc < 0)
-						return -errno;
-					if ((dir & _IOC_READ) && sz && c64_copyout(p, a[2], ebuf, sz))
-						return -EFAULT;
-					return rc;
-				}
-			}
-		}
-		if (op == TIOCSCTTY || op == TIOCNOTTY || op == TCFLSH || op == TCSBRK ||
-			op == TCSBRKP || op == TCXONC || op == TIOCEXCL || op == TIOCNXCL)
-			return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
-		/* Generic ioctl transfer table for flat ABI-identical structs (AArch64 == RV64). */
-		static const unsigned long C64_TCGETS2 = 0x802c542aUL;
-		static const unsigned long C64_TCSETS2 = 0x402c542bUL;
-		static const unsigned long C64_TCSETSW2 = 0x402c542cUL;
-		static const unsigned long C64_TCSETSF2 = 0x402c542dUL;
-		static const unsigned long C64_DMA_BUF_SYNC = 0x40086200UL;
-		static const unsigned long C64_SIOCGSTAMP = 0x8906UL;
-		bool write_in = op == FIONBIO || op == TCSETS || op == TCSETSW || op == TCSETSF ||
-						op == C64_TCSETS2 || op == C64_TCSETSW2 || op == C64_TCSETSF2 ||
-						op == TIOCSPGRP || op == TIOCSWINSZ || op == TIOCSPTLCK ||
-						op == TIOCPKT || op == TIOCSETD || op == TIOCMSET || op == TIOCMBIC ||
-						op == TIOCMBIS || op == TIOCSSOFTCAR || op == TIOCSTI ||
-						op == C64_DMA_BUF_SYNC
-#ifdef FS_IOC_SETFLAGS
-						|| op == FS_IOC_SETFLAGS
-#endif
-			;
-		size_t n = (op == C64_TCGETS2 || op == C64_TCSETS2 || op == C64_TCSETSW2 ||
-					op == C64_TCSETSF2) ? 44u
-				: (op == TCGETS || op == TCSETS || op == TCSETSW || op == TCSETSF) ? 36u
-				: (op == C64_SIOCGSTAMP) ? 16u
-				: (op == TIOCGWINSZ || op == TIOCSWINSZ || op == C64_DMA_BUF_SYNC ||
-					op == BLKGETSIZE64 || op == BLKGETSIZE) ? 8u
-				: (op == TIOCSTI) ? 1u
-				: 4u;
-		if (op != FIONREAD && op != FIONBIO && op != TIOCGWINSZ && op != TIOCSWINSZ &&
-			op != TCGETS && op != TCSETS && op != TCSETSW && op != TCSETSF &&
-			op != C64_TCGETS2 && op != C64_TCSETS2 && op != C64_TCSETSW2 && op != C64_TCSETSF2 &&
-			op != TIOCGPGRP && op != TIOCSPGRP && op != TIOCGPTN && op != TIOCSPTLCK &&
-			op != TIOCGSID && op != TIOCOUTQ && op != TIOCPKT && op != TIOCGETD &&
-			op != TIOCSETD && op != TIOCMGET && op != TIOCMSET && op != TIOCMBIC &&
-			op != TIOCMBIS && op != TIOCGSOFTCAR && op != TIOCSSOFTCAR && op != TIOCSTI &&
-			op != BLKGETSIZE64 && op != BLKGETSIZE && op != BLKSSZGET && op != BLKBSZGET &&
-			op != BLKPBSZGET && op != BLKIOMIN && op != BLKIOOPT && op != FIGETBSZ &&
-			op != RNDGETENTCNT && op != C64_SIOCGSTAMP && op != C64_DMA_BUF_SYNC
-#ifdef TIOCGPKT
-			&& op != TIOCGPKT
-#endif
-#ifdef FS_IOC_GETFLAGS
-			&& op != FS_IOC_GETFLAGS
-#endif
-#ifdef FS_IOC_SETFLAGS
-			&& op != FS_IOC_SETFLAGS
-#endif
-			)
-			return -ENOTTY;
-		alignas(8) char buf[48];
-		if (write_in && !c64_desktop_read(p, a[2], buf, n))
-			return -EFAULT;
-		if (ioctl(fd, op, buf) < 0)
-			return -errno;
-		return write_in ? 0 : c64_copyout(p, a[2], buf, n);
-	}
+	case 29:
+		return c64_desktop_ioctl(c, fd, a);
 	case 32: {
 		int64_t rc;
 		C64_RETRY_INTR(rc, p, flock(fd, (int)a[1]));

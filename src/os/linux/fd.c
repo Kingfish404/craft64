@@ -23,17 +23,44 @@ c64_file *c64_fd_get(c64_process *p, uint64_t guest) {
 	return guest < C64_FD_LIMIT ? c64_fd_slots(p)[guest].file : nullptr;
 }
 
-int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec) {
+unsigned c64_fd_limit(const c64_process *p) {
+	if (__atomic_load_n(&p->rlimit_nofile_set, __ATOMIC_ACQUIRE)) {
+		uint64_t cur = __atomic_load_n(&p->rlimit_nofile_cur, __ATOMIC_ACQUIRE);
+		return cur < C64_FD_LIMIT ? (unsigned)cur : C64_FD_LIMIT;
+	}
+	return C64_FD_LIMIT;
+}
+
+int c64_fd_reserve(c64_process *p, unsigned minimum) {
 	c64_fd_slot *slots = c64_fd_slots(p);
-	for (unsigned i = minimum; i < C64_FD_LIMIT; ++i) {
-		if (!slots[i].file) {
-			__atomic_add_fetch(&file->refs, 1, __ATOMIC_RELAXED);
-			slots[i].cloexec = cloexec;
-			__atomic_store_n(&slots[i].file, file, __ATOMIC_RELEASE);
+	unsigned limit = c64_fd_limit(p);
+	for (unsigned i = minimum; i < limit; ++i) {
+		if (!slots[i].file && !slots[i].reserved) {
+			slots[i].reserved = true;
 			return (int)i;
 		}
 	}
 	return -C64_EMFILE;
+}
+
+void c64_fd_commit(c64_process *p, unsigned slot, c64_file *file, bool cloexec) {
+	c64_fd_slot *slots = c64_fd_slots(p);
+	__atomic_add_fetch(&file->refs, 1, __ATOMIC_RELAXED);
+	slots[slot].cloexec = cloexec;
+	slots[slot].reserved = false;
+	__atomic_store_n(&slots[slot].file, file, __ATOMIC_RELEASE);
+}
+
+void c64_fd_cancel(c64_process *p, unsigned slot) {
+	c64_fd_slots(p)[slot].reserved = false;
+}
+
+int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec) {
+	int slot = c64_fd_reserve(p, minimum);
+	if (slot < 0)
+		return slot;
+	c64_fd_commit(p, (unsigned)slot, file, cloexec);
+	return slot;
 }
 
 int64_t c64_fd_close(c64_process *p, uint64_t guest) {

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "core/base/interrupt.h"
+#include "core/host/linux/fault.h"
 #include "runtime/jit/jit.h"
 #include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
@@ -197,7 +198,9 @@ static void log_host_crash(int sig, const siginfo_t *info, const unsigned long *
 		close(fd);
 }
 
-static void handler(int sig, siginfo_t *info, void *opaque) {
+static bool try_jit_fault(int sig, siginfo_t *info, void *opaque, const c64_native_frame **out_f,
+						const c64_fault_map **out_map, const c64_fault_state **out_p,
+						uintptr_t *out_first) {
 	c64_native_frame *f = atomic_load_explicit(&frame, memory_order_acquire);
 	ucontext_t *u = opaque;
 	unsigned long *regs = u->uc_mcontext.__gregs;
@@ -205,7 +208,7 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
 	const c64_fault_map *map = nullptr;
 	const c64_fault_state *p = nullptr;
 	uintptr_t first = 0;
-	if (f && info->si_code > 0 && f->vm->direct.mapping && regs[R_FRAME] == (uintptr_t)f) {
+	if (f && info && info->si_code > 0 && f->vm->direct.mapping && regs[R_FRAME] == (uintptr_t)f) {
 		map = c64_chain_fault_map(f->jit, pc);
 		p = c64_fault_find(map, pc);
 		if (p) {
@@ -251,7 +254,7 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
 			bool aligned_pc =
 				sig == SIGBUS && info->si_code == BUS_ADRALN && (uintptr_t)info->si_addr == pc;
 			if (!aligned_pc && (uintptr_t)info->si_addr - first >= p->size)
-				goto unrelated;
+				goto miss;
 			c64_jit_project(f->ctx, map, p, regs);
 			if (f->exact & 1u) {
 				++f->direct_faults;
@@ -259,13 +262,37 @@ static void handler(int sig, siginfo_t *info, void *opaque) {
 				--f->measured_words;
 			}
 			/* The cold path reconstructs the guest address from the live operands
-				of this element and classifies the first denied byte. */
+				of this element and classifies the first denied byte (including SIGBUS). */
 			regs[REG_PC] = c64_fault_slow_pc(map, p);
-			return;
+			return true;
 		}
 	}
-unrelated:
-	const struct sigaction *old = &previous[sig == SIGBUS];
+miss:
+	if (out_f)
+		*out_f = f;
+	if (out_map)
+		*out_map = map;
+	if (out_p)
+		*out_p = p;
+	if (out_first)
+		*out_first = first;
+	return false;
+}
+
+static bool jit_bus_hook(int sig, siginfo_t *info, void *opaque) {
+	return try_jit_fault(sig, info, opaque, nullptr, nullptr, nullptr, nullptr);
+}
+
+static void handler(int sig, siginfo_t *info, void *opaque) {
+	const c64_native_frame *f = nullptr;
+	const c64_fault_map *map = nullptr;
+	const c64_fault_state *p = nullptr;
+	uintptr_t first = 0;
+	if (try_jit_fault(sig, info, opaque, &f, &map, &p, &first))
+		return;
+	ucontext_t *u = opaque;
+	unsigned long *regs = u->uc_mcontext.__gregs;
+	const struct sigaction *old = &previous[0];
 	if (old->sa_handler == SIG_IGN)
 		return;
 	if (old->sa_handler == SIG_DFL) {
@@ -285,7 +312,7 @@ static void install_handlers(void) {
 	sigemptyset(&a.sa_mask);
 	if (sigaction(SIGSEGV, &a, &previous[0]))
 		return;
-	if (sigaction(SIGBUS, &a, &previous[1])) {
+	if (!c64_host_bus_register(jit_bus_hook)) {
 		sigaction(SIGSEGV, &previous[0], nullptr);
 		return;
 	}

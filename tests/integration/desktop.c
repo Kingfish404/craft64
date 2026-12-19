@@ -701,13 +701,23 @@ static void linux_abi_regressions(void) {
 	assert(*sh == 0x55667788u);
 	assert(munmap(sh, 4096) == 0);
 
+	errno = 0;
+	long anon_sv = syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE,
+							0x03 /* MAP_SHARED_VALIDATE */ | MAP_ANONYMOUS, -1, 0);
+	assert(anon_sv == -1 && errno == EINVAL);
+	int sv_fd = (int)syscall(SYS_memfd_create, "sv-test", MFD_CLOEXEC);
+	assert(sv_fd >= 0 && ftruncate(sv_fd, 4096) == 0);
 	void *sv = (void *)syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE | 0x08 | 0x10,
-								0x03 /* MAP_SHARED_VALIDATE */ | MAP_ANONYMOUS, -1, 0);
+								0x03 /* MAP_SHARED_VALIDATE */, sv_fd, 0);
 	assert(sv != MAP_FAILED);
 	assert(munmap(sv, 4096) == 0);
 	errno = 0;
-	long bad_sv = syscall(SYS_mmap, NULL, 4096, PROT_READ, 0x03 | MAP_ANONYMOUS | 0x200000, -1, 0);
+	long bad_sv = syscall(SYS_mmap, NULL, 4096, PROT_READ, 0x03 | 0x200000, sv_fd, 0);
 	assert(bad_sv == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	long sync_sv = syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE, 0x03 | 0x80000 /* MAP_SYNC */, sv_fd, 0);
+	assert(sync_sv == -1 && errno == EOPNOTSUPP);
+	close(sv_fd);
 	errno = 0;
 	long huge = syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE,
 						MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);

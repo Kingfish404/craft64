@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include "test.h"
 #include "bridge/thunk/host_thunk.h"
+#include "bridge/thunk/thunk_libc_internal.h"
 #include "core/base/endian.h"
 #include "runtime/state/session.h"
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -551,6 +553,47 @@ static void engine_math(void) {
 	c64_engine_destroy(e);
 }
 
+static void test_libm_errno_fallback(void) {
+	c64_test_begin("host libm thunks preserve host errno and fall back on ERANGE");
+	c64_guest_context ctx = {0};
+	double big_neg = -1000.0;
+	memcpy(&ctx.v[0], &big_neg, sizeof(big_neg));
+	errno = EAGAIN;
+	C64_CHECK(c64_thunk_dispatch_libm(&ctx, 0, C64_LIBM_EXP) == 0);
+	C64_CHECK(errno == EAGAIN);
+
+	double one = 1.0;
+	memcpy(&ctx.v[0], &one, sizeof(one));
+	errno = EAGAIN;
+	C64_CHECK(c64_thunk_dispatch_libm(&ctx, 0, C64_LIBM_EXP) == 1);
+	C64_CHECK(errno == EAGAIN);
+	double out = 0.0;
+	memcpy(&out, &ctx.v[0], sizeof(out));
+	C64_CHECK(fabs(out - exp(1.0)) < 1e-12);
+
+	const c64_libm_fn *tbl = c64_native_libm_table();
+	typedef double (*d1_fn)(double);
+	typedef double (*d2_fn)(double, double);
+	typedef double (*di_fn)(double, int);
+	typedef float (*f1_fn)(float);
+	d1_fn exp_fn = (d1_fn)tbl[C64_LIBM_EXP - C64_LIBM_FIRST];
+	d2_fn pow_fn = (d2_fn)tbl[C64_LIBM_POW - C64_LIBM_FIRST];
+	di_fn ldexp_fn = (di_fn)tbl[C64_LIBM_LDEXP - C64_LIBM_FIRST];
+	f1_fn expf_fn = (f1_fn)tbl[C64_LIBM_EXPF - C64_LIBM_FIRST];
+
+	errno = EAGAIN;
+	C64_CHECK(isnan(exp_fn(-1000.0)));
+	C64_CHECK(errno == EAGAIN);
+	C64_CHECK(fabs(exp_fn(1.0) - exp(1.0)) < 1e-12);
+	C64_CHECK(errno == EAGAIN);
+	C64_CHECK(isnan(pow_fn(1e-200, 2.0)));
+	C64_CHECK(errno == EAGAIN);
+	C64_CHECK(isnan(ldexp_fn(1.0, -2000)));
+	C64_CHECK(errno == EAGAIN);
+	C64_CHECK(isnan(expf_fn(-200.0f)));
+	C64_CHECK(errno == EAGAIN);
+}
+
 void c64_test_thunk_sci(void) {
 	descriptors();
 	c64_vm *vm = data_vm();
@@ -595,5 +638,6 @@ void c64_test_thunk_sci(void) {
 	math_elf(vm, "libmvec.so.1", "_ZGVnN4v_expf", C64_LIBMVEC_EXPF);
 	math_elf(vm, "libmvec.so.1", "_ZGVnN4vv_atan2f", C64_LIBMVEC_ATAN2F);
 	c64_vm_destroy(vm);
+	test_libm_errno_fallback();
 	engine_math();
 }

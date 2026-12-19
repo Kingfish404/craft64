@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
 #include "os/format/elf/elf.h"
 #include "runtime/jit/jit.h"
 #include "bridge/graphics/graphics.h"
@@ -116,8 +117,8 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 								.kind = i == 0 ? C64_INPUT : i == 1 ? C64_OUTPUT : C64_ERROR};
 		p->fds[i].file = &p->stdio[i];
 	}
+	c64_process_capture_auxv(p, c64_engine_context(engine)->sp);
 	if (p->desktop) {
-		c64_process_capture_auxv(p, c64_engine_context(engine)->sp);
 		/* Keep one read-only zeroed page above C64_STACK_TOP so aligned 16-byte
 			string scans over argv/envp never fault past the end of the stack. */
 		(void)c64_vm_map(p->vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
@@ -178,11 +179,13 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 					(void)c64_desktop_install(p, (int)i, false, i);
 		}
 	}
+	c64_vma_seed_from_vm(p);
 	if (!p->services.clock)
 		p->started = c64_host_time(1, &p->started_sec, &p->started_nsec);
 }
 
 void c64_process_destroy(c64_process *p) {
+	c64_vma_destroy_all(p);
 	for (unsigned i = 0; i < p->jit_pool_count; ++i) {
 		if (p->fork_pool_stale)
 			c64_jit_destroy_detached(p->jit_pool[i]);

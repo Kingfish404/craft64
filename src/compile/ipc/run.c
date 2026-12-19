@@ -21,7 +21,7 @@ bool c64_event_encode(c64_report_view v, const c64_guest_context *ctx, uint8_t *
 bool c64_event_decode(c64_byte_span bytes, c64_report_view *v, c64_guest_context *ctx) {
 	const uint8_t *p = bytes.data;
 	if (bytes.size != C64_RUN_BYTES || c64_load_le32(p) > C64_EXIT_BREAKPOINT || p[48] > C64_ACCESS_WRITE ||
-		p[49] > C64_FAULT_ALIGNMENT || p[50] > 1 || c64_load_le16(p + 54) || c64_load_le64(p + 56))
+		p[49] > C64_FAULT_BUS || p[50] > 1 || c64_load_le16(p + 54) || c64_load_le64(p + 56))
 		return false;
 	c64_guest_context next;
 	if (c64_context_decode((c64_byte_span){p + C64_EVENT_BYTES, C64_CONTEXT_WIRE_SIZE}, &next) != C64_OK ||

@@ -176,6 +176,8 @@ c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access ac
 /* As c64_vm_probe, for a caller that holds the VM lock or the execution gate. */
 c64_status c64_vm_probe_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access,
 								unsigned alignment, c64_fault *fault) C64_REQUIRES_SHARED(vm->lock);
+bool c64_vm_probe_bus_locked(c64_vm *vm, c64_page *page, uint64_t address, size_t size,
+							c64_access access, c64_fault *fault) C64_REQUIRES_SHARED(vm->lock);
 c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset, bool replace);
 c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,

@@ -21,7 +21,7 @@ static c64_status transfer(c64_remote *r, unsigned op, uint64_t addr, void *data
 	if (r->poisoned)
 		return st;
 	if (st != C64_OK) {
-		if (n != 16 || c64_load_le32(packet + 8) > C64_FAULT_ALIGNMENT || c64_load_le32(packet + 12))
+		if (n != 16 || c64_load_le32(packet + 8) > C64_FAULT_BUS || c64_load_le32(packet + 12))
 			return c64_remote_poison(r);
 		if (fault)
 			*fault = (c64_fault){{c64_load_le64(packet)}, access, c64_load_le32(packet + 8), {size}};

@@ -1,6 +1,7 @@
 #include "core/vm/vm.h"
 #include "core/base/checked.h"
 #include "core/base/endian.h"
+#include "core/host/linux/fault.h"
 #include <string.h>
 
 static size_t chunk(uint64_t addr, size_t left) {
@@ -71,6 +72,18 @@ c64_status c64_vm_probe_locked(c64_vm *vm, uint64_t address, size_t size, c64_ac
 	return resolve_span(vm, address, size, access, alignment, fault, &span);
 }
 
+bool c64_vm_probe_bus_locked(c64_vm *vm, c64_page *page, uint64_t address, size_t size,
+							c64_access access, c64_fault *fault) {
+	if (!page || (!page->may_bus && !page->private_file))
+		return true;
+	const uint8_t *ptr = c64_page_data(vm, page) + (address % C64_PAGE_SIZE);
+	if (c64_host_bus_probe(ptr))
+		return true;
+	if (fault)
+		*fault = (c64_fault){{address}, access, C64_FAULT_BUS, {size}};
+	return false;
+}
+
 c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access access,
 						unsigned alignment, c64_fault *fault) {
 	if (!vm)
@@ -88,6 +101,8 @@ uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_a
 		resolve_span(vm, address, size, access, 1, nullptr, &span) != C64_OK)
 		return nullptr;
 	c64_page *p = span.single;
+	if (p->may_bus || p->private_file)
+		return nullptr;
 	if (access == C64_ACCESS_WRITE && !c64_page_materialize(vm, p))
 		return nullptr;
 	return c64_page_data(vm, p) + address % C64_PAGE_SIZE;
@@ -179,11 +194,22 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 		c64_vm_rdunlock(vm);
 		return st;
 	}
+	size_t orig_size = size;
 	uint8_t *dst = out;
 	for (size_t i = 0; i < span.count; ++i) {
 		size_t n = chunk(address, size);
 		c64_page *p = span.pages[i];
-		guest_copy_from(dst, c64_page_data(vm, p) + address % C64_PAGE_SIZE, n, threaded);
+		const uint8_t *src = c64_page_data(vm, p) + address % C64_PAGE_SIZE;
+		if (p->may_bus || p->private_file) {
+			if (!c64_host_bus_copy(dst, src, n, src, n, threaded, false)) {
+				if (fault)
+					*fault = (c64_fault){{address}, access, C64_FAULT_BUS, {orig_size}};
+				c64_vm_rdunlock(vm);
+				return C64_ERR_BUS;
+			}
+		} else {
+			guest_copy_from(dst, src, n, threaded);
+		}
 		dst += n;
 		address += n;
 		size -= n;
@@ -259,13 +285,24 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 			c64_vm_rdunlock(vm);
 			return C64_ERR_NOMEM;
 		}
+	size_t orig_size = size;
 	c64_vm_mutated(vm);
 	uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
 	const uint8_t *src = data;
 	for (size_t i = 0; i < span.count; ++i) {
 		c64_page *p = span.pages[i];
 		size_t n = chunk(address, size);
-		guest_copy_to(c64_page_data(vm, p) + address % C64_PAGE_SIZE, src, n, threaded);
+		uint8_t *dst = c64_page_data(vm, p) + address % C64_PAGE_SIZE;
+		if (p->may_bus) {
+			if (!c64_host_bus_copy(dst, src, n, dst, n, threaded, true)) {
+				if (fault)
+					*fault = (c64_fault){{address}, C64_ACCESS_WRITE, C64_FAULT_BUS, {orig_size}};
+				c64_vm_rdunlock(vm);
+				return C64_ERR_BUS;
+			}
+		} else {
+			guest_copy_to(dst, src, n, threaded);
+		}
 		c64_vm_publish_write(vm, p, mut);
 		src += n;
 		address += n;

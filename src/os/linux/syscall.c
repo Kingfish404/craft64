@@ -6,9 +6,19 @@
 #include <inttypes.h>
 #include <string.h>
 
+int64_t c64_copyin(c64_process *p, uint64_t address, void *data, size_t size) {
+	c64_status st = c64_exec_read(p->vm, address, data, size, nullptr);
+	if (st == C64_ERR_NOT_FOUND && p->desktop &&
+		__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE) &&
+		c64_sparse_materialize_range(p, address, size, C64_ACCESS_READ))
+		st = c64_exec_read(p->vm, address, data, size, nullptr);
+	return st == C64_OK ? 0 : -C64_EFAULT;
+}
+
 int64_t c64_copyout(c64_process *p, uint64_t address, const void *data, size_t size) {
 	c64_status st = c64_exec_write(p->vm, address, data, size, nullptr);
-	if (st == C64_ERR_NOT_FOUND && p->desktop && p->sparse_count &&
+	if (st == C64_ERR_NOT_FOUND && p->desktop &&
+		__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE) &&
 		c64_sparse_materialize_range(p, address, size, C64_ACCESS_WRITE))
 		st = c64_exec_write(p->vm, address, data, size, nullptr);
 	return st == C64_OK ? 0 : -C64_EFAULT;

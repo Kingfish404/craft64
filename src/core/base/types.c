@@ -7,7 +7,8 @@ const char *c64_status_string(c64_status status) {
 		[C64_ERR_CAPACITY] = "capacity", [C64_ERR_NOMEM] = "out_of_memory", [C64_ERR_UNSUPPORTED] = "unsupported",
 		[C64_ERR_FORMAT] = "invalid_format", [C64_ERR_ALIGNMENT] = "misaligned", [C64_ERR_PERMISSION] = "permission_denied",
 		[C64_ERR_NOT_FOUND] = "not_found", [C64_ERR_ENGINE_UNAVAILABLE] = "engine_unavailable",
-		[C64_ERR_INTERNAL] = "internal_error", [C64_ERR_TIMEOUT] = "timeout", [C64_ERR_CANCELLED] = "cancelled"
+		[C64_ERR_INTERNAL] = "internal_error", [C64_ERR_TIMEOUT] = "timeout", [C64_ERR_CANCELLED] = "cancelled",
+		[C64_ERR_BUS] = "bus_error"
 	};
 	return (unsigned)status < sizeof(names) / sizeof(names[0]) && names[status] ? names[status] : "unknown_status";
 }

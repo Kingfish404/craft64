@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
 #include "core/host/linux/host.h"
 #include "os/linux/desktop/internal.h"
 #include "runtime/executor/executor.h"
@@ -125,7 +126,7 @@ static void sparse_replace_flags(c64_process *p, uint64_t start, uint64_t end, b
 		sparse_file_unref(p->sparse[k].file);
 	memmove(p->sparse + i + count, p->sparse + j, (p->sparse_count - j) * sizeof(*parts));
 	memcpy(p->sparse + i, parts, count * sizeof(*parts));
-	p->sparse_count = p->sparse_count - (j - i) + count;
+	__atomic_store_n(&p->sparse_count, p->sparse_count - (j - i) + count, __ATOMIC_RELEASE);
 }
 
 void c64_sparse_edit(c64_process *p, uint64_t start, uint64_t end, bool insert) {
@@ -240,6 +241,7 @@ void c64_vm_apply_fork_advice(c64_process *p) {
 				vm->direct.generations[pg->number] = vm->mutation;
 		}
 	}
+	c64_vma_apply_fork(p);
 }
 
 void c64_sparse_destroy(c64_process *p) {
@@ -247,7 +249,8 @@ void c64_sparse_destroy(c64_process *p) {
 		sparse_file_unref(p->sparse[i].file);
 	free(p->sparse);
 	p->sparse = nullptr;
-	p->sparse_count = p->sparse_capacity = 0;
+	__atomic_store_n(&p->sparse_count, 0u, __ATOMIC_RELEASE);
+	p->sparse_capacity = 0;
 }
 
 static bool access_permitted(uint8_t perm, c64_access access) {
@@ -291,10 +294,12 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 	if (!c64_backing_fits(p->vm, len, 0) ||
 		c64_exec_map(p->vm, (c64_guest_range){{chunk_start}, {len}}, ext->perm) != C64_OK)
 		return false;
+	const c64_vma *vma = c64_vma_at(p, chunk_start);
+	uint64_t mid = vma && vma->mapping_id ? vma->mapping_id : p->vm->mapping_epoch;
 	size_t pos = c64_page_position(p->vm, chunk_start / C64_PAGE_SIZE);
 	for (size_t k = 0; k < len / C64_PAGE_SIZE; ++k) {
 		c64_page *pg = p->vm->pages[pos + k];
-		pg->anon_id = p->vm->mapping_epoch;
+		pg->anon_id = mid;
 		pg->dont_fork = (ext->fork_flags & C64_FORK_DONTFORK) != 0;
 		pg->wipe_on_fork = (ext->fork_flags & C64_FORK_WIPEONFORK) != 0;
 	}
@@ -302,9 +307,12 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 	return true;
 }
 
-bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, bool *prot_fault) {
+bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, bool *prot_fault,
+							bool *bus_fault) {
 	if (prot_fault)
 		*prot_fault = false;
+	if (bus_fault)
+		*bus_fault = false;
 	if (!p || !p->desktop)
 		return false;
 	uint64_t page = addr & ~UINT64_C(4095);
@@ -317,6 +325,19 @@ bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, b
 		if (i < p->sparse_count && p->sparse[i].start <= page) {
 			if (access_permitted(p->sparse[i].perm, access)) {
 				c64_sparse_extent ext = p->sparse[i];
+				if (ext.file) {
+					struct stat sb;
+					uint64_t file_end = 0;
+					if (fstat(ext.file->fd, &sb) == 0 && sb.st_size > 0)
+						file_end = ((uint64_t)sb.st_size + C64_PAGE_SIZE - 1) & ~UINT64_C(4095);
+					uint64_t fault_off = ext.file_offset + (page - ext.start);
+					if (fault_off >= file_end) {
+						if (bus_fault)
+							*bus_fault = true;
+						c64_gate_release(p);
+						return false;
+					}
+				}
 				uint64_t avail = c64_host_memory_available();
 				uint64_t base_sz =
 					(ext.end - ext.start >= UINT64_C(0x40000) && avail >= (UINT64_C(1) << 30))

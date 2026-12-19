@@ -423,7 +423,7 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	c64_cache_lookup lk = C64_CACHE_MISS;
 	c64_vm_rdlock(e->vm);
 	c64_page *p = c64_translate_page(e->vm, pc.value >> 12);
-	if (p && p->static_code &&
+	if (p && p->static_code && !p->may_bus &&
 		(p->permissions & (C64_PERM_READ | C64_PERM_EXEC | C64_PERM_WRITE)) ==
 			(C64_PERM_READ | C64_PERM_EXEC)) {
 		if (!__atomic_load_n(&p->translated, __ATOMIC_ACQUIRE))

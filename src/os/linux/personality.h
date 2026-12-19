@@ -64,13 +64,14 @@ typedef struct c64_file {
 	DIR *directory; /* DIR stream with a retained entry when the guest buffer fills. */
 	struct dirent *pending;
 	unsigned scratch_cursor;
-	bool scratch_dir, proc_fd_dir;
+	bool scratch_dir, proc_fd_dir, fanotify_fd;
 	const c64_mount *mount;
 	struct c64_file *retire_next;
 } c64_file;
 typedef struct {
 	c64_file *file;
 	bool cloexec;
+	bool reserved;
 } c64_fd_slot;
 typedef struct {
 	c64_fd_slot slots[C64_FD_LIMIT];
@@ -99,9 +100,14 @@ typedef struct {
 	uint64_t file_offset;
 } c64_sparse_extent;
 
+struct c64_vma;
+
 struct c64_process {
 	c64_sparse_extent *sparse;
 	size_t sparse_count, sparse_capacity;
+	struct c64_vma *vmas;
+	size_t vma_count, vma_capacity;
+	uint64_t vma_next_id, vma_total_bytes;
 	uint64_t sparse_last_end;
 	unsigned sparse_seq_shift;
 	bool desktop, locks_ready, fork_child, fork_keep_slice, fork_pool_stale;
@@ -144,6 +150,8 @@ struct c64_process {
 	const char *exe_path;
 	int cmdline_fd;
 	int vfork_pipe_fd;
+	bool vfork_share_vm;
+	uint64_t vfork_base_mut;
 	bool owns_exe_fd, owns_exe_path;
 	union {
 		c64_fd_table fd_table;
@@ -159,7 +167,7 @@ struct c64_process {
 	uint8_t *auxv_data;
 	size_t auxv_size;
 	uint64_t mdwe_flags;
-	bool sve_vl_inherit;
+	bool sandbox_sve_vl_inherit;
 	uint64_t rlimit_as_cur, rlimit_as_max;
 	uint64_t rlimit_nofile_cur, rlimit_nofile_max;
 	bool rlimit_as_set, rlimit_nofile_set;
@@ -238,7 +246,11 @@ c64_file *c64_fd_get(c64_process *p, uint64_t guest);
 void c64_file_release(c64_process *p, c64_file *f);
 void c64_files_drain_retired(c64_process *p);
 void c64_fds_destroy(c64_process *p);
+unsigned c64_fd_limit(const c64_process *p);
 int c64_fd_install(c64_process *p, c64_file *file, unsigned minimum, bool cloexec);
+int c64_fd_reserve(c64_process *p, unsigned minimum);
+void c64_fd_commit(c64_process *p, unsigned slot, c64_file *file, bool cloexec);
+void c64_fd_cancel(c64_process *p, unsigned slot);
 int c64_path_open(c64_process *p, uint64_t dirfd, const char *path, unsigned flags, c64_file *opened, bool *writable);
 const c64_mount *c64_mount_lookup(c64_process *p, uint64_t dirfd, const char **path, int *directory);
 int c64_mount_open(const c64_mount *mount, c64_process *p, int directory, const char *path, unsigned flags);
@@ -250,6 +262,7 @@ int64_t c64_stat(c64_process *p, uint64_t fd, uint64_t address);
 int64_t c64_fstatat(c64_process *p, const uint64_t a[6]);
 int64_t c64_brk(c64_process *p, uint64_t requested);
 int64_t c64_mmap(c64_process *p, const uint64_t a[6]);
+int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_file);
 int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect);
 int64_t c64_clock_gettime(c64_process *p, const uint64_t a[6]);
 int64_t c64_getrandom(c64_process *p, const uint64_t a[6]);

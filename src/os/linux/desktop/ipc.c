@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -159,26 +160,48 @@ int c64_desktop_scatter(c64_process *p, const c64_ipc_payload *io, size_t size) 
 }
 
 int64_t c64_desktop_fd_pair(c64_process *p, int fds[2], uint64_t addr, bool cloexec) {
-	int slots[2];
+	c64_file *files[2] = {c64_desktop_make_file(fds[0]), c64_desktop_make_file(fds[1])};
+	if (!files[0] || !files[1]) {
+		free(files[0]);
+		free(files[1]);
+		close(fds[0]);
+		close(fds[1]);
+		return -ENOMEM;
+	}
+	int slots[2] = {-1, -1};
 	pthread_mutex_lock(&p->fd_lock);
-	slots[0] = c64_desktop_install_locked(p, fds[0], cloexec, 0);
-	slots[1] = c64_desktop_install_locked(p, fds[1], cloexec, 0);
+	slots[0] = c64_fd_reserve(p, 0);
+	if (slots[0] >= 0)
+		slots[1] = c64_fd_reserve(p, 0);
 	int64_t ret = slots[0] < 0 ? slots[0] : slots[1] < 0 ? slots[1] : 0;
 	if (ret < 0) {
 		for (unsigned i = 0; i < 2; ++i)
 			if (slots[i] >= 0)
-				(void)c64_fd_close(p, (unsigned)slots[i]);
+				c64_fd_cancel(p, (unsigned)slots[i]);
 	}
 	pthread_mutex_unlock(&p->fd_lock);
-	if (ret < 0)
+	if (ret < 0) {
+		free(files[0]);
+		free(files[1]);
+		close(fds[0]);
+		close(fds[1]);
 		return ret;
+	}
 	if (c64_copyout(p, addr, slots, sizeof(slots))) {
 		pthread_mutex_lock(&p->fd_lock);
 		for (unsigned i = 0; i < 2; ++i)
-			(void)c64_fd_close(p, (unsigned)slots[i]);
+			c64_fd_cancel(p, (unsigned)slots[i]);
 		pthread_mutex_unlock(&p->fd_lock);
+		free(files[0]);
+		free(files[1]);
+		close(fds[0]);
+		close(fds[1]);
 		return -EFAULT;
 	}
+	pthread_mutex_lock(&p->fd_lock);
+	for (unsigned i = 0; i < 2; ++i)
+		c64_fd_commit(p, (unsigned)slots[i], files[i], cloexec);
+	pthread_mutex_unlock(&p->fd_lock);
 	return 0;
 }
 
@@ -557,6 +580,8 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 66:
 	case 67:
 	case 68: {
+		if (c->count > 0 && c->files[c->count - 1]->fanotify_fd)
+			return c64_desktop_fanotify_io(c, fd, nr, a);
 		bool input = !(nr & 1);
 		bool vector = nr == 65 || nr == 66;
 		if (vector) {
@@ -766,21 +791,56 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 					rc = -EFAULT;
 			} else {
 				/* Copying into the pipe with write() avoids Linux pinning freed heap pages
-					in the pipe ring buffer (which vmsplice_to_pipe does even without SPLICE_F_GIFT). */
+					in the pipe ring buffer (which vmsplice_to_pipe does even without SPLICE_F_GIFT).
+					When SPLICE_F_NONBLOCK is set on a blocking fd, cap each write to the pipe's
+					currently free buffer space so write() never blocks past pipe capacity. */
 				if ((sflags & SPLICE_F_NONBLOCK) && !(fl & O_NONBLOCK)) {
-					struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-					int pr = poll(&pfd, 1, 0);
-					if (pr == 0) {
-						free(io.data);
-						return -EAGAIN;
+					size_t done = 0;
+					while (done < io.size) {
+						struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+						int pr = poll(&pfd, 1, 0);
+						if (pr < 0) {
+							rc = done ? (int64_t)done : -errno;
+							break;
+						}
+						if (pr == 0) {
+							rc = done ? (int64_t)done : -EAGAIN;
+							break;
+						}
+						if (pfd.revents & POLLERR) {
+							rc = done ? (int64_t)done : -EPIPE;
+							break;
+						}
+						int cap = fcntl(fd, F_GETPIPE_SZ);
+						int queued = 0;
+						if (cap <= 0 || ioctl(fd, FIONREAD, &queued) < 0) {
+							rc = done ? (int64_t)done : -EAGAIN;
+							break;
+						}
+						int avail = cap - queued;
+						if (avail <= 0) {
+							rc = done ? (int64_t)done : -EAGAIN;
+							break;
+						}
+						size_t step = io.size - done;
+						if (step > (size_t)avail)
+							step = (size_t)avail;
+						if (step > 4096u)
+							step = 4096u;
+						int64_t w;
+						C64_RETRY_INTR(w, p, write(fd, io.data + done, step));
+						if (w <= 0) {
+							rc = done ? (int64_t)done : (w < 0 ? w : -EAGAIN);
+							break;
+						}
+						done += (size_t)w;
+						rc = (int64_t)done;
+						if ((size_t)w < step)
+							break;
 					}
-					if (pr < 0) {
-						int pe = errno;
-						free(io.data);
-						return -pe;
-					}
+				} else {
+					C64_RETRY_INTR(rc, p, write(fd, io.data, io.size));
 				}
-				C64_RETRY_INTR(rc, p, write(fd, io.data, io.size));
 			}
 		}
 		free(io.data);

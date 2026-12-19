@@ -657,7 +657,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			c64_status st = c64_jit_lookup(e, e->context.pc, false, &b);
 			if (st != C64_OK) {
 				if (st == C64_ERR_NOT_FOUND || st == C64_ERR_PERMISSION ||
-					st == C64_ERR_ALIGNMENT || st == C64_ERR_FORMAT || st == C64_ERR_CAPACITY) {
+					st == C64_ERR_ALIGNMENT || st == C64_ERR_BUS ||
+					st == C64_ERR_FORMAT || st == C64_ERR_CAPACITY) {
 					c64_report_view v = c64_interp_step(e);
 					total_retired += v.instructions;
 					if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||

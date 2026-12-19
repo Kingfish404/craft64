@@ -263,11 +263,11 @@ static c64_status stack(c64_loader *loader, const c64_image_config *image) {
 	if (!image->environment_bytes && image->envp) {
 		envc = 0;
 		while (image->envp[envc]) {
-			if (++envc > C64_STACK_ARGS / 8)
+			if (++envc > C64_STACK_ARGS_MAX / 8)
 				return C64_ERR_CAPACITY;
 		}
 	}
-	if (argc > C64_STACK_ARGS / 8 || envc > C64_STACK_ARGS / 8)
+	if (argc > C64_STACK_ARGS_MAX / 8 || envc > C64_STACK_ARGS_MAX / 8)
 		return C64_ERR_CAPACITY;
 	if (envc && !image->environment_bytes && !image->envp)
 		return C64_ERR_ARGUMENT;
@@ -285,13 +285,22 @@ static c64_status stack(c64_loader *loader, const c64_image_config *image) {
 			const char *s = arg ? image->argv[j] : image->envp[j];
 			if (!s)
 				goto done;
-			spans[i] = (c64_byte_span){(const uint8_t *)s, strnlen(s, C64_STACK_ARGS)};
+			spans[i] = (c64_byte_span){(const uint8_t *)s, strnlen(s, C64_STACK_STR_MAX)};
 		}
 	}
 	c64_guest_context *ctx = c64_engine_context(loader->initial);
 	ctx->pc.value = loader->image.pc;
-	if (loader->run.desktop && !loader->run.services.clock)
-		loader->image.vdso = C64_VDSO_BASE;
+	if (loader->run.desktop) {
+		loader->image.desktop_hwcap = true;
+		loader->image.use_creds = true;
+		loader->image.uid = (uint32_t)getuid();
+		loader->image.euid = (uint32_t)geteuid();
+		loader->image.gid = (uint32_t)getgid();
+		loader->image.egid = (uint32_t)getegid();
+		loader->image.execfn = image->program ? image->program : loader->exe_path;
+		if (!loader->run.services.clock)
+			loader->image.vdso = C64_VDSO_BASE;
+	}
 	const uint8_t empty_random[16] = {0};
 	st = c64_elf_stack(c64_engine_memory(loader->initial), &loader->image, spans, argc,
 						spans + argc, envc, empty_random, &ctx->sp, &loader->random_address);

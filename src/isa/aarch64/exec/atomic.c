@@ -166,6 +166,10 @@ static c64_exit_kind atomic_threaded(c64_exec_state *e, const c64_helper *h, uin
 		c64_vm_rdunlock(vm);
 		return c64_memory_exit(C64_ERR_NOMEM);
 	}
+	if (!c64_vm_probe_bus_locked(vm, page, addr, size, access, fault)) {
+		c64_vm_rdunlock(vm);
+		return C64_EXIT_FAULT;
+	}
 	if (addr >= c64_vm_aperture(vm) && e->on_hi_tlb_fill)
 		e->on_hi_tlb_fill(e->hook_opaque, page, true);
 	uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
@@ -223,6 +227,10 @@ static c64_exit_kind casp_exec(c64_exec_state *e, const c64_helper *h, uint64_t 
 		if (!c64_page_materialize(vm, page)) {
 			c64_vm_rdunlock(vm);
 			return c64_memory_exit(C64_ERR_NOMEM);
+		}
+		if (!c64_vm_probe_bus_locked(vm, page, addr, size, C64_ACCESS_WRITE, fault)) {
+			c64_vm_rdunlock(vm);
+			return C64_EXIT_FAULT;
 		}
 		uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 		bool stored = false;
@@ -308,6 +316,10 @@ static c64_exit_kind pair_excl_exec(c64_exec_state *e, const c64_helper *h, uint
 				return C64_EXIT_FAULT;
 			}
 			c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
+			if (!c64_vm_probe_bus_locked(vm, page, addr, size, C64_ACCESS_READ, fault)) {
+				c64_vm_rdunlock(vm);
+				return C64_EXIT_FAULT;
+			}
 			uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 			if (size == 8) {
 				uint64_t v = __atomic_load_n((uint64_t *)(void *)host, __ATOMIC_SEQ_CST);
@@ -371,6 +383,10 @@ static c64_exit_kind pair_excl_exec(c64_exec_state *e, const c64_helper *h, uint
 		if (!c64_page_materialize(vm, page)) {
 			c64_vm_rdunlock(vm);
 			return c64_memory_exit(C64_ERR_NOMEM);
+		}
+		if (!c64_vm_probe_bus_locked(vm, page, addr, size, C64_ACCESS_WRITE, fault)) {
+			c64_vm_rdunlock(vm);
+			return C64_EXIT_FAULT;
 		}
 		uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 		bool ok = false;

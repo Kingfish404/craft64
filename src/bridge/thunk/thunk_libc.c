@@ -62,7 +62,7 @@ bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 	bool contiguous = true;
 	for (size_t i = 0; i < count; ++i) {
 		c64_page *p = vm->pages[idx + i];
-		if (p->number != first_num + i)
+		if (p->number != first_num + i || p->may_bus)
 			return false;
 		if (write) {
 			if ((p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) != C64_PERM_WRITE ||
@@ -109,7 +109,7 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 	if (kind == C64_LIBC_CLOCK_GETTIME) {
 		c64_vm *vm = f->vm;
 		const uint8_t *perm = vm->direct.permissions;
-		if (!perm || !vm->wall_clock || !x1)
+		if (!perm || !vm->wall_clock || !x1 || (int32_t)x0 < 0)
 			return 0;
 		uintptr_t bias = f->bias;
 		uint8_t *dst = nullptr;

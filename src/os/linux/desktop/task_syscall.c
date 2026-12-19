@@ -68,7 +68,7 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 						cmd == FUTEX_CMP_REQUEUE_PI;
 	unsigned uperm = pi ? C64_PERM_WRITE : C64_PERM_READ;
 	unsigned vperm = writes_second ? C64_PERM_WRITE : C64_PERM_READ;
-	bool materialized = false;
+	unsigned mat_attempts = 0, mat_limit = second ? 2u : 1u;
 	int64_t result = 0;
 	for (;;) {
 		if (!gated)
@@ -104,8 +104,9 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 		else
 			c64_vm_rdunlock(p->vm);
 		if (!first_page) {
-			if (!materialized && p->sparse_count) {
-				materialized = true;
+			if (mat_attempts < mat_limit &&
+				__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE)) {
+				++mat_attempts;
 				ensure_futex_mapped(p, missing_second ? a[4] : a[0],
 									missing_second ? vperm : uperm);
 				if (gated && t)
@@ -181,6 +182,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 	case 94:
 		if (!t)
 			return -ESRCH;
+		c64_vfork_flush_exit(p);
 		if (nr == 94) {
 			if ((uint8_t)a[0] && c64_desktop_trace_crash())
 				c64_crash_log(
@@ -244,15 +246,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 	case 132:
 		if (!t)
 			return -ESRCH;
-		pthread_mutex_lock(&p->thread_lock);
-		memcpy(p->altstack, t->altstack, sizeof(t->altstack));
-		{
-			uint64_t sp = t->engine ? t->engine->context.sp : 0;
-			int64_t ret = c64_altstack_at(p, a, sp);
-			memcpy(t->altstack, p->altstack, sizeof(t->altstack));
-			pthread_mutex_unlock(&p->thread_lock);
-			return ret;
-		}
+		return c64_altstack_buf(p, t->altstack, a, t->engine ? t->engine->context.sp : 0);
 	case 135: {
 		uint64_t mask = 0, old = 0;
 		if (a[3] != 8)
@@ -274,6 +268,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			else
 				return -EINVAL;
 			next &= ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
+			if (t && ((old & ~next) >> 33))
+				c64_desktop_drain_unblocked_rt(t, old & ~next);
 			uint64_t hmask = next & ~((UINT64_C(1) << (SIGURG - 1)) |
 										(UINT64_C(1) << (SIGSEGV - 1)) |
 										(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
@@ -450,15 +446,25 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			return -EINVAL;
 		}
 		int64_t total = 0;
+		c64_gate_exclusive(p);
 		for (size_t i = 0; i < vlen; ++i) {
 			if (iov[i].base % C64_PAGE_SIZE) {
+				c64_gate_release(p);
 				free(iov);
 				return total ? total : -EINVAL;
+			}
+			uint64_t ma[6] = {iov[i].base, iov[i].len, (uint64_t)(unsigned)advice, 0, 0, 0};
+			int64_t rc = c64_madvise(p, ma);
+			if (rc < 0) {
+				c64_gate_release(p);
+				free(iov);
+				return total ? total : rc;
 			}
 			if (iov[i].len > (uint64_t)INT64_MAX - (uint64_t)total)
 				break;
 			total += (int64_t)iov[i].len;
 		}
+		c64_gate_release(p);
 		free(iov);
 		return total;
 	}
@@ -491,7 +497,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		if (a[3] && !c64_desktop_read(p, a[3], &ts, sizeof(ts)))
 			return -EFAULT;
 		bool gated = t && !c64_vm_gate_held;
-		bool materialized = false;
+		size_t mat_attempts = 0;
 		for (;;) {
 			memcpy(wv, gwv, cnt * sizeof(slow_futex_waitv));
 			c64_page *held[128] = {0};
@@ -533,8 +539,9 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			if (err) {
 				for (size_t k = 0; k < pinned; ++k)
 					c64_page_free(held[k]);
-				if (err == -EFAULT && !materialized && p->sparse_count) {
-					materialized = true;
+				if (err == -EFAULT && mat_attempts < cnt &&
+					__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE)) {
+					++mat_attempts;
 					ensure_futex_mapped(p, miss_addr, C64_PERM_READ);
 					continue;
 				}
@@ -591,7 +598,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			else
 				c64_vm_rdunlock(p->vm);
 			if (!pg) {
-				if (!materialized && p->sparse_count) {
+				if (!materialized && __atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE)) {
 					materialized = true;
 					ensure_futex_mapped(p, a[0], C64_PERM_READ);
 					continue;
@@ -627,7 +634,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		if (!c64_desktop_read(p, a[0], gwv, sizeof(gwv)))
 			return -EFAULT;
 		bool gated = t && !c64_vm_gate_held;
-		bool materialized = false;
+		unsigned mat_attempts = 0;
 		for (;;) {
 			memcpy(wv, gwv, sizeof(wv));
 			c64_page *held[2] = {nullptr, nullptr};
@@ -662,8 +669,9 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				for (size_t i = 0; i < 2; ++i)
 					if (held[i])
 						c64_page_free(held[i]);
-				if (err == -EFAULT && !materialized && p->sparse_count) {
-					materialized = true;
+				if (err == -EFAULT && mat_attempts < 2u &&
+					__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE)) {
+					++mat_attempts;
 					ensure_futex_mapped(p, miss_addr, C64_PERM_READ);
 					continue;
 				}

@@ -21,9 +21,12 @@ typedef struct c64_thread {
 	uint32_t rseq_sig, rseq_cpu, rseq_node, rseq_tick;
 	uint64_t clear_child_tid, robust_head, sigmask, host_sigmask;
 	bool host_sigmask_valid;
+	bool sve_vl_inherit, sve_vl_onexec;
 	uint8_t altstack[24];
 	uint64_t pending, host_pending, wait_mask;
 	uint8_t host_info[64][128];
+	uint8_t host_rt_info[64][128];
+	uint32_t host_rt_head, host_rt_tail;
 	struct c64_queued_signal *signals;
 	bool exited, finished;
 	uint8_t gate_pad0[64];
@@ -62,6 +65,7 @@ static inline bool c64_interrupt_requested(c64_process *p) {
 		(out) = c64_host_result(expr);                                                             \
 	} while ((out) == -EINTR && !c64_interrupt_requested(proc))
 int c64_desktop_fd(c64_desktop_call *call, uint64_t guest);
+c64_file *c64_desktop_make_file(int fd);
 int c64_desktop_install_locked(c64_process *p, int fd, bool cloexec, unsigned minimum);
 int c64_desktop_install(c64_process *p, int fd, bool cloexec, unsigned minimum);
 int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool follow, char path[C64_PATH_LIMIT]);
@@ -78,6 +82,7 @@ int64_t c64_rseq_register(c64_thread *t, const uint64_t a[6]);
 bool c64_rseq_resume(c64_thread *t);
 bool c64_rseq_interrupt(c64_thread *t);
 void c64_desktop_clear_pending(c64_thread *t);
+void c64_desktop_drain_unblocked_rt(c64_thread *t, uint64_t unblocked);
 void c64_desktop_init_signals(c64_process *p);
 void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset);
 bool c64_desktop_temp_mask_enter(c64_thread *t, uint64_t temp_mask, uint64_t *saved_guest,
@@ -86,7 +91,7 @@ int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t 
 									uint64_t saved_host, int64_t rc);
 void c64_desktop_breakpoint(c64_thread *t);
 bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr, c64_access access);
-bool c64_desktop_should_restart(c64_thread *t, uint64_t nr);
+bool c64_desktop_should_restart(c64_thread *t, uint64_t nr, const uint64_t a[6]);
 c64_desktop_handler c64_desktop_signal, c64_desktop_shm;
 c64_report_view c64_desktop_run(c64_process *p, c64_budget budget);
 void c64_gate_init(c64_process *p);

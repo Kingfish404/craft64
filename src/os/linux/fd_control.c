@@ -45,11 +45,17 @@ int64_t c64_dup3(c64_process *p, const uint64_t a[6]) {
 	if (a[0] == a[1] || (a[2] & ~(uint64_t)C64_O_CLOEXEC))
 		return -C64_EINVAL;
 	c64_file *f = c64_fd_get(p, a[0]);
-	if (!f || a[1] >= C64_FD_LIMIT)
+	unsigned limit = c64_fd_limit(p);
+	if (!f || a[1] >= limit)
 		return -C64_EBADF;
-	if (c64_fd_slots(p)[a[1]].file)
+	c64_fd_slot *slot = &c64_fd_slots(p)[a[1]];
+	if (slot->reserved)
+		return -C64_EBADF;
+	if (slot->file)
 		(void)c64_fd_close(p, a[1]);
-	return c64_fd_install(p, f, (unsigned)a[1], a[2] != 0);
+	slot->reserved = true;
+	c64_fd_commit(p, (unsigned)a[1], f, a[2] != 0);
+	return (int64_t)a[1];
 }
 
 int64_t c64_fcntl(c64_process *p, const uint64_t a[6]) {
@@ -60,7 +66,7 @@ int64_t c64_fcntl(c64_process *p, const uint64_t a[6]) {
 	switch (a[1]) {
 	case 0:
 	case 1030:
-		return a[2] < C64_FD_LIMIT ? c64_fd_install(p, f, (unsigned)a[2], a[1] == 1030) : -C64_EINVAL;
+		return a[2] < c64_fd_limit(p) ? c64_fd_install(p, f, (unsigned)a[2], a[1] == 1030) : -C64_EINVAL;
 	case 1: return c64_fd_slots(p)[a[0]].cloexec;
 	case 2: c64_fd_slots(p)[a[0]].cloexec = (a[2] & 1) != 0; return 0;
 	case 3: return f->flags;

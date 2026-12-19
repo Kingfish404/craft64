@@ -88,14 +88,14 @@ int64_t c64_sigmask(c64_process *p, const uint64_t a[6]) {
 	return 0;
 }
 
-int64_t c64_altstack_at(c64_process *p, const uint64_t a[6], uint64_t sp) {
-	uint64_t cur_base = c64_load_le64(p->altstack);
-	uint32_t cur_flags = c64_load_le32(p->altstack + 8);
-	uint64_t cur_size = c64_load_le64(p->altstack + 16);
+int64_t c64_altstack_buf(c64_process *p, uint8_t altstack[24], const uint64_t a[6], uint64_t sp) {
+	uint64_t cur_base = c64_load_le64(altstack);
+	uint32_t cur_flags = c64_load_le32(altstack + 8);
+	uint64_t cur_size = c64_load_le64(altstack + 16);
 	bool on_stack = sp && !(cur_flags & 2u) && cur_size && sp > cur_base && sp - cur_base <= cur_size;
 	uint8_t next[24];
 	if (a[0]) {
-		if (c64_exec_read(p->vm, a[0], next, sizeof(next), nullptr) != C64_OK)
+		if (c64_copyin(p, a[0], next, sizeof(next)))
 			return -C64_EFAULT;
 		uint32_t flags = c64_load_le32(next + 8);
 		uint32_t mode = flags & ~UINT32_C(0x80000000); /* Strip SS_AUTODISARM. */
@@ -119,19 +119,19 @@ int64_t c64_altstack_at(c64_process *p, const uint64_t a[6], uint64_t sp) {
 	}
 	if (a[1]) {
 		uint8_t old[24];
-		memcpy(old, p->altstack, sizeof(old));
+		memcpy(old, altstack, sizeof(old));
 		if (on_stack)
 			c64_store_le32(old + 8, (cur_flags & ~UINT32_C(3)) | 1u);
 		if (c64_copyout(p, a[1], old, sizeof(old)))
 			return -C64_EFAULT;
 	}
 	if (a[0])
-		memcpy(p->altstack, next, sizeof(next));
+		memcpy(altstack, next, sizeof(next));
 	return 0;
 }
 
 int64_t c64_altstack(c64_process *p, const uint64_t a[6]) {
-	return c64_altstack_at(p, a, 0);
+	return c64_altstack_buf(p, p->altstack, a, 0);
 }
 
 int64_t c64_tgkill(c64_process *p, const uint64_t a[6]) {

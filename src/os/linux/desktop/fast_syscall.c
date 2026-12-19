@@ -86,7 +86,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 	switch (nr) {
 	case 113: /* clock_gettime */
 	case 114: /* clock_getres */ {
-		if (p->services.clock)
+		if (p->services.clock || (int32_t)a[0] < 0)
 			return false;
 		struct timespec ts;
 		int rc = nr == 113 ? clock_gettime((clockid_t)a[0], &ts) : clock_getres((clockid_t)a[0], &ts);
@@ -728,6 +728,8 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				return true;
 			}
 			next &= ~((UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1)));
+			if ((old & ~next) >> 33)
+				return false;
 			uint64_t hmask = next & ~((UINT64_C(1) << (SIGURG - 1)) |
 										(UINT64_C(1) << (SIGSEGV - 1)) |
 										(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
@@ -752,10 +754,11 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			return false;
 		bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 12 && a[2] <= 17) ||
 						(a[2] >= 20 && a[2] <= 23) || a[2] == 25;
-		if (!advisory && a[2] != 4 && a[2] != 24)
+		/* Route mutating advice through slow path so VMA seals and private-file reload apply. */
+		if (!advisory)
 			return false;
 		uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
-		if (c64_vm_madvise_fast(vm, (c64_guest_range){{a[0]}, {msize}}, advisory) != C64_OK)
+		if (c64_vm_madvise_fast(vm, (c64_guest_range){{a[0]}, {msize}}, true) != C64_OK)
 			return false;
 		a[0] = 0;
 		return true;
@@ -783,11 +786,10 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			a[0] = (uint64_t)c64_host_result(prctl((int)a[0], a[1], a[2], a[3], a[4]));
 			return true;
 		case PR_GET_SECCOMP:
-		case 0x53564d41: /* PR_SET_VMA */
 			a[0] = 0;
 			return true;
 		case 51: /* PR_SVE_GET_VL */
-			a[0] = 16u | (p->sve_vl_inherit ? 0x20000u : 0u);
+			a[0] = 16u | (t->sve_vl_inherit ? 0x20000u : 0u);
 			return true;
 		default:
 			return false;
@@ -808,7 +810,8 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	uint64_t orig_x0 = a[0], nr = a[8];
 	if (!fast_syscall_body(t, p, e, a, nr))
 		return false;
-	if ((int64_t)a[0] == -EINTR && c64_desktop_should_restart(t, nr)) {
+	if ((int64_t)a[0] == -EINTR &&
+		c64_desktop_should_restart(t, nr, (uint64_t[6]){orig_x0, a[1], a[2], a[3], a[4], a[5]})) {
 		a[0] = orig_x0;
 		e->context.pc.value -= 4u;
 		e->fast_syscall_yield = true;

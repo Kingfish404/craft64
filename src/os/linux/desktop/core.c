@@ -14,9 +14,11 @@ c64_fd_table *c64_fd_table_copy(c64_fd_table *source) {
 	if (copy) {
 		*copy = *source;
 		copy->users = 1;
-		for (unsigned i = 0; i < C64_FD_LIMIT; ++i)
+		for (unsigned i = 0; i < C64_FD_LIMIT; ++i) {
+			copy->slots[i].reserved = false;
 			if (copy->slots[i].file)
 				__atomic_add_fetch(&copy->slots[i].file->refs, 1, __ATOMIC_RELAXED);
+		}
 	}
 	return copy;
 }
@@ -43,7 +45,8 @@ int64_t c64_host_result(long result) {
 
 bool c64_desktop_read(c64_process *p, uint64_t address, void *out, size_t size) {
 	c64_status st = c64_vm_read(p->vm, address, out, size, nullptr);
-	if (st == C64_ERR_NOT_FOUND && p->desktop && p->sparse_count &&
+	if (st == C64_ERR_NOT_FOUND && p->desktop &&
+		__atomic_load_n(&p->sparse_count, __ATOMIC_ACQUIRE) &&
 		c64_sparse_materialize_range(p, address, size, C64_ACCESS_READ))
 		st = c64_vm_read(p->vm, address, out, size, nullptr);
 	return st == C64_OK;
@@ -76,24 +79,32 @@ static void refresh_proc_fd_stat(void) {
 	}
 }
 
+c64_file *c64_desktop_make_file(int fd) {
+	if (fd < 0)
+		return nullptr;
+	c64_file *file = calloc(1, sizeof(*file));
+	if (!file)
+		return nullptr;
+	struct stat st;
+	file->kind =
+		fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? C64_REGULAR : C64_HOST_FD;
+	if (file->kind == C64_REGULAR && S_ISDIR(st.st_mode)) {
+		refresh_proc_fd_stat();
+		file->proc_fd_dir =
+			proc_fd_stat_ok && proc_fd_stat.st_dev == st.st_dev && proc_fd_stat.st_ino == st.st_ino;
+	}
+	file->host = fd;
+	file->flags = c64_guest_flags(fcntl(fd, F_GETFL));
+	return file;
+}
+
 int c64_desktop_install_locked(c64_process *p, int fd, bool cloexec, unsigned minimum) {
 	if (fd < 0)
 		return -c64_desktop_errno(errno);
-	c64_file *file = calloc(1, sizeof(*file));
+	c64_file *file = c64_desktop_make_file(fd);
 	int result = -ENOMEM;
-	if (file) {
-		struct stat st;
-		file->kind =
-			fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? C64_REGULAR : C64_HOST_FD;
-		if (file->kind == C64_REGULAR && S_ISDIR(st.st_mode)) {
-			refresh_proc_fd_stat();
-			file->proc_fd_dir =
-				proc_fd_stat_ok && proc_fd_stat.st_dev == st.st_dev && proc_fd_stat.st_ino == st.st_ino;
-		}
-		file->host = fd;
-		file->flags = c64_guest_flags(fcntl(fd, F_GETFL));
+	if (file)
 		result = c64_fd_install(p, file, minimum, cloexec);
-	}
 	if (result < 0) {
 		free(file);
 		close(fd);

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/exec_internal.h"
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
 #ifdef __linux__
 #include "core/base/endian.h"
 #include "core/base/format.h"
@@ -48,7 +49,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	pthread_mutex_unlock(&p->thread_lock);
 	if (!single)
 		return c64_exec_fallback(p, "threads");
-	if (args->count > C64_STACK_ARGS / 8 || env->count > C64_STACK_ARGS / 8)
+	if (args->count > C64_STACK_ARGS_MAX / 8 || env->count > C64_STACK_ARGS_MAX / 8)
 		return c64_exec_fallback(p, "arguments");
 	char *cmdline_buf = malloc(host_arg_len);
 	if (!cmdline_buf)
@@ -198,10 +199,17 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		goto fail;
 	}
 	for (size_t i = 0; i < args->count; ++i)
-		spans[i] = (c64_byte_span){(const uint8_t *)args->v[i], strnlen(args->v[i], C64_STACK_ARGS)};
+		spans[i] = (c64_byte_span){(const uint8_t *)args->v[i], strnlen(args->v[i], C64_STACK_STR_MAX)};
 	for (size_t i = 0; i < env->count; ++i)
 		spans[args->count + i] =
-			(c64_byte_span){(const uint8_t *)env->v[i], strnlen(env->v[i], C64_STACK_ARGS)};
+			(c64_byte_span){(const uint8_t *)env->v[i], strnlen(env->v[i], C64_STACK_STR_MAX)};
+	img.desktop_hwcap = true;
+	img.use_creds = true;
+	img.uid = (uint32_t)getuid();
+	img.euid = (uint32_t)geteuid();
+	img.gid = (uint32_t)getgid();
+	img.egid = (uint32_t)getegid();
+	img.execfn = path;
 	uint8_t rand16[16];
 	if (!c64_random_bytes(p, rand16, sizeof(rand16))) {
 		err = -EIO;
@@ -226,10 +234,6 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	uint64_t staged = timing ? c64_monotonic_ns() : 0;
 	/* Point of no return: commit the new guest image in place. */
-	if (p->vfork_pipe_fd >= 0) {
-		close(p->vfork_pipe_fd);
-		p->vfork_pipe_fd = -1;
-	}
 	if (p->cmdline_fd >= 0)
 		close(p->cmdline_fd);
 	p->cmdline_fd = new_cmdline_fd;
@@ -286,8 +290,11 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	p->heap_floor = img.heap;
 	p->brk = img.heap;
 	p->brk_anon_id = 0;
-	if (p->mdwe_flags & 2u) /* PR_MDWE_NO_INHERIT */
-		p->mdwe_flags = 0;
+	if (__atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE) & 2u) /* PR_MDWE_NO_INHERIT */
+		__atomic_store_n(&p->mdwe_flags, 0, __ATOMIC_RELEASE);
+	if (!cur->sve_vl_inherit && !cur->sve_vl_onexec)
+		cur->sve_vl_inherit = false;
+	cur->sve_vl_onexec = false;
 	uint64_t mmap_base = img.mmap_base ? img.mmap_base : c64_elf_mmap_base(img.heap, 0);
 	p->mmap_floor = mmap_base;
 	p->mmap_cursor = mmap_base;
@@ -305,7 +312,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;
-	bool try_rebind = j && !j->exact && p->vm->direct.mapping;
+	bool try_rebind = j && !j->exact && p->vm->direct.mapping && !p->vfork_share_vm;
 	uint64_t transfer_start = timing ? c64_monotonic_ns() : 0;
 	bool rebound = false;
 	bool transferred = try_rebind && c64_direct_transfer_exec(p->vm, new_vm);
@@ -317,7 +324,13 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	p->vm = new_vm;
 	cur->engine->vm = new_vm;
 	c64_vm_destroy(old_vm);
+	p->vfork_share_vm = false;
+	if (p->vfork_pipe_fd >= 0) {
+		close(p->vfork_pipe_fd);
+		p->vfork_pipe_fd = -1;
+	}
 	c64_process_capture_auxv(p, new_sp);
+	c64_vma_seed_from_vm(p);
 	uint64_t released = timing ? c64_monotonic_ns() : 0;
 	c64_engine_reset_interp_cache(cur->engine);
 	cur->engine->context = (c64_guest_context){.pc = {img.pc}, .sp = new_sp};

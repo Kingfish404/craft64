@@ -14,6 +14,8 @@ static inline c64_hi_tlb_entry *c64_hi_tlb_sync(c64_jit *j, uint64_t epoch, bool
 /* Scalar slow paths can use these permissions even for low addresses and
 	when a high-address table could not be allocated. */
 static inline unsigned c64_hi_tlb_access(c64_jit *j, const c64_vm *vm, c64_page *p, bool threaded) {
+	if (p->may_bus)
+		return 0;
 	bool fast = threaded || (j && (j->flags & C64_FAST_STORES));
 	unsigned flags = (p->permissions & C64_PERM_READ) ? C64_HI_READ : 0;
 	/* The shared zero page has no stable translation across first write. */

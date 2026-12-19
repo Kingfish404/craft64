@@ -10,6 +10,8 @@
 #define C64_VDSO_CLOCK_GETRES_OFF 0x840u
 #define C64_VDSO_RT_SIGRETURN_OFF 0x860u
 #define C64_STACK_ARGS (8u * C64_PAGE_SIZE)
+#define C64_STACK_ARGS_MAX (2u * 1024u * 1024u)
+#define C64_STACK_STR_MAX (128u * 1024u)
 #define C64_PIE_BASE UINT64_C(0x40000000)
 #define C64_INTERP_BASE UINT64_C(0x60000000)
 #define C64_MMAP_BASE UINT64_C(0x80000000)
@@ -23,7 +25,7 @@ typedef struct {
 	uint64_t unwind_address, entry, phdr, bias, end;
 	uint16_t type, phnum;
 	const char *interpreter;
-	bool needs_libraries;
+	bool needs_libraries, stack_exec;
 	c64_file_segment *loads;
 	size_t count, pages;
 } c64_elf;
@@ -31,6 +33,9 @@ typedef struct {
 typedef struct {
 	uint64_t pc, entry, base, phdr, heap, vdso, mmap_base;
 	uint16_t phnum;
+	bool stack_exec, use_creds, desktop_hwcap;
+	uint32_t uid, euid, gid, egid;
+	const char *execfn;
 } c64_image_info;
 
 typedef struct {

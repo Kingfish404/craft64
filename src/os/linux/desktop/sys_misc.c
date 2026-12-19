@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
+#include "os/linux/vma.h"
 #ifdef __linux__
 #include <fcntl.h>
 #include <limits.h>
@@ -29,10 +30,11 @@ static int64_t virtual_prlimit(c64_process *p, pid_t pid, unsigned resource, uin
 	if (is_self && (resource == RLIMIT_NOFILE || resource == RLIMIT_AS)) {
 		if (syscall(SYS_prlimit64, 0, resource, nullptr, old) < 0)
 			return -errno;
+		pthread_mutex_lock(&p->fd_lock);
 		if (resource == RLIMIT_NOFILE) {
-			if (p->rlimit_nofile_set) {
-				old[0] = p->rlimit_nofile_cur;
-				old[1] = p->rlimit_nofile_max;
+			if (__atomic_load_n(&p->rlimit_nofile_set, __ATOMIC_ACQUIRE)) {
+				old[0] = __atomic_load_n(&p->rlimit_nofile_cur, __ATOMIC_ACQUIRE);
+				old[1] = __atomic_load_n(&p->rlimit_nofile_max, __ATOMIC_ACQUIRE);
 			} else {
 				if (old[0] > C64_FD_LIMIT)
 					old[0] = C64_FD_LIMIT;
@@ -40,29 +42,40 @@ static int64_t virtual_prlimit(c64_process *p, pid_t pid, unsigned resource, uin
 					old[1] = C64_FD_LIMIT;
 			}
 			if (new_addr) {
-				if (next[0] > next[1])
+				if (next[0] > next[1]) {
+					pthread_mutex_unlock(&p->fd_lock);
 					return -EINVAL;
-				if (next[1] > old[1] && geteuid() != 0)
+				}
+				if (next[1] > old[1] && geteuid() != 0) {
+					pthread_mutex_unlock(&p->fd_lock);
 					return -EPERM;
-				p->rlimit_nofile_cur = next[0] > C64_FD_LIMIT ? C64_FD_LIMIT : next[0];
-				p->rlimit_nofile_max = next[1] > C64_FD_LIMIT ? C64_FD_LIMIT : next[1];
-				p->rlimit_nofile_set = true;
+				}
+				__atomic_store_n(&p->rlimit_nofile_cur,
+								next[0] > C64_FD_LIMIT ? C64_FD_LIMIT : next[0], __ATOMIC_RELEASE);
+				__atomic_store_n(&p->rlimit_nofile_max,
+								next[1] > C64_FD_LIMIT ? C64_FD_LIMIT : next[1], __ATOMIC_RELEASE);
+				__atomic_store_n(&p->rlimit_nofile_set, true, __ATOMIC_RELEASE);
 			}
 		} else {
-			if (p->rlimit_as_set) {
-				old[0] = p->rlimit_as_cur;
-				old[1] = p->rlimit_as_max;
+			if (__atomic_load_n(&p->rlimit_as_set, __ATOMIC_ACQUIRE)) {
+				old[0] = __atomic_load_n(&p->rlimit_as_cur, __ATOMIC_ACQUIRE);
+				old[1] = __atomic_load_n(&p->rlimit_as_max, __ATOMIC_ACQUIRE);
 			}
 			if (new_addr) {
-				if (next[0] > next[1])
+				if (next[0] > next[1]) {
+					pthread_mutex_unlock(&p->fd_lock);
 					return -EINVAL;
-				if (next[1] > old[1] && geteuid() != 0)
+				}
+				if (next[1] > old[1] && geteuid() != 0) {
+					pthread_mutex_unlock(&p->fd_lock);
 					return -EPERM;
-				p->rlimit_as_cur = next[0];
-				p->rlimit_as_max = next[1];
-				p->rlimit_as_set = true;
+				}
+				__atomic_store_n(&p->rlimit_as_cur, next[0], __ATOMIC_RELEASE);
+				__atomic_store_n(&p->rlimit_as_max, next[1], __ATOMIC_RELEASE);
+				__atomic_store_n(&p->rlimit_as_set, true, __ATOMIC_RELEASE);
 			}
 		}
+		pthread_mutex_unlock(&p->fd_lock);
 		return old_addr ? c64_copyout(p, old_addr, old, sizeof(old)) : 0;
 	}
 	if (syscall(SYS_prlimit64, pid, resource, new_addr ? next : nullptr, old_addr ? old : nullptr) < 0)
@@ -88,7 +101,8 @@ static bool pidfd_is_self(int pfd) {
 	return pid > 0 && (pid_t)pid == getpid();
 }
 
-static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *handled) {
+static int64_t identity(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], bool *handled) {
+	c64_process *p = c->p;
 	switch (nr) {
 	case 101:
 	case 115: {
@@ -96,7 +110,9 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		struct timespec req, rem = {0};
 		if (!c64_desktop_read(p, a[i], &req, sizeof(req)))
 			return -EFAULT;
-		clockid_t clk = nr == 101 ? CLOCK_MONOTONIC : (clockid_t)a[0];
+		clockid_t clk = CLOCK_MONOTONIC;
+		if (nr == 115 && !c64_translate_clockid(c, (clockid_t)a[0], &clk))
+			return -EINVAL;
 		int cflags = nr == 101 ? 0 : (int)a[1];
 		int64_t rc;
 		for (;;) {
@@ -115,8 +131,11 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 	case 114: {
 		if (p->services.clock && nr == 113)
 			return c64_clock_gettime(p, a);
+		clockid_t clk;
+		if (!c64_translate_clockid(c, (clockid_t)a[0], &clk))
+			return -EINVAL;
 		struct timespec ts;
-		int rc = nr == 113 ? clock_gettime((clockid_t)a[0], &ts) : clock_getres((clockid_t)a[0], &ts);
+		int rc = nr == 113 ? clock_gettime(clk, &ts) : clock_getres(clk, &ts);
 		if (rc < 0)
 			return -errno;
 		return nr == 114 && !a[1] ? 0 : c64_copyout(p, a[1], &ts, sizeof(ts));
@@ -268,15 +287,22 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 				return -errno;
 			return c64_copyout(p, a[1], &val, sizeof(val));
 		}
-		case 51: /* PR_SVE_GET_VL */
-			return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
+		case 51: { /* PR_SVE_GET_VL */
+			bool inh = c64_current_thread && c64_current_thread->sve_vl_inherit;
+			return (int64_t)(16u | (inh ? 0x20000u : 0u));
+		}
 		case 50: { /* PR_SVE_SET_VL */
 			uint64_t vl = a[1] & 0xffffu;
 			uint64_t flags = a[1] & ~UINT64_C(0xffff);
 			if ((flags & ~UINT64_C(0x60000)) || vl < 16 || (vl & 15))
 				return -EINVAL;
-			p->sve_vl_inherit = (flags & 0x20000u) != 0;
-			return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
+			bool inh = (flags & 0x20000u) != 0;
+			bool onexec = (flags & 0x40000u) != 0;
+			if (c64_current_thread) {
+				c64_current_thread->sve_vl_onexec = onexec;
+				c64_current_thread->sve_vl_inherit = inh;
+			}
+			return (int64_t)(16u | (inh ? 0x20000u : 0u));
 		}
 		case 0x41555856u: { /* PR_GET_AUXV */
 			if (a[3] || a[4])
@@ -288,17 +314,22 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 				return -EFAULT;
 			return (int64_t)p->auxv_size;
 		}
-		case 65: /* PR_SET_MDWE (emulated per-process so host W^X JIT is never blocked) */
+		case 65: { /* PR_SET_MDWE (emulated per-process so host W^X JIT is never blocked) */
 			if (a[2] || a[3] || a[4] || (a[1] & ~UINT64_C(3)))
 				return -EINVAL;
-			if (p->mdwe_flags & ~a[1])
+			/* Linux rejects PR_MDWE_NO_INHERIT without PR_MDWE_REFUSE_EXEC_GAIN. */
+			if ((a[1] & 2u) && !(a[1] & 1u))
+				return -EINVAL;
+			uint64_t cur = __atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE);
+			if (cur & ~a[1])
 				return -EPERM;
-			p->mdwe_flags |= a[1];
+			__atomic_store_n(&p->mdwe_flags, cur | a[1], __ATOMIC_RELEASE);
 			return 0;
+		}
 		case 66: /* PR_GET_MDWE */
 			if (a[1] || a[2] || a[3] || a[4])
 				return -EINVAL;
-			return (int64_t)p->mdwe_flags;
+			return (int64_t)__atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE);
 		case 56: /* PR_GET_TAGGED_ADDR_CTRL */
 			return 0;
 		case 55: /* PR_SET_TAGGED_ADDR_CTRL */
@@ -308,8 +339,40 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 			return c64_copyout(p, a[1], &addr, sizeof(addr));
 		}
 		case PR_GET_SECCOMP:
-		case 0x53564d41: /* PR_SET_VMA: guest VMA naming annotation */
 			return 0;
+		case 0x53564d41: { /* PR_SET_VMA (PR_SET_VMA_ANON_NAME = 0) */
+			if (a[1] != 0 || (a[2] % C64_PAGE_SIZE))
+				return -EINVAL;
+			if (!a[3])
+				return 0;
+			if (a[3] > UINT64_MAX - (C64_PAGE_SIZE - 1))
+				return -ENOMEM;
+			uint64_t len = (a[3] + C64_PAGE_SIZE - 1) & ~UINT64_C(4095);
+			if (a[2] >= p->vm->limit || len > p->vm->limit - a[2])
+				return -ENOMEM;
+			char name[81] = {0};
+			bool has_name = false;
+			if (a[4]) {
+				has_name = true;
+				for (size_t i = 0; i < 80u; ++i) {
+					char ch = 0;
+					if (!c64_desktop_read(p, a[4] + i, &ch, 1))
+						return -EFAULT;
+					if (!ch)
+						break;
+					if ((unsigned char)ch <= 0x1fu || (unsigned char)ch >= 0x7fu ||
+						ch == '\\' || ch == '`' || ch == '$' || ch == '[' || ch == ']')
+						return -EINVAL;
+					name[i] = ch;
+					if (i == 79u)
+						return -EINVAL;
+				}
+			}
+			c64_gate_exclusive(p);
+			bool ok = c64_vma_set_name(p, a[2], a[2] + len, has_name ? name : nullptr);
+			c64_gate_release(p);
+			return ok ? 0 : -ENOMEM;
+		}
 		case PR_GET_TIMING:
 		case PR_SET_TIMING:
 		case PR_SET_DUMPABLE:
@@ -429,6 +492,8 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		return c64_host_result(syscall(SYS_ioprio_get, (int)a[0], (int)a[1]));
 	case 163: /* getrlimit */
 	case 164: /* setrlimit */
+		if (!a[1])
+			return -EFAULT;
 		return virtual_prlimit(p, 0, (unsigned)a[0], nr == 164 ? a[1] : 0, nr == 163 ? a[1] : 0);
 	case 274: /* sched_setattr */
 	case 275: /* sched_getattr */ {
@@ -577,6 +642,9 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 		return a[2] ? c64_copyout(p, a[2], &old, sizeof(old)) : 0;
 	}
 	case 107: { /* timer_create */
+		clockid_t clk;
+		if (!c64_translate_clockid(c, (clockid_t)a[0], &clk))
+			return -EINVAL;
 		struct sigevent sev = {0};
 		if (a[1]) {
 			if (!c64_desktop_read(p, a[1], &sev, sizeof(sev)))
@@ -585,7 +653,7 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 				return -ENOSYS;
 		}
 		int tid = 0;
-		long rc = syscall(SYS_timer_create, (clockid_t)a[0], a[1] ? &sev : nullptr, &tid);
+		long rc = syscall(SYS_timer_create, clk, a[1] ? &sev : nullptr, &tid);
 		if (rc < 0)
 			return -errno;
 		if (c64_copyout(p, a[2], &tid, sizeof(tid))) {
@@ -716,10 +784,13 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 #endif
 	}
 	case 112: { /* clock_settime */
+		clockid_t clk;
+		if (!c64_translate_clockid(c, (clockid_t)a[0], &clk))
+			return -EINVAL;
 		struct timespec ts = {0};
 		if (!c64_desktop_read(p, a[1], &ts, sizeof(ts)))
 			return -EFAULT;
-		return c64_host_result(syscall(SYS_clock_settime, (clockid_t)a[0], &ts));
+		return c64_host_result(syscall(SYS_clock_settime, clk, &ts));
 	}
 	case 116: { /* syslog(type, bufp, len) */
 		int type = (int)a[0], len = (int)a[2];
@@ -752,12 +823,15 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 	}
 	case 171: /* adjtimex */
 	case 266: { /* clock_adjtime */
+		clockid_t clk = 0;
+		if (nr == 266 && !c64_translate_clockid(c, (clockid_t)a[0], &clk))
+			return -EINVAL;
 		struct timex tx = {0};
 		uint64_t ptr = nr == 171 ? a[0] : a[1];
 		if (!c64_desktop_read(p, ptr, &tx, sizeof(tx)))
 			return -EFAULT;
 		long rc = nr == 171 ? syscall(SYS_adjtimex, &tx)
-							: syscall(SYS_clock_adjtime, (clockid_t)a[0], &tx);
+							: syscall(SYS_clock_adjtime, clk, &tx);
 		if (rc < 0)
 			return -errno;
 		return c64_copyout(p, ptr, &tx, sizeof(tx)) ? -EFAULT : (int64_t)rc;
@@ -1003,7 +1077,7 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 #endif
 	}
 	default:
-		return identity(p, nr, a, handled);
+		return identity(c, nr, a, handled);
 	}
 }
 #endif

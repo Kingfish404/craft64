@@ -56,10 +56,12 @@ int c64_exec_read_strings(c64_process *p, uint64_t address, c64_exec_strings *ou
 		char *str = nullptr;
 		do {
 			size_t chunk = C64_PAGE_SIZE - ptr % C64_PAGE_SIZE;
-			if (n + chunk > 131072 || bytes > 2097152) {
+			if (n >= 131072 || bytes >= 2097152) {
 				free(str);
 				return -E2BIG;
 			}
+			if (chunk > 131072 - n)
+				chunk = 131072 - n;
 			char *buf = realloc(str, n + chunk);
 			if (!buf) {
 				free(str);

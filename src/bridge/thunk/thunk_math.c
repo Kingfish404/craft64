@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "bridge/thunk/libm_checked.h"
 #include "bridge/thunk/thunk_libc_internal.h"
 #include <errno.h>
 #include <math.h>
@@ -45,6 +46,8 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 			if (!isfinite(d))
 				return 0;
 		}
+		int saved_errno = errno;
+		errno = 0;
 		switch (kind) {
 		case C64_LIBM_SIN: r = sin(a); break;
 		case C64_LIBM_COS: r = cos(a); break;
@@ -91,9 +94,11 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 		case C64_LIBM_FMA: r = fma(a, b, d); break;
 		case C64_LIBM_LDEXP: r = ldexp(a, (int)(int32_t)x0); break;
 		case C64_LIBM_SCALBN: r = scalbn(a, (int)(int32_t)x0); break;
-		default: return 0;
+		default: errno = saved_errno; return 0;
 		}
-		if (!isfinite(r))
+		int err = errno;
+		errno = saved_errno;
+		if (!isfinite(r) || err != 0)
 			return 0;
 		write_dreg(c, 0, r);
 		return 1;
@@ -111,6 +116,8 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 		if (!isfinite(d))
 			return 0;
 	}
+	int saved_errno = errno;
+	errno = 0;
 	switch (kind) {
 	case C64_LIBM_SINF: r = sinf(a); break;
 	case C64_LIBM_COSF: r = cosf(a); break;
@@ -157,9 +164,11 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 	case C64_LIBM_FMAF: r = fmaf(a, b, d); break;
 	case C64_LIBM_LDEXPF: r = ldexpf(a, (int)(int32_t)x0); break;
 	case C64_LIBM_SCALBNF: r = scalbnf(a, (int)(int32_t)x0); break;
-	default: return 0;
+	default: errno = saved_errno; return 0;
 	}
-	if (!isfinite(r))
+	int err = errno;
+	errno = saved_errno;
+	if (!isfinite(r) || err != 0)
 		return 0;
 	write_sreg(c, 0, r);
 	return 1;
@@ -167,96 +176,96 @@ uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kin
 
 const c64_libm_fn *c64_native_libm_table(void) {
 	static const c64_libm_fn table[] = {
-		[C64_LIBM_SIN - C64_LIBM_FIRST] = (c64_libm_fn)sin,
+		[C64_LIBM_SIN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_sin,
 		[C64_LIBM_COS - C64_LIBM_FIRST] = (c64_libm_fn)cos,
-		[C64_LIBM_TAN - C64_LIBM_FIRST] = (c64_libm_fn)tan,
-		[C64_LIBM_ASIN - C64_LIBM_FIRST] = (c64_libm_fn)asin,
-		[C64_LIBM_ACOS - C64_LIBM_FIRST] = (c64_libm_fn)acos,
-		[C64_LIBM_ATAN - C64_LIBM_FIRST] = (c64_libm_fn)atan,
-		[C64_LIBM_SINH - C64_LIBM_FIRST] = (c64_libm_fn)sinh,
-		[C64_LIBM_COSH - C64_LIBM_FIRST] = (c64_libm_fn)cosh,
-		[C64_LIBM_TANH - C64_LIBM_FIRST] = (c64_libm_fn)tanh,
-		[C64_LIBM_ASINH - C64_LIBM_FIRST] = (c64_libm_fn)asinh,
-		[C64_LIBM_ACOSH - C64_LIBM_FIRST] = (c64_libm_fn)acosh,
-		[C64_LIBM_ATANH - C64_LIBM_FIRST] = (c64_libm_fn)atanh,
-		[C64_LIBM_EXP - C64_LIBM_FIRST] = (c64_libm_fn)exp,
-		[C64_LIBM_EXP2 - C64_LIBM_FIRST] = (c64_libm_fn)exp2,
-		[C64_LIBM_EXP10 - C64_LIBM_FIRST] = (c64_libm_fn)exp10,
-		[C64_LIBM_J0 - C64_LIBM_FIRST] = (c64_libm_fn)j0,
-		[C64_LIBM_J1 - C64_LIBM_FIRST] = (c64_libm_fn)j1,
-		[C64_LIBM_Y0 - C64_LIBM_FIRST] = (c64_libm_fn)y0,
-		[C64_LIBM_Y1 - C64_LIBM_FIRST] = (c64_libm_fn)y1,
-		[C64_LIBM_JN - C64_LIBM_FIRST] = (c64_libm_fn)jn,
-		[C64_LIBM_YN - C64_LIBM_FIRST] = (c64_libm_fn)yn,
-		[C64_LIBM_EXPM1 - C64_LIBM_FIRST] = (c64_libm_fn)expm1,
-		[C64_LIBM_LOG - C64_LIBM_FIRST] = (c64_libm_fn)log,
-		[C64_LIBM_LOG2 - C64_LIBM_FIRST] = (c64_libm_fn)log2,
-		[C64_LIBM_LOG10 - C64_LIBM_FIRST] = (c64_libm_fn)log10,
-		[C64_LIBM_LOG1P - C64_LIBM_FIRST] = (c64_libm_fn)log1p,
+		[C64_LIBM_TAN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tan,
+		[C64_LIBM_ASIN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_asin,
+		[C64_LIBM_ACOS - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_acos,
+		[C64_LIBM_ATAN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atan,
+		[C64_LIBM_SINH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_sinh,
+		[C64_LIBM_COSH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_cosh,
+		[C64_LIBM_TANH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tanh,
+		[C64_LIBM_ASINH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_asinh,
+		[C64_LIBM_ACOSH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_acosh,
+		[C64_LIBM_ATANH - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atanh,
+		[C64_LIBM_EXP - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_exp,
+		[C64_LIBM_EXP2 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_exp2,
+		[C64_LIBM_EXP10 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_exp10,
+		[C64_LIBM_J0 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_j0,
+		[C64_LIBM_J1 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_j1,
+		[C64_LIBM_Y0 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_y0,
+		[C64_LIBM_Y1 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_y1,
+		[C64_LIBM_JN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_jn,
+		[C64_LIBM_YN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_yn,
+		[C64_LIBM_EXPM1 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_expm1,
+		[C64_LIBM_LOG - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log,
+		[C64_LIBM_LOG2 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log2,
+		[C64_LIBM_LOG10 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log10,
+		[C64_LIBM_LOG1P - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log1p,
 		[C64_LIBM_CBRT - C64_LIBM_FIRST] = (c64_libm_fn)cbrt,
-		[C64_LIBM_ERF - C64_LIBM_FIRST] = (c64_libm_fn)erf,
-		[C64_LIBM_ERFC - C64_LIBM_FIRST] = (c64_libm_fn)erfc,
-		[C64_LIBM_TGAMMA - C64_LIBM_FIRST] = (c64_libm_fn)tgamma,
+		[C64_LIBM_ERF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_erf,
+		[C64_LIBM_ERFC - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_erfc,
+		[C64_LIBM_TGAMMA - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tgamma,
 		[C64_LIBM_FLOOR - C64_LIBM_FIRST] = (c64_libm_fn)floor,
 		[C64_LIBM_CEIL - C64_LIBM_FIRST] = (c64_libm_fn)ceil,
 		[C64_LIBM_TRUNC - C64_LIBM_FIRST] = (c64_libm_fn)trunc,
 		[C64_LIBM_ROUND - C64_LIBM_FIRST] = (c64_libm_fn)round,
 		[C64_LIBM_RINT - C64_LIBM_FIRST] = (c64_libm_fn)rint,
 		[C64_LIBM_NEARBYINT - C64_LIBM_FIRST] = (c64_libm_fn)nearbyint,
-		[C64_LIBM_ATAN2 - C64_LIBM_FIRST] = (c64_libm_fn)atan2,
-		[C64_LIBM_POW - C64_LIBM_FIRST] = (c64_libm_fn)pow,
-		[C64_LIBM_HYPOT - C64_LIBM_FIRST] = (c64_libm_fn)hypot,
-		[C64_LIBM_FMOD - C64_LIBM_FIRST] = (c64_libm_fn)fmod,
-		[C64_LIBM_REMAINDER - C64_LIBM_FIRST] = (c64_libm_fn)remainder,
+		[C64_LIBM_ATAN2 - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atan2,
+		[C64_LIBM_POW - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_pow,
+		[C64_LIBM_HYPOT - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_hypot,
+		[C64_LIBM_FMOD - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_fmod,
+		[C64_LIBM_REMAINDER - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_remainder,
 		[C64_LIBM_COPYSIGN - C64_LIBM_FIRST] = (c64_libm_fn)copysign,
 		[C64_LIBM_FMA - C64_LIBM_FIRST] = (c64_libm_fn)fma,
-		[C64_LIBM_LDEXP - C64_LIBM_FIRST] = (c64_libm_fn)ldexp,
-		[C64_LIBM_SCALBN - C64_LIBM_FIRST] = (c64_libm_fn)scalbn,
-		[C64_LIBM_SINF - C64_LIBM_FIRST] = (c64_libm_fn)sinf,
+		[C64_LIBM_LDEXP - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_ldexp,
+		[C64_LIBM_SCALBN - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_scalbn,
+		[C64_LIBM_SINF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_sinf,
 		[C64_LIBM_COSF - C64_LIBM_FIRST] = (c64_libm_fn)cosf,
-		[C64_LIBM_TANF - C64_LIBM_FIRST] = (c64_libm_fn)tanf,
-		[C64_LIBM_ASINF - C64_LIBM_FIRST] = (c64_libm_fn)asinf,
-		[C64_LIBM_ACOSF - C64_LIBM_FIRST] = (c64_libm_fn)acosf,
-		[C64_LIBM_ATANF - C64_LIBM_FIRST] = (c64_libm_fn)atanf,
-		[C64_LIBM_SINHF - C64_LIBM_FIRST] = (c64_libm_fn)sinhf,
-		[C64_LIBM_COSHF - C64_LIBM_FIRST] = (c64_libm_fn)coshf,
-		[C64_LIBM_TANHF - C64_LIBM_FIRST] = (c64_libm_fn)tanhf,
-		[C64_LIBM_ASINHF - C64_LIBM_FIRST] = (c64_libm_fn)asinhf,
-		[C64_LIBM_ACOSHF - C64_LIBM_FIRST] = (c64_libm_fn)acoshf,
-		[C64_LIBM_ATANHF - C64_LIBM_FIRST] = (c64_libm_fn)atanhf,
-		[C64_LIBM_EXPF - C64_LIBM_FIRST] = (c64_libm_fn)expf,
-		[C64_LIBM_EXP2F - C64_LIBM_FIRST] = (c64_libm_fn)exp2f,
-		[C64_LIBM_EXP10F - C64_LIBM_FIRST] = (c64_libm_fn)exp10f,
-		[C64_LIBM_J0F - C64_LIBM_FIRST] = (c64_libm_fn)j0f,
-		[C64_LIBM_J1F - C64_LIBM_FIRST] = (c64_libm_fn)j1f,
-		[C64_LIBM_Y0F - C64_LIBM_FIRST] = (c64_libm_fn)y0f,
-		[C64_LIBM_Y1F - C64_LIBM_FIRST] = (c64_libm_fn)y1f,
-		[C64_LIBM_JNF - C64_LIBM_FIRST] = (c64_libm_fn)jnf,
-		[C64_LIBM_YNF - C64_LIBM_FIRST] = (c64_libm_fn)ynf,
-		[C64_LIBM_EXPM1F - C64_LIBM_FIRST] = (c64_libm_fn)expm1f,
-		[C64_LIBM_LOGF - C64_LIBM_FIRST] = (c64_libm_fn)logf,
-		[C64_LIBM_LOG2F - C64_LIBM_FIRST] = (c64_libm_fn)log2f,
-		[C64_LIBM_LOG10F - C64_LIBM_FIRST] = (c64_libm_fn)log10f,
-		[C64_LIBM_LOG1PF - C64_LIBM_FIRST] = (c64_libm_fn)log1pf,
+		[C64_LIBM_TANF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tanf,
+		[C64_LIBM_ASINF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_asinf,
+		[C64_LIBM_ACOSF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_acosf,
+		[C64_LIBM_ATANF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atanf,
+		[C64_LIBM_SINHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_sinhf,
+		[C64_LIBM_COSHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_coshf,
+		[C64_LIBM_TANHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tanhf,
+		[C64_LIBM_ASINHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_asinhf,
+		[C64_LIBM_ACOSHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_acoshf,
+		[C64_LIBM_ATANHF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atanhf,
+		[C64_LIBM_EXPF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_expf,
+		[C64_LIBM_EXP2F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_exp2f,
+		[C64_LIBM_EXP10F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_exp10f,
+		[C64_LIBM_J0F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_j0f,
+		[C64_LIBM_J1F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_j1f,
+		[C64_LIBM_Y0F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_y0f,
+		[C64_LIBM_Y1F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_y1f,
+		[C64_LIBM_JNF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_jnf,
+		[C64_LIBM_YNF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_ynf,
+		[C64_LIBM_EXPM1F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_expm1f,
+		[C64_LIBM_LOGF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_logf,
+		[C64_LIBM_LOG2F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log2f,
+		[C64_LIBM_LOG10F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log10f,
+		[C64_LIBM_LOG1PF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_log1pf,
 		[C64_LIBM_CBRTF - C64_LIBM_FIRST] = (c64_libm_fn)cbrtf,
-		[C64_LIBM_ERFF - C64_LIBM_FIRST] = (c64_libm_fn)erff,
-		[C64_LIBM_ERFCF - C64_LIBM_FIRST] = (c64_libm_fn)erfcf,
-		[C64_LIBM_TGAMMAF - C64_LIBM_FIRST] = (c64_libm_fn)tgammaf,
+		[C64_LIBM_ERFF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_erff,
+		[C64_LIBM_ERFCF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_erfcf,
+		[C64_LIBM_TGAMMAF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_tgammaf,
 		[C64_LIBM_FLOORF - C64_LIBM_FIRST] = (c64_libm_fn)floorf,
 		[C64_LIBM_CEILF - C64_LIBM_FIRST] = (c64_libm_fn)ceilf,
 		[C64_LIBM_TRUNCF - C64_LIBM_FIRST] = (c64_libm_fn)truncf,
 		[C64_LIBM_ROUNDF - C64_LIBM_FIRST] = (c64_libm_fn)roundf,
 		[C64_LIBM_RINTF - C64_LIBM_FIRST] = (c64_libm_fn)rintf,
 		[C64_LIBM_NEARBYINTF - C64_LIBM_FIRST] = (c64_libm_fn)nearbyintf,
-		[C64_LIBM_ATAN2F - C64_LIBM_FIRST] = (c64_libm_fn)atan2f,
-		[C64_LIBM_POWF - C64_LIBM_FIRST] = (c64_libm_fn)powf,
-		[C64_LIBM_HYPOTF - C64_LIBM_FIRST] = (c64_libm_fn)hypotf,
-		[C64_LIBM_FMODF - C64_LIBM_FIRST] = (c64_libm_fn)fmodf,
-		[C64_LIBM_REMAINDERF - C64_LIBM_FIRST] = (c64_libm_fn)remainderf,
+		[C64_LIBM_ATAN2F - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_atan2f,
+		[C64_LIBM_POWF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_powf,
+		[C64_LIBM_HYPOTF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_hypotf,
+		[C64_LIBM_FMODF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_fmodf,
+		[C64_LIBM_REMAINDERF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_remainderf,
 		[C64_LIBM_COPYSIGNF - C64_LIBM_FIRST] = (c64_libm_fn)copysignf,
 		[C64_LIBM_FMAF - C64_LIBM_FIRST] = (c64_libm_fn)fmaf,
-		[C64_LIBM_LDEXPF - C64_LIBM_FIRST] = (c64_libm_fn)ldexpf,
-		[C64_LIBM_SCALBNF - C64_LIBM_FIRST] = (c64_libm_fn)scalbnf,
+		[C64_LIBM_LDEXPF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_ldexpf,
+		[C64_LIBM_SCALBNF - C64_LIBM_FIRST] = (c64_libm_fn)c64_libm_scalbnf,
 	};
 	static_assert(sizeof(table) / sizeof(*table) == C64_LIBM_LAST - C64_LIBM_FIRST + 1);
 	return table;
@@ -271,11 +280,15 @@ static bool vector_double(c64_guest_context *ctx, double (*unary)(double),
 	for (unsigned i = 0; i < 2; ++i)
 		if (!isfinite(a[i]) || (binary && !isfinite(b[i])))
 			return false;
+	int saved_errno = errno;
 	for (unsigned i = 0; i < 2; ++i) {
 		a[i] = binary ? binary(a[i], b[i]) : unary(a[i]);
-		if (!isfinite(a[i]))
+		if (!isfinite(a[i])) {
+			errno = saved_errno;
 			return false;
+		}
 	}
+	errno = saved_errno;
 	memcpy(&ctx->v[0], a, sizeof(a));
 	return true;
 }
@@ -288,11 +301,15 @@ static bool vector_float(c64_guest_context *ctx, float (*unary)(float),
 	for (unsigned i = 0; i < 4; ++i)
 		if (!isfinite(a[i]) || (binary && !isfinite(b[i])))
 			return false;
+	int saved_errno = errno;
 	for (unsigned i = 0; i < 4; ++i) {
 		a[i] = binary ? binary(a[i], b[i]) : unary(a[i]);
-		if (!isfinite(a[i]))
+		if (!isfinite(a[i])) {
+			errno = saved_errno;
 			return false;
+		}
 	}
+	errno = saved_errno;
 	memcpy(&ctx->v[0], a, sizeof(a));
 	return true;
 }
@@ -318,7 +335,7 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 	(void)x2;
 	switch (kind) {
 	case C64_LIBC_CLOCK_GETTIME: {
-		if (!vm->wall_clock || !x1)
+		if (!vm->wall_clock || !x1 || (int32_t)x0 < 0)
 			return 0;
 		uint8_t *dst = nullptr;
 		if (x1 < c64_vm_aperture(vm) - sizeof(struct timespec) &&
@@ -346,7 +363,7 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 		return 1;
 	}
 	case C64_LIBC_CLOCK_GETRES: {
-		if (!vm->wall_clock)
+		if (!vm->wall_clock || (int32_t)x0 < 0)
 			return 0;
 		struct timespec res;
 		if (clock_getres((clockid_t)(int32_t)x0, &res) != 0)
@@ -389,20 +406,30 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 		void *dst = c64_thunk_g2h(f, x0, sizeof(sign), true);
 		if (!dst)
 			return 0;
+		int saved_errno = errno;
+		errno = 0;
 		if (kind == C64_LIBC_LGAMMA_R) {
 			double a = read_dreg(f->ctx, 0);
-			if (!isfinite(a))
+			if (!isfinite(a)) {
+				errno = saved_errno;
 				return 0;
+			}
 			double r = lgamma_r(a, &sign);
-			if (!isfinite(r))
+			int err = errno;
+			errno = saved_errno;
+			if (!isfinite(r) || err != 0)
 				return 0;
 			write_dreg(f->ctx, 0, r);
 		} else {
 			float a = read_sreg(f->ctx, 0);
-			if (!isfinite(a))
+			if (!isfinite(a)) {
+				errno = saved_errno;
 				return 0;
+			}
 			float r = lgammaf_r(a, &sign);
-			if (!isfinite(r))
+			int err = errno;
+			errno = saved_errno;
+			if (!isfinite(r) || err != 0)
 				return 0;
 			write_sreg(f->ctx, 0, r);
 		}

@@ -10,7 +10,7 @@ typedef enum {
 } c64_permission;
 
 typedef enum { C64_ACCESS_FETCH, C64_ACCESS_READ, C64_ACCESS_WRITE } c64_access;
-typedef enum { C64_FAULT_UNMAPPED, C64_FAULT_PROTECTION, C64_FAULT_ALIGNMENT } c64_fault_kind;
+typedef enum { C64_FAULT_UNMAPPED, C64_FAULT_PROTECTION, C64_FAULT_ALIGNMENT, C64_FAULT_BUS } c64_fault_kind;
 
 typedef struct {
 	c64_guest_address address;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "core/abi/aarch64_caps.h"
 #include "core/base/endian.h"
 #include "os/format/elf/elf.h"
 #ifdef __linux__
@@ -162,74 +163,30 @@ static int guest_auxv(const c64_process *p) {
 	return fd;
 }
 
-static void maps_line(FILE *f, uint64_t start, uint64_t end, unsigned perm, bool shared,
-						const char *name) {
-	fprintf(f, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c 00000000 00:00 0", start, end,
-			perm & C64_PERM_READ ? 'r' : '-', perm & C64_PERM_WRITE ? 'w' : '-',
-			perm & C64_PERM_EXEC ? 'x' : '-', shared ? 's' : 'p');
-	fprintf(f, name ? "%*s%s\n" : "\n", name ? 8 : 0, "", name ? name : "");
-}
-
-/* The host file describes the launcher. Describe the guest address space:
-	committed pages from the VM in address order, merged by protection, and
-	untouched PROT_NONE reservations. glibc consults this to locate the main
-	stack and to check that format strings are read-only. */
-static int guest_maps(c64_process *p) {
-	int fd = memfd_create("maps", MFD_CLOEXEC);
+static int guest_sysfs_cpu_reg(const char *path) {
+	static const char prefix[] = "/sys/devices/system/cpu/cpu";
+	if (strncmp(path, prefix, sizeof(prefix) - 1) != 0)
+		return -1;
+	const char *s = path + sizeof(prefix) - 1;
+	if (*s < '0' || *s > '9')
+		return -1;
+	while (*s >= '0' && *s <= '9')
+		++s;
+	const char *val = nullptr;
+	if (!strcmp(s, "/regs/identification/midr_el1"))
+		val = "0x00000000410fd400\n";
+	else if (!strcmp(s, "/regs/identification/revidr_el1"))
+		val = "0x0000000000000000\n";
+	else
+		return -1;
+	int fd = memfd_create("sysfs-reg", MFD_CLOEXEC);
 	if (fd < 0)
 		return -errno;
-	int dup_fd = dup(fd);
-	if (dup_fd < 0) {
+	size_t len = strlen(val);
+	if (write(fd, val, len) != (ssize_t)len) {
+		int err = errno;
 		close(fd);
-		return -errno;
-	}
-	FILE *f = fdopen(dup_fd, "w");
-	if (!f) {
-		close(dup_fd);
-		close(fd);
-		return -ENOMEM;
-	}
-	c64_vm *vm = p->vm;
-	c64_thread *t = c64_current_thread;
-	bool entered = t && t->process == p && !c64_vm_gate_held;
-	if (entered)
-		c64_gate_enter_shared(p, t);
-	c64_vm_rdlock(vm);
-	size_t i = 0, s = 0;
-	while (i < vm->count || s < p->sparse_count) {
-		uint64_t page = i < vm->count ? vm->pages[i]->number * C64_PAGE_SIZE : UINT64_MAX;
-		if (s < p->sparse_count && p->sparse[s].start < page) {
-			maps_line(f, p->sparse[s].start, p->sparse[s].end, p->sparse[s].perm,
-						p->sparse[s].file != nullptr, nullptr);
-			++s;
-			continue;
-		}
-		const c64_page *first = vm->pages[i];
-		bool shared = c64_page_shared(first);
-		size_t j = i + 1;
-		while (j < vm->count && vm->pages[j]->number == first->number + (j - i) &&
-				vm->pages[j]->permissions == first->permissions &&
-				c64_page_shared(vm->pages[j]) == shared)
-			++j;
-		uint64_t start = page, end = (first->number + (j - i)) * C64_PAGE_SIZE;
-		const char *name = nullptr;
-		if (start < p->brk && end > p->heap_floor && start >= p->heap_floor)
-			name = "[heap]";
-		else if (end == C64_STACK_TOP)
-			name = "[stack]";
-		else if (start == C64_VDSO_BASE && end == C64_VDSO_BASE + C64_PAGE_SIZE)
-			name = "[vdso]";
-		maps_line(f, start, end, first->permissions, shared, name);
-		i = j;
-	}
-	c64_vm_rdunlock(vm);
-	if (entered)
-		c64_gate_leave_shared(t);
-	bool ok = fflush(f) == 0;
-	fclose(f);
-	if (!ok) {
-		close(fd);
-		return -EIO;
+		return -err;
 	}
 	(void)lseek(fd, 0, SEEK_SET);
 	return fd;
@@ -279,19 +236,8 @@ static int guest_cpuinfo(void) {
 		ncpu = 1;
 	if (ncpu > 256)
 		ncpu = 256;
-	const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
-	bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
-								!strcmp(base_env, "true"));
-	const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
-	bool want_sve =
-		sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
-	const char *features = baseline
-		? "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp"
-		: want_sve
-			? "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
-				"sve dit uscat ilrcpc flagm sb sve2 flagm2 frint svei8mm svebf16 i8mm bf16 rng mops hbc"
-			: "fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimdrdm jscvt fcma lrcpc sha3 asimddp "
-				"dit uscat ilrcpc flagm sb flagm2 frint i8mm bf16 rng mops hbc";
+	c64_aarch64_caps caps = c64_aarch64_caps_resolve(true);
+	const char *features = caps.cpuinfo_features;
 	for (long i = 0; i < ncpu; ++i) {
 		fprintf(f,
 				"processor\t: %ld\n"
@@ -757,7 +703,7 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 			}
 		}
 	}
-	if (follow && c->scratch_fd < 0 &&
+	if (c->scratch_fd < 0 &&
 		c64_desktop_parse_proc_leaf(c, dir, path, "cmdline", &proc_pid, &proc_self)) {
 		int fd = guest_cmdline_fd(p, proc_pid);
 		if (fd >= 0) {
@@ -766,16 +712,44 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 			return 0;
 		}
 	}
-	if (follow && c->scratch_fd < 0 &&
+	if (c->scratch_fd < 0 &&
 		c64_desktop_parse_proc_leaf(c, dir, path, "maps", &proc_pid, &proc_self) && proc_self) {
-		int fd = guest_maps(p);
+		int fd = c64_guest_maps_fd(p);
 		if (fd < 0)
 			return fd;
 		c->scratch_fd = fd;
 		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
 		return 0;
 	}
-	if (follow && c->scratch_fd < 0 && p->auxv_data && p->auxv_size &&
+	if (c->scratch_fd < 0 &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "smaps", &proc_pid, &proc_self) && proc_self) {
+		int fd = c64_guest_smaps_fd(p, false);
+		if (fd < 0)
+			return fd;
+		c->scratch_fd = fd;
+		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+		return 0;
+	}
+	if (c->scratch_fd < 0 &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "smaps_rollup", &proc_pid, &proc_self) &&
+		proc_self) {
+		int fd = c64_guest_smaps_fd(p, true);
+		if (fd < 0)
+			return fd;
+		c->scratch_fd = fd;
+		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+		return 0;
+	}
+	if (c->scratch_fd < 0 &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "limits", &proc_pid, &proc_self) && proc_self) {
+		int fd = c64_guest_limits_fd(p);
+		if (fd < 0)
+			return fd;
+		c->scratch_fd = fd;
+		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+		return 0;
+	}
+	if (c->scratch_fd < 0 && p->auxv_data && p->auxv_size &&
 		c64_desktop_parse_proc_leaf(c, dir, path, "auxv", &proc_pid, &proc_self) && proc_self) {
 		int fd = guest_auxv(p);
 		if (fd < 0)
@@ -784,13 +758,21 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
 		return 0;
 	}
-	if (follow && c->scratch_fd < 0 && proc_cpuinfo_path(c, dir, path)) {
+	if (c->scratch_fd < 0 && proc_cpuinfo_path(c, dir, path)) {
 		int fd = guest_cpuinfo();
 		if (fd < 0)
 			return fd;
 		c->scratch_fd = fd;
 		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
 		return 0;
+	}
+	if (c->scratch_fd < 0 && path[0] == '/' && path[1] == 's') {
+		int fd = guest_sysfs_cpu_reg(path);
+		if (fd >= 0) {
+			c->scratch_fd = fd;
+			snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+			return 0;
+		}
 	}
 	if (!p->rootfs_path)
 		return c64_desktop_proc_fd_path(c, dir, path);

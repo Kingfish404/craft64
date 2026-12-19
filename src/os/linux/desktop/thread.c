@@ -340,17 +340,22 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 		}
 		if (v.kind == C64_EXIT_FAULT) {
 			if (v.fault.kind == C64_FAULT_UNMAPPED || v.fault.kind == C64_FAULT_PROTECTION) {
-				bool prot_fault = false;
+				bool prot_fault = false, bus_fault = false;
 				if (c64_sparse_demand_fault(p, v.fault.address.value, v.fault.access,
-											&prot_fault)) {
+											&prot_fault, &bus_fault)) {
 					v.kind = C64_EXIT_PROCESS;
 					continue;
 				}
-				if (prot_fault)
+				if (bus_fault)
+					v.fault.kind = C64_FAULT_BUS;
+				else if (prot_fault)
 					v.fault.kind = C64_FAULT_PROTECTION;
 			}
-			unsigned sig = v.fault.kind == C64_FAULT_ALIGNMENT ? SIGBUS : SIGSEGV;
+			unsigned sig = (v.fault.kind == C64_FAULT_ALIGNMENT || v.fault.kind == C64_FAULT_BUS)
+								? SIGBUS
+								: SIGSEGV;
 			int code = v.fault.kind == C64_FAULT_ALIGNMENT    ? BUS_ADRALN
+						: v.fault.kind == C64_FAULT_BUS       ? BUS_ADRERR
 						: v.fault.kind == C64_FAULT_PROTECTION ? SEGV_ACCERR
 																: SEGV_MAPERR;
 			if (c64_desktop_fault_signal(t, sig, code, v.fault.address.value, v.fault.access)) {
@@ -371,7 +376,7 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 		uint64_t *regs = t->engine->context.x;
 		uint64_t orig_x0 = regs[0], sys_nr = regs[8];
 		int64_t sys_rc = c64_syscall(p, v.svc_immediate, sys_nr, regs);
-		if (sys_rc == -EINTR && !v.svc_immediate && c64_desktop_should_restart(t, sys_nr)) {
+		if (sys_rc == -EINTR && !v.svc_immediate && c64_desktop_should_restart(t, sys_nr, regs)) {
 			regs[0] = orig_x0;
 			t->engine->context.pc.value -= 4u;
 		} else {
@@ -425,22 +430,32 @@ static void handle_robust_entry(c64_process *p, uint64_t entry_addr, int64_t off
 		return;
 	}
 	uint32_t *u = (uint32_t *)(void *)(c64_page_data(p->vm, pg) + (faddr % C64_PAGE_SIZE));
-	__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
-	c64_vm_rdunlock(p->vm);
-	uint32_t cur = __atomic_load_n(u, __ATOMIC_ACQUIRE);
-	for (;;) {
-		if ((cur & FUTEX_TID_MASK) != (uint32_t)tid)
-			break;
-		uint32_t next = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-		if (__atomic_compare_exchange_n(u, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			if (pi)
-				(void)syscall(SYS_futex, u, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
-			else if (cur & FUTEX_WAITERS)
-				(void)syscall(SYS_futex, u, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-			break;
+	if (pi) {
+		uint32_t cur = __atomic_load_n(u, __ATOMIC_ACQUIRE);
+		if ((cur & FUTEX_TID_MASK) == (uint32_t)tid) {
+			/* Linux FUTEX_UNLOCK_PI requires owner TID still set in the futex word. */
+			if (syscall(SYS_futex, u, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0) < 0) {
+				uint32_t next = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+				if (__atomic_compare_exchange_n(u, &cur, next, false, __ATOMIC_ACQ_REL,
+												__ATOMIC_ACQUIRE) &&
+					(cur & FUTEX_WAITERS))
+					(void)syscall(SYS_futex, u, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+			}
+		}
+	} else {
+		uint32_t cur = __atomic_load_n(u, __ATOMIC_ACQUIRE);
+		for (;;) {
+			if ((cur & FUTEX_TID_MASK) != (uint32_t)tid)
+				break;
+			uint32_t next = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+			if (__atomic_compare_exchange_n(u, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				if (cur & FUTEX_WAITERS)
+					(void)syscall(SYS_futex, u, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+				break;
+			}
 		}
 	}
-	c64_page_free(pg);
+	c64_vm_rdunlock(p->vm);
 }
 
 static void exit_robust_list(c64_thread *t) {
@@ -559,8 +574,8 @@ static void *worker(void *opaque) {
 	}
 	pthread_mutex_unlock(&p->thread_lock);
 	futex_thread_detach(p, t);
-	pthread_mutex_lock(&p->fd_lock);
 	pthread_mutex_lock(&p->thread_lock);
+	pthread_mutex_lock(&p->fd_lock);
 	c64_thread **link = &p->threads;
 	while (*link != t)
 		link = &(*link)->next;
@@ -803,11 +818,15 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		return -EFAULT;
 #endif
 	if (!(flags & CLONE_THREAD) && (!(flags & CLONE_VM) || (flags & CLONE_VFORK))) {
+		bool wait_vfork = (flags & CLONE_VFORK) != 0;
+		bool vfork_share_vm = wait_vfork && (flags & CLONE_VM) != 0;
+		int vfork_fd[2] = {-1, -1};
+		if (wait_vfork && pipe2(vfork_fd, O_CLOEXEC) != 0)
+			return -errno;
 		bool timing = p->run.loader_timing;
 		uint64_t start = timing ? c64_monotonic_ns() : 0;
 		c64_gate_exclusive(p);
 		uint64_t gated = timing ? c64_monotonic_ns() : 0;
-		pthread_mutex_lock(&p->fd_lock);
 		pthread_mutex_lock(&p->thread_lock);
 		c64_backend *backend = cur->engine->jit ? cur->engine->jit->backend : nullptr;
 		bool restart_pool = backend && backend->pool;
@@ -816,16 +835,16 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			backend->pool = nullptr;
 		}
 		c64_vm_wrlock(p->vm);
+		pthread_mutex_lock(&p->fd_lock);
 		/* Keep the parent's direct aperture memfd open across fork() so parent
 			threads blocked in SYS_futex on private pages never lose their futex
 			key. Snapshot and detach the shared memfd in the child before
 			unblocking the parent via a close-on-exec sync pipe. */
 		bool direct = p->vm->direct.mapping != nullptr;
 		c64_va_mode va_mode = cur->engine->jit ? cur->engine->jit->va_mode : C64_VA_PORTABLE;
+		uint64_t vfork_base_mut = __atomic_load_n(&p->vm->mutation, __ATOMIC_ACQUIRE);
 		int sync_fd[2] = {-1, -1};
 		bool keep_parent_direct = direct && pipe2(sync_fd, O_CLOEXEC) == 0;
-		int vfork_fd[2] = {-1, -1};
-		bool wait_vfork = (flags & CLONE_VFORK) != 0 && pipe2(vfork_fd, O_CLOEXEC) == 0;
 		if (direct && !keep_parent_direct)
 			c64_direct_close(p->vm, true);
 		if (cur->engine && cur->engine->jit)
@@ -858,18 +877,22 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			uint64_t child = timing ? c64_monotonic_ns() : 0;
 			if (keep_parent_direct) {
 				close(sync_fd[0]);
-				direct_kept = c64_direct_fork_child(p->vm, timing ? &copy : nullptr);
-				if (!direct_kept)
-					c64_direct_close(p->vm, true);
+				if (vfork_share_vm) {
+					direct_kept = true;
+				} else {
+					direct_kept = c64_direct_fork_child(p->vm, timing ? &copy : nullptr);
+					if (!direct_kept)
+						c64_direct_close(p->vm, true);
+					++p->vm->mapping_epoch;
+				}
 				close(sync_fd[1]);
-				++p->vm->mapping_epoch;
 			}
 			uint64_t detached = timing ? c64_monotonic_ns() : 0;
 			/* With the pool detached, the child translates its path to exec synchronously. */
 			c64_memo_fork_child();
+			pthread_mutex_unlock(&p->fd_lock);
 			c64_vm_unlock(p->vm);
 			pthread_mutex_unlock(&p->thread_lock);
-			pthread_mutex_unlock(&p->fd_lock);
 			c64_gate_release(p);
 			/* The child has one thread. Its VM returns to single-thread mode,
 				which also lets its JIT reopen the aperture. */
@@ -887,12 +910,19 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			p->thread_cond = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
 			p->vm->lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
 			signal_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
-			c64_vm_apply_fork_advice(p);
+			if (!vfork_share_vm)
+				c64_vm_apply_fork_advice(p);
+			if (__atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE) & 2u) /* PR_MDWE_NO_INHERIT */
+				__atomic_store_n(&p->mdwe_flags, 0, __ATOMIC_RELEASE);
 			if (wait_vfork) {
 				close(vfork_fd[0]);
 				if (p->vfork_pipe_fd >= 0)
 					close(p->vfork_pipe_fd);
 				p->vfork_pipe_fd = vfork_fd[1];
+				p->vfork_share_vm = vfork_share_vm;
+				p->vfork_base_mut = vfork_base_mut;
+			} else {
+				p->vfork_share_vm = false;
 			}
 			if (flags & UINT64_C(0x100000000)) { /* CLONE_CLEAR_SIGHAND */
 				c64_desktop_reset_host_signals(p, true);
@@ -953,8 +983,11 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			(void)had_others;
 #endif
 			c64_desktop_clear_pending(cur);
-			cur->rseq_area = 0;
-			cur->rseq_sig = 0;
+			/* Linux preserves rseq registration across ordinary fork (reset on CLONE_VM / exec). */
+			if (vfork_share_vm) {
+				cur->rseq_area = 0;
+				cur->rseq_sig = 0;
+			}
 			cur->robust_head = 0;
 			p->robust_head = 0;
 			p->threads = cur;
@@ -992,9 +1025,9 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			}
 			if (restart_pool)
 				(void)c64_pool_open(&p->run, &backend->pool);
+			pthread_mutex_unlock(&p->fd_lock);
 			c64_vm_unlock(p->vm);
 			pthread_mutex_unlock(&p->thread_lock);
-			pthread_mutex_unlock(&p->fd_lock);
 			c64_gate_release(p);
 			if (wait_vfork)
 				close(vfork_fd[1]);
@@ -1015,12 +1048,8 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				}
 			}
 #endif
-			if (wait_vfork) {
-				char done;
-				while (read(vfork_fd[0], &done, 1) < 0 && errno == EINTR) {
-				}
-				close(vfork_fd[0]);
-			}
+			if (wait_vfork)
+				c64_vfork_wait_parent(p, vfork_fd[0], vfork_share_vm);
 		}
 		return pid;
 	}
@@ -1074,6 +1103,8 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 	}
 	t->process = p;
 	t->sigmask = __atomic_load_n(&cur->sigmask, __ATOMIC_ACQUIRE);
+	t->sve_vl_inherit = cur->sve_vl_inherit;
+	t->sve_vl_onexec = cur->sve_vl_onexec;
 	t->altstack[8] = 2;
 	if (cl->stack)
 		t->engine->context.sp = cl->stack + cl->stack_size;

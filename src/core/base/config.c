@@ -37,7 +37,8 @@ c64_status c64_run_config_validate(const c64_run_config *config) {
 }
 
 c64_exit_kind c64_memory_exit(c64_status status) {
-	return status == C64_ERR_PERMISSION || status == C64_ERR_NOT_FOUND || status == C64_ERR_ALIGNMENT
+	return status == C64_ERR_PERMISSION || status == C64_ERR_NOT_FOUND ||
+				status == C64_ERR_ALIGNMENT || status == C64_ERR_BUS
 				? C64_EXIT_FAULT
 				: C64_EXIT_INTERNAL;
 }

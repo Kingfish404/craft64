@@ -47,14 +47,14 @@ int64_t c64_affinity(c64_process *p, const uint64_t a[6]) {
 
 int64_t c64_prctl(c64_process *p, const uint64_t a[6]) {
 	if (a[0] == 51) /* PR_SVE_GET_VL */
-		return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
+		return (int64_t)(16u | (p->sandbox_sve_vl_inherit ? 0x20000u : 0u));
 	if (a[0] == 50) { /* PR_SVE_SET_VL */
 		uint64_t vl = a[1] & 0xffffu;
 		uint64_t flags = a[1] & ~UINT64_C(0xffff);
 		if ((flags & ~UINT64_C(0x60000)) || vl < 16 || (vl & 15))
 			return -C64_EINVAL;
-		p->sve_vl_inherit = (flags & 0x20000u) != 0;
-		return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
+		p->sandbox_sve_vl_inherit = (flags & 0x20000u) != 0;
+		return (int64_t)(16u | (p->sandbox_sve_vl_inherit ? 0x20000u : 0u));
 	}
 	if (a[0] == 0x41555856u) { /* PR_GET_AUXV */
 		if (a[3] || a[4])

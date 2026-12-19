@@ -6,7 +6,14 @@
 
 #define VA_LIMIT (UINT64_C(1) << 48)
 
-enum { PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3, PT_PHDR = 6, PT_GNU_EH_FRAME = 0x6474e550 };
+enum {
+	PT_LOAD = 1,
+	PT_DYNAMIC = 2,
+	PT_INTERP = 3,
+	PT_PHDR = 6,
+	PT_GNU_EH_FRAME = 0x6474e550,
+	PT_GNU_STACK = 0x6474e551
+};
 
 static int compare_loads(const void *a, const void *b) {
 	const c64_file_segment *left = a, *right = b;
@@ -30,6 +37,10 @@ static bool segment(c64_elf *elf, const uint8_t *p, uint64_t address, c64_byte_s
 }
 
 static bool program_header(c64_elf *elf, uint32_t type, const uint8_t *p, bool *has_dynamic) {
+	if (type == PT_GNU_STACK) {
+		elf->stack_exec = (c64_load_le32(p + 4) & 1u) != 0;
+		return true;
+	}
 	if (type != PT_LOAD && type != PT_DYNAMIC && type != PT_INTERP && type != PT_GNU_EH_FRAME)
 		return true;
 	uint64_t address = c64_load_le64(p + 16);

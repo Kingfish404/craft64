@@ -1,4 +1,5 @@
 #include "isa/aarch64/exec/exec.h"
+#include "core/abi/aarch64_caps.h"
 #include "core/base/endian.h"
 #include "core/vm/vm.h"
 #include <pthread.h>
@@ -94,47 +95,25 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 	case C64_H_READ_TLS: c64_set_gpr(c, h->rd, c->tpidr_el0); break;
 	case C64_H_READ_TPIDRRO: c64_set_gpr(c, h->rd, c->tpidrro_el0); break;
 	case C64_H_READ_CPUID: {
-		const char *base_env = getenv("CRAFT64_HWCAP_BASELINE");
-		bool baseline = base_env && (!strcmp(base_env, "1") || !strcmp(base_env, "on") ||
-									!strcmp(base_env, "true"));
-		const char *sve_env = getenv("CRAFT64_HWCAP_SVE");
-		bool want_sve =
-			sve_env && (!strcmp(sve_env, "1") || !strcmp(sve_env, "on") || !strcmp(sve_env, "true"));
-		bool hide_sve = e->wall_clock_counter && !want_sve;
+		c64_aarch64_caps caps = c64_aarch64_caps_resolve(e->wall_clock_counter);
 		unsigned crm = (h->word >> 8) & 7u, op2 = (h->word >> 5) & 7u;
 		uint64_t id = 0;
 		if (crm == 0 && op2 == 0)
-			id = 0x410fd400u; /* MIDR_EL1: ARMv9 Neoverse-V1 / Cortex-A710 compatible */
+			id = caps.midr_el1;
 		else if (crm == 4 && op2 == 0)
-			id = baseline ? 0 : ((hide_sve ? UINT64_C(0) : (UINT64_C(1) << 32)) | (UINT64_C(1) << 48));
-		/* ID_AA64PFR0_EL1: SVE=1 (when advertised), DIT=1 */
+			id = caps.id_aa64pfr0;
 		else if (crm == 4 && op2 == 4)
-			id = (baseline || hide_sve) ? 0
-										: (UINT64_C(1) | (UINT64_C(1) << 20) | (UINT64_C(1) << 44));
-		/* ID_AA64ZFR0_EL1: SVEver=1 (SVE2), BF16=1, I8MM=1 */
-		else if (crm == 6 && op2 == 0) {
-			id = (UINT64_C(2) << 4) | (UINT64_C(1) << 8) | (UINT64_C(1) << 12) |
-				(UINT64_C(1) << 16) | (UINT64_C(2) << 20) | (UINT64_C(1) << 28) |
-				(UINT64_C(1) << 32) | (UINT64_C(1) << 44);
-			if (!baseline)
-				id |= (UINT64_C(2) << 52) | (UINT64_C(1) << 60);
-		}
-		/* ID_AA64ISAR0_EL1: AES=2(PMULL), SHA1=1, SHA2=1, CRC32=1, LSE, RDM=1, SHA3=1, DP=1, TS=2, RNDR=1 */
-		else if (crm == 6 && op2 == 1) {
-			id = (UINT64_C(1) << 12) | (UINT64_C(1) << 16) |
-				((baseline ? UINT64_C(1) : UINT64_C(2)) << 20);
-			if (!baseline)
-				id |= (UINT64_C(1) << 32) | (UINT64_C(1) << 36) | (UINT64_C(1) << 44) |
-					(UINT64_C(1) << 52);
-		}
-		/* ID_AA64ISAR1_EL1: JSCVT=1, FCMA=1, LRCPC=2, FRINTTS=1, SB=1, BF16=1, I8MM=1 */
+			id = caps.id_aa64zfr0;
+		else if (crm == 6 && op2 == 0)
+			id = caps.id_aa64isar0;
+		else if (crm == 6 && op2 == 1)
+			id = caps.id_aa64isar1;
 		else if (crm == 6 && op2 == 2)
-			id = baseline ? 0 : ((UINT64_C(1) << 16) | (UINT64_C(1) << 20));
-		/* ID_AA64ISAR2_EL1: MOPS=1, BC=1 (HBC) */
+			id = caps.id_aa64isar2;
 		else if (crm == 7 && op2 == 0)
-			id = UINT64_C(0x00000002); /* ID_AA64MMFR0_EL1: 40-bit PA, 4 KiB granule */
-		else if (crm == 7 && op2 == 2 && e->wall_clock_counter)
-			id = UINT64_C(1) << 32; /* ID_AA64MMFR2_EL1: FEAT_LSE2 (AT=1) */
+			id = caps.id_aa64mmfr0;
+		else if (crm == 7 && op2 == 2)
+			id = caps.id_aa64mmfr2;
 		c64_set_gpr(c, h->rd, id);
 		break;
 	}

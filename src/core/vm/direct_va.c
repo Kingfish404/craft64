@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "core/abi/isa.h"
 #include "core/abi/va.h"
+#include "core/host/linux/fault.h"
 #include "core/vm/vm.h"
 #include <stdlib.h>
 #include <string.h>
@@ -571,10 +572,17 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
 			c64_page *q = vm->pages[j];
 			d->generations[q->number] = q->generation;
 			if (d->permissions)
-				d->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
+				d->permissions[q->number] =
+					c64_direct_perm_bits(q->permissions, c64_page_aliased(q), q->may_bus);
 			if (ro_fd < 0 && !q->zero_clean && !(q->direct_only && !q->shared_host)) {
-				memcpy(d->alias + q->number * C64_PAGE_SIZE,
-						q->shared_host ? q->shared_host : q->data, C64_PAGE_SIZE);
+				const uint8_t *src = q->shared_host ? q->shared_host : q->data;
+				uint8_t *dst = d->alias + q->number * C64_PAGE_SIZE;
+				if (q->may_bus || q->private_file) {
+					if (!c64_host_bus_copy(dst, src, C64_PAGE_SIZE, src, C64_PAGE_SIZE, false, false))
+						memset(dst, 0, C64_PAGE_SIZE);
+				} else {
+					memcpy(dst, src, C64_PAGE_SIZE);
+				}
 			}
 			++j;
 			if (j >= vm->count || vm->pages[j]->number >= ap_pages ||
@@ -707,18 +715,21 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 		uint64_t ro_off = 0, ro_end = 0;
 		int ro_fd = p->private_file ? find_ro_file(new_vm, p->number, &ro_off, &ro_end) : -1;
 		uint8_t prev0 = nd->permissions[p->number];
-		bool need_mmap = ro_fd >= 0 || !prev0 || host_protection(prev0) != want_prot;
+		bool need_mmap = ro_fd >= 0 || !prev0 || (prev0 & C64_PERM_MAY_BUS) ||
+						host_protection(prev0) != want_prot;
 		size_t j = i;
 		do {
 			c64_page *q = new_vm->pages[j];
 			uint8_t prev = nd->permissions[q->number];
 			nd->generations[q->number] = q->generation;
-			nd->permissions[q->number] = c64_direct_perm_bits(q->permissions, c64_page_aliased(q));
+			nd->permissions[q->number] =
+				c64_direct_perm_bits(q->permissions, c64_page_aliased(q), q->may_bus);
 			if (ro_fd < 0 && !q->zero_clean) {
 				const uint8_t *src =
 					q->shared_host ? q->shared_host : (q->direct_only ? c64_zero_page : q->data);
 				uint8_t *dst = nd->alias + q->number * C64_PAGE_SIZE;
-				if (!(prev && !(prev & C64_PERM_WRITE) && !(q->permissions & C64_PERM_WRITE) &&
+				if (!(prev && !(prev & (C64_PERM_WRITE | C64_PERM_MAY_BUS)) &&
+					!(q->permissions & C64_PERM_WRITE) && !q->may_bus &&
 					memcmp(dst, src, C64_PAGE_SIZE) == 0))
 					memcpy(dst, src, C64_PAGE_SIZE);
 			}
@@ -736,7 +747,8 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 					find_ro_file(new_vm, new_vm->pages[j]->number, &dummy_off, &dummy_end) >= 0)
 					break;
 				uint8_t next_prev = nd->permissions[new_vm->pages[j]->number];
-				bool next_need = !next_prev || host_protection(next_prev) != want_prot;
+				bool next_need = !next_prev || (next_prev & C64_PERM_MAY_BUS) ||
+								host_protection(next_prev) != want_prot;
 				if (next_need != need_mmap)
 					break;
 			}

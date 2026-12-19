@@ -107,7 +107,7 @@ int64_t c64_rseq_register(c64_thread *t, const uint64_t a[6]) {
 	if (a[2]) {
 		if (!t->rseq_area)
 			return -EINVAL;
-		uint32_t ids[2] = {0, (uint32_t)-2}, clear[2] = {0, 0};
+		uint32_t ids[2] = {0, (uint32_t)-1}, clear[2] = {0, 0};
 		if (c64_copyout(t->process, a[0], ids, sizeof(ids)) ||
 			c64_copyout(t->process, a[0] + offsetof(guest_rseq, node), clear, sizeof(clear)))
 			return -EFAULT;

@@ -3,6 +3,7 @@
 #ifdef __linux__
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <stdarg.h>
@@ -545,6 +546,7 @@ void c64_test_video(void) {
 	c64_current_thread = previous;
 	c64_fds_destroy(&p);
 	c64_sparse_destroy(&p);
+	c64_vma_destroy_all(&p);
 	pthread_mutex_destroy(&p.fd_lock);
 	c64_vm_destroy(p.vm);
 }

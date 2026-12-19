@@ -8,14 +8,20 @@
 
 /* Categorized desktop syscall handlers dispatched by c64_desktop_syscall(). */
 c64_desktop_handler c64_desktop_mount_sys, c64_desktop_sys_misc, c64_desktop_socket;
+int64_t c64_desktop_ioctl(c64_desktop_call *c, int fd, const uint64_t a[6]);
+int64_t c64_desktop_xattrat(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]);
+bool c64_translate_clockid(c64_desktop_call *c, clockid_t guest_clk, clockid_t *host_clk);
+int64_t c64_desktop_fanotify_io(c64_desktop_call *c, int fd, uint64_t nr, const uint64_t a[6]);
 bool c64_desktop_is_v4l2_ioctl(unsigned long op);
 int64_t c64_desktop_v4l2_ioctl(c64_desktop_call *c, int fd, unsigned long op, uint64_t arg);
 int c64_linux_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...));
 int64_t c64_linux_v4l2_ioctl(int fd, unsigned long op, uint64_t arg, int (*invoke)(int, unsigned long, ...));
 
-/* Thread lifecycle & Direct-VA futex waiter tracking (thread.c). */
+/* Thread lifecycle & Direct-VA futex waiter tracking (thread.c / vfork.c). */
 bool c64_desktop_trace_crash(void);
 int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl);
+void c64_vfork_flush_exit(c64_process *p);
+void c64_vfork_wait_parent(c64_process *p, int read_fd, bool share_vm);
 bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc);
 
 /* A futex key must stay unique and stable across the first write, even if
@@ -112,6 +118,9 @@ bool c64_desktop_extract_guest_cmdline(const c64_process *p, pid_t pid, char **o
 										size_t *out_len, char out_exe[C64_PATH_LIMIT]);
 int c64_desktop_proc_fd_path(c64_desktop_call *c, uint64_t dir, char path[C64_PATH_LIMIT]);
 int64_t c64_desktop_proc_fd_entries(c64_process *p, int fd, uint64_t out, size_t capacity);
+int c64_guest_maps_fd(c64_process *p);
+int c64_guest_smaps_fd(c64_process *p, bool rollup);
+int c64_guest_limits_fd(c64_process *p);
 
 /* Shared IPC/socket gather-scatter & Direct-VA I/O helpers (ipc.c / socket.c). */
 typedef struct {

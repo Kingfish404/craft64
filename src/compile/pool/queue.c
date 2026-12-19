@@ -3,6 +3,7 @@
 #include "core/host/linux/host.h"
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -155,17 +156,40 @@ c64_status c64_pool_create(const c64_run_config *cfg, c64_pool_role role, c64_co
 	pthread_condattr_destroy(&attr);
 	for (unsigned i = 0; i < 4; ++i)
 		p->tails[i] = &p->heads[i];
+#ifdef __linux__
+	sigset_t block, saved;
+	sigfillset(&block);
+	sigdelset(&block, SIGSEGV);
+	sigdelset(&block, SIGBUS);
+	sigdelset(&block, SIGILL);
+	sigdelset(&block, SIGFPE);
+	sigdelset(&block, SIGTRAP);
+	sigdelset(&block, SIGURG);
+	sigdelset(&block, SIGKILL);
+	sigdelset(&block, SIGSTOP);
+	sigdelset(&block, 32);
+	sigdelset(&block, 33);
+	bool masked = pthread_sigmask(SIG_BLOCK, &block, &saved) == 0;
+#endif
 	for (unsigned i = 0; i < n; ++i) {
 		worker_slot *w = &p->workers[i];
 		w->pool = p;
 		w->demand = role == C64_POOL_MIXED && n > 1 && !i;
 		w->process = (c64_worker){.fd = -1, .path = p->path};
 		if (pthread_create(&w->thread, nullptr, work, w)) {
+#ifdef __linux__
+			if (masked)
+				(void)pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+#endif
 			c64_pool_close(p);
 			return C64_ERR_INTERNAL;
 		}
 		++p->threads;
 	}
+#ifdef __linux__
+	if (masked)
+		(void)pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+#endif
 	*out = p;
 	return C64_OK;
 }

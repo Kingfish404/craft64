@@ -91,6 +91,13 @@ bool c64_fast_prepare_iov(c64_vm *vm, uint64_t g_iov, uint64_t g_cnt, bool write
 }
 
 
+static inline bool fast_is_fanotify(c64_process *p, uint64_t guest) {
+	if (guest >= C64_FD_LIMIT)
+		return false;
+	c64_file *f = __atomic_load_n(&c64_fd_slots(p)[guest].file, __ATOMIC_ACQUIRE);
+	return f && f->fanotify_fd;
+}
+
 bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t nr) {
 	uint64_t *a = e->context.x;
 	c64_vm *vm = p->vm;
@@ -99,7 +106,7 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 	case 64: /* write */
 	case 67: /* pread64 */
 	case 68: /* pwrite64 */ {
-		if (!a[2] || a[2] > C64_IO_LIMIT)
+		if (!a[2] || a[2] > C64_IO_LIMIT || fast_is_fanotify(p, a[0]))
 			return false;
 		bool is_read = nr == 63 || nr == 67;
 		void *buf = c64_fast_direct_ptr(vm, a[1], (size_t)a[2], is_read);
@@ -138,7 +145,7 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 	case 66: /* writev */ {
 		struct iovec iov[16];
 		size_t iovcnt = 0;
-		if (!c64_fast_prepare_iov(vm, a[1], a[2], nr == 65, iov, &iovcnt))
+		if (fast_is_fanotify(p, a[0]) || !c64_fast_prepare_iov(vm, a[1], a[2], nr == 65, iov, &iovcnt))
 			return false;
 		c64_file *f = nullptr;
 		int host = c64_fast_pin_fd(p, t, a[0], &f);

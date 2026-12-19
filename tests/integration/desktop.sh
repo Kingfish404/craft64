@@ -15,11 +15,16 @@ else
 fi
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop.c" -o desktop
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
+	"$base/tests/integration/desktop_abi.c" -o desktop_abi
 mkdir -p root/usr/share/craft64-test root/lib
 printf overlay > root/lib/desktop-data
 ln -s /lib/desktop-data root/usr/share/craft64-test/link
 timeout 120 "$@" "$cli" --desktop --loader-timing --artifact-cache off --rootfs "$work/root" \
 	-- ./desktop overlay 2>"$work/timing" || { cat "$work/timing" >&2; exit 1; }
+timeout 120 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi
+CRAFT64_HWCAP_SVE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-sve-sigframe
+CRAFT64_HWCAP_BASELINE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-baseline-caps
 grep -Eq 'desktop_fork=[0-9]+ gate_ns=[0-9]+ .*copied_bytes=[0-9]+ remaps=[0-9]+ .*child_ready_ns=[0-9]+' "$work/timing"
 grep -Eq 'desktop_exec=[0-9]+ (fallback=[a-z_]+|image_ns=[0-9]+ .*exec_ready_ns=[0-9]+)' "$work/timing"
 grep -Eq 'desktop_memory=[0-9]+ active_jits=[0-9]+ active_jit_bytes=[0-9]+ idle_jits=[0-9]+ idle_jit_bytes=[0-9]+ arena_pool=[0-9]+ arena_pool_bytes=[0-9]+ memo_entries=[0-9]+ memo_bytes=[0-9]+' "$work/timing"
