@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
+#include "core/base/monotonic.h"
 #include "runtime/state/session.h"
 #ifdef __linux__
 #include <fcntl.h>
@@ -125,24 +126,26 @@ bool c64_desktop_fast_recvmsg(c64_process *p, c64_thread *t, c64_engine *e) {
 		int installed[253];
 		size_t n = 0;
 		if (g.controllen) {
-			/* A concurrent remap can invalidate either destination. Validate
-				before taking fd_lock and roll back every received fd on error. */
-			void *dst = c64_fast_direct_ptr(p->vm, g.control, g.controllen, true);
 			pthread_mutex_lock(&p->fd_lock);
 			int err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &n);
-			if (err)
+			pthread_mutex_unlock(&p->fd_lock);
+			if (err) {
 				rc = err;
-			else if (!dst || !header)
-				rc = -EFAULT;
-			else
-				memcpy(dst, control, g.controllen);
+			} else {
+				void *dst = c64_fast_direct_ptr(p->vm, g.control, g.controllen, true);
+				if (dst)
+					memcpy(dst, control, g.controllen);
+				else if (c64_copyout(p, g.control, control, g.controllen))
+					rc = -EFAULT;
+			}
 		}
 		if (rc >= 0 && header)
 			memcpy(header, &g, sizeof(g));
-		else if (rc >= 0 && !g.controllen && c64_copyout(p, a[1], &g, sizeof(g)))
+		else if (rc >= 0 && c64_copyout(p, a[1], &g, sizeof(g)))
 			rc = -EFAULT;
-		if (g.controllen) {
-			while (rc < 0 && n)
+		if (rc < 0 && n) {
+			pthread_mutex_lock(&p->fd_lock);
+			while (n)
 				(void)c64_fd_close(p, (unsigned)installed[--n]);
 			pthread_mutex_unlock(&p->fd_lock);
 		}
@@ -179,7 +182,7 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 			return ret;
 		fallback_iov = (struct iovec){io.data, io.size};
 	}
-	uint8_t ctrl_stack[256];
+	alignas(struct cmsghdr) uint8_t ctrl_stack[256];
 	void *ctrl = nullptr;
 	bool ctrl_heap = false;
 	if (g.controllen) {
@@ -211,10 +214,10 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 		C64_RETRY_INTR(ret, p, recvmsg(fd, &msg, (int)a[2] | MSG_CMSG_CLOEXEC));
 		if (ret >= 0) {
 			int err = 0;
-			bool locked_fds = msg.msg_controllen > 0;
-			if (locked_fds) {
+			if (msg.msg_controllen > 0) {
 				pthread_mutex_lock(&p->fd_lock);
 				err = rights(p, nullptr, &msg, (a[2] & MSG_CMSG_CLOEXEC) != 0, installed, &count);
+				pthread_mutex_unlock(&p->fd_lock);
 			}
 			size_t namebytes = msg.msg_namelen < namelen ? msg.msg_namelen : namelen;
 			g.namelen = msg.msg_namelen;
@@ -229,8 +232,9 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 				ret = -EFAULT;
 			else if (use_direct && ret > 0)
 				c64_desktop_direct_io_finish_write(p);
-			if (locked_fds) {
-				while (ret < 0 && count)
+			if (ret < 0 && count) {
+				pthread_mutex_lock(&p->fd_lock);
+				while (count)
 					(void)c64_fd_close(p, (unsigned)installed[--count]);
 				pthread_mutex_unlock(&p->fd_lock);
 			}
@@ -256,32 +260,66 @@ static int64_t mmessage(c64_desktop_call *c, int fd, const uint64_t a[6], bool s
 	if (!vlen)
 		return 0;
 	uint64_t flags = a[3];
-	if (!send && a[4]) {
-		struct timespec ts;
-		if (!c64_desktop_read(p, a[4], &ts, sizeof(ts)))
+	bool has_timeout = !send && a[4] != 0;
+	struct timespec rem_ts = {0};
+	uint64_t start_ns = 0, total_ns = 0;
+	if (has_timeout) {
+		if (!c64_desktop_read(p, a[4], &rem_ts, sizeof(rem_ts)))
 			return -EFAULT;
-		if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L)
+		if (rem_ts.tv_sec < 0 || rem_ts.tv_nsec < 0 || rem_ts.tv_nsec >= 1000000000L)
 			return -EINVAL;
-		struct pollfd pfd = {.fd = fd, .events = POLLIN};
-		int64_t pr = c64_host_result(syscall(SYS_ppoll, &pfd, 1, &ts, nullptr, 0));
-		if (pr <= 0)
-			return pr == 0 ? -EAGAIN : pr;
+		start_ns = c64_monotonic_ns();
+		total_ns = (uint64_t)rem_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rem_ts.tv_nsec;
 	}
 	uint64_t msg_flags = flags & ~(uint64_t)MSG_WAITFORONE;
 	uint32_t done = 0;
+	int64_t err = 0;
 	for (; done < vlen; ++done) {
+		if (has_timeout && !(msg_flags & MSG_DONTWAIT)) {
+			uint64_t elapsed = c64_monotonic_ns() - start_ns;
+			if (elapsed >= total_ns) {
+				rem_ts = (struct timespec){0, 0};
+				err = -EAGAIN;
+				break;
+			}
+			uint64_t left = total_ns - elapsed;
+			rem_ts.tv_sec = (time_t)(left / UINT64_C(1000000000));
+			rem_ts.tv_nsec = (long)(left % UINT64_C(1000000000));
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			int64_t pr;
+			for (;;) {
+				pr = c64_host_result(syscall(SYS_ppoll, &pfd, 1, &rem_ts, nullptr, 0));
+				if (pr != -EINTR || c64_interrupt_requested(p))
+					break;
+			}
+			if (pr <= 0) {
+				err = pr == 0 ? -EAGAIN : pr;
+				break;
+			}
+		}
 		uint64_t addr = a[1] + (uint64_t)done * sizeof(guest_mmsg);
 		uint64_t ma[6] = {a[0], addr, msg_flags, 0, 0, 0};
 		int64_t r = message(c, fd, ma, send);
-		if (r < 0)
-			return done ? (int64_t)done : r;
+		if (r < 0) {
+			err = r;
+			break;
+		}
 		uint32_t n = (uint32_t)r;
-		if (c64_copyout(p, addr + offsetof(guest_mmsg, len), &n, sizeof(n)))
-			return done ? (int64_t)done : -EFAULT;
+		if (c64_copyout(p, addr + offsetof(guest_mmsg, len), &n, sizeof(n))) {
+			err = -EFAULT;
+			break;
+		}
 		if (!send && (flags & MSG_WAITFORONE))
 			msg_flags |= MSG_DONTWAIT;
 	}
-	return (int64_t)done;
+	if (has_timeout) {
+		uint64_t elapsed = c64_monotonic_ns() - start_ns;
+		uint64_t left = elapsed >= total_ns ? 0 : total_ns - elapsed;
+		rem_ts.tv_sec = (time_t)(left / UINT64_C(1000000000));
+		rem_ts.tv_nsec = (long)(left % UINT64_C(1000000000));
+		(void)c64_copyout(p, a[4], &rem_ts, sizeof(rem_ts));
+	}
+	return done ? (int64_t)done : err;
 }
 
 static int64_t socket_io(c64_desktop_call *c, uint64_t nr, int fd, const uint64_t a[6]) {
@@ -299,6 +337,8 @@ static int64_t socket_io(c64_desktop_call *c, uint64_t nr, int fd, const uint64_
 			return -EFAULT;
 	} else if (address && !c64_desktop_read(p, length, &n, sizeof(n)))
 		return -EFAULT;
+	if ((int32_t)n < 0)
+		return -EINVAL;
 	if (n > sizeof(addr))
 		n = sizeof(addr);
 	socklen_t capacity = n;

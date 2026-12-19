@@ -6,6 +6,7 @@
 #include <linux/capability.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -19,6 +20,74 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+static int64_t virtual_prlimit(c64_process *p, pid_t pid, unsigned resource, uint64_t new_addr,
+								uint64_t old_addr) {
+	uint64_t next[2] = {0}, old[2] = {0};
+	if (new_addr && !c64_desktop_read(p, new_addr, next, sizeof(next)))
+		return -EFAULT;
+	bool is_self = !pid || pid == getpid();
+	if (is_self && (resource == RLIMIT_NOFILE || resource == RLIMIT_AS)) {
+		if (syscall(SYS_prlimit64, 0, resource, nullptr, old) < 0)
+			return -errno;
+		if (resource == RLIMIT_NOFILE) {
+			if (p->rlimit_nofile_set) {
+				old[0] = p->rlimit_nofile_cur;
+				old[1] = p->rlimit_nofile_max;
+			} else {
+				if (old[0] > C64_FD_LIMIT)
+					old[0] = C64_FD_LIMIT;
+				if (old[1] > C64_FD_LIMIT)
+					old[1] = C64_FD_LIMIT;
+			}
+			if (new_addr) {
+				if (next[0] > next[1])
+					return -EINVAL;
+				if (next[1] > old[1] && geteuid() != 0)
+					return -EPERM;
+				p->rlimit_nofile_cur = next[0] > C64_FD_LIMIT ? C64_FD_LIMIT : next[0];
+				p->rlimit_nofile_max = next[1] > C64_FD_LIMIT ? C64_FD_LIMIT : next[1];
+				p->rlimit_nofile_set = true;
+			}
+		} else {
+			if (p->rlimit_as_set) {
+				old[0] = p->rlimit_as_cur;
+				old[1] = p->rlimit_as_max;
+			}
+			if (new_addr) {
+				if (next[0] > next[1])
+					return -EINVAL;
+				if (next[1] > old[1] && geteuid() != 0)
+					return -EPERM;
+				p->rlimit_as_cur = next[0];
+				p->rlimit_as_max = next[1];
+				p->rlimit_as_set = true;
+			}
+		}
+		return old_addr ? c64_copyout(p, old_addr, old, sizeof(old)) : 0;
+	}
+	if (syscall(SYS_prlimit64, pid, resource, new_addr ? next : nullptr, old_addr ? old : nullptr) < 0)
+		return -errno;
+	return old_addr ? c64_copyout(p, old_addr, old, sizeof(old)) : 0;
+}
+
+static bool pidfd_is_self(int pfd) {
+	char path[64], buf[512];
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", pfd);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = 0;
+	const char *line = strstr(buf, "Pid:");
+	if (!line)
+		return false;
+	long pid = strtol(line + 4, nullptr, 10);
+	return pid > 0 && (pid_t)pid == getpid();
+}
+
 static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *handled) {
 	switch (nr) {
 	case 101:
@@ -27,12 +96,20 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		struct timespec req, rem = {0};
 		if (!c64_desktop_read(p, a[i], &req, sizeof(req)))
 			return -EFAULT;
-		int err = clock_nanosleep(nr == 101 ? CLOCK_MONOTONIC : (clockid_t)a[0], nr == 101 ? 0 : (int)a[1],
-									&req, &rem);
-		if (err == EINTR && a[i + 1] && (nr == 101 || !(a[1] & TIMER_ABSTIME)) &&
+		clockid_t clk = nr == 101 ? CLOCK_MONOTONIC : (clockid_t)a[0];
+		int cflags = nr == 101 ? 0 : (int)a[1];
+		int64_t rc;
+		for (;;) {
+			rc = c64_host_result(syscall(SYS_clock_nanosleep, clk, cflags, &req, &rem));
+			if (rc != -EINTR || c64_interrupt_requested(p))
+				break;
+			if (!(cflags & TIMER_ABSTIME))
+				req = rem;
+		}
+		if (rc == -EINTR && a[i + 1] && (nr == 101 || !(a[1] & TIMER_ABSTIME)) &&
 			c64_copyout(p, a[i + 1], &rem, sizeof(rem)))
 			return -EFAULT;
-		return -err;
+		return rc;
 	}
 	case 113:
 	case 114: {
@@ -50,7 +127,7 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		if (!c64_desktop_read(p, a[0], &h, sizeof(h)))
 			return -EFAULT;
 		int64_t ret = c64_host_result(syscall(SYS_capget, &h, a[1] ? data : nullptr));
-		if (ret == -EINVAL && c64_copyout(p, a[0], &h, sizeof(h)))
+		if ((ret == -EINVAL || (ret == 0 && !a[1])) && c64_copyout(p, a[0], &h, sizeof(h)))
 			return -EFAULT;
 		size_t size = h.version == _LINUX_CAPABILITY_VERSION_1 ? sizeof(data[0]) : sizeof(data);
 		return ret || !a[1] ? ret : c64_copyout(p, a[1], data, size);
@@ -71,11 +148,27 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 	case 97: {
 		uint64_t flags = a[0];
 		const uint64_t allowed_ns = CLONE_FS | CLONE_SYSVSEM | CLONE_FILES |
+									0x80u /* CLONE_NEWTIME */ |
 									CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET |
 									CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP;
 		if (flags & ~allowed_ns)
-			return -EPERM;
-		return c64_host_result(unshare((int)flags));
+			return -EINVAL;
+		if (flags & CLONE_FILES) {
+			pthread_mutex_lock(&p->fd_lock);
+			c64_thread *t = c64_current_thread;
+			if (t && t->files && t->files->users > 1) {
+				c64_fd_table *copy = c64_fd_table_copy(t->files);
+				if (!copy) {
+					pthread_mutex_unlock(&p->fd_lock);
+					return -ENOMEM;
+				}
+				c64_fd_table_release(p, t->files);
+				t->files = copy;
+			}
+			pthread_mutex_unlock(&p->fd_lock);
+			flags &= ~(uint64_t)CLONE_FILES;
+		}
+		return flags ? c64_host_result(unshare((int)flags)) : 0;
 	}
 	case 118:
 	case 119: {
@@ -176,14 +269,36 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 			return c64_copyout(p, a[1], &val, sizeof(val));
 		}
 		case 51: /* PR_SVE_GET_VL */
-			return 16;
+			return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
 		case 50: { /* PR_SVE_SET_VL */
 			uint64_t vl = a[1] & 0xffffu;
 			uint64_t flags = a[1] & ~UINT64_C(0xffff);
-			if ((flags & ~UINT64_C(0x70000)) || vl < 16 || (vl & 15))
+			if ((flags & ~UINT64_C(0x60000)) || vl < 16 || (vl & 15))
 				return -EINVAL;
-			return 16;
+			p->sve_vl_inherit = (flags & 0x20000u) != 0;
+			return (int64_t)(16u | (p->sve_vl_inherit ? 0x20000u : 0u));
 		}
+		case 0x41555856u: { /* PR_GET_AUXV */
+			if (a[3] || a[4])
+				return -EINVAL;
+			size_t copy = p->auxv_size;
+			if (a[2] < copy)
+				copy = (size_t)a[2];
+			if (copy && c64_copyout(p, a[1], p->auxv_data, copy))
+				return -EFAULT;
+			return (int64_t)p->auxv_size;
+		}
+		case 65: /* PR_SET_MDWE (emulated per-process so host W^X JIT is never blocked) */
+			if (a[2] || a[3] || a[4] || (a[1] & ~UINT64_C(3)))
+				return -EINVAL;
+			if (p->mdwe_flags & ~a[1])
+				return -EPERM;
+			p->mdwe_flags |= a[1];
+			return 0;
+		case 66: /* PR_GET_MDWE */
+			if (a[1] || a[2] || a[3] || a[4])
+				return -EINVAL;
+			return (int64_t)p->mdwe_flags;
 		case 56: /* PR_GET_TAGGED_ADDR_CTRL */
 			return 0;
 		case 55: /* PR_SET_TAGGED_ADDR_CTRL */
@@ -195,6 +310,8 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		case PR_GET_SECCOMP:
 		case 0x53564d41: /* PR_SET_VMA: guest VMA naming annotation */
 			return 0;
+		case PR_GET_TIMING:
+		case PR_SET_TIMING:
 		case PR_SET_DUMPABLE:
 		case PR_SET_PDEATHSIG:
 		case PR_GET_KEEPCAPS:
@@ -213,14 +330,16 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		case PR_GET_NO_NEW_PRIVS:
 		case PR_SET_THP_DISABLE:
 		case PR_GET_THP_DISABLE:
+		case 31: /* PR_TASK_PERF_EVENTS_DISABLE */
+		case 32: /* PR_TASK_PERF_EVENTS_ENABLE */
 		case 33: /* PR_MCE_KILL */
 		case 34: /* PR_MCE_KILL_GET */
 		case 52: /* PR_GET_SPECULATION_CTRL */
 		case 53: /* PR_SET_SPECULATION_CTRL */
 		case 57: /* PR_SET_IO_FLUSHER */
 		case 58: /* PR_GET_IO_FLUSHER */
-		case 65: /* PR_SET_MDWE */
-		case 66: /* PR_GET_MDWE */
+		case 67: /* PR_SET_MEMORY_MERGE */
+		case 68: /* PR_GET_MEMORY_MERGE */
 			return c64_host_result(prctl((int)a[0], a[1], a[2], a[3], a[4]));
 		default:
 			*handled = false;
@@ -309,15 +428,8 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 	case 31: /* ioprio_get */
 		return c64_host_result(syscall(SYS_ioprio_get, (int)a[0], (int)a[1]));
 	case 163: /* getrlimit */
-	case 164: /* setrlimit */ {
-		uint64_t lim[2];
-		if (nr == 164 && !c64_desktop_read(p, a[1], lim, sizeof(lim)))
-			return -EFAULT;
-		if (syscall(SYS_prlimit64, 0, a[0], nr == 164 ? lim : nullptr,
-					nr == 163 ? lim : nullptr) < 0)
-			return -errno;
-		return nr == 163 ? c64_copyout(p, a[1], lim, sizeof(lim)) : 0;
-	}
+	case 164: /* setrlimit */
+		return virtual_prlimit(p, 0, (unsigned)a[0], nr == 164 ? a[1] : 0, nr == 163 ? a[1] : 0);
 	case 274: /* sched_setattr */
 	case 275: /* sched_getattr */ {
 #if defined(SYS_sched_setattr) && defined(SYS_sched_getattr)
@@ -325,6 +437,8 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 		if (nr == 274) {
 			if (!c64_desktop_read(p, a[1], &sz, sizeof(sz)))
 				return -EFAULT;
+			if (!sz)
+				sz = 48u; /* SCHED_ATTR_SIZE_VER0 */
 		}
 		if (sz < 48 || sz > 256)
 			return -EINVAL;
@@ -388,14 +502,8 @@ static int64_t identity(c64_process *p, uint64_t nr, const uint64_t a[6], bool *
 			return -errno;
 		return c64_copyout(p, a[0], &info, sizeof(info));
 	}
-	case 261: {
-		uint64_t next[2], old[2];
-		if (a[2] && !c64_desktop_read(p, a[2], next, sizeof(next)))
-			return -EFAULT;
-		if (syscall(SYS_prlimit64, a[0], a[1], a[2] ? next : nullptr, a[3] ? old : nullptr) < 0)
-			return -errno;
-		return a[3] ? c64_copyout(p, a[3], old, sizeof(old)) : 0;
-	}
+	case 261:
+		return virtual_prlimit(p, (pid_t)a[0], (unsigned)a[1], a[2], a[3]);
 	default:
 		*handled = false;
 		return 0;
@@ -422,6 +530,15 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 		siginfo_t info;
 		if (a[2] && !c64_desktop_read(p, a[2], &info, sizeof(info)))
 			return -EFAULT;
+		if (!a[3] && a[1] && pidfd_is_self(pfd)) {
+			if (syscall(SYS_pidfd_send_signal, pfd, 0, nullptr, 0) < 0)
+				return -errno;
+			bool sig_handled = true;
+			uint64_t sa[6] = {(uint64_t)(int64_t)getpid(), a[1], a[2], 0, 0, 0};
+			int64_t r = c64_desktop_signal(c, a[2] ? 138 : 129, sa, &sig_handled);
+			if (sig_handled)
+				return r;
+		}
 		return c64_host_result(
 			syscall(SYS_pidfd_send_signal, pfd, (int)a[1], a[2] ? &info : nullptr, (unsigned)a[3]));
 #else
@@ -433,7 +550,13 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 		int pfd = c64_desktop_fd(c, a[0]);
 		if (pfd < 0)
 			return -EBADF;
-		int nfd = (int)syscall(SYS_pidfd_getfd, pfd, (int)a[1], (unsigned)a[2]);
+		int target = (int)a[1];
+		if (pidfd_is_self(pfd)) {
+			target = c64_desktop_fd(c, a[1]);
+			if (target < 0)
+				return -EBADF;
+		}
+		int nfd = (int)syscall(SYS_pidfd_getfd, pfd, target, (unsigned)a[2]);
 		return c64_desktop_install(p, nfd, true, 0);
 #else
 		return -ENOSYS;
@@ -465,7 +588,11 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 		long rc = syscall(SYS_timer_create, (clockid_t)a[0], a[1] ? &sev : nullptr, &tid);
 		if (rc < 0)
 			return -errno;
-		return c64_copyout(p, a[2], &tid, sizeof(tid));
+		if (c64_copyout(p, a[2], &tid, sizeof(tid))) {
+			(void)syscall(SYS_timer_delete, tid);
+			return -EFAULT;
+		}
+		return 0;
 	}
 	case 108: { /* timer_gettime */
 		struct itimerspec cur = {0};
@@ -476,6 +603,8 @@ int64_t c64_desktop_sys_misc(c64_desktop_call *c, uint64_t nr, const uint64_t a[
 	case 109: /* timer_getoverrun */
 		return c64_host_result(syscall(SYS_timer_getoverrun, (int)a[0]));
 	case 110: { /* timer_settime */
+		if (!a[2])
+			return -EINVAL;
 		struct itimerspec next = {0}, old = {0};
 		if (!c64_desktop_read(p, a[2], &next, sizeof(next)))
 			return -EFAULT;

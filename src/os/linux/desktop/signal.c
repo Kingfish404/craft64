@@ -29,7 +29,8 @@ enum {
 	machine = uc + 176,
 	regs_at = machine + 8,
 	fp_at = machine + 288,
-	used_frame_bytes = fp_at + 536,
+	esr_at = fp_at + 528,
+	used_frame_bytes = esr_at + 24,
 	frame_bytes = fp_at + 4096
 };
 
@@ -234,7 +235,8 @@ static unsigned dequeue(c64_thread *t, uint64_t mask, siginfo_t *info) {
 }
 
 static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code,
-							uint64_t fault_addr, const siginfo_t *info, uint64_t restore_mask, bool *invoked) {
+							uint64_t fault_addr, c64_access fault_access, const siginfo_t *info,
+							uint64_t restore_mask, bool *invoked) {
 	if (invoked)
 		*invoked = false;
 	c64_process *p = t->process;
@@ -249,7 +251,7 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	}
 	memcpy(action, p->actions[index], sizeof(action));
 	uint64_t flags = c64_load_le64(action + 8);
-	if (flags & (unsigned)SA_RESETHAND) {
+	if (handler > 1 && (flags & (unsigned)SA_RESETHAND) && !(sync && (mask & bit))) {
 		memset(p->actions[index], 0, sizeof(action));
 		sync_host_sigaction(index + 1, 0);
 	}
@@ -259,18 +261,31 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	if (handler == 1)
 		return true;
 	if (!handler) {
-		if (index + 1 == SIGCHLD || index + 1 == SIGURG || index + 1 == SIGWINCH || index + 1 == SIGCONT)
+		unsigned sig = index + 1;
+		if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT)
 			return true;
+		if (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU || sig == SIGSTOP) {
+			(void)raise((int)sig);
+			return true;
+		}
 		if (trace_crash()) {
 			uint32_t insn = 0;
 			(void)c64_desktop_read(p, t->engine->context.pc.value, &insn, sizeof(insn));
 			c64_crash_log(
 				"craft64-crash: pid=%d tid=%d fatal_sig=%u sync=%d si_code=%d addr=0x%" PRIx64
 				" pc=0x%" PRIx64 " insn=0x%08" PRIx32 " lr=0x%" PRIx64 " sp=0x%" PRIx64 "\n",
-				(int)getpid(), t->tid, index + 1, (int)sync, si_code, fault_addr,
+				(int)getpid(), t->tid, sig, (int)sync, si_code, fault_addr,
 				t->engine->context.pc.value, insn, t->engine->context.x[30], t->engine->context.sp);
 		}
-		c64_desktop_exit_group(p, (uint8_t)(129 + index));
+		if (p->fork_child) {
+			struct sigaction dfl = {.sa_handler = SIG_DFL};
+			sigemptyset(&dfl.sa_mask);
+			(void)sigaction((int)sig, &dfl, nullptr);
+			uint64_t unmask = 0;
+			(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &unmask, nullptr, sizeof(unmask));
+			(void)raise((int)sig);
+		}
+		c64_desktop_exit_group(p, (uint8_t)(128 + sig));
 		return true;
 	}
 	if (sync && trace_crash()) {
@@ -287,14 +302,17 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	}
 	c64_guest_context *ctx = &t->engine->context;
 	uint64_t top = ctx->sp, alt = c64_load_le64(t->altstack), size = c64_load_le64(t->altstack + 16);
-	if ((flags & SA_ONSTACK) && !c64_load_le32(t->altstack + 8) && ctx->sp - alt >= size)
+	uint32_t alt_flags = c64_load_le32(t->altstack + 8);
+	bool alt_enabled = !(alt_flags & 2u) && size != 0;
+	bool on_alt = alt_enabled && ctx->sp > alt && ctx->sp - alt <= size;
+	if ((flags & SA_ONSTACK) && alt_enabled && !on_alt)
 		top = alt + size;
 	uint64_t sp = (top - frame_bytes) & ~UINT64_C(15);
 	uint8_t stack_frame[used_frame_bytes];
 	uint8_t *direct = sig_direct_ptr(p->vm, sp, used_frame_bytes, true);
 	uint8_t *frame = direct ? direct : stack_frame;
 	memset(frame, 0, fp_at);
-	memset(frame + fp_at + 528, 0, 8);
+	memset(frame + esr_at, 0, used_frame_bytes - esr_at);
 	c64_store_le32(frame, index + 1);
 	if (sync) {
 		c64_store_le32(frame + 8, (uint32_t)si_code);
@@ -303,6 +321,12 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	} else
 		memcpy(frame, info, sizeof(*info));
 	memcpy(frame + uc + 16, t->altstack, 24);
+	if (on_alt)
+		c64_store_le32(frame + uc + 24, (alt_flags & ~UINT32_C(3)) | 1u);
+	if ((flags & SA_ONSTACK) && alt_enabled && (alt_flags & UINT32_C(0x80000000))) {
+		memset(t->altstack, 0, sizeof(t->altstack));
+		t->altstack[8] = 2;
+	}
 	c64_store_le64(frame + mask_at, restore_mask);
 	memcpy(frame + regs_at, ctx->x, sizeof(ctx->x));
 	c64_store_le64(frame + machine + 256, ctx->sp);
@@ -313,6 +337,14 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	c64_store_le32(frame + fp_at + 8, ctx->fpsr);
 	c64_store_le32(frame + fp_at + 12, ctx->fpcr);
 	memcpy(frame + fp_at + 16, ctx->v, sizeof(ctx->v));
+	if (sync && (index + 1 == SIGSEGV || index + 1 == SIGBUS)) {
+		uint64_t ec = (fault_access == C64_ACCESS_FETCH) ? UINT64_C(0x20) : UINT64_C(0x24);
+		uint64_t esr = (ec << 26) | ((fault_access == C64_ACCESS_WRITE) ? (UINT64_C(1) << 6) : 0u) |
+						(si_code == SEGV_ACCERR ? UINT64_C(0x0f) : UINT64_C(0x07));
+		c64_store_le32(frame + esr_at, 0x45535201u); /* ESR_MAGIC */
+		c64_store_le32(frame + esr_at + 4, 16u);
+		c64_store_le64(frame + esr_at + 8, esr);
+	}
 	if (!direct && c64_copyout(p, sp, frame, used_frame_bytes)) {
 		c64_desktop_exit_group(p, 139);
 		return true;
@@ -330,10 +362,11 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	return true;
 }
 
-static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code, uint64_t fault_addr,
-					const siginfo_t *info) {
+static bool deliver(c64_thread *t, unsigned index, bool sync, bool require_handler, int si_code,
+					uint64_t fault_addr, c64_access fault_access, const siginfo_t *info) {
 	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
-	return deliver_signal(t, index, sync, require_handler, si_code, fault_addr, info, mask, nullptr);
+	return deliver_signal(t, index, sync, require_handler, si_code, fault_addr, fault_access, info,
+							mask, nullptr);
 }
 
 void c64_desktop_deliver(c64_thread *t) {
@@ -341,14 +374,14 @@ void c64_desktop_deliver(c64_thread *t) {
 	siginfo_t info;
 	unsigned sig = dequeue_host_pending(t, ~mask, &info);
 	if (sig) {
-		(void)deliver(t, sig - 1, false, false, 0, 0, &info);
+		(void)deliver(t, sig - 1, false, false, 0, 0, C64_ACCESS_READ, &info);
 		return;
 	}
 	pthread_mutex_lock(&t->process->thread_lock);
 	sig = dequeue(t, ~mask, &info);
 	pthread_mutex_unlock(&t->process->thread_lock);
 	if (sig)
-		(void)deliver(t, sig - 1, false, false, 0, 0, &info);
+		(void)deliver(t, sig - 1, false, false, 0, 0, C64_ACCESS_READ, &info);
 }
 
 bool c64_desktop_temp_mask_enter(c64_thread *t, uint64_t temp_mask, uint64_t *saved_guest,
@@ -410,7 +443,7 @@ int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t 
 		bool invoked = false;
 		uint64_t prev_x0 = t->engine->context.x[0];
 		t->engine->context.x[0] = (uint64_t)rc;
-		(void)deliver_signal(t, sig - 1, false, false, 0, 0, &info, saved_guest, &invoked);
+		(void)deliver_signal(t, sig - 1, false, false, 0, 0, C64_ACCESS_READ, &info, saved_guest, &invoked);
 		if (invoked)
 			return (int64_t)t->engine->context.x[0];
 		t->engine->context.x[0] = prev_x0;
@@ -422,17 +455,85 @@ int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t 
 }
 
 void c64_desktop_breakpoint(c64_thread *t) {
-	(void)deliver(t, SIGTRAP - 1, true, false, TRAP_BRKPT, t->engine->context.pc.value, nullptr);
+	(void)deliver(t, SIGTRAP - 1, true, false, TRAP_BRKPT, t->engine->context.pc.value, C64_ACCESS_FETCH,
+					nullptr);
 }
 
-bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr) {
+bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr, c64_access access) {
 	if (!sig || sig > 64)
 		return false;
-	return deliver(t, sig - 1, true, true, code, addr, nullptr);
+	return deliver(t, sig - 1, true, true, code, addr, access, nullptr);
+}
+
+static bool syscall_is_restartable(uint64_t nr) {
+	switch (nr) {
+	case 32:  /* flock */
+	case 25:  /* fcntl */
+	case 56:  /* openat */
+	case 63:  /* read */
+	case 64:  /* write */
+	case 65:  /* readv */
+	case 66:  /* writev */
+	case 67:  /* pread64 */
+	case 68:  /* pwrite64 */
+	case 69:  /* preadv */
+	case 70:  /* pwritev */
+	case 71:  /* sendfile */
+	case 75:  /* vmsplice */
+	case 76:  /* splice */
+	case 95:  /* waitid */
+	case 98:  /* futex */
+	case 188: /* msgrcv */
+	case 189: /* msgsnd */
+	case 193: /* semop */
+	case 202: /* accept */
+	case 203: /* connect */
+	case 206: /* sendto */
+	case 207: /* recvfrom */
+	case 211: /* sendmsg */
+	case 212: /* recvmsg */
+	case 242: /* accept4 */
+	case 260: /* wait4 */
+	case 285: /* copy_file_range */
+	case 286: /* preadv2 */
+	case 287: /* pwritev2 */
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool c64_desktop_should_restart(c64_thread *t, uint64_t nr) {
+	if (!t || !syscall_is_restartable(nr))
+		return false;
+	uint64_t mask = __atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE);
+	uint64_t pend = (__atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) |
+					__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE)) & ~mask;
+	if (!pend)
+		return false;
+	c64_process *p = t->process;
+	bool restart = false;
+	pthread_mutex_lock(&p->thread_lock);
+	for (unsigned idx = 0; idx < 64; ++idx) {
+		if (!(pend & (UINT64_C(1) << idx)))
+			continue;
+		uint64_t handler = c64_load_le64(p->actions[idx]);
+		uint64_t sflags = c64_load_le64(p->actions[idx] + 8);
+		if (handler > 1) {
+			if (sflags & (unsigned)SA_RESTART)
+				restart = true;
+			else {
+				restart = false;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&p->thread_lock);
+	return restart;
 }
 
 static int64_t restore(c64_thread *t) {
-	uint8_t stack_frame[fp_at + 528];
+	uint8_t stack_frame[used_frame_bytes];
 	c64_guest_context *ctx = &t->engine->context;
 	const uint8_t *frame = sig_direct_ptr(t->process->vm, ctx->sp, sizeof(stack_frame), false);
 	if (!frame) {
@@ -444,9 +545,43 @@ static int64_t restore(c64_thread *t) {
 	ctx->sp = c64_load_le64(frame + machine + 256);
 	ctx->pc.value = c64_load_le64(frame + machine + 264);
 	ctx->nzcv = c64_load_le32(frame + machine + 272) & 0xf0000000u;
-	ctx->fpsr = c64_load_le32(frame + fp_at + 8);
-	ctx->fpcr = c64_load_le32(frame + fp_at + 12);
-	memcpy(ctx->v, frame + fp_at + 16, sizeof(ctx->v));
+	/* Walk AArch64 _aarch64_ctx records for FPSIMD_MAGIC (0x46508001). */
+	size_t off = fp_at;
+	bool found_fp = false;
+	while (off + 8 <= sizeof(stack_frame)) {
+		uint32_t magic = c64_load_le32(frame + off);
+		uint32_t rec_sz = c64_load_le32(frame + off + 4);
+		if (!magic || !rec_sz)
+			break;
+		if (magic == 0x46508001u && rec_sz >= 528u && off + 528u <= sizeof(stack_frame)) {
+			ctx->fpsr = c64_load_le32(frame + off + 8);
+			ctx->fpcr = c64_load_le32(frame + off + 12);
+			memcpy(ctx->v, frame + off + 16, sizeof(ctx->v));
+			found_fp = true;
+			break;
+		}
+		if (rec_sz < 8u || (rec_sz & 15u) || rec_sz > sizeof(stack_frame) - off)
+			break;
+		off += rec_sz;
+	}
+	if (!found_fp) {
+		ctx->fpsr = c64_load_le32(frame + fp_at + 8);
+		ctx->fpcr = c64_load_le32(frame + fp_at + 12);
+		memcpy(ctx->v, frame + fp_at + 16, sizeof(ctx->v));
+	}
+	/* Restore uc_stack (supports SS_AUTODISARM re-arming on rt_sigreturn). */
+	uint32_t uc_flags = c64_load_le32(frame + uc + 24);
+	uint32_t uc_mode = uc_flags & ~UINT32_C(0x80000001);
+	if (uc_mode == 2u) {
+		memset(t->altstack, 0, sizeof(t->altstack));
+		t->altstack[8] = 2;
+	} else if (uc_mode == 0u) {
+		uint64_t uc_sz = c64_load_le64(frame + uc + 32);
+		if (uc_sz >= 5120u) {
+			memcpy(t->altstack, frame + uc + 16, 24);
+			c64_store_le32(t->altstack + 8, uc_flags & ~UINT32_C(1));
+		}
+	}
 	set_mask(t, c64_load_le64(frame + mask_at));
 	c64_clear_monitor(t->engine);
 	return (int64_t)ctx->x[0];
@@ -616,7 +751,7 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			bool invoked = false;
 			uint64_t prev_x0 = t->engine->context.x[0];
 			t->engine->context.x[0] = (uint64_t)(int64_t)-EINTR;
-			(void)deliver_signal(t, sig - 1, false, false, 0, 0, &info, saved, &invoked);
+			(void)deliver_signal(t, sig - 1, false, false, 0, 0, C64_ACCESS_READ, &info, saved, &invoked);
 			if (invoked)
 				return (int64_t)t->engine->context.x[0];
 			t->engine->context.x[0] = prev_x0;
@@ -632,9 +767,9 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			return -EINVAL;
 		if (syscall(SYS_rt_sigpending, &pending, sizeof(pending)) < 0)
 			return -errno;
+		pending &= ~(UINT64_C(1) << (SIGURG - 1));
 		pending |= __atomic_load_n(&c64_current_thread->pending, __ATOMIC_ACQUIRE) |
 					__atomic_load_n(&c64_current_thread->host_pending, __ATOMIC_ACQUIRE);
-		pending &= ~(UINT64_C(1) << (SIGURG - 1));
 		return c64_copyout(p, a[0], &pending, sizeof(pending));
 	}
 	if (nr == 139 && c64_current_thread)
@@ -701,7 +836,9 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 		uint64_t bit = UINT64_C(1) << (sig - 1);
 		uint64_t handler = c64_load_le64(p->actions[sig - 1]);
 		bool blocked = (__atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE) & bit) != 0;
-		if (handler > 1 || (t->wait_mask & bit) || ((nr == 240 || nr == 138) && handler == 0)) {
+		if (handler > 1 || (t->wait_mask & bit) ||
+			(handler == 0 && sig != SIGKILL && sig != SIGSTOP &&
+			((nr == 240 || nr == 138) || blocked || !is_forwardable_host_sig(sig)))) {
 			int err = enqueue(t, sig, &info);
 			if (!err && (!blocked || (t->wait_mask & bit)) && t != c64_current_thread)
 				(void)pthread_kill(t->host, SIGURG);

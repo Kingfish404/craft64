@@ -6,6 +6,7 @@
 void c64_direct_open(c64_vm *vm, c64_va_mode mode);
 void c64_direct_close(c64_vm *vm, bool preserve);
 void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions);
+bool c64_direct_protect_try(c64_vm *vm, c64_guest_range range, unsigned permissions);
 void c64_direct_map(c64_vm *vm, c64_guest_range range, unsigned permissions);
 void c64_direct_map_nozero(c64_vm *vm, c64_guest_range range, unsigned permissions);
 void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,

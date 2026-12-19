@@ -163,16 +163,23 @@ int64_t c64_desktop_fd_pair(c64_process *p, int fds[2], uint64_t addr, bool cloe
 	pthread_mutex_lock(&p->fd_lock);
 	slots[0] = c64_desktop_install_locked(p, fds[0], cloexec, 0);
 	slots[1] = c64_desktop_install_locked(p, fds[1], cloexec, 0);
-	int64_t ret = slots[0] < 0   ? slots[0]
-					: slots[1] < 0 ? slots[1]
-								: c64_copyout(p, addr, slots, sizeof(slots));
+	int64_t ret = slots[0] < 0 ? slots[0] : slots[1] < 0 ? slots[1] : 0;
 	if (ret < 0) {
 		for (unsigned i = 0; i < 2; ++i)
 			if (slots[i] >= 0)
 				(void)c64_fd_close(p, (unsigned)slots[i]);
 	}
 	pthread_mutex_unlock(&p->fd_lock);
-	return ret;
+	if (ret < 0)
+		return ret;
+	if (c64_copyout(p, addr, slots, sizeof(slots))) {
+		pthread_mutex_lock(&p->fd_lock);
+		for (unsigned i = 0; i < 2; ++i)
+			(void)c64_fd_close(p, (unsigned)slots[i]);
+		pthread_mutex_unlock(&p->fd_lock);
+		return -EFAULT;
+	}
+	return 0;
 }
 
 
@@ -196,8 +203,17 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 		}
 		return c64_host_result(epoll_ctl(fd, (int)a[1], c64_desktop_fd(c, a[2]), &ev));
 	}
-	if (!(int)a[2] || a[2] > C64_IO_LIMIT / sizeof(guest_event))
+	if ((int)a[2] <= 0 || a[2] > C64_IO_LIMIT / sizeof(guest_event))
 		return -EINVAL;
+	if (c64_vm_probe(p->vm, a[1], sizeof(guest_event), C64_ACCESS_WRITE, 1, nullptr) != C64_OK &&
+		!(p->desktop && p->sparse_count &&
+		c64_sparse_materialize_range(p, a[1], sizeof(guest_event), C64_ACCESS_WRITE) &&
+		c64_vm_probe(p->vm, a[1], sizeof(guest_event), C64_ACCESS_WRITE, 1, nullptr) == C64_OK))
+		return -EFAULT;
+#ifndef SYS_epoll_pwait2
+	if (nr == 441)
+		return -ENOSYS;
+#endif
 	struct timespec timeout;
 	uint64_t mask = 0;
 	if (a[4] && a[5] != sizeof(mask))
@@ -219,16 +235,21 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 		host_mask &= ~((UINT64_C(1) << (SIGURG - 1)) | (UINT64_C(1) << (SIGSEGV - 1)) |
 						(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
 	}
-	int64_t rc = skip_wait ? -EINTR
-							: c64_host_result(syscall(nr == 441 ? SYS_epoll_pwait2 : SYS_epoll_pwait, fd,
-														events, (int)a[2],
-														nr == 441 ? (long)(uintptr_t)(a[3] ? &timeout : nullptr)
-																: (long)(int)a[3],
-														a[4] ? &host_mask : nullptr, a[5]));
+	int64_t rc;
+	if (skip_wait) {
+		rc = -EINTR;
+	} else {
+#ifdef SYS_epoll_pwait2
+		if (nr == 441)
+			rc = c64_host_result(syscall(SYS_epoll_pwait2, fd, events, (int)a[2],
+										a[3] ? &timeout : nullptr,
+										a[4] ? &host_mask : nullptr, a[5]));
+		else
+#endif
+			rc = c64_host_result(syscall(SYS_epoll_pwait, fd, events, (int)a[2], (int)a[3],
+										a[4] ? &host_mask : nullptr, a[5]));
+	}
 	if (rc > 0) {
-		bool gated = t && !c64_vm_gate_held;
-		if (gated)
-			c64_gate_enter_shared(p, t);
 		if ((size_t)rc <= 64) {
 			guest_event g[64];
 			for (int i = 0; i < rc; ++i)
@@ -242,8 +263,6 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 					rc = -EFAULT;
 			}
 		}
-		if (gated)
-			c64_gate_leave_shared(t);
 	}
 	if (events != stack_events)
 		free(events);
@@ -318,7 +337,16 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 														invalid    ? &zero
 														: timeaddr ? &timeout
 																: nullptr,
-														sig[0] ? &host_mask : nullptr, sig[1]));
+														sig[0] ? &host_mask : nullptr,
+														sig[0] ? sig[1] : 0));
+	if (!invalid && timeaddr && (ret >= 0 || ret == -EINTR) && !(p->personality & 0x04000000u)) {
+		if (select) {
+			if (c64_copyout(p, timeaddr, &timeout, sizeof(timeout)))
+				ret = -EFAULT;
+		} else if (c64_vm_probe(p->vm, timeaddr, sizeof(timeout), C64_ACCESS_WRITE, 1, nullptr) == C64_OK) {
+			(void)c64_copyout(p, timeaddr, &timeout, sizeof(timeout));
+		}
+	}
 	if (ret >= 0) {
 		memset(sets, 0, sizeof(sets));
 		ret = 0;
@@ -364,10 +392,14 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		return c64_desktop_install(p, epoll_create1((int)a[0] | EPOLL_CLOEXEC), (a[0] & EPOLL_CLOEXEC) != 0,
 									0);
 	case 59: {
+		uint32_t gflags = (uint32_t)a[1];
+		/* Linux pipe2 only permits O_CLOEXEC, O_NONBLOCK, O_DIRECT (AArch64 0x10000), O_NOTIFICATION_PIPE (0x80). */
+		if (gflags & ~(uint32_t)(C64_O_CLOEXEC | C64_O_NONBLOCK | 0x10000u | 0x80u))
+			return -EINVAL;
 		int fds[2];
-		if (pipe2(fds, c64_open_flags((unsigned)a[1]) | O_CLOEXEC) < 0)
+		if (pipe2(fds, c64_open_flags(gflags) | O_CLOEXEC) < 0)
 			return -errno;
-		return c64_desktop_fd_pair(p, fds, a[0], (a[1] & O_CLOEXEC) != 0);
+		return c64_desktop_fd_pair(p, fds, a[0], (gflags & C64_O_CLOEXEC) != 0);
 	}
 	case 72:
 	case 73:
@@ -398,11 +430,12 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 										(a[1] & MFD_CLOEXEC) != 0, 0);
 	}
 	case 436: {
-		if (a[0] > a[1] || (a[2] & ~UINT64_C(6)))
+		uint32_t first = (uint32_t)a[0], last = (uint32_t)a[1], flags = (uint32_t)a[2];
+		if (first > last || (flags & ~UINT32_C(6)))
 			return -EINVAL;
 		pthread_mutex_lock(&p->fd_lock);
 		c64_thread *t = c64_current_thread;
-		if ((a[2] & 2) && t && t->files->users > 1) {
+		if ((flags & 2u) && t && t->files && t->files->users > 1) {
 			c64_fd_table *copy = c64_fd_table_copy(t->files);
 			if (!copy) {
 				pthread_mutex_unlock(&p->fd_lock);
@@ -411,11 +444,13 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			c64_fd_table_release(p, t->files);
 			t->files = copy;
 		}
-		for (uint64_t i = a[0]; i < C64_FD_LIMIT && i <= a[1]; ++i) {
-			if (a[2] & 4)
-				c64_fd_slots(p)[i].cloexec = true;
-			else
+		for (uint64_t i = first; i < C64_FD_LIMIT && i <= last; ++i) {
+			if (flags & 4u) {
+				if (c64_fd_slots(p)[i].file)
+					c64_fd_slots(p)[i].cloexec = true;
+			} else {
 				(void)c64_fd_close(p, i);
+			}
 		}
 		pthread_mutex_unlock(&p->fd_lock);
 		return 0;
@@ -708,13 +743,46 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		return ret;
 	}
 	case 75: { /* vmsplice(fd, iov, nr_segs, flags) */
+		struct stat st;
+		if (fstat(fd, &st) < 0)
+			return -errno;
+		if (!S_ISFIFO(st.st_mode))
+			return -EBADF;
+		int fl = fcntl(fd, F_GETFL);
+		if (fl < 0)
+			return -errno;
+		bool read_pipe = (fl & O_ACCMODE) == O_RDONLY;
 		c64_ipc_payload io = {0};
-		int err = c64_desktop_gather(p, &io, a[1], a[2], true, true, true);
+		int err = c64_desktop_gather(p, &io, a[1], a[2], true, !read_pipe, true);
 		if (err)
 			return err;
-		struct iovec iov = {.iov_base = io.data, .iov_len = io.size};
-		int64_t rc = c64_host_result(
-			io.size ? vmsplice(fd, &iov, 1, (unsigned)a[3] & ~(unsigned)SPLICE_F_GIFT) : 0);
+		int64_t rc = 0;
+		if (io.size) {
+			unsigned sflags = (unsigned)a[3] & ~(unsigned)SPLICE_F_GIFT;
+			if (read_pipe) {
+				struct iovec iov = {.iov_base = io.data, .iov_len = io.size};
+				C64_RETRY_INTR(rc, p, vmsplice(fd, &iov, 1, sflags));
+				if (rc > 0 && c64_desktop_scatter(p, &io, (size_t)rc))
+					rc = -EFAULT;
+			} else {
+				/* Copying into the pipe with write() avoids Linux pinning freed heap pages
+					in the pipe ring buffer (which vmsplice_to_pipe does even without SPLICE_F_GIFT). */
+				if ((sflags & SPLICE_F_NONBLOCK) && !(fl & O_NONBLOCK)) {
+					struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+					int pr = poll(&pfd, 1, 0);
+					if (pr == 0) {
+						free(io.data);
+						return -EAGAIN;
+					}
+					if (pr < 0) {
+						int pe = errno;
+						free(io.data);
+						return -pe;
+					}
+				}
+				C64_RETRY_INTR(rc, p, write(fd, io.data, io.size));
+			}
+		}
 		free(io.data);
 		return rc;
 	}

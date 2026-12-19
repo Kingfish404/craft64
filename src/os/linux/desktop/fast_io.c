@@ -183,6 +183,8 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 				if (!lptr)
 					return false;
 				memcpy(&salen, lptr, sizeof(salen));
+				if ((int32_t)salen < 0)
+					return false;
 				if (salen > sizeof(sa))
 					salen = sizeof(sa);
 				scap = salen;
@@ -379,8 +381,24 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 	}
 	case 208: /* setsockopt (small <= 128B fast path) */
 	case 209: /* getsockopt (small <= 128B fast path) */ {
-		if (nr == 208 && a[1] == SOL_SOCKET && a[2] == SO_ATTACH_FILTER)
-			return false;
+		if (a[1] == SOL_SOCKET) {
+			if (nr == 208 && (a[2] == SO_ATTACH_FILTER
+#ifdef SO_ATTACH_REUSEPORT_CBPF
+							|| a[2] == SO_ATTACH_REUSEPORT_CBPF
+#endif
+#ifdef SO_ATTACH_BPF
+							|| a[2] == SO_ATTACH_BPF
+#endif
+#ifdef SO_ATTACH_REUSEPORT_EBPF
+							|| a[2] == SO_ATTACH_REUSEPORT_EBPF
+#endif
+							))
+				return false;
+#ifdef SO_PEERPIDFD
+			if (nr == 209 && a[2] == SO_PEERPIDFD)
+				return false;
+#endif
+		}
 		socklen_t len = (socklen_t)a[4];
 		void *lptr = nullptr;
 		if (nr == 209) {
@@ -659,7 +677,10 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 			uint64_t flags = nr == 79 ? a[3] : a[2];
 			if (!(flags & AT_EMPTY_PATH) || !a[1])
 				return false;
-			if (nr == 291 && (a[3] & ~UINT64_C(0x7ff)))
+			if (nr == 79 && (flags & ~(uint64_t)(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW)))
+				return false;
+			if (nr == 291 && ((flags & ~UINT64_C(0x7900)) || (flags & 0x6000u) == 0x6000u ||
+							(a[3] & ~UINT64_C(0x7ff))))
 				return false;
 			const char *p0 = c64_fast_direct_ptr(vm, a[1], 1, false);
 			if (!p0 || *p0 != '\0')
@@ -683,6 +704,8 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 			return false;
 		socklen_t len = 0;
 		memcpy(&len, lptr, sizeof(len));
+		if ((int32_t)len < 0)
+			return false;
 		struct sockaddr_storage sa = {0};
 		socklen_t cap = len > sizeof(sa) ? (socklen_t)sizeof(sa) : len;
 		void *aptr = cap ? c64_fast_direct_ptr(vm, a[1], cap, true) : nullptr;

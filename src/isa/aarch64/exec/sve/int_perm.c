@@ -484,18 +484,21 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 				{ *out = C64_EXIT_BLOCK; return true; }
 			uint16_t pn = e->sve_p[rn & 15u], pm = e->sve_p[rm & 15u], res = 0;
 			unsigned half = count / 2u;
+			unsigned pmask = (1u << esz) - 1u;
 			for (unsigned i = 0; i < count; ++i) {
-				bool v = false;
+				uint16_t src = pn;
+				unsigned idx = 0;
 				switch (op) {
-				case 0: v = p_active((i & 1u) ? pm : pn, i / 2u, esz); break;
-				case 1: v = p_active((i & 1u) ? pm : pn, half + i / 2u, esz); break;
-				case 2: v = p_active(i < half ? pn : pm, 2u * (i % half), esz); break;
-				case 3: v = p_active(i < half ? pn : pm, 2u * (i % half) + 1u, esz); break;
-				case 4: v = p_active((i & 1u) ? pm : pn, i & ~1u, esz); break;
-				case 5: v = p_active((i & 1u) ? pm : pn, (i & ~1u) + 1u, esz); break;
+				case 0: src = (i & 1u) ? pm : pn; idx = i / 2u; break;
+				case 1: src = (i & 1u) ? pm : pn; idx = half + i / 2u; break;
+				case 2: src = i < half ? pn : pm; idx = 2u * (i % half); break;
+				case 3: src = i < half ? pn : pm; idx = 2u * (i % half) + 1u; break;
+				case 4: src = (i & 1u) ? pm : pn; idx = i & ~1u; break;
+				case 5: src = (i & 1u) ? pm : pn; idx = (i & ~1u) + 1u; break;
 				default: break;
 				}
-				p_set(&res, i, esz, v);
+				unsigned chunk = ((unsigned)src >> (idx * esz)) & pmask;
+				res = (uint16_t)(res | (chunk << (i * esz)));
 			}
 			e->sve_p[rd & 15u] = res;
 			{ *out = C64_EXIT_BLOCK; return true; }
@@ -506,8 +509,11 @@ static bool sve_int_misc_sve2(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 		if (!e)
 			{ *out = C64_EXIT_BLOCK; return true; }
 		uint16_t pn = e->sve_p[rn & 15u], res = 0;
-		for (unsigned i = 0; i < count; ++i)
-			p_set(&res, i, esz, p_active(pn, count - 1u - i, esz));
+		unsigned pmask = (1u << esz) - 1u;
+		for (unsigned i = 0; i < count; ++i) {
+			unsigned chunk = ((unsigned)pn >> ((count - 1u - i) * esz)) & pmask;
+			res = (uint16_t)(res | (chunk << (i * esz)));
+		}
 		e->sve_p[rd & 15u] = res;
 		{ *out = C64_EXIT_BLOCK; return true; }
 	}

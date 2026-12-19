@@ -64,12 +64,16 @@ int c64_desktop_fd(c64_desktop_call *call, uint64_t guest) {
 	return host;
 }
 
-static pthread_once_t proc_fd_once = PTHREAD_ONCE_INIT;
+static pid_t proc_fd_pid;
 static struct stat proc_fd_stat;
 static bool proc_fd_stat_ok;
 
-static void init_proc_fd_stat(void) {
-	proc_fd_stat_ok = stat("/proc/self/fd", &proc_fd_stat) == 0;
+static void refresh_proc_fd_stat(void) {
+	pid_t cur = getpid();
+	if (proc_fd_pid != cur) {
+		proc_fd_stat_ok = stat("/proc/self/fd", &proc_fd_stat) == 0;
+		proc_fd_pid = cur;
+	}
 }
 
 int c64_desktop_install_locked(c64_process *p, int fd, bool cloexec, unsigned minimum) {
@@ -82,7 +86,7 @@ int c64_desktop_install_locked(c64_process *p, int fd, bool cloexec, unsigned mi
 		file->kind =
 			fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? C64_REGULAR : C64_HOST_FD;
 		if (file->kind == C64_REGULAR && S_ISDIR(st.st_mode)) {
-			pthread_once(&proc_fd_once, init_proc_fd_stat);
+			refresh_proc_fd_stat();
 			file->proc_fd_dir =
 				proc_fd_stat_ok && proc_fd_stat.st_dev == st.st_dev && proc_fd_stat.st_ino == st.st_ino;
 		}

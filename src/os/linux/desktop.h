@@ -85,7 +85,8 @@ bool c64_desktop_temp_mask_enter(c64_thread *t, uint64_t temp_mask, uint64_t *sa
 int64_t c64_desktop_temp_mask_leave(c64_thread *t, uint64_t temp_mask, uint64_t saved_guest,
 									uint64_t saved_host, int64_t rc);
 void c64_desktop_breakpoint(c64_thread *t);
-bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr);
+bool c64_desktop_fault_signal(c64_thread *t, unsigned sig, int code, uint64_t addr, c64_access access);
+bool c64_desktop_should_restart(c64_thread *t, uint64_t nr);
 c64_desktop_handler c64_desktop_signal, c64_desktop_shm;
 c64_report_view c64_desktop_run(c64_process *p, c64_budget budget);
 void c64_gate_init(c64_process *p);

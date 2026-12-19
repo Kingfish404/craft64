@@ -66,8 +66,8 @@ static bool sve_fp_bf16_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool
 			h->effects.write_state |= C64_H_FPSR;
 			{ *out = C64_EXIT_BLOCK; return true; }
 		}
-		static const c64_helper_id fma_ops[4] = {C64_H_FMADD, C64_H_FMSUB, C64_H_FNMSUB,
-												C64_H_FNMADD};
+		static const c64_helper_id fma_ops[4] = {C64_H_FMADD, C64_H_FMSUB, C64_H_FNMADD,
+												C64_H_FNMSUB};
 		bool is_mad = (op3 >= 4u);
 		c64_helper_id fop = fma_ops[op3 & 3u];
 		c64_vector128 vd = c->v[rd], vn = c->v[rn], vm = c->v[rm], res = vd;

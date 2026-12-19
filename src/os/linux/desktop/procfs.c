@@ -44,7 +44,44 @@ unsigned c64_guest_flags(int flags) {
 	return guest;
 }
 
-static bool rootfs_fallback_allowed(const char *path) {
+static const char *normalize_prefix_path(const char *path, char buf[C64_PATH_LIMIT]) {
+	if (path[0] != '/')
+		return path;
+	size_t out = 0;
+	for (size_t i = 0; path[i] && out + 2 < C64_PATH_LIMIT;) {
+		if (path[i] == '/') {
+			while (path[i] == '/')
+				++i;
+			if (path[i] == '.' && (!path[i + 1] || path[i + 1] == '/')) {
+				++i;
+				continue;
+			}
+			if (path[i] == '.' && path[i + 1] == '.' && (!path[i + 2] || path[i + 2] == '/')) {
+				i += 2;
+				while (out > 0 && buf[out - 1] != '/')
+					--out;
+				if (out > 0)
+					--out;
+				continue;
+			}
+			if (!path[i])
+				break;
+			buf[out++] = '/';
+			while (path[i] && path[i] != '/' && out + 1 < C64_PATH_LIMIT)
+				buf[out++] = path[i++];
+		} else {
+			buf[out++] = path[i++];
+		}
+	}
+	if (!out)
+		buf[out++] = '/';
+	buf[out] = 0;
+	return buf;
+}
+
+static bool rootfs_fallback_allowed(const char *raw) {
+	char norm[C64_PATH_LIMIT];
+	const char *path = normalize_prefix_path(raw, norm);
 	static const char *const host_only[] = {"/proc", "/sys", "/dev",     "/tmp",     "/run",
 											"/home", "/root", "/var/run", "/var/tmp", "/mnt",
 											"/media"};
@@ -56,7 +93,9 @@ static bool rootfs_fallback_allowed(const char *path) {
 	return true;
 }
 
-static bool overlay_lib_path(const char *path) {
+static bool overlay_lib_path(const char *raw) {
+	char norm[C64_PATH_LIMIT];
+	const char *path = normalize_prefix_path(raw, norm);
 	static const char *const roots[] = {"/lib", "/lib64", "/usr/lib"};
 	for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i) {
 		size_t n = strlen(roots[i]);
@@ -84,7 +123,9 @@ static bool host_path_is_foreign_elf(const char *path) {
 	return foreign;
 }
 
-static bool overlay(const char *path) {
+static bool overlay(const char *raw) {
+	char norm[C64_PATH_LIMIT];
+	const char *path = normalize_prefix_path(raw, norm);
 	/* Fonts and fontconfig rules are architecture-independent; prefer the host
 		desktop installation (CJK/emoji/locale rules and /var/cache/fontconfig)
 		and fall back to the guest rootfs only when absent on the host. */
@@ -101,14 +142,24 @@ static bool overlay(const char *path) {
 	return !strncmp(path, "/etc/ld.so", 10);
 }
 
-static bool self_maps(const char *path) {
-	if (path[0] != '/' || path[1] != 'p' || strncmp(path, "/proc/", 6) != 0)
-		return false;
-	if (!strcmp(path, "/proc/self/maps") || !strcmp(path, "/proc/thread-self/maps"))
-		return true;
-	char name[64];
-	snprintf(name, sizeof(name), "/proc/%d/maps", getpid());
-	return !strcmp(path, name);
+static int guest_auxv(const c64_process *p) {
+	int fd = memfd_create("auxv", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	size_t written = 0;
+	while (written < p->auxv_size) {
+		ssize_t n = write(fd, p->auxv_data + written, p->auxv_size - written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			int err = errno;
+			close(fd);
+			return -err;
+		}
+		written += (size_t)n;
+	}
+	(void)lseek(fd, 0, SEEK_SET);
+	return fd;
 }
 
 static void maps_line(FILE *f, uint64_t start, uint64_t end, unsigned perm, bool shared,
@@ -139,12 +190,17 @@ static int guest_maps(c64_process *p) {
 		return -ENOMEM;
 	}
 	c64_vm *vm = p->vm;
+	c64_thread *t = c64_current_thread;
+	bool entered = t && t->process == p && !c64_vm_gate_held;
+	if (entered)
+		c64_gate_enter_shared(p, t);
 	c64_vm_rdlock(vm);
 	size_t i = 0, s = 0;
 	while (i < vm->count || s < p->sparse_count) {
 		uint64_t page = i < vm->count ? vm->pages[i]->number * C64_PAGE_SIZE : UINT64_MAX;
 		if (s < p->sparse_count && p->sparse[s].start < page) {
-			maps_line(f, p->sparse[s].start, p->sparse[s].end, p->sparse[s].perm, false, nullptr);
+			maps_line(f, p->sparse[s].start, p->sparse[s].end, p->sparse[s].perm,
+						p->sparse[s].file != nullptr, nullptr);
 			++s;
 			continue;
 		}
@@ -167,6 +223,8 @@ static int guest_maps(c64_process *p) {
 		i = j;
 	}
 	c64_vm_rdunlock(vm);
+	if (entered)
+		c64_gate_leave_shared(t);
 	bool ok = fflush(f) == 0;
 	fclose(f);
 	if (!ok) {
@@ -347,6 +405,8 @@ static bool launcher_option_takes_arg(const char *opt) {
 		"--executor",
 		"--artifact-cache",
 		"--loader-repeat",
+		"--x86-64-runner",
+		"--i386-runner",
 		"--craft64-internal-image-fd",
 		"--craft64-internal-launcher",
 		"--craft64-internal-executor-control-fd",
@@ -612,15 +672,37 @@ static int guest_cmdline_fd(const c64_process *p, pid_t pid) {
 	the target file pinned until the enclosing syscall finishes. */
 int c64_desktop_proc_fd_path(c64_desktop_call *c, uint64_t dir, char path[C64_PATH_LIMIT]) {
 	const char *name = nullptr;
+	bool is_fdinfo = false;
 	if (path[0] == '/') {
-		if (path[1] == 'p' && !strncmp(path, "/proc/", 6)) {
+		if (!strcmp(path, "/dev/stdin"))
+			name = "0";
+		else if (!strcmp(path, "/dev/stdout"))
+			name = "1";
+		else if (!strcmp(path, "/dev/stderr"))
+			name = "2";
+		else if (path[1] == 'p' && !strncmp(path, "/proc/", 6)) {
 			if (!strncmp(path, "/proc/self/fd/", 14))
 				name = path + 14;
-			else {
+			else if (!strncmp(path, "/proc/thread-self/fd/", 21))
+				name = path + 21;
+			else if (!strncmp(path, "/proc/self/fdinfo/", 18)) {
+				name = path + 18;
+				is_fdinfo = true;
+			} else if (!strncmp(path, "/proc/thread-self/fdinfo/", 25)) {
+				name = path + 25;
+				is_fdinfo = true;
+			} else {
 				char prefix[64];
 				int plen = snprintf(prefix, sizeof(prefix), "/proc/%d/fd/", getpid());
 				if (plen > 0 && !strncmp(path, prefix, (size_t)plen))
 					name = path + plen;
+				else {
+					plen = snprintf(prefix, sizeof(prefix), "/proc/%d/fdinfo/", getpid());
+					if (plen > 0 && !strncmp(path, prefix, (size_t)plen)) {
+						name = path + plen;
+						is_fdinfo = true;
+					}
+				}
 			}
 		} else if (path[1] == 'd' && !strncmp(path, "/dev/fd/", 8)) {
 			name = path + 8;
@@ -647,7 +729,8 @@ int c64_desktop_proc_fd_path(c64_desktop_call *c, uint64_t dir, char path[C64_PA
 	if (fd < 0)
 		return -ENOENT;
 	char buf[C64_PATH_LIMIT];
-	int n = snprintf(buf, sizeof(buf), "/proc/self/fd/%d%s", fd, end);
+	int n = snprintf(buf, sizeof(buf), is_fdinfo ? "/proc/self/fdinfo/%d%s" : "/proc/self/fd/%d%s",
+					fd, end);
 	if (n < 0 || (size_t)n >= sizeof(buf))
 		return -ENAMETOOLONG;
 	memcpy(path, buf, (size_t)n + 1);
@@ -674,7 +757,8 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 			}
 		}
 	}
-	if (c->scratch_fd < 0 && c64_desktop_parse_proc_leaf(c, dir, path, "cmdline", &proc_pid, &proc_self)) {
+	if (follow && c->scratch_fd < 0 &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "cmdline", &proc_pid, &proc_self)) {
 		int fd = guest_cmdline_fd(p, proc_pid);
 		if (fd >= 0) {
 			c->scratch_fd = fd;
@@ -682,8 +766,18 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 			return 0;
 		}
 	}
-	if (self_maps(path) && c->scratch_fd < 0) {
+	if (follow && c->scratch_fd < 0 &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "maps", &proc_pid, &proc_self) && proc_self) {
 		int fd = guest_maps(p);
+		if (fd < 0)
+			return fd;
+		c->scratch_fd = fd;
+		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+		return 0;
+	}
+	if (follow && c->scratch_fd < 0 && p->auxv_data && p->auxv_size &&
+		c64_desktop_parse_proc_leaf(c, dir, path, "auxv", &proc_pid, &proc_self) && proc_self) {
+		int fd = guest_auxv(p);
 		if (fd < 0)
 			return fd;
 		c->scratch_fd = fd;
@@ -745,14 +839,18 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 }
 
 int c64_desktop_dir(c64_desktop_call *call, uint64_t guest, const char *path) {
-	return *path == '/' || (int)guest == AT_FDCWD ? AT_FDCWD : c64_desktop_fd(call, guest);
+	return (path && *path == '/') || (int)guest == AT_FDCWD ? AT_FDCWD : c64_desktop_fd(call, guest);
 }
 
 
 int64_t c64_desktop_proc_fd_entries(c64_process *p, int fd, uint64_t out, size_t capacity) {
+	pthread_mutex_lock(&p->fd_lock);
 	off_t pos = lseek(fd, 0, SEEK_CUR);
-	if (pos < 0)
-		return -errno;
+	if (pos < 0) {
+		int err = errno;
+		pthread_mutex_unlock(&p->fd_lock);
+		return -err;
+	}
 	uint8_t buf[8192] = {0};
 	size_t used = 0;
 	if (capacity > sizeof(buf))
@@ -770,8 +868,10 @@ int64_t c64_desktop_proc_fd_entries(c64_process *p, int fd, uint64_t out, size_t
 		}
 		size_t len = strlen(name) + 1, rec = (19 + len + 7) & ~(size_t)7;
 		if (rec > capacity - used) {
-			if (!used)
+			if (!used) {
+				pthread_mutex_unlock(&p->fd_lock);
 				return -EINVAL;
+			}
 			break;
 		}
 		uint8_t *entry = buf + used;
@@ -783,6 +883,7 @@ int64_t c64_desktop_proc_fd_entries(c64_process *p, int fd, uint64_t out, size_t
 		used += rec;
 		++pos;
 	}
+	pthread_mutex_unlock(&p->fd_lock);
 	if (used && c64_copyout(p, out, buf, used))
 		return -EFAULT;
 	return lseek(fd, pos, SEEK_SET) < 0 ? -errno : (int64_t)used;

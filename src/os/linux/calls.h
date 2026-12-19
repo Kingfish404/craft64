@@ -9,6 +9,7 @@ c64_linux_call c64_getcwd, c64_dup, c64_dup3, c64_fcntl, c64_unlinkat, c64_statf
 	c64_statx, c64_ioctl, c64_sysinfo, c64_uname, c64_affinity, c64_prctl, c64_prlimit,
 	c64_exit_task, c64_robust_list, c64_get_robust_list, c64_futex, c64_sigaction, c64_sigmask, c64_altstack, c64_tgkill,
 	c64_mremap, c64_madvise, c64_clock_getres, c64_nanosleep, c64_clock_nanosleep, c64_gettimeofday;
+int64_t c64_altstack_at(c64_process *p, const uint64_t a[6], uint64_t sp);
 int64_t c64_fd_metadata(c64_process *p, int host, bool pipe, uint64_t address, bool extended);
 int64_t c64_fd_filesystem(c64_process *p, int host, uint64_t address);
 int64_t c64_copyout(c64_process *p, uint64_t address, const void *data, size_t size);

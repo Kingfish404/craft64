@@ -226,6 +226,10 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	uint64_t staged = timing ? c64_monotonic_ns() : 0;
 	/* Point of no return: commit the new guest image in place. */
+	if (p->vfork_pipe_fd >= 0) {
+		close(p->vfork_pipe_fd);
+		p->vfork_pipe_fd = -1;
+	}
 	if (p->cmdline_fd >= 0)
 		close(p->cmdline_fd);
 	p->cmdline_fd = new_cmdline_fd;
@@ -281,6 +285,9 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	(void)prctl(PR_SET_NAME, p->name, 0, 0, 0);
 	p->heap_floor = img.heap;
 	p->brk = img.heap;
+	p->brk_anon_id = 0;
+	if (p->mdwe_flags & 2u) /* PR_MDWE_NO_INHERIT */
+		p->mdwe_flags = 0;
 	uint64_t mmap_base = img.mmap_base ? img.mmap_base : c64_elf_mmap_base(img.heap, 0);
 	p->mmap_floor = mmap_base;
 	p->mmap_cursor = mmap_base;
@@ -310,6 +317,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	p->vm = new_vm;
 	cur->engine->vm = new_vm;
 	c64_vm_destroy(old_vm);
+	c64_process_capture_auxv(p, new_sp);
 	uint64_t released = timing ? c64_monotonic_ns() : 0;
 	c64_engine_reset_interp_cache(cur->engine);
 	cur->engine->context = (c64_guest_context){.pc = {img.pc}, .sp = new_sp};

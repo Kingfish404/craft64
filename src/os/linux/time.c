@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "os/linux/calls.h"
+#include "os/linux/desktop_memory.h"
 #include "runtime/executor/executor.h"
 #include "core/base/endian.h"
 #include "core/host/linux/host.h"
@@ -50,9 +51,17 @@ int64_t c64_clock_getres(c64_process *p, const uint64_t a[6]) {
 	return a[1] ? c64_copyout(p, a[1], res, sizeof(res)) : 0;
 }
 
+static bool probe_write(c64_process *p, uint64_t addr, size_t size) {
+	if (c64_exec_probe(p->vm, addr, size, C64_ACCESS_WRITE, 1, nullptr) == C64_OK)
+		return true;
+	return p->desktop && p->sparse_count &&
+			c64_sparse_materialize_range(p, addr, size, C64_ACCESS_WRITE) &&
+			c64_exec_probe(p->vm, addr, size, C64_ACCESS_WRITE, 1, nullptr) == C64_OK;
+}
+
 int64_t c64_gettimeofday(c64_process *p, const uint64_t a[6]) {
 	const uint8_t zone[8] = {0};
-	if (a[1] && c64_exec_probe(p->vm, a[1], 8, C64_ACCESS_WRITE, 1, nullptr) != C64_OK)
+	if (a[1] && !probe_write(p, a[1], 8))
 		return -C64_EFAULT;
 	if (a[0]) {
 		uint8_t time[16];
@@ -119,18 +128,18 @@ bool c64_random_bytes(c64_process *p, uint8_t *data, size_t size) {
 }
 
 int64_t c64_getrandom(c64_process *p, const uint64_t a[6]) {
-	if (a[1] > C64_IO_LIMIT || a[2] > 7 || (a[2] & 6) == 6)
+	if ((!p->desktop && a[1] > C64_IO_LIMIT) || a[2] > 7 || (a[2] & 6) == 6)
 		return -C64_EINVAL;
-	size_t size = (size_t)a[1];
+	size_t size = a[1] > C64_IO_LIMIT ? C64_IO_LIMIT : (size_t)a[1];
 	if (!size)
 		return 0;
-	if (c64_exec_probe(p->vm, a[0], size, C64_ACCESS_WRITE, 1, nullptr) != C64_OK)
+	if (!probe_write(p, a[0], size))
 		return -C64_EFAULT;
 	uint8_t *buf = malloc(size);
 	if (!buf)
 		return -C64_ENOMEM;
 	int64_t result = random_read(p, buf, size, (unsigned)a[2]);
-	if (result > 0 && c64_exec_write(p->vm, a[0], buf, (size_t)result, nullptr) != C64_OK)
+	if (result > 0 && c64_copyout(p, a[0], buf, (size_t)result))
 		result = -C64_EFAULT;
 	free(buf);
 	return result;

@@ -244,9 +244,9 @@ static bool sve_int_arith(c64_exec_state *e, c64_helper *h, uint32_t w, bool *ok
 				else if (op3 == 3u)
 					r = d - n * m;
 				else if (op3 == 6u)
-					r = m + d * n;
+					r = n + d * m;
 				else
-					r = m - d * n;
+					r = n - d * m;
 				z_put(&res, i, esz, r);
 			}
 			c->v[rd] = res;
@@ -584,11 +584,11 @@ static bool sve_int_unary_reduce(c64_exec_state *e, c64_helper *h, uint32_t w, b
 				continue;
 			uint64_t a = z_lane(vn, i, esz), r = 0;
 			if (op == 0u)
-				r = sve_rev_bytes(a, esz, 2u);
+				r = sve_rev_subelems(a, esz, 1u);
 			else if (op == 1u)
-				r = sve_rev_bytes(a, esz, 4u);
+				r = sve_rev_subelems(a, esz, 2u);
 			else if (op == 2u)
-				r = sve_rev_bytes(a, esz, 8u);
+				r = sve_rev_subelems(a, esz, 4u);
 			else
 				r = sve_rbit(a, bits);
 			z_put(&res, i, esz, r);

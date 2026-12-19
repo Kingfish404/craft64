@@ -207,13 +207,17 @@ static int host_protection(unsigned permissions) {
 	return prot;
 }
 
-void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions) {
+bool c64_direct_protect_try(c64_vm *vm, c64_guest_range range, unsigned permissions) {
 	c64_direct_va *d = &vm->direct;
 	uint64_t ap = c64_vm_aperture(vm);
 	if (!d->mapping || range.start.value >= ap)
-		return;
+		return true;
 	uint64_t len = range.size.value > ap - range.start.value ? ap - range.start.value : range.size.value;
-	if (mprotect((void *)(d->bias + range.start.value), len, host_protection(permissions)))
+	return mprotect((void *)(d->bias + range.start.value), len, host_protection(permissions)) == 0;
+}
+
+void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions) {
+	if (!c64_direct_protect_try(vm, range, permissions))
 		c64_direct_close(vm, true);
 }
 
@@ -755,6 +759,12 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 	return true;
 }
 #else
+bool c64_direct_protect_try(c64_vm *vm, c64_guest_range range, unsigned permissions) {
+	(void)vm;
+	(void)range;
+	(void)permissions;
+	return true;
+}
 void c64_direct_protect(c64_vm *vm, c64_guest_range range, unsigned permissions) {
 	(void)vm;
 	(void)range;

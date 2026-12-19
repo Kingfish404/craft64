@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/openat2.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/rseq.h>
+#include <sys/sem.h>
 #include <stdlib.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -626,6 +628,298 @@ static void demand_private_and_vdso(void) {
 	close(fd);
 }
 
+static volatile uint64_t abi_fault_esr;
+static void *volatile abi_fault_page;
+static volatile int abi_altstack_flags_in_handler;
+
+static void esr_segv_handler(int sig, siginfo_t *info, void *uctx) {
+	(void)sig;
+	(void)info;
+	stack_t cur_ss = {0};
+	if (sigaltstack(NULL, &cur_ss) == 0)
+		abi_altstack_flags_in_handler = cur_ss.ss_flags;
+	ucontext_t *uc = (ucontext_t *)uctx;
+	const uint8_t *p = uc->uc_mcontext.__reserved;
+	const uint8_t *end = p + sizeof(uc->uc_mcontext.__reserved);
+	while (p + 8 <= end) {
+		uint32_t magic = 0, sz = 0;
+		memcpy(&magic, p, 4);
+		memcpy(&sz, p + 4, 4);
+		if (!magic || !sz)
+			break;
+		if (magic == 0x45535201u && sz >= 16u && p + 16 <= end) {
+			uint64_t esr = 0;
+			memcpy(&esr, p + 8, 8);
+			abi_fault_esr = esr;
+			break;
+		}
+		if (sz < 8u || (sz & 15u) || p + sz > end)
+			break;
+		p += sz;
+	}
+	if (abi_fault_page)
+		(void)mprotect((void *)abi_fault_page, 4096, PROT_READ | PROT_WRITE);
+}
+
+struct abi_robust_node {
+	struct robust_list_head head;
+	struct robust_list list;
+	_Atomic uint32_t futex;
+};
+
+static void *robust_owner_worker(void *arg) {
+	struct abi_robust_node *node = (struct abi_robust_node *)arg;
+	node->head = (struct robust_list_head){
+		.list = {.next = &node->list},
+		.futex_offset = (long)(offsetof(struct abi_robust_node, futex) -
+								offsetof(struct abi_robust_node, list)),
+		.list_op_pending = NULL,
+	};
+	node->list.next = &node->head.list;
+	pid_t tid = (pid_t)syscall(SYS_gettid);
+	atomic_store(&node->futex, (uint32_t)tid);
+	assert(syscall(SYS_set_robust_list, &node->head, sizeof(node->head)) == 0);
+	return NULL;
+}
+
+static void linux_abi_regressions(void) {
+	/* 1. mmap: MAP_SHARED|MAP_ANONYMOUS across fork, MAP_SHARED_VALIDATE, PROT_BTI, PROT_SEM, MAP_HUGETLB. */
+	uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	assert(sh != MAP_FAILED);
+	*sh = 0x11223344u;
+	pid_t fp = fork();
+	assert(fp >= 0);
+	if (fp == 0) {
+		assert(*sh == 0x11223344u);
+		*sh = 0x55667788u;
+		_exit(0);
+	}
+	int st = 0;
+	assert(waitpid(fp, &st, 0) == fp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	assert(*sh == 0x55667788u);
+	assert(madvise(sh, 4096, MADV_DONTNEED) == 0);
+	assert(*sh == 0x55667788u);
+	assert(munmap(sh, 4096) == 0);
+
+	void *sv = (void *)syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE | 0x08 | 0x10,
+								0x03 /* MAP_SHARED_VALIDATE */ | MAP_ANONYMOUS, -1, 0);
+	assert(sv != MAP_FAILED);
+	assert(munmap(sv, 4096) == 0);
+	errno = 0;
+	long bad_sv = syscall(SYS_mmap, NULL, 4096, PROT_READ, 0x03 | MAP_ANONYMOUS | 0x200000, -1, 0);
+	assert(bad_sv == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	long huge = syscall(SYS_mmap, NULL, 4096, PROT_READ | PROT_WRITE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+	assert(huge == -1 && errno == ENOMEM);
+
+	/* 2. madvise: MADV_DONTNEED_LOCKED (24), MADV_WIPEONFORK (18), MADV_DONTFORK (10), brk heap. */
+	uint8_t *mp = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(mp != MAP_FAILED);
+	memset(mp, 0x5a, 8192);
+	assert(madvise(mp, 4096, 24 /* MADV_DONTNEED_LOCKED */) == 0);
+	assert(mp[0] == 0 && mp[4095] == 0 && mp[4096] == 0x5a);
+	memset(mp, 0xaa, 4096);
+	assert(madvise(mp, 4096, 18 /* MADV_WIPEONFORK */) == 0);
+	assert(madvise(mp + 4096, 4096, 10 /* MADV_DONTFORK */) == 0);
+	fp = fork();
+	assert(fp >= 0);
+	if (fp == 0) {
+		assert(mp[0] == 0 && mp[4095] == 0);
+		unsigned char vec = 0;
+		errno = 0;
+		assert(mincore(mp + 4096, 4096, &vec) == -1 && errno == ENOMEM);
+		_exit(0);
+	}
+	assert(waitpid(fp, &st, 0) == fp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	assert(mp[0] == 0xaa && mp[4096] == 0x5a);
+	assert(munmap(mp, 8192) == 0);
+
+	/* 3. mremap MREMAP_DONTUNMAP + PROT_NONE + pkey_mprotect(-1). */
+	uint8_t *mr = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(mr != MAP_FAILED);
+	memcpy(mr, "MREMAP!", 7);
+	uint8_t *mr2 = (uint8_t *)syscall(SYS_mremap, mr, 4096, 4096, MREMAP_MAYMOVE | 4 /* MREMAP_DONTUNMAP */);
+	assert(mr2 != MAP_FAILED && mr2 != mr);
+	assert(memcmp(mr2, "MREMAP!", 7) == 0 && mr[0] == 0);
+	assert(mprotect(mr2, 4096, PROT_NONE) == 0);
+	uint8_t *mr3 = (uint8_t *)syscall(SYS_mremap, mr2, 4096, 8192, MREMAP_MAYMOVE);
+	assert(mr3 != MAP_FAILED);
+	assert(syscall(288 /* pkey_mprotect */, mr3, 8192, PROT_READ | PROT_WRITE, -1) == 0);
+	assert(memcmp(mr3, "MREMAP!", 7) == 0);
+	assert(munmap(mr, 4096) == 0 && munmap(mr3, 8192) == 0);
+
+	/* 4. semctl struct semid_ds (88B ABI, no overflow) + IPC_INFO + IPC_64. */
+	int semid = semget(IPC_PRIVATE, 3, IPC_CREAT | 0600);
+	assert(semid >= 0);
+	struct {
+		struct semid_ds ds;
+		uint64_t canary[4];
+	} sem_box;
+	memset(&sem_box, 0, sizeof(sem_box));
+	for (int i = 0; i < 4; ++i)
+		sem_box.canary[i] = UINT64_C(0xdeadbeefcafebabe);
+	assert(semctl(semid, 0, IPC_STAT, &sem_box.ds) == 0);
+	assert(sem_box.ds.sem_nsems == 3);
+	for (int i = 0; i < 4; ++i)
+		assert(sem_box.canary[i] == UINT64_C(0xdeadbeefcafebabe));
+	struct seminfo sinfo = {0};
+	assert(semctl(semid, 0, IPC_INFO, &sinfo) >= 0);
+	assert(semctl(semid, 0, IPC_RMID) == 0);
+
+	/* 5. vmsplice write-end & read-end (zero UAF corruption). */
+	int vpipe[2];
+	assert(pipe2(vpipe, O_CLOEXEC) == 0);
+	char vtx[64] = "vmsplice-integrity-payload-0123456789";
+	struct iovec viov_w = {.iov_base = vtx, .iov_len = strlen(vtx)};
+	assert(vmsplice(vpipe[1], &viov_w, 1, 0) == (ssize_t)strlen(vtx));
+	char vrx[64] = {0};
+	struct iovec viov_r = {.iov_base = vrx, .iov_len = strlen(vtx)};
+	assert(vmsplice(vpipe[0], &viov_r, 1, 0) == (ssize_t)strlen(vtx));
+	assert(strcmp(vrx, vtx) == 0);
+
+	/* 6. ppoll multi-fd with invalid fd must return immediately with POLLNVAL (never hang). */
+	struct pollfd pfds[2] = {
+		{.fd = vpipe[0], .events = POLLIN},
+		{.fd = 777, .events = POLLIN},
+	};
+	assert(ppoll(pfds, 2, NULL, NULL) == 1);
+	assert(pfds[0].revents == 0 && pfds[1].revents == POLLNVAL);
+	close(vpipe[0]);
+	close(vpipe[1]);
+
+	/* 7. /proc/self/auxv & prctl(PR_GET_AUXV) match AArch64 AT_PAGESZ == 4096. */
+	uint64_t aux_file[64] = {0}, aux_prctl[64] = {0};
+	int afd = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
+	assert(afd >= 0);
+	ssize_t an = read(afd, aux_file, sizeof(aux_file));
+	close(afd);
+	assert(an >= 16 && (an % 16) == 0);
+	long pn = prctl(0x41555856 /* PR_GET_AUXV */, aux_prctl, sizeof(aux_prctl), 0, 0);
+	assert(pn == an && memcmp(aux_file, aux_prctl, (size_t)an) == 0);
+	int saw_pagesz = 0;
+	for (ssize_t i = 0; i + 16 <= an; i += 16) {
+		if (aux_file[i / 8] == AT_PAGESZ) {
+			assert(aux_file[i / 8 + 1] == 4096u);
+			saw_pagesz = 1;
+		}
+	}
+	assert(saw_pagesz);
+
+	/* 8. /proc/self/fd works after fork(), pipe2 rejects AArch64 O_LARGEFILE, vfs bad fd returns EBADF,
+		fanotify_mark(NULL) does not crash, capget(NULL) fills version, PR_SET_MDWE emulated. */
+	int bad_pipe[2] = {-1, -1};
+	errno = 0;
+	assert(syscall(SYS_pipe2, bad_pipe, 0x20000 /* AArch64 O_LARGEFILE */) == -1 && errno == EINVAL);
+	errno = 0;
+	assert(ioctl(999, 0xdeadbeefUL, 0) == -1 && errno == EBADF);
+	errno = 0;
+	assert(fcntl(999, 999, 0) == -1 && errno == EBADF);
+	errno = 0;
+	assert(syscall(SYS_fanotify_mark, 999, 1, 1, AT_FDCWD, NULL) == -1 && errno == EBADF);
+
+	struct __user_cap_header_struct ch = {.version = 0, .pid = 0};
+	assert(syscall(SYS_capget, &ch, NULL) == 0);
+	assert(ch.version == _LINUX_CAPABILITY_VERSION_3);
+
+	fp = fork();
+	assert(fp >= 0);
+	if (fp == 0) {
+		int pfd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		assert(pfd_dir >= 0);
+		int probe_pipe[2];
+		assert(pipe2(probe_pipe, O_CLOEXEC) == 0);
+		char num[16];
+		snprintf(num, sizeof(num), "%d", probe_pipe[1]);
+		int duped = openat(pfd_dir, num, O_WRONLY | O_CLOEXEC);
+		assert(duped >= 0);
+		assert(write(duped, "Z", 1) == 1);
+		char ch_rx = 0;
+		assert(read(probe_pipe[0], &ch_rx, 1) == 1 && ch_rx == 'Z');
+		close(duped);
+		close(probe_pipe[0]);
+		close(probe_pipe[1]);
+		close(pfd_dir);
+		/* Emulated PR_SET_MDWE must refuse RWX mmap without breaking JIT execution. */
+		assert(prctl(65 /* PR_SET_MDWE */, 1, 0, 0, 0) == 0);
+		assert(prctl(66 /* PR_GET_MDWE */, 0, 0, 0, 0) == 1);
+		errno = 0;
+		assert(mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+					MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED &&
+				errno == EACCES);
+		_exit(0);
+	}
+	assert(waitpid(fp, &st, 0) == fp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+	/* 9. Sparse futex (untouched 8 MiB private anonymous mapping) must not EFAULT. */
+	uint32_t *sp_futex = mmap(NULL, 8u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(sp_futex != MAP_FAILED);
+	assert(syscall(SYS_futex, sp_futex + 1024, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0) == 0);
+	assert(munmap(sp_futex, 8u << 20) == 0);
+
+	/* 10. Robust list exit processing sets FUTEX_OWNER_DIED. */
+	struct abi_robust_node rnode = {0};
+	pthread_t rth;
+	assert(pthread_create(&rth, NULL, robust_owner_worker, &rnode) == 0);
+	assert(pthread_join(rth, NULL) == 0);
+	assert((atomic_load(&rnode.futex) & FUTEX_OWNER_DIED) != 0);
+
+	/* 11. SA_RESTART transparently restarts read() interrupted by a signal. */
+	int rpipe[2];
+	assert(pipe2(rpipe, O_CLOEXEC) == 0);
+	struct sigaction sa_rst = {0}, old_rst = {0};
+	sa_rst.sa_handler = signal_handler;
+	sa_rst.sa_flags = SA_RESTART;
+	assert(sigemptyset(&sa_rst.sa_mask) == 0);
+	assert(sigaction(SIGUSR1, &sa_rst, &old_rst) == 0);
+	delivered = 0;
+	fp = fork();
+	assert(fp >= 0);
+	if (fp == 0) {
+		close(rpipe[0]);
+		struct timespec d = {.tv_sec = 0, .tv_nsec = 20000000};
+		nanosleep(&d, NULL);
+		(void)kill(getppid(), SIGUSR1);
+		nanosleep(&d, NULL);
+		assert(write(rpipe[1], "OK", 2) == 2);
+		close(rpipe[1]);
+		_exit(0);
+	}
+	close(rpipe[1]);
+	char rok[2] = {0};
+	assert(read(rpipe[0], rok, 2) == 2 && rok[0] == 'O' && rok[1] == 'K');
+	assert(delivered == SIGUSR1);
+	close(rpipe[0]);
+	assert(waitpid(fp, &st, 0) == fp && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	assert(sigaction(SIGUSR1, &old_rst, NULL) == 0);
+
+	/* 12. esr_context (ESR_MAGIC + WnR bit 6) & sigaltstack(SS_AUTODISARM). */
+	void *alt_mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void *ro_page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(alt_mem != MAP_FAILED && ro_page != MAP_FAILED);
+	stack_t ss_new = {.ss_sp = alt_mem, .ss_size = 65536, .ss_flags = (int)0x80000000u /* SS_AUTODISARM */};
+	stack_t ss_old = {0};
+	assert(sigaltstack(&ss_new, &ss_old) == 0);
+	struct sigaction sa_esr = {0}, old_segv = {0};
+	sa_esr.sa_sigaction = esr_segv_handler;
+	sa_esr.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	assert(sigemptyset(&sa_esr.sa_mask) == 0);
+	assert(sigaction(SIGSEGV, &sa_esr, &old_segv) == 0);
+	abi_fault_esr = 0;
+	abi_fault_page = ro_page;
+	abi_altstack_flags_in_handler = 0;
+	*(volatile uint32_t *)ro_page = 0x12345678u;
+	assert(*(volatile uint32_t *)ro_page == 0x12345678u);
+	assert((abi_fault_esr & (UINT64_C(1) << 6)) != 0); /* WnR == 1 for write fault */
+	assert((abi_altstack_flags_in_handler & SS_DISABLE) != 0); /* disarmed inside handler */
+	stack_t ss_after = {0};
+	assert(sigaltstack(NULL, &ss_after) == 0);
+	assert(ss_after.ss_sp == alt_mem && !(ss_after.ss_flags & SS_DISABLE)); /* re-armed on sigreturn */
+	assert(sigaction(SIGSEGV, &old_segv, NULL) == 0);
+	assert(sigaltstack(&ss_old, NULL) == 0);
+	assert(munmap(ro_page, 4096) == 0 && munmap(alt_mem, 65536) == 0);
+}
+
 int main(int argc, char **argv) {
 	if (argc == 2 && !strcmp(argv[1], "peer-child")) {
 		char b = 0;
@@ -930,6 +1224,7 @@ int main(int argc, char **argv) {
 		assert(sigaction(SIGCHLD, &old_chld, NULL) == 0);
 		assert(sigprocmask(SIG_SETMASK, &saved_mask, NULL) == 0);
 	}
+	linux_abi_regressions();
 	puts("Desktop threads, fork/exec, descriptor passing, shared mappings and epoll passed");
 	return 0;
 }

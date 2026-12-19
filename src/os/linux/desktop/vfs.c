@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "core/base/endian.h"
 #ifdef __linux__
 #include <fcntl.h>
 #include <limits.h>
@@ -271,8 +272,13 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 	case 45:
 		return c64_host_result(truncate(path, (off_t)a[1]));
 	case 48:
+		return c64_host_result(faccessat(dir, path, (int)a[2], 0));
 	case 439:
-		return c64_host_result(faccessat(dir, path, (int)a[2], nr == 439 ? (int)a[3] : 0));
+#ifdef SYS_faccessat2
+		return c64_host_result(syscall(SYS_faccessat2, dir, path, (int)a[2], (int)a[3]));
+#else
+		return c64_host_result(faccessat(dir, path, (int)a[2], (int)a[3]));
+#endif
 	case 49:
 		return c64_host_result(chdir(path));
 	case 53:
@@ -284,7 +290,7 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 			p, openat(dir, path, c64_open_flags((unsigned)a[2]) | O_CLOEXEC, (mode_t)a[3]),
 			(a[2] & C64_O_CLOEXEC) != 0, 0);
 	case 78: {
-		if (!a[3])
+		if ((int64_t)a[3] <= 0)
 			return -EINVAL;
 		size_t size = a[3] < sizeof(other) ? (size_t)a[3] : sizeof(other);
 		ssize_t n;
@@ -346,8 +352,13 @@ static int64_t control(c64_desktop_call *c, int fd, const uint64_t a[6]) {
 		static_assert(sizeof(lock) == 32);
 		if (!c64_desktop_read(c->p, a[2], &lock, sizeof(lock)))
 			return -EFAULT;
-		if (fcntl(fd, cmd, &lock) < 0)
-			return -errno;
+		int64_t rc;
+		if (cmd == F_SETLKW || cmd == F_OFD_SETLKW)
+			C64_RETRY_INTR(rc, c->p, fcntl(fd, cmd, &lock));
+		else
+			rc = c64_host_result(fcntl(fd, cmd, &lock));
+		if (rc < 0)
+			return rc;
 		return cmd == F_GETLK || cmd == F_OFD_GETLK ? c64_copyout(c->p, a[2], &lock, sizeof(lock)) : 0;
 	}
 	case F_SETOWN_EX:
@@ -522,7 +533,7 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		const char *parg = nullptr;
 		int dir = AT_FDCWD;
 		if (a[4]) {
-			int err = c64_desktop_path(c, a[3], a[4], true, path);
+			int err = c64_desktop_path(c, a[3], a[4], !(a[1] & 0x04u), path);
 			if (err)
 				return err;
 			dir = c64_desktop_dir(c, a[3], path);
@@ -692,20 +703,115 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 82:
 	case 83:
 	case 84:
+	case 44:
+	case 80: {
+		fd = c64_desktop_fd(c, a[0]);
+		if (fd < 0) {
+			pthread_mutex_lock(&p->fd_lock);
+			c64_file *f = c64_fd_get(p, a[0]);
+			bool is_pipe = f && f->pipe != nullptr;
+			bool exists = f != nullptr;
+			pthread_mutex_unlock(&p->fd_lock);
+			if (!exists)
+				return -EBADF;
+			if (nr == 80)
+				return c64_fd_metadata(p, -1, is_pipe, a[1], false);
+			uint8_t b[120] = {0};
+			c64_store_le64(b, is_pipe ? 0x50495045u : 0x63663634u);
+			c64_store_le64(b + 8, C64_PAGE_SIZE);
+			c64_store_le64(b + 64, 255);
+			c64_store_le64(b + 72, C64_PAGE_SIZE);
+			return c64_copyout(p, a[1], b, sizeof(b));
+		}
+		break;
+	}
 	case 213:
 	case 267:
 	case 268:
 		fd = c64_desktop_fd(c, a[0]);
 		break;
-	case 227: /* msync */
-		if ((a[0] & (C64_PAGE_SIZE - 1)) || (a[2] & ~(uint64_t)(MS_ASYNC | MS_SYNC | MS_INVALIDATE)))
+	case 227: { /* msync */
+		if ((a[0] & (C64_PAGE_SIZE - 1)) || (a[2] & ~(uint64_t)(MS_ASYNC | MS_SYNC | MS_INVALIDATE)) ||
+			((a[2] & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC)))
 			return -EINVAL;
-		return 0;
+		if (!a[1])
+			return 0;
+		if (a[1] > UINT64_MAX - (C64_PAGE_SIZE - 1))
+			return -ENOMEM;
+		uint64_t len = (a[1] + C64_PAGE_SIZE - 1) & ~UINT64_C(4095);
+		if (a[0] >= p->vm->limit || len > p->vm->limit - a[0])
+			return -ENOMEM;
+		c64_thread *t = c64_current_thread;
+		bool entered = t && t->process == p && !c64_vm_gate_held;
+		if (entered)
+			c64_gate_enter_shared(p, t);
+		c64_vm_rdlock(p->vm);
+		uint64_t pages = len / C64_PAGE_SIZE;
+		uint64_t first_pg = a[0] / C64_PAGE_SIZE;
+		bool ok = true;
+		for (uint64_t k = 0; k < pages; ++k) {
+			uint64_t pg = first_pg + k;
+			c64_page *page = c64_translate_page(p->vm, pg);
+			if (page) {
+				if ((a[2] & MS_SYNC) && c64_page_shared(page) && page->shared_host)
+					(void)msync(page->shared_host, C64_PAGE_SIZE, MS_SYNC);
+			} else {
+				uint64_t va = pg * C64_PAGE_SIZE;
+				size_t si = c64_sparse_next(p, va);
+				if (si >= p->sparse_count || p->sparse[si].start > va) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		c64_vm_rdunlock(p->vm);
+		if (entered)
+			c64_gate_leave_shared(t);
+		return ok ? 0 : -ENOMEM;
+	}
 	case 228: /* mlock */
 	case 229: /* munlock */
+	case 284: /* mlock2 */ {
+		if (nr == 284 && (a[2] & ~UINT64_C(1))) /* MLOCK_ONFAULT */
+			return -EINVAL;
+		if (!a[1])
+			return 0;
+		uint64_t start = a[0] & ~UINT64_C(4095);
+		uint64_t off = a[0] - start;
+		if (a[1] > UINT64_MAX - off - (C64_PAGE_SIZE - 1))
+			return -ENOMEM;
+		uint64_t len = (a[1] + off + C64_PAGE_SIZE - 1) & ~UINT64_C(4095);
+		if (start >= p->vm->limit || len > p->vm->limit - start)
+			return -ENOMEM;
+		c64_thread *t = c64_current_thread;
+		bool entered = t && t->process == p && !c64_vm_gate_held;
+		if (entered)
+			c64_gate_enter_shared(p, t);
+		c64_vm_rdlock(p->vm);
+		uint64_t pages = len / C64_PAGE_SIZE;
+		uint64_t first_pg = start / C64_PAGE_SIZE;
+		bool ok = true;
+		for (uint64_t k = 0; k < pages; ++k) {
+			uint64_t pg = first_pg + k;
+			if (!c64_translate_page(p->vm, pg)) {
+				uint64_t va = pg * C64_PAGE_SIZE;
+				size_t si = c64_sparse_next(p, va);
+				if (si >= p->sparse_count || p->sparse[si].start > va) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		c64_vm_rdunlock(p->vm);
+		if (entered)
+			c64_gate_leave_shared(t);
+		return ok ? 0 : -ENOMEM;
+	}
 	case 230: /* mlockall */
+		if (!a[0] || (a[0] & ~UINT64_C(7))) /* MCL_CURRENT|MCL_FUTURE|MCL_ONFAULT */
+			return -EINVAL;
+		return 0;
 	case 231: /* munlockall */
-	case 284: /* mlock2 */
 		return 0;
 	case 232: /* mincore */ {
 		if ((a[0] & (C64_PAGE_SIZE - 1)) || a[1] > UINT64_MAX - (C64_PAGE_SIZE - 1))
@@ -718,6 +824,10 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		uint8_t *vec = calloc((size_t)pages, 1);
 		if (!vec)
 			return -ENOMEM;
+		c64_thread *t = c64_current_thread;
+		bool entered = t && t->process == p && !c64_vm_gate_held;
+		if (entered)
+			c64_gate_enter_shared(p, t);
 		c64_vm_rdlock(p->vm);
 		uint64_t first_pg = a[0] / C64_PAGE_SIZE;
 		bool ok = true;
@@ -737,6 +847,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			}
 		}
 		c64_vm_rdunlock(p->vm);
+		if (entered)
+			c64_gate_leave_shared(t);
 		int64_t ret = ok ? (c64_copyout(p, a[2], vec, (size_t)pages) ? -EFAULT : 0) : -ENOMEM;
 		free(vec);
 		return ret;
@@ -746,9 +858,14 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 216:
 	case 222:
 	case 226:
-	case 233: {
-		if (nr == 226 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1) &&
-			!(a[2] & ~(UINT64_C(7) | UINT64_C(0x10))) && !(a[2] & 4u)) {
+	case 233:
+	case 288: { /* pkey_mprotect */
+		if (nr == 288 && (int)a[3] != -1)
+			return -EINVAL;
+		bool is_protect = nr == 226 || nr == 288;
+		if (is_protect && !(p->mdwe_flags & 1u) && !(a[0] % C64_PAGE_SIZE) &&
+			a[0] < p->vm->limit && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1) &&
+			!(a[2] & ~(UINT64_C(7) | UINT64_C(0x18))) && !(a[2] & 4u)) {
 			uint64_t psize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
 			if (!psize ||
 				c64_vm_protect_fast(p->vm, (c64_guest_range){{a[0]}, {psize}},
@@ -757,8 +874,9 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		}
 		if (nr == 233 && !(a[0] % C64_PAGE_SIZE) && a[1] <= UINT64_MAX - (C64_PAGE_SIZE - 1)) {
 			uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
-			bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 10 && a[2] <= 25);
-			if ((advisory || a[2] == 4) &&
+			bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 12 && a[2] <= 17) ||
+							(a[2] >= 20 && a[2] <= 23) || a[2] == 25;
+			if ((advisory || a[2] == 4 || a[2] == 24) &&
 				c64_vm_madvise_fast(p->vm, (c64_guest_range){{a[0]}, {msize}}, advisory) == C64_OK)
 				return 0;
 		}
@@ -776,7 +894,7 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		else if (nr == 233)
 			ret = c64_madvise(p, a);
 		else
-			ret = c64_page_call(p, a, nr == 226);
+			ret = c64_page_call(p, a, is_protect);
 		if (need_fd)
 			pthread_mutex_unlock(&p->fd_lock);
 		c64_gate_release(p);
@@ -785,6 +903,18 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	default:
 		*handled = false;
 		return 0;
+	}
+	if (fd < 0) {
+		if (nr == 25 && ((int)a[1] == F_DUPFD || (int)a[1] == F_DUPFD_CLOEXEC ||
+						(int)a[1] == F_GETFD || (int)a[1] == F_SETFD))
+			return control(c, fd, a);
+		if (nr == 29) {
+			pthread_mutex_lock(&p->fd_lock);
+			bool exists = c64_fd_get(p, a[0]) != nullptr;
+			pthread_mutex_unlock(&p->fd_lock);
+			return exists ? -ENOTTY : -EBADF;
+		}
+		return -EBADF;
 	}
 	switch (nr) {
 	case 25:
@@ -894,6 +1024,60 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			return c64_host_result(ioctl(fd, FICLONERANGE, &r));
 		}
 #endif
+		if (op == 0xc0086202UL) { /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */
+			struct {
+				uint32_t flags;
+				int32_t fd;
+			} req = {0};
+			if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
+				return -EFAULT;
+			if (ioctl(fd, op, &req) < 0)
+				return -errno;
+			int guest_fd = c64_desktop_install(p, req.fd, true, 0);
+			if (guest_fd < 0)
+				return guest_fd;
+			req.fd = guest_fd;
+			if (c64_copyout(p, a[2], &req, sizeof(req))) {
+				pthread_mutex_lock(&p->fd_lock);
+				(void)c64_fd_close(p, (unsigned)guest_fd);
+				pthread_mutex_unlock(&p->fd_lock);
+				return -EFAULT;
+			}
+			return 0;
+		}
+		if (op == 0x40086203UL) { /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */
+			struct {
+				uint32_t flags;
+				int32_t fd;
+			} req = {0};
+			if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
+				return -EFAULT;
+			int hfd = c64_desktop_fd(c, (uint64_t)(unsigned)req.fd);
+			if (hfd < 0)
+				return -EBADF;
+			req.fd = hfd;
+			return c64_host_result(ioctl(fd, op, &req));
+		}
+		if (_IOC_TYPE(op) == 'E') { /* EVDEV input devices (char major 13) */
+			struct stat st;
+			if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 13u) {
+				size_t sz = _IOC_SIZE(op);
+				unsigned dir = _IOC_DIR(op);
+				if (dir == _IOC_NONE)
+					return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
+				if (sz <= 1024u) {
+					alignas(8) uint8_t ebuf[1024] = {0};
+					if ((dir & _IOC_WRITE) && sz && !c64_desktop_read(p, a[2], ebuf, sz))
+						return -EFAULT;
+					int rc = ioctl(fd, op, ebuf);
+					if (rc < 0)
+						return -errno;
+					if ((dir & _IOC_READ) && sz && c64_copyout(p, a[2], ebuf, sz))
+						return -EFAULT;
+					return rc;
+				}
+			}
+		}
 		if (op == TIOCSCTTY || op == TIOCNOTTY || op == TCFLSH || op == TCSBRK ||
 			op == TCSBRKP || op == TCXONC || op == TIOCEXCL || op == TIOCNXCL)
 			return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
@@ -950,8 +1134,13 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			return -errno;
 		return write_in ? 0 : c64_copyout(p, a[2], buf, n);
 	}
-	case 32:
-		return c64_host_result(flock(fd, (int)a[1]));
+	case 32: {
+		int64_t rc;
+		C64_RETRY_INTR(rc, p, flock(fd, (int)a[1]));
+		return rc;
+	}
+	case 44:
+		return c64_fd_filesystem(p, fd, a[1]);
 	case 46:
 		return c64_host_result(ftruncate(fd, (off_t)a[1]));
 	case 47:
@@ -963,12 +1152,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 55:
 		return c64_host_result(fchown(fd, (uid_t)a[1], (gid_t)a[2]));
 	case 61: {
-		if (fd >= 0 && c->files[c->count - 1]->proc_fd_dir) {
-			pthread_mutex_lock(&p->fd_lock);
-			int64_t ret = c64_desktop_proc_fd_entries(p, fd, a[1], a[2]);
-			pthread_mutex_unlock(&p->fd_lock);
-			return ret;
-		}
+		if (c->files[c->count - 1]->proc_fd_dir)
+			return c64_desktop_proc_fd_entries(p, fd, a[1], a[2]);
 		size_t n = a[2] > C64_IO_LIMIT ? C64_IO_LIMIT : (size_t)a[2];
 		alignas(8) uint8_t sbuf[4096];
 		void *buf = n <= sizeof(sbuf) ? (void *)sbuf : malloc(n ? n : 1);
@@ -982,6 +1167,8 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			free(buf);
 		return ret;
 	}
+	case 80:
+		return c64_fd_metadata(p, fd, false, a[1], false);
 	case 82:
 		return c64_host_result(fsync(fd));
 	case 83:

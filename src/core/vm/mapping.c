@@ -911,6 +911,20 @@ c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range) {
 	}
 	uint64_t id = vm->pages[r.first]->anon_id;
 	unsigned perm = vm->pages[r.first]->permissions;
+	bool all_shared = true;
+	bool all_private_ro = true;
+	for (size_t i = r.first; i < r.end; ++i) {
+		if (!c64_page_shared(vm->pages[i]))
+			all_shared = false;
+		if (!vm->pages[i]->private_file)
+			all_private_ro = false;
+	}
+	/* Linux MADV_DONTNEED on MAP_SHARED / shmat / clean read-only file mappings is a
+		valid no-op that preserves backing contents. */
+	if (all_shared || all_private_ro) {
+		c64_vm_unlock(vm);
+		return C64_OK;
+	}
 	for (size_t i = r.first; i < r.end; ++i)
 		if (!id || vm->pages[i]->anon_id != id || vm->pages[i]->permissions != perm ||
 			(vm->pages[i]->shared_host && !vm->pages[i]->heap_data && !vm->pages[i]->anon_mmap)) {
@@ -1048,7 +1062,11 @@ c64_status c64_vm_protect_fast(c64_vm *vm, c64_guest_range range, unsigned perm)
 			return C64_ERR_UNSUPPORTED;
 		}
 	}
-	c64_direct_protect(vm, range, perm);
+	if (!c64_direct_protect_try(vm, range, perm)) {
+		c64_vm_unlock(vm);
+		return C64_ERR_UNSUPPORTED;
+	}
+	++vm->mapping_epoch;
 	c64_vm_mutated(vm);
 	uint64_t mut = __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED);
 	uint8_t dbits = c64_direct_perm_bits(perm, false);

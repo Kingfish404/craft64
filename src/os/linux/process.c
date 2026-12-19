@@ -24,6 +24,51 @@ static void c64_gate_destroy(c64_process *p) {
 	pthread_mutex_destroy(&p->gate_writer_lock);
 }
 
+void c64_process_capture_auxv(c64_process *p, uint64_t sp) {
+	free(p->auxv_data);
+	p->auxv_data = nullptr;
+	p->auxv_size = 0;
+	if (!p->vm || !sp || (sp & 7u))
+		return;
+	uint64_t argc = 0;
+	if (c64_vm_read(p->vm, sp, &argc, sizeof(argc), nullptr) != C64_OK || argc > 65536u)
+		return;
+	uint64_t pos = sp + (argc + 2u) * 8u;
+	for (unsigned n = 0; n < 65536u; ++n) {
+		uint64_t envp = 0;
+		if (c64_vm_read(p->vm, pos, &envp, sizeof(envp), nullptr) != C64_OK)
+			return;
+		pos += 8u;
+		if (!envp)
+			break;
+		if (n == 65535u)
+			return;
+	}
+	uint64_t start = pos;
+	size_t count = 0;
+	for (; count < 256u; ++count) {
+		uint64_t pair[2];
+		if (c64_vm_read(p->vm, pos + count * 16u, pair, sizeof(pair), nullptr) != C64_OK)
+			return;
+		if (pair[0] == 0u) {
+			++count;
+			break;
+		}
+	}
+	if (!count)
+		return;
+	size_t bytes = count * 16u;
+	uint8_t *copy = malloc(bytes);
+	if (!copy)
+		return;
+	if (c64_vm_read(p->vm, start, copy, bytes, nullptr) != C64_OK) {
+		free(copy);
+		return;
+	}
+	p->auxv_data = copy;
+	p->auxv_size = bytes;
+}
+
 void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
 						const c64_run_config *config) {
 	uint64_t mmap_base = c64_elf_mmap_base(heap, 0);
@@ -32,6 +77,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 						.root = root,
 						.exe_fd = -1,
 						.cmdline_fd = -1,
+						.vfork_pipe_fd = -1,
 						.launcher_fd = -1,
 						.x86_64_runner_fd = -1,
 						.i386_runner_fd = -1,
@@ -71,6 +117,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 		p->fds[i].file = &p->stdio[i];
 	}
 	if (p->desktop) {
+		c64_process_capture_auxv(p, c64_engine_context(engine)->sp);
 		/* Keep one read-only zeroed page above C64_STACK_TOP so aligned 16-byte
 			string scans over argv/envp never fault past the end of the stack. */
 		(void)c64_vm_map(p->vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
@@ -158,6 +205,13 @@ void c64_process_destroy(c64_process *p) {
 		free((void *)p->exe_path);
 		p->exe_path = nullptr;
 	}
+	if (p->vfork_pipe_fd >= 0) {
+		close(p->vfork_pipe_fd);
+		p->vfork_pipe_fd = -1;
+	}
+	free(p->auxv_data);
+	p->auxv_data = nullptr;
+	p->auxv_size = 0;
 	free(p->launcher_path);
 	if (p->launcher_fd >= 0) {
 		close(p->launcher_fd);

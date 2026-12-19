@@ -81,19 +81,13 @@ void c64_fast_yield_check(c64_process *p, c64_thread *t, c64_engine *e) {
 /* Handle high-frequency non-blocking and blocking syscalls directly inside
 	c64_jit_dispatch, avoiding run_thread exit, c64_desktop_syscall dispatch,
 	rseq refresh, and redundant gate/VM lock acquisitions. */
-bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
-	(void)svc;
-	c64_thread *t = opaque;
-	c64_process *p = t->process;
-	if (fast_signal_pending(t) ||
-		__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
-		return false;
-	uint64_t *a = e->context.x;
-	uint64_t nr = a[8];
+static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint64_t *a, uint64_t nr) {
 	c64_vm *vm = p->vm;
 	switch (nr) {
 	case 113: /* clock_gettime */
 	case 114: /* clock_getres */ {
+		if (p->services.clock)
+			return false;
 		struct timespec ts;
 		int rc = nr == 113 ? clock_gettime((clockid_t)a[0], &ts) : clock_getres((clockid_t)a[0], &ts);
 		if (rc < 0) {
@@ -112,7 +106,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		return true;
 	}
 	case 169: /* gettimeofday */ {
-		if (a[1])
+		if (a[1] || p->services.clock)
 			return false;
 		struct timeval tv;
 		if (gettimeofday(&tv, nullptr) < 0) {
@@ -299,6 +293,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 				if (gpfd[i].fd >= 0)
 					any_pos = true;
 			}
+			bool any_invalid = false;
 			if (any_pos) {
 				for (size_t i = 0; i < nfds; ++i) {
 					if (gpfd[i].fd < 0)
@@ -312,15 +307,21 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 					} else {
 						hpfd[i].fd = -1;
 						hpfd[i].revents = POLLNVAL;
+						any_invalid = true;
 					}
 				}
 			}
-			if (nfds == 1 && gpfd[0].fd >= 0 && hpfd[0].revents == POLLNVAL) {
-				gpfd[0].revents = POLLNVAL;
-				memcpy(pptr, gpfd, sizeof(gpfd[0]));
-				c64_fast_clear_reservation(vm);
-				a[0] = 1;
-				return true;
+			if (any_invalid) {
+				if (nfds == 1 && gpfd[0].fd >= 0) {
+					gpfd[0].revents = POLLNVAL;
+					memcpy(pptr, gpfd, sizeof(gpfd[0]));
+					c64_fast_clear_reservation(vm);
+					a[0] = 1;
+					return true;
+				}
+				for (size_t i = 0; i < npinned; ++i)
+					c64_file_release(p, pinned[i]);
+				return false;
 			}
 		}
 		bool nonblock = a[2] && ts.tv_sec == 0 && ts.tv_nsec == 0;
@@ -337,17 +338,14 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
 		}
+		if (a[2] && (rc >= 0 || rc == -EINTR) && !(p->personality & 0x04000000u)) {
+			void *tw = c64_fast_direct_ptr(vm, a[2], sizeof(ts), true);
+			if (tw)
+				memcpy(tw, &ts, sizeof(ts));
+		}
 		if (rc >= 0 && nfds) {
-			int64_t extra = 0;
-			for (size_t i = 0; i < nfds; ++i) {
-				if (gpfd[i].fd >= 0 && hpfd[i].fd < 0 && hpfd[i].revents == POLLNVAL) {
-					gpfd[i].revents = POLLNVAL;
-					++extra;
-				} else {
-					gpfd[i].revents = hpfd[i].revents;
-				}
-			}
-			rc += extra;
+			for (size_t i = 0; i < nfds; ++i)
+				gpfd[i].revents = hpfd[i].revents;
 			void *wptr = c64_fast_direct_ptr(vm, a[0], bytes, true);
 			if (wptr) {
 				memcpy(wptr, gpfd, bytes);
@@ -471,12 +469,19 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 		memcpy(&req, rptr, sizeof(req));
 		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 		c64_gate_leave_shared(t);
-		int err = clock_nanosleep(nr == 101 ? CLOCK_MONOTONIC : (clockid_t)a[0],
-									nr == 101 ? 0 : (int)a[1], &req, &rem);
+		clockid_t clk = nr == 101 ? CLOCK_MONOTONIC : (clockid_t)a[0];
+		int cflags = nr == 101 ? 0 : (int)a[1];
+		int64_t rc;
+		for (;;) {
+			rc = c64_host_result(syscall(SYS_clock_nanosleep, clk, cflags, &req, &rem));
+			if (rc != -EINTR || c64_interrupt_requested(p))
+				break;
+			if (!(cflags & TIMER_ABSTIME))
+				req = rem;
+		}
 		c64_gate_enter_shared(p, t);
 		__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-		int64_t rc = -(int64_t)err;
-		if (err == EINTR && a[idx + 1] && (nr == 101 || !(a[1] & TIMER_ABSTIME))) {
+		if (rc == -EINTR && a[idx + 1] && (nr == 101 || !(a[1] & TIMER_ABSTIME))) {
 			void *wptr = c64_fast_direct_ptr(vm, a[idx + 1], sizeof(rem), true);
 			if (wptr) {
 				memcpy(wptr, &rem, sizeof(rem));
@@ -491,12 +496,13 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	}
 	case 278: /* getrandom */ {
 #ifdef SYS_getrandom
-		if (!a[1] || a[1] > 4096)
+		if (p->services.entropy || p->services.replay_entropy || !a[1] || a[1] > 4096)
 			return false;
 		void *dst = c64_fast_direct_ptr(vm, a[0], (size_t)a[1], true);
 		if (!dst)
 			return false;
-		int64_t rc = c64_host_result(syscall(SYS_getrandom, dst, (size_t)a[1], (unsigned)a[2]));
+		int64_t rc;
+		C64_RETRY_INTR(rc, p, syscall(SYS_getrandom, dst, (size_t)a[1], (unsigned)a[2]));
 		if (rc > 0)
 			c64_fast_clear_reservation(vm);
 		a[0] = (uint64_t)rc;
@@ -647,12 +653,16 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			/* Alias waiters participate in the aperture drain. Keep every
 				other backing alive while the execution gate is dropped. */
 			for (size_t i = 0; i < cnt; ++i) {
-				bool aligned = !(wv[i].uaddr & 3u);
-				c64_page *pg = aligned ? fast_futex_page(t, vm, wv[i].uaddr) : nullptr;
+				uint64_t align_mask = (UINT64_C(1) << (wv[i].flags & 3u)) - 1u;
+				if (wv[i].uaddr & align_mask) {
+					c64_pages_free(held, pinned);
+					a[0] = (uint64_t)(int64_t)-EINVAL;
+					return true;
+				}
+				c64_page *pg = fast_futex_page(t, vm, wv[i].uaddr);
 				if (!pg) {
 					c64_pages_free(held, pinned);
-					a[0] = (uint64_t)(int64_t)(aligned ? -EFAULT : -EINVAL);
-					return true;
+					return false; /* Let slow path materialize sparse pages if present. */
 				}
 				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
 				if (!vm->direct.alias || !c64_vm_in_aperture(vm, pg->number) ||
@@ -740,8 +750,9 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	case 233: /* madvise (stop-the-world-free Direct-VA fast path) */ {
 		if ((a[0] % C64_PAGE_SIZE) || a[1] > UINT64_MAX - (C64_PAGE_SIZE - 1))
 			return false;
-		bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 10 && a[2] <= 25);
-		if (!advisory && a[2] != 4)
+		bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 12 && a[2] <= 17) ||
+						(a[2] >= 20 && a[2] <= 23) || a[2] == 25;
+		if (!advisory && a[2] != 4 && a[2] != 24)
 			return false;
 		uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
 		if (c64_vm_madvise_fast(vm, (c64_guest_range){{a[0]}, {msize}}, advisory) != C64_OK)
@@ -776,7 +787,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 			a[0] = 0;
 			return true;
 		case 51: /* PR_SVE_GET_VL */
-			a[0] = 16;
+			a[0] = 16u | (p->sve_vl_inherit ? 0x20000u : 0u);
 			return true;
 		default:
 			return false;
@@ -785,5 +796,23 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	default:
 		return c64_desktop_fast_io(p, t, e, nr);
 	}
+}
+
+bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
+	(void)svc;
+	c64_thread *t = opaque;
+	c64_process *p = t->process;
+	if (fast_signal_pending(t) || __atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+		return false;
+	uint64_t *a = e->context.x;
+	uint64_t orig_x0 = a[0], nr = a[8];
+	if (!fast_syscall_body(t, p, e, a, nr))
+		return false;
+	if ((int64_t)a[0] == -EINTR && c64_desktop_should_restart(t, nr)) {
+		a[0] = orig_x0;
+		e->context.pc.value -= 4u;
+		e->fast_syscall_yield = true;
+	}
+	return true;
 }
 #endif

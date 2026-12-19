@@ -17,6 +17,13 @@
 #include <time.h>
 #include <unistd.h>
 
+static void ensure_futex_mapped(c64_process *p, uint64_t addr, unsigned perm) {
+	if (!p->desktop || !p->sparse_count)
+		return;
+	c64_access acc = (perm & C64_PERM_WRITE) ? C64_ACCESS_WRITE : C64_ACCESS_READ;
+	(void)c64_sparse_materialize_range(p, addr, 4, acc);
+}
+
 /* Futex paths conditionally drop and regain either the gate or the VM lock. */
 static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAFETY_ANALYSIS {
 	int cmd = (int)a[1] & FUTEX_CMD_MASK;
@@ -59,29 +66,36 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 				cmd == FUTEX_UNLOCK_PI;
 	bool writes_second = cmd == FUTEX_WAKE_OP || cmd == FUTEX_WAIT_REQUEUE_PI ||
 						cmd == FUTEX_CMP_REQUEUE_PI;
+	unsigned uperm = pi ? C64_PERM_WRITE : C64_PERM_READ;
+	unsigned vperm = writes_second ? C64_PERM_WRITE : C64_PERM_READ;
+	bool materialized = false;
 	int64_t result = 0;
 	for (;;) {
 		if (!gated)
 			c64_vm_rdlock(p->vm);
 		bool had_direct = p->vm->direct.alias != nullptr;
-		c64_page *first_page = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, pi ? C64_PERM_WRITE : C64_PERM_READ);
+		c64_page *first_page = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, uperm);
 		c64_page *second_page = nullptr;
 		void *u = nullptr, *v = nullptr;
+		bool missing_second = false;
 		if (first_page) {
 			u = c64_page_data(p->vm, first_page) + (a[0] % C64_PAGE_SIZE);
 			if (second) {
-				unsigned vperm = writes_second ? C64_PERM_WRITE : C64_PERM_READ;
 				second_page = c64_futex_page(p->vm, a[4] / C64_PAGE_SIZE, vperm);
 				if (second_page)
 					v = c64_page_data(p->vm, second_page) + (a[4] % C64_PAGE_SIZE);
-				else
+				else {
 					first_page = nullptr;
+					missing_second = true;
+				}
 			}
 			if (first_page) {
 				__atomic_add_fetch(&first_page->refs, 1, __ATOMIC_RELAXED);
 				if (second_page)
 					__atomic_add_fetch(&second_page->refs, 1, __ATOMIC_RELAXED);
-				if (blocking && had_direct)
+				/* FUTEX_LOCK_PI/PI2 do not respond to FUTEX_WAKE or SIGURG; never register
+					them in the Direct-VA drain list so c64_direct_close cannot deadlock. */
+				if (blocking && !pi && had_direct)
 					c64_desktop_futex_wait_register(p, t, (uintptr_t)u);
 			}
 		}
@@ -89,14 +103,24 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 			c64_gate_leave_shared(t);
 		else
 			c64_vm_rdunlock(p->vm);
-		if (!first_page)
+		if (!first_page) {
+			if (!materialized && p->sparse_count) {
+				materialized = true;
+				ensure_futex_mapped(p, missing_second ? a[4] : a[0],
+									missing_second ? vperm : uperm);
+				if (gated && t)
+					c64_gate_enter_shared(p, t);
+				continue;
+			}
 			return -EFAULT;
+		}
 		result = c64_host_result(syscall(SYS_futex, u, a[1], a[2], fourth, v, a[5]));
-		if (blocking && had_direct)
+		if (blocking && !pi && had_direct)
 			c64_desktop_futex_wait_unregister(p, t);
 		c64_page_free(first_page);
 		c64_page_free(second_page);
-		if (!(blocking && had_direct && (result == 0 || result == -EINTR || result == -EFAULT)))
+		/* Never retry FUTEX_LOCK_PI/PI2 on result == 0 (lock already acquired). */
+		if (pi || !(blocking && had_direct && (result == 0 || result == -EINTR || result == -EFAULT)))
 			return result;
 		if (gated && t)
 			c64_gate_enter_shared(p, t);
@@ -223,7 +247,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		pthread_mutex_lock(&p->thread_lock);
 		memcpy(p->altstack, t->altstack, sizeof(t->altstack));
 		{
-			int64_t ret = c64_altstack(p, a);
+			uint64_t sp = t->engine ? t->engine->context.sp : 0;
+			int64_t ret = c64_altstack_at(p, a, sp);
 			memcpy(t->altstack, p->altstack, sizeof(t->altstack));
 			pthread_mutex_unlock(&p->thread_lock);
 			return ret;
@@ -272,12 +297,38 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			cl.parent_tid = a[2];
 			cl.tls = a[3];
 			cl.child_tid = a[4];
+#ifdef CLONE_PIDFD
+			if (cl.flags & CLONE_PIDFD) {
+				if (cl.flags & CLONE_PARENT_SETTID)
+					return -EINVAL;
+				cl.pidfd = a[2];
+				cl.parent_tid = 0;
+			}
+#endif
 		} else {
-			if (a[1] < CLONE_ARGS_SIZE_VER0 || a[1] > sizeof(cl))
+			if (a[1] < CLONE_ARGS_SIZE_VER0 || a[1] > C64_PAGE_SIZE)
 				return -EINVAL;
-			if (!c64_desktop_read(p, a[0], &cl, a[1]))
+			size_t copy = a[1] < sizeof(cl) ? (size_t)a[1] : sizeof(cl);
+			if (!c64_desktop_read(p, a[0], &cl, copy))
 				return -EFAULT;
-			if (cl.stack > UINT64_MAX - cl.stack_size)
+			if (a[1] > sizeof(cl)) {
+				uint8_t tail[256];
+				size_t rem = (size_t)a[1] - sizeof(cl), off = sizeof(cl);
+				while (rem) {
+					size_t step = rem > sizeof(tail) ? sizeof(tail) : rem;
+					if (!c64_desktop_read(p, a[0] + off, tail, step))
+						return -EFAULT;
+					for (size_t k = 0; k < step; ++k)
+						if (tail[k])
+							return -E2BIG;
+					off += step;
+					rem -= step;
+				}
+			}
+			if ((cl.flags & (UINT64_C(0x7f) | UINT64_C(0x00400000))) || cl.exit_signal > 64u ||
+				((cl.flags & CLONE_THREAD) && cl.exit_signal) ||
+				((cl.stack != 0) != (cl.stack_size != 0)) ||
+				cl.stack > UINT64_MAX - cl.stack_size)
 				return -EINVAL;
 		}
 		return c64_desktop_clone_task(p, &cl);
@@ -286,7 +337,18 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 	case 271: { /* process_vm_writev */
 		if (a[5] != 0 || a[2] > 1024 || a[4] > 1024)
 			return -EINVAL;
-		if ((pid_t)a[0] != getpid())
+		pid_t target_pid = (pid_t)a[0];
+		bool is_self = target_pid == getpid();
+		if (!is_self) {
+			pthread_mutex_lock(&p->thread_lock);
+			for (c64_thread *cur = p->threads; cur; cur = cur->next)
+				if (cur->tid == target_pid) {
+					is_self = true;
+					break;
+				}
+			pthread_mutex_unlock(&p->thread_lock);
+		}
+		if (!is_self)
 			return -ENOSYS;
 		typedef struct {
 			uint64_t base, len;
@@ -381,12 +443,18 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 #endif
 		int advice = (int)a[3];
 		if (advice != MADV_COLD && advice != MADV_PAGEOUT && advice != MADV_WILLNEED &&
-			advice != MADV_COLLAPSE) {
+			advice != MADV_COLLAPSE && advice != MADV_DONTNEED && advice != 8 /* MADV_FREE */ &&
+			advice != 22 /* MADV_POPULATE_READ */ && advice != 23 /* MADV_POPULATE_WRITE */ &&
+			advice != 24 /* MADV_DONTNEED_LOCKED */) {
 			free(iov);
 			return -EINVAL;
 		}
 		int64_t total = 0;
 		for (size_t i = 0; i < vlen; ++i) {
+			if (iov[i].base % C64_PAGE_SIZE) {
+				free(iov);
+				return total ? total : -EINVAL;
+			}
 			if (iov[i].len > (uint64_t)INT64_MAX - (uint64_t)total)
 				break;
 			total += (int64_t)iov[i].len;
@@ -416,50 +484,74 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		if (!a[1] || a[1] > 128 || a[2])
 			return -EINVAL;
 		size_t cnt = (size_t)a[1];
-		slow_futex_waitv wv[128];
-		if (!c64_desktop_read(p, a[0], wv, cnt * sizeof(slow_futex_waitv)))
+		slow_futex_waitv gwv[128], wv[128];
+		if (!c64_desktop_read(p, a[0], gwv, cnt * sizeof(slow_futex_waitv)))
 			return -EFAULT;
 		struct timespec ts;
 		if (a[3] && !c64_desktop_read(p, a[3], &ts, sizeof(ts)))
 			return -EFAULT;
-		c64_page *held[128] = {0};
 		bool gated = t && !c64_vm_gate_held;
-		if (gated)
-			c64_gate_enter_shared(p, t);
-		else
-			c64_vm_rdlock(p->vm);
-		int64_t err = 0;
-		size_t pinned = 0;
-		for (size_t i = 0; i < cnt; ++i) {
-			if (wv[i].uaddr & 3u) {
-				err = -EINVAL;
-				break;
+		bool materialized = false;
+		for (;;) {
+			memcpy(wv, gwv, cnt * sizeof(slow_futex_waitv));
+			c64_page *held[128] = {0};
+			if (gated)
+				c64_gate_enter_shared(p, t);
+			else
+				c64_vm_rdlock(p->vm);
+			bool had_direct = p->vm->direct.alias != nullptr;
+			uintptr_t reg_addr = 0;
+			int64_t err = 0;
+			size_t pinned = 0;
+			uint64_t miss_addr = 0;
+			for (size_t i = 0; i < cnt; ++i) {
+				uint64_t align_mask = (UINT64_C(1) << (wv[i].flags & 3u)) - 1u;
+				if (wv[i].uaddr & align_mask) {
+					err = -EINVAL;
+					break;
+				}
+				c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
+				if (!pg) {
+					miss_addr = wv[i].uaddr;
+					err = -EFAULT;
+					break;
+				}
+				__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+				held[pinned++] = pg;
+				wv[i].uaddr =
+					(uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
+				if (had_direct && !reg_addr && c64_vm_in_aperture(p->vm, pg->number) &&
+					!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE))
+					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
-			c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
-			if (!pg) {
-				err = -EFAULT;
-				break;
+			if (!err && reg_addr)
+				c64_desktop_futex_wait_register(p, t, reg_addr);
+			if (gated && t)
+				c64_gate_leave_shared(t);
+			else
+				c64_vm_rdunlock(p->vm);
+			if (err) {
+				for (size_t k = 0; k < pinned; ++k)
+					c64_page_free(held[k]);
+				if (err == -EFAULT && !materialized && p->sparse_count) {
+					materialized = true;
+					ensure_futex_mapped(p, miss_addr, C64_PERM_READ);
+					continue;
+				}
+				return err;
 			}
-			__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
-			held[pinned++] = pg;
-			wv[i].uaddr =
-				(uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
+			int64_t rc = c64_host_result(
+				syscall(SYS_futex_waitv, wv, (unsigned)cnt, (unsigned)a[2], a[3] ? &ts : nullptr,
+						(clockid_t)a[4]));
+			if (reg_addr)
+				c64_desktop_futex_wait_unregister(p, t);
+			for (size_t i = 0; i < pinned; ++i)
+				c64_page_free(held[i]);
+			if (!(reg_addr && !p->vm->direct.alias && (rc >= 0 || rc == -EINTR || rc == -EFAULT)))
+				return rc;
+			if (c64_interrupt_requested(p))
+				return -EINTR;
 		}
-		if (gated && t)
-			c64_gate_leave_shared(t);
-		else
-			c64_vm_rdunlock(p->vm);
-		if (err) {
-			for (size_t k = 0; k < pinned; ++k)
-				c64_page_free(held[k]);
-			return err;
-		}
-		int64_t rc = c64_host_result(
-			syscall(SYS_futex_waitv, wv, (unsigned)cnt, (unsigned)a[2], a[3] ? &ts : nullptr,
-					(clockid_t)a[4]));
-		for (size_t i = 0; i < pinned; ++i)
-			c64_page_free(held[i]);
-		return rc;
 #else
 		return -ENOSYS;
 #endif
@@ -475,28 +567,49 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 		if (nr == 455 && a[4] && !c64_desktop_read(p, a[4], &ts, sizeof(ts)))
 			return -EFAULT;
 		bool gated = t && !c64_vm_gate_held;
-		if (gated)
-			c64_gate_enter_shared(p, t);
-		else
-			c64_vm_rdlock(p->vm);
-		c64_page *pg = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, C64_PERM_READ);
-		void *u = nullptr;
-		if (pg) {
-			__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
-			u = c64_page_data(p->vm, pg) + (a[0] % C64_PAGE_SIZE);
+		bool materialized = false;
+		for (;;) {
+			if (gated)
+				c64_gate_enter_shared(p, t);
+			else
+				c64_vm_rdlock(p->vm);
+			bool had_direct = p->vm->direct.alias != nullptr;
+			c64_page *pg = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, C64_PERM_READ);
+			void *u = nullptr;
+			uintptr_t reg_addr = 0;
+			if (pg) {
+				__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+				u = c64_page_data(p->vm, pg) + (a[0] % C64_PAGE_SIZE);
+				if (nr == 455 && had_direct && c64_vm_in_aperture(p->vm, pg->number) &&
+					!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
+					reg_addr = (uintptr_t)u;
+					c64_desktop_futex_wait_register(p, t, reg_addr);
+				}
+			}
+			if (gated && t)
+				c64_gate_leave_shared(t);
+			else
+				c64_vm_rdunlock(p->vm);
+			if (!pg) {
+				if (!materialized && p->sparse_count) {
+					materialized = true;
+					ensure_futex_mapped(p, a[0], C64_PERM_READ);
+					continue;
+				}
+				return -EFAULT;
+			}
+			int64_t rc = nr == 454
+							? c64_host_result(syscall(SYS_futex_wake, u, a[1], (int)a[2], flags))
+							: c64_host_result(syscall(SYS_futex_wait, u, a[1], a[2], flags,
+														a[4] ? &ts : nullptr, (clockid_t)a[5]));
+			if (reg_addr)
+				c64_desktop_futex_wait_unregister(p, t);
+			c64_page_free(pg);
+			if (!(reg_addr && !p->vm->direct.alias && (rc == 0 || rc == -EINTR || rc == -EFAULT)))
+				return rc;
+			if (c64_interrupt_requested(p))
+				return -EINTR;
 		}
-		if (gated && t)
-			c64_gate_leave_shared(t);
-		else
-			c64_vm_rdunlock(p->vm);
-		if (!pg)
-			return -EFAULT;
-		int64_t rc = nr == 454
-						? c64_host_result(syscall(SYS_futex_wake, u, a[1], (int)a[2], flags))
-						: c64_host_result(syscall(SYS_futex_wait, u, a[1], a[2], flags,
-													a[4] ? &ts : nullptr, (clockid_t)a[5]));
-		c64_page_free(pg);
-		return rc;
 #else
 		return -ENOSYS;
 #endif
@@ -510,47 +623,58 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			uint32_t reserved;
 		} req_futex_waitv;
 		static_assert(sizeof(req_futex_waitv) == 24);
-		req_futex_waitv wv[2];
-		if (!c64_desktop_read(p, a[0], wv, sizeof(wv)))
+		req_futex_waitv gwv[2], wv[2];
+		if (!c64_desktop_read(p, a[0], gwv, sizeof(gwv)))
 			return -EFAULT;
-		c64_page *held[2] = {nullptr, nullptr};
 		bool gated = t && !c64_vm_gate_held;
-		if (gated)
-			c64_gate_enter_shared(p, t);
-		else
-			c64_vm_rdlock(p->vm);
-		int64_t err = 0;
-		for (size_t i = 0; i < 2; ++i) {
-			unsigned align = 1u << (wv[i].flags & 3u);
-			if ((wv[i].uaddr & (align - 1u)) != 0) {
-				err = -EINVAL;
-				break;
+		bool materialized = false;
+		for (;;) {
+			memcpy(wv, gwv, sizeof(wv));
+			c64_page *held[2] = {nullptr, nullptr};
+			if (gated)
+				c64_gate_enter_shared(p, t);
+			else
+				c64_vm_rdlock(p->vm);
+			int64_t err = 0;
+			uint64_t miss_addr = 0;
+			for (size_t i = 0; i < 2; ++i) {
+				unsigned align = 1u << (wv[i].flags & 3u);
+				if ((wv[i].uaddr & (align - 1u)) != 0) {
+					err = -EINVAL;
+					break;
+				}
+				c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
+				if (!pg) {
+					miss_addr = wv[i].uaddr;
+					err = -EFAULT;
+					break;
+				}
+				__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+				held[i] = pg;
+				wv[i].uaddr =
+					(uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
 			}
-			c64_page *pg = c64_futex_page(p->vm, wv[i].uaddr / C64_PAGE_SIZE, C64_PERM_READ);
-			if (!pg) {
-				err = -EFAULT;
-				break;
+			if (gated && t)
+				c64_gate_leave_shared(t);
+			else
+				c64_vm_rdunlock(p->vm);
+			if (err) {
+				for (size_t i = 0; i < 2; ++i)
+					if (held[i])
+						c64_page_free(held[i]);
+				if (err == -EFAULT && !materialized && p->sparse_count) {
+					materialized = true;
+					ensure_futex_mapped(p, miss_addr, C64_PERM_READ);
+					continue;
+				}
+				return err;
 			}
-			__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
-			held[i] = pg;
-			wv[i].uaddr =
-				(uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
-		}
-		if (gated && t)
-			c64_gate_leave_shared(t);
-		else
-			c64_vm_rdunlock(p->vm);
-		if (err) {
+			int64_t rc = c64_host_result(
+				syscall(SYS_futex_requeue, wv, (unsigned)a[1], (int)a[2], (int)a[3]));
 			for (size_t i = 0; i < 2; ++i)
-				if (held[i])
-					c64_page_free(held[i]);
-			return err;
+				c64_page_free(held[i]);
+			return rc;
 		}
-		int64_t rc = c64_host_result(
-			syscall(SYS_futex_requeue, wv, (unsigned)a[1], (int)a[2], (int)a[3]));
-		for (size_t i = 0; i < 2; ++i)
-			c64_page_free(held[i]);
-		return rc;
 #else
 		return -ENOSYS;
 #endif

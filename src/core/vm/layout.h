@@ -22,6 +22,8 @@ typedef struct c64_page {
 	bool zero_clean;    /* Anonymous page known to be zero (skip Direct-VA copy). */
 	bool translated;    /* At least one JIT block was frozen from this page since last code write. */
 	bool static_code;   /* Immutable read-only ELF or private-file executable page (cross-process shareable). */
+	bool wipe_on_fork;  /* MADV_WIPEONFORK: zero anonymous page in fork() child. */
+	bool dont_fork;     /* MADV_DONTFORK: unmap page in fork() child. */
 	uint64_t shm_base;  /* Guest attachment address for System V shared memory. */
 	uint64_t anon_id;   /* Linux private mapping identity, used only at syscall boundaries. */
 	alignas(8) uint8_t data[];

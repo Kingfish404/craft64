@@ -14,6 +14,7 @@
 #define C64_REPLAY_SEED UINT64_C(0x633634d1a57e5eed)
 
 enum {
+	C64_EPERM = 1,
 	C64_ENOENT = 2,
 	C64_ESRCH = 3,
 	C64_EINTR = 4,
@@ -39,6 +40,7 @@ enum {
 	C64_ENOSYS = 38,
 	C64_ELOOP = 40,
 	C64_EOVERFLOW = 75,
+	C64_EOPNOTSUPP = 95,
 	C64_ETIMEDOUT = 110
 };
 
@@ -84,9 +86,15 @@ typedef struct {
 	unsigned refs;
 } c64_sparse_file;
 
+enum {
+	C64_FORK_DONTFORK = 1u,
+	C64_FORK_WIPEONFORK = 2u
+};
+
 typedef struct {
 	uint64_t start, end;
 	uint8_t perm;
+	uint8_t fork_flags;
 	c64_sparse_file *file;
 	uint64_t file_offset;
 } c64_sparse_extent;
@@ -135,6 +143,7 @@ struct c64_process {
 	int exe_fd;      /* Borrowed read-only executable descriptor or -1. */
 	const char *exe_path;
 	int cmdline_fd;
+	int vfork_pipe_fd;
 	bool owns_exe_fd, owns_exe_path;
 	union {
 		c64_fd_table fd_table;
@@ -146,7 +155,14 @@ struct c64_process {
 	uint8_t actions[64][32], altstack[24];
 	uint64_t sigmask, robust_head;
 	c64_buffer streams[2];
-	uint64_t heap_floor, brk, mmap_floor, mmap_cursor, random;
+	uint64_t heap_floor, brk, brk_anon_id, mmap_floor, mmap_cursor, random;
+	uint8_t *auxv_data;
+	size_t auxv_size;
+	uint64_t mdwe_flags;
+	bool sve_vl_inherit;
+	uint64_t rlimit_as_cur, rlimit_as_max;
+	uint64_t rlimit_nofile_cur, rlimit_nofile_max;
+	bool rlimit_as_set, rlimit_nofile_set;
 	int64_t started_sec;
 	uint32_t started_nsec;
 	bool started, trace, exited;
@@ -164,6 +180,7 @@ struct c64_run_report {
 
 void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
 						const c64_run_config *config);
+void c64_process_capture_auxv(c64_process *p, uint64_t sp);
 void c64_process_destroy(c64_process *p);
 void c64_process_run(c64_process *p, c64_budget budget, c64_run_report *report);
 int64_t c64_syscall(c64_process *p, uint16_t svc, uint64_t number, const uint64_t args[6]);

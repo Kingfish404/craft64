@@ -183,15 +183,13 @@ static inline uint64_t sve_rbit(uint64_t v, unsigned bits) {
 	return r;
 }
 
-static inline uint64_t sve_rev_bytes(uint64_t v, unsigned elem_bytes, unsigned sub_bytes) {
+static inline uint64_t sve_rev_subelems(uint64_t v, unsigned elem_bytes, unsigned sub_bytes) {
 	uint64_t r = 0;
-	unsigned chunks = elem_bytes / sub_bytes;
-	for (unsigned c = 0; c < chunks; ++c) {
-		for (unsigned b = 0; b < sub_bytes; ++b) {
-			unsigned src = c * sub_bytes + b;
-			unsigned dst = c * sub_bytes + (sub_bytes - 1u - b);
-			r |= ((v >> (src * 8u)) & 0xffu) << (dst * 8u);
-		}
+	unsigned count = elem_bytes / sub_bytes;
+	uint64_t mask = c64_low_mask(sub_bytes * 8u);
+	for (unsigned i = 0; i < count; ++i) {
+		uint64_t chunk = (v >> (i * sub_bytes * 8u)) & mask;
+		r |= chunk << ((count - 1u - i) * sub_bytes * 8u);
 	}
 	return r;
 }

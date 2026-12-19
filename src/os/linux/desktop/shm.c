@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop.h"
 #include "os/linux/desktop_memory.h"
+#include "core/base/monotonic.h"
 #ifdef __linux__
 #include <stdlib.h>
 #include <sys/msg.h>
@@ -37,7 +38,7 @@ static int64_t attach(c64_process *p, int id, uint64_t hint, int flags) {
 						c64_page_position(p->vm, addr / C64_PAGE_SIZE);
 	if (!c64_backing_fits(p->vm, size, replaced))
 		return -ENOMEM;
-	uint8_t *host = shmat(id, nullptr, flags & (SHM_RDONLY | SHM_EXEC));
+	uint8_t *host = shmat(id, nullptr, flags & SHM_RDONLY);
 	if (host == (void *)-1)
 		return -errno;
 	unsigned perm = C64_PERM_READ;
@@ -93,9 +94,41 @@ static int64_t detach(c64_process *p, uint64_t base) {
 		c64_guest_range range = {{first->number * C64_PAGE_SIZE}, {(end - pos) * C64_PAGE_SIZE}};
 		if (c64_vm_unmap(p->vm, range) != C64_OK)
 			return -EINVAL;
+		c64_vm_unregister_libc_range(p->vm, range.start.value, range.size.value);
 		found = true;
 	}
 	return found ? 0 : -EINVAL;
+}
+
+/* AArch64 (asm-generic/sembuf.h) struct semid_ds is 88 bytes, whereas x86_64 is 104 bytes. */
+typedef struct {
+	struct ipc_perm sem_perm;
+	int64_t sem_otime;
+	int64_t sem_ctime;
+	uint64_t sem_nsems;
+	uint64_t unused[2];
+} guest_semid_ds;
+static_assert(sizeof(struct ipc_perm) == 48 && sizeof(guest_semid_ds) == 88 &&
+				offsetof(guest_semid_ds, sem_otime) == 48 &&
+				offsetof(guest_semid_ds, sem_ctime) == 56 &&
+				offsetof(guest_semid_ds, sem_nsems) == 64);
+
+static void semid_to_guest(const struct semid_ds *host, guest_semid_ds *guest) {
+	*guest = (guest_semid_ds){
+		.sem_perm = host->sem_perm,
+		.sem_otime = (int64_t)host->sem_otime,
+		.sem_ctime = (int64_t)host->sem_ctime,
+		.sem_nsems = (uint64_t)host->sem_nsems,
+	};
+}
+
+static void semid_from_guest(const guest_semid_ds *guest, struct semid_ds *host) {
+	*host = (struct semid_ds){
+		.sem_perm = guest->sem_perm,
+		.sem_otime = (time_t)guest->sem_otime,
+		.sem_ctime = (time_t)guest->sem_ctime,
+		.sem_nsems = (unsigned long)guest->sem_nsems,
+	};
 }
 
 int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], bool *handled) {
@@ -104,7 +137,7 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 186: /* msgget */
 		return c64_host_result(msgget((key_t)a[0], (int)a[1]));
 	case 187: { /* msgctl */
-		int cmd = (int)a[1];
+		int cmd = (int)a[1] & ~0x100; /* Strip IPC_64. */
 		struct msqid_ds ds = {0};
 		static_assert(sizeof(ds) == 120);
 		switch (cmd) {
@@ -123,6 +156,7 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		case IPC_INFO:
 		case MSG_INFO: {
 			struct msginfo info = {0};
+			static_assert(sizeof(info) == 32);
 			int rc = msgctl(id, cmd, (struct msqid_ds *)(void *)&info);
 			return rc < 0 ? -errno : c64_copyout(c->p, a[2], &info, sizeof(info)) ? -EFAULT : rc;
 		}
@@ -138,8 +172,9 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		void *buf = malloc(total);
 		if (!buf)
 			return -ENOMEM;
-		ssize_t rc = msgrcv(id, buf, sz, (long)a[3], (int)a[4]);
-		int64_t ret = c64_host_result(rc);
+		int64_t rc;
+		C64_RETRY_INTR(rc, c->p, msgrcv(id, buf, sz, (long)a[3], (int)a[4]));
+		int64_t ret = rc;
 		if (rc >= 0 && c64_copyout(c->p, a[1], buf, sizeof(long) + (size_t)rc))
 			ret = -EFAULT;
 		free(buf);
@@ -155,14 +190,14 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			return -ENOMEM;
 		int64_t ret = -EFAULT;
 		if (c64_desktop_read(c->p, a[1], buf, total))
-			ret = c64_host_result(msgsnd(id, buf, sz, (int)a[3]));
+			C64_RETRY_INTR(ret, c->p, msgsnd(id, buf, sz, (int)a[3]));
 		free(buf);
 		return ret;
 	}
 	case 190:
 		return c64_host_result(semget((key_t)a[0], (int)a[1], (int)a[2]));
 	case 191: {
-		int num = (int)a[1], cmd = (int)a[2];
+		int num = (int)a[1], cmd = (int)a[2] & ~0x100; /* Strip IPC_64. */
 		switch (cmd) {
 		case IPC_RMID:
 		case GETPID:
@@ -173,9 +208,11 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		case SETVAL:
 			return c64_host_result(semctl(id, num, cmd, (int)a[3]));
 		case IPC_SET: {
-			struct semid_ds ds = {0};
-			if (!c64_desktop_read(c->p, a[3], &ds, sizeof(ds)))
+			guest_semid_ds gds = {0};
+			if (!c64_desktop_read(c->p, a[3], &gds, sizeof(gds)))
 				return -EFAULT;
+			struct semid_ds ds = {0};
+			semid_from_guest(&gds, &ds);
 			return c64_host_result(semctl(id, num, cmd, &ds));
 		}
 		case IPC_STAT:
@@ -183,7 +220,18 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		case SEM_STAT_ANY: {
 			struct semid_ds ds = {0};
 			int rc = semctl(id, num, cmd, &ds);
-			return rc < 0 ? -errno : c64_copyout(c->p, a[3], &ds, sizeof(ds)) ? -EFAULT : rc;
+			if (rc < 0)
+				return -errno;
+			guest_semid_ds gds;
+			semid_to_guest(&ds, &gds);
+			return c64_copyout(c->p, a[3], &gds, sizeof(gds)) ? -EFAULT : rc;
+		}
+		case IPC_INFO:
+		case SEM_INFO: {
+			struct seminfo info = {0};
+			static_assert(sizeof(info) == 40);
+			int rc = semctl(id, num, cmd, &info);
+			return rc < 0 ? -errno : c64_copyout(c->p, a[3], &info, sizeof(info)) ? -EFAULT : rc;
 		}
 		case GETALL:
 		case SETALL: {
@@ -217,24 +265,52 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 192:
 	case 193: {
 		size_t nsops = a[2];
-		if (!nsops || nsops > 64)
+		if (!nsops || nsops > 4096)
 			return -EINVAL;
-		struct sembuf ops[64];
+		struct sembuf sops[64];
 		static_assert(sizeof(struct sembuf) == 6);
-		if (!c64_desktop_read(c->p, a[1], ops, nsops * sizeof(*ops)))
-			return -EFAULT;
-		if (nr == 192 && a[3]) {
-			struct timespec ts;
-			if (!c64_desktop_read(c->p, a[3], &ts, sizeof(ts)))
-				return -EFAULT;
-			return c64_host_result(semtimedop(id, ops, nsops, &ts));
+		struct sembuf *ops = nsops <= 64 ? sops : malloc(nsops * sizeof(*ops));
+		if (!ops)
+			return -ENOMEM;
+		int64_t ret = -EFAULT;
+		if (c64_desktop_read(c->p, a[1], ops, nsops * sizeof(*ops))) {
+			if (nr == 192 && a[3]) {
+				struct timespec ts;
+				if (c64_desktop_read(c->p, a[3], &ts, sizeof(ts))) {
+					if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+						ret = -EINVAL;
+					} else {
+						struct timespec cur = ts;
+						uint64_t start_ns = c64_monotonic_ns();
+						uint64_t total_ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
+											(uint64_t)ts.tv_nsec;
+						for (;;) {
+							ret = c64_host_result(semtimedop(id, ops, nsops, &cur));
+							if (ret != -EINTR || c64_interrupt_requested(c->p))
+								break;
+							uint64_t elapsed = c64_monotonic_ns() - start_ns;
+							if (elapsed >= total_ns) {
+								ret = -EAGAIN;
+								break;
+							}
+							uint64_t rem = total_ns - elapsed;
+							cur.tv_sec = (time_t)(rem / UINT64_C(1000000000));
+							cur.tv_nsec = (long)(rem % UINT64_C(1000000000));
+						}
+					}
+				}
+			} else {
+				C64_RETRY_INTR(ret, c->p, semop(id, ops, nsops));
+			}
 		}
-		return c64_host_result(semop(id, ops, nsops));
+		if (ops != sops)
+			free(ops);
+		return ret;
 	}
 	case 194:
 		return c64_host_result(shmget((key_t)a[0], a[1], (int)a[2]));
 	case 195: {
-		int cmd = (int)a[1];
+		int cmd = (int)a[1] & ~0x100; /* Strip IPC_64. */
 		struct shmid_ds ds = {0};
 		static_assert(sizeof(ds) == 112 && offsetof(struct shmid_ds, shm_nattch) == 88);
 		switch (cmd) {
@@ -251,6 +327,18 @@ int64_t c64_desktop_shm(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		case SHM_STAT_ANY: {
 			int rc = shmctl(id, cmd, &ds);
 			return rc < 0 ? -errno : c64_copyout(c->p, a[2], &ds, sizeof(ds)) ? -EFAULT : rc;
+		}
+		case IPC_INFO: {
+			struct shminfo info = {0};
+			static_assert(sizeof(info) == 72);
+			int rc = shmctl(id, cmd, (struct shmid_ds *)(void *)&info);
+			return rc < 0 ? -errno : c64_copyout(c->p, a[2], &info, sizeof(info)) ? -EFAULT : rc;
+		}
+		case SHM_INFO: {
+			struct shm_info info = {0};
+			static_assert(sizeof(info) == 48);
+			int rc = shmctl(id, cmd, (struct shmid_ds *)(void *)&info);
+			return rc < 0 ? -errno : c64_copyout(c->p, a[2], &info, sizeof(info)) ? -EFAULT : rc;
 		}
 		default:
 			return -EINVAL;

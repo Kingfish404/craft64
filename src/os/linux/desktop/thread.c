@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "core/base/endian.h"
 #ifdef __linux__
 #include "runtime/jit/jit.h"
 #include "core/base/format.h"
@@ -331,7 +332,8 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 					" enc=0x%08" PRIx32 " lr=0x%" PRIx64 "\n",
 					(int)getpid(), t->tid, (int)v.kind, t->engine->context.pc.value,
 					v.encoding, t->engine->context.x[30]);
-			if (c64_desktop_fault_signal(t, SIGILL, ILL_ILLOPC, t->engine->context.pc.value)) {
+			if (c64_desktop_fault_signal(t, SIGILL, ILL_ILLOPC, t->engine->context.pc.value,
+										C64_ACCESS_FETCH)) {
 				v.kind = C64_EXIT_PROCESS;
 				continue;
 			}
@@ -351,7 +353,7 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 			int code = v.fault.kind == C64_FAULT_ALIGNMENT    ? BUS_ADRALN
 						: v.fault.kind == C64_FAULT_PROTECTION ? SEGV_ACCERR
 																: SEGV_MAPERR;
-			if (c64_desktop_fault_signal(t, sig, code, v.fault.address.value)) {
+			if (c64_desktop_fault_signal(t, sig, code, v.fault.address.value, v.fault.access)) {
 				v.kind = C64_EXIT_PROCESS;
 				continue;
 			}
@@ -367,7 +369,14 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 			break;
 		}
 		uint64_t *regs = t->engine->context.x;
-		regs[0] = (uint64_t)c64_syscall(p, v.svc_immediate, regs[8], regs);
+		uint64_t orig_x0 = regs[0], sys_nr = regs[8];
+		int64_t sys_rc = c64_syscall(p, v.svc_immediate, sys_nr, regs);
+		if (sys_rc == -EINTR && !v.svc_immediate && c64_desktop_should_restart(t, sys_nr)) {
+			regs[0] = orig_x0;
+			t->engine->context.pc.value -= 4u;
+		} else {
+			regs[0] = (uint64_t)sys_rc;
+		}
 		v.kind = C64_EXIT_PROCESS;
 	}
 	t->engine->fast_syscall = nullptr;
@@ -385,6 +394,15 @@ static int store_tid(c64_process *p, uint64_t address, int tid, bool wake) {
 		return -EINVAL;
 	c64_vm_rdlock(p->vm);
 	void *ptr = c64_vm_host_ptr_locked(p->vm, address, 4, C64_ACCESS_WRITE);
+	if (!ptr && p->sparse_count) {
+		c64_vm_rdunlock(p->vm);
+		if (c64_sparse_materialize_range(p, address, 4, C64_ACCESS_WRITE)) {
+			c64_vm_rdlock(p->vm);
+			ptr = c64_vm_host_ptr_locked(p->vm, address, 4, C64_ACCESS_WRITE);
+		} else {
+			return -EFAULT;
+		}
+	}
 	if (ptr) {
 		__atomic_store_n((int *)ptr, tid, __ATOMIC_RELEASE);
 		if (wake)
@@ -394,7 +412,71 @@ static int store_tid(c64_process *p, uint64_t address, int tid, bool wake) {
 	return ptr ? 0 : -EFAULT;
 }
 
+static void handle_robust_entry(c64_process *p, uint64_t entry_addr, int64_t offset, bool pi, int tid) {
+	if (!entry_addr)
+		return;
+	uint64_t faddr = (uint64_t)((int64_t)entry_addr + offset);
+	if (faddr % 4)
+		return;
+	c64_vm_rdlock(p->vm);
+	c64_page *pg = c64_futex_page(p->vm, faddr / C64_PAGE_SIZE, C64_PERM_WRITE);
+	if (!pg) {
+		c64_vm_rdunlock(p->vm);
+		return;
+	}
+	uint32_t *u = (uint32_t *)(void *)(c64_page_data(p->vm, pg) + (faddr % C64_PAGE_SIZE));
+	__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+	c64_vm_rdunlock(p->vm);
+	uint32_t cur = __atomic_load_n(u, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if ((cur & FUTEX_TID_MASK) != (uint32_t)tid)
+			break;
+		uint32_t next = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+		if (__atomic_compare_exchange_n(u, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			if (pi)
+				(void)syscall(SYS_futex, u, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
+			else if (cur & FUTEX_WAITERS)
+				(void)syscall(SYS_futex, u, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+			break;
+		}
+	}
+	c64_page_free(pg);
+}
+
+static void exit_robust_list(c64_thread *t) {
+	if (!t->robust_head || t->robust_head % 8)
+		return;
+	c64_process *p = t->process;
+	struct {
+		uint64_t list_next;
+		int64_t futex_offset;
+		uint64_t list_op_pending;
+	} head;
+	if (!c64_desktop_read(p, t->robust_head, &head, sizeof(head)))
+		return;
+	uint64_t pending = head.list_op_pending;
+	bool pending_pi = (pending & 1u) != 0;
+	pending &= ~UINT64_C(1);
+	uint64_t entry = head.list_next;
+	unsigned count = 0;
+	while (entry && entry != t->robust_head && count < 2048u) {
+		bool pi = (entry & 1u) != 0;
+		uint64_t addr = entry & ~UINT64_C(1);
+		uint64_t next = 0;
+		if (!c64_desktop_read(p, addr, &next, sizeof(next)))
+			break;
+		if (addr != pending)
+			handle_robust_entry(p, addr, head.futex_offset, pi, t->tid);
+		entry = next;
+		++count;
+	}
+	if (pending)
+		handle_robust_entry(p, pending, head.futex_offset, pending_pi, t->tid);
+	t->robust_head = 0;
+}
+
 static void clear_tid(c64_thread *t) {
+	exit_robust_list(t);
 	if (t->clear_child_tid)
 		(void)store_tid(t->process, t->clear_child_tid, 0, true);
 }
@@ -682,11 +764,21 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 	c64_thread *cur = c64_current_thread;
 	uint64_t flags = cl->flags;
-	const uint64_t ns_mask = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET |
-							CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP;
+	const uint64_t ns_mask = 0x80u /* CLONE_NEWTIME */ | CLONE_NEWUSER | CLONE_NEWPID |
+							CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP;
 	uint64_t ns_flags = flags & ns_mask;
 	if (flags & (CLONE_PARENT | CLONE_PTRACE))
 		return -EINVAL;
+	if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND))
+		return -EINVAL;
+	if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM))
+		return -EINVAL;
+	if ((flags & UINT64_C(0x100000000)) && (flags & CLONE_SIGHAND)) /* CLONE_CLEAR_SIGHAND */
+		return -EINVAL;
+#ifdef CLONE_PIDFD
+	if ((flags & CLONE_PIDFD) && (flags & CLONE_THREAD))
+		return -EINVAL;
+#endif
 	if (ns_flags && (flags & (CLONE_THREAD | CLONE_VM)))
 		return -EINVAL;
 	if (!(flags & CLONE_THREAD) && (flags & CLONE_FILES))
@@ -732,6 +824,8 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		c64_va_mode va_mode = cur->engine->jit ? cur->engine->jit->va_mode : C64_VA_PORTABLE;
 		int sync_fd[2] = {-1, -1};
 		bool keep_parent_direct = direct && pipe2(sync_fd, O_CLOEXEC) == 0;
+		int vfork_fd[2] = {-1, -1};
+		bool wait_vfork = (flags & CLONE_VFORK) != 0 && pipe2(vfork_fd, O_CLOEXEC) == 0;
 		if (direct && !keep_parent_direct)
 			c64_direct_close(p->vm, true);
 		if (cur->engine && cur->engine->jit)
@@ -739,9 +833,21 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		c64_memo_prefork();
 		c64_jit_pool_prefork();
 		uint64_t prepared = timing ? c64_monotonic_ns() : 0;
-		pid_t pid = ns_flags ? (pid_t)syscall(SYS_clone, ns_flags | (cl->exit_signal & 0xffu), 0,
-												nullptr, nullptr, 0)
-							: fork();
+		pid_t pid;
+		if (ns_flags & 0x80u) {
+#ifdef SYS_clone3
+			struct clone_args hcl = {.flags = ns_flags, .exit_signal = cl->exit_signal & 0xffu};
+			pid = (pid_t)syscall(SYS_clone3, &hcl, sizeof(hcl));
+#else
+			errno = EINVAL;
+			pid = -1;
+#endif
+		} else if (ns_flags || (cl->exit_signal & 0xffu) != (uint64_t)SIGCHLD) {
+			pid = (pid_t)syscall(SYS_clone, ns_flags | (cl->exit_signal & 0xffu), 0,
+								nullptr, nullptr, 0);
+		} else {
+			pid = fork();
+		}
 		int fork_error = errno;
 		c64_jit_pool_postfork(pid == 0);
 		if (pid != 0)
@@ -781,6 +887,19 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			p->thread_cond = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
 			p->vm->lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
 			signal_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+			c64_vm_apply_fork_advice(p);
+			if (wait_vfork) {
+				close(vfork_fd[0]);
+				if (p->vfork_pipe_fd >= 0)
+					close(p->vfork_pipe_fd);
+				p->vfork_pipe_fd = vfork_fd[1];
+			}
+			if (flags & UINT64_C(0x100000000)) { /* CLONE_CLEAR_SIGHAND */
+				c64_desktop_reset_host_signals(p, true);
+				for (unsigned s = 0; s < 64; ++s)
+					if (c64_load_le64(p->actions[s]) > 1)
+						memset(p->actions[s], 0, sizeof(p->actions[s]));
+			}
 			users = 1;
 			p->fork_child = true;
 			p->worker_stats = (c64_jit_totals){0};
@@ -834,6 +953,10 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			(void)had_others;
 #endif
 			c64_desktop_clear_pending(cur);
+			cur->rseq_area = 0;
+			cur->rseq_sig = 0;
+			cur->robust_head = 0;
+			p->robust_head = 0;
 			p->threads = cur;
 			cur->next = nullptr;
 			cur->host = pthread_self();
@@ -873,8 +996,13 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			pthread_mutex_unlock(&p->thread_lock);
 			pthread_mutex_unlock(&p->fd_lock);
 			c64_gate_release(p);
-			if (pid < 0)
+			if (wait_vfork)
+				close(vfork_fd[1]);
+			if (pid < 0) {
+				if (wait_vfork)
+					close(vfork_fd[0]);
 				return -fork_error;
+			}
 			if (flags & CLONE_PARENT_SETTID)
 				(void)store_tid(p, cl->parent_tid, pid, false);
 #if defined(CLONE_PIDFD) && defined(SYS_pidfd_open)
@@ -887,6 +1015,12 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				}
 			}
 #endif
+			if (wait_vfork) {
+				char done;
+				while (read(vfork_fd[0], &done, 1) < 0 && errno == EINTR) {
+				}
+				close(vfork_fd[0]);
+			}
 		}
 		return pid;
 	}
