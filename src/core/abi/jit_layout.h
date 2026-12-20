@@ -25,6 +25,7 @@ typedef struct c64_jit_hot {
 	void (*ic_ivau)(c64_native_frame *, uint64_t);
 	uint64_t (*cntvct)(c64_native_frame *);
 	void (*crypto)(c64_native_frame *, uint32_t, unsigned);
+	uint64_t (*fast_syscall)(c64_native_frame *);
 } c64_jit_hot;
 
 static_assert(offsetof(c64_jit_hot, pic_log) == 0);
@@ -34,5 +35,6 @@ static_assert(offsetof(c64_jit_hot, last_ivau_page) == 168);
 static_assert(offsetof(c64_jit_hot, ic_ivau) == 176);
 static_assert(offsetof(c64_jit_hot, cntvct) == 184);
 static_assert(offsetof(c64_jit_hot, crypto) == 192);
+static_assert(offsetof(c64_jit_hot, fast_syscall) == 200);
 
 #endif

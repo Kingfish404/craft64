@@ -29,12 +29,19 @@ static pthread_once_t misalign_once = PTHREAD_ONCE_INIT;
 static bool misalign_traps_cached;
 
 static void probe_misalign_traps(void) {
-	struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_CPUPERF_0};
-	if (syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) == 0 && p.key >= 0) {
-		uint64_t mode = p.value & RISCV_HWPROBE_MISALIGNED_MASK;
-		misalign_traps_cached = mode == RISCV_HWPROBE_MISALIGNED_EMULATED ||
-								mode == RISCV_HWPROBE_MISALIGNED_SLOW ||
-								mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
+	struct riscv_hwprobe p[2] = {
+		{.key = RISCV_HWPROBE_KEY_CPUPERF_0},
+		{.key = 10 /* RISCV_HWPROBE_KEY_MISALIGNED_VECTOR_PERF */},
+	};
+	if (syscall(SYS_riscv_hwprobe, p, 2u, 0u, nullptr, 0u) == 0) {
+		if (p[0].key >= 0) {
+			uint64_t mode = p[0].value & RISCV_HWPROBE_MISALIGNED_MASK;
+			misalign_traps_cached = mode == RISCV_HWPROBE_MISALIGNED_EMULATED ||
+									mode == RISCV_HWPROBE_MISALIGNED_SLOW ||
+									mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
+		}
+		if (p[1].key >= 0 && p[1].value != 3u /* RISCV_HWPROBE_MISALIGNED_VECTOR_FAST */)
+			misalign_traps_cached = true;
 	}
 }
 

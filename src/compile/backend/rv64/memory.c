@@ -145,8 +145,12 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 	}
 	unsigned base = a;
 	if (rv_has(e, C64_BIASED)) {
-		load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, bias));
-		rv_alu(e, R_A4, 0, R_A4, a, 0);
+		if (e->bias_reg) {
+			rv_alu(e, R_A4, 0, e->bias_reg, a, 0);
+		} else {
+			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, bias));
+			rv_alu(e, R_A4, 0, R_A4, a, 0);
+		}
 		base = R_A4;
 	}
 	c64_deopt *point = &art->deopts[c->point];
@@ -184,7 +188,8 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 }
 
 static bool reg_live_at(const rv_emitter *e, uint32_t op_idx, unsigned reg) {
-	if (reg == e->generation_reg || reg == e->loop_flag_sreg || reg == e->page_base_reg)
+	if (reg == e->generation_reg || reg == e->bias_reg || reg == e->loop_flag_sreg ||
+		reg == e->page_base_reg)
 		return true;
 	for (unsigned k = 0; k < e->loop_const_count; ++k)
 		if (reg == e->loop_const[k].reg)
@@ -245,9 +250,10 @@ static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bo
 	rv_shift_i(e, R_T0, R_T0, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
 	rv_alu(e, R_A4, 0, R_A4, R_T0, 0);
 	load64(e, R_T0, R_A4, offsetof(c64_hi_tlb_entry, tag));
-	rv_shift_i(e, R_A3, R_A3, 2, C64_SHIFT_LSL);
-	rv_put(e, rv_i(RV_IMM, R_A3, 6, R_A3, 3));
-	rv_put(e, rv_i(RV_IMM, R_T0, 6, R_T0, store ? 1 : 2));
+	rv_shift_i(e, R_A3, R_A3, C64_HI_TAG_SHIFT, C64_SHIFT_LSL);
+	rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
+	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, ~(store ? C64_HI_READ : C64_HI_FAST_WRITE)));
+	rv_addi(e, R_A3, 0, store ? C64_HI_FAST_WRITE : C64_HI_READ);
 	miss[nm++] = rv_edge(e, rv_b(1, R_T0, R_A3, 0));
 	if (store) {
 		load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, reservation));
@@ -360,8 +366,12 @@ static void emit_inline_strict_align(rv_emitter *e, const struct rv_cold_access 
 		miss_out[(*miss_count_out)++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
 	}
 	if (rv_has(e, C64_BIASED)) {
-		load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, bias));
-		rv_alu(e, R_T1, 0, R_T1, R_T0, 0);
+		if (e->bias_reg) {
+			rv_alu(e, R_T1, 0, R_T1, e->bias_reg, 0);
+		} else {
+			load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, bias));
+			rv_alu(e, R_T1, 0, R_T1, R_T0, 0);
+		}
 	}
 	if (store) {
 		unsigned val = rv_input(e, p->b, R_A0);

@@ -76,6 +76,8 @@ static bool immediate(const c64_ir *u, const c64_ir_op *p, int *imm, unsigned *f
 }
 
 static void operation(rv_emitter *e, const c64_ir_op *p) {
+	if (p->tag == C64_IR_FLAGS || p->tag == C64_IR_LOGIC_FLAGS || p->tag == C64_IR_COND_FLAGS)
+		e->fcmp_deferred = false;
 	if (e->dead_write[p - e->unit->ops] || e->dead_flags[p - e->unit->ops])
 		return;
 	if (p->dst && e->omit[p->dst - 1])
@@ -245,6 +247,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		case C64_IR_LOAD:
 		case C64_IR_STORE:
 			rv_memory(e, p, a, b);
+			memset(e->v_bcast, 0, sizeof(e->v_bcast));
 			e->const_mem_disp = 0;
 			e->const_mem_active = false;
 			if (e->chain)
@@ -298,7 +301,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		if (p->type == C64_I32 && p->tag == C64_IR_ADD && !pattern->valid && p->a && p->b) {
 			/* word_loop_guards bounds the final update too. ADDIW already
 				has the required zero upper word on every admitted path. */
-			if (e->unit->vector_prefix && e->loop_flag_delta &&
+			if (e->unit->vector_prefix && e->loop_flag_indexed &&
 				e->unit->ops[e->loop_flag_write_op].a == p->dst)
 				nonneg_add32 = true;
 			uint32_t da = e->unit->definitions[p->a - 1];
@@ -368,6 +371,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		uint32_t exits[33];
 		if (e->generation_reg)
 			rv_put(e, rv_i(RV_LOAD, e->generation_reg, 3, R_FRAME, offsetof(c64_native_frame, generations)));
+		if (e->bias_reg)
+			rv_put(e, rv_i(RV_LOAD, e->bias_reg, 3, R_FRAME, offsetof(c64_native_frame, bias)));
 		bool skip_t3 = rv_no_budget_count(e);
 		bool is_self_loop =
 			(u->term.tag == C64_CONDITIONAL || u->term.tag == C64_COMPARE_ZERO) &&
@@ -435,6 +440,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			if (e->diamond_join[i]) {
 				e->checked_gpr &= e->diamond_checked[i];
 				e->pred_flag_op = 0;
+				e->fcmp_fused = false;
+				e->fcmp_deferred = false;
 				e->a0_val = 0;
 				e->vset_pos = 0;
 				e->vxrm_mode = 0;
@@ -452,7 +459,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				e->pred_flag_op = 0;
 				e->a0_val = 0;
 				c64_helper h;
-				if (c64_helper_classify(u->origins[i].word, &h)) {
+				bool classified = c64_helper_classify(u->origins[i].word, &h);
+				if (classified) {
 					e->checked_gpr &= ~h.effects.write_gpr;
 					e->aligned_bases &= ~h.effects.write_gpr;
 					e->written_gpr |= h.effects.write_gpr;
@@ -462,6 +470,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					e->written_gpr = ~UINT32_C(0);
 				}
 				rv_vector_emit(e, i);
+				if (!classified || (h.effects.write_state & C64_H_NZCV))
+					e->fcmp_deferred = false;
 				continue;
 			}
 			bool store = false, skipped_diamond = false;

@@ -89,51 +89,78 @@ typedef struct {
 
 static const sym_kind_map libc_syms[] = {
 	{"memcpy", C64_LIBC_MEMCPY},
+	{"mempcpy", C64_LIBC_MEMPCPY},
+	{"__mempcpy", C64_LIBC_MEMPCPY},
 	{"memmove", C64_LIBC_MEMMOVE},
+	{"bcopy", C64_LIBC_BCOPY},
 	{"memset", C64_LIBC_MEMSET},
 	{"memcmp", C64_LIBC_MEMCMP},
 	{"bcmp", C64_LIBC_BCMP},
+	{"__memcmpeq", C64_LIBC_BCMP},
 	{"strlen", C64_LIBC_STRLEN},
 	{"strnlen", C64_LIBC_STRNLEN},
 	{"strcmp", C64_LIBC_STRCMP},
 	{"strncmp", C64_LIBC_STRNCMP},
 	{"strchr", C64_LIBC_STRCHR},
+	{"index", C64_LIBC_STRCHR},
 	{"strchrnul", C64_LIBC_STRCHRNUL},
 	{"strrchr", C64_LIBC_STRRCHR},
+	{"rindex", C64_LIBC_STRRCHR},
 	{"memchr", C64_LIBC_MEMCHR},
 	{"memrchr", C64_LIBC_MEMRCHR},
 	{"rawmemchr", C64_LIBC_RAWMEMCHR},
+	{"__rawmemchr", C64_LIBC_RAWMEMCHR},
 	{"strcpy", C64_LIBC_STRCPY},
 	{"stpcpy", C64_LIBC_STPCPY},
+	{"__stpcpy", C64_LIBC_STPCPY},
 	{"strncpy", C64_LIBC_STRNCPY},
+	{"stpncpy", C64_LIBC_STPNCPY},
+	{"__stpncpy", C64_LIBC_STPNCPY},
 	{"strcat", C64_LIBC_STRCAT},
 	{"strncat", C64_LIBC_STRNCAT},
+	{"strlcpy", C64_LIBC_STRLCPY},
+	{"strlcat", C64_LIBC_STRLCAT},
 	{"strstr", C64_LIBC_STRSTR},
 	{"memmem", C64_LIBC_MEMMEM},
 	{"strspn", C64_LIBC_STRSPN},
 	{"strcspn", C64_LIBC_STRCSPN},
 	{"strpbrk", C64_LIBC_STRPBRK},
 	{"__memcpy_chk", C64_LIBC_MEMCPY_CHK},
+	{"__mempcpy_chk", C64_LIBC_MEMPCPY_CHK},
 	{"__memmove_chk", C64_LIBC_MEMMOVE_CHK},
 	{"__memset_chk", C64_LIBC_MEMSET_CHK},
 	{"__strcpy_chk", C64_LIBC_STRCPY_CHK},
 	{"__stpcpy_chk", C64_LIBC_STPCPY_CHK},
 	{"__strncpy_chk", C64_LIBC_STRNCPY_CHK},
+	{"__stpncpy_chk", C64_LIBC_STPNCPY_CHK},
 	{"__strcat_chk", C64_LIBC_STRCAT_CHK},
 	{"__strncat_chk", C64_LIBC_STRNCAT_CHK},
+	{"__strlcpy_chk", C64_LIBC_STRLCPY_CHK},
+	{"__strlcat_chk", C64_LIBC_STRLCAT_CHK},
 	{"bzero", C64_LIBC_BZERO},
+	{"__bzero", C64_LIBC_BZERO},
 	{"explicit_bzero", C64_LIBC_BZERO},
+	{"__explicit_bzero_chk", C64_LIBC_EXPLICIT_BZERO_CHK},
 	{"wmemcpy", C64_LIBC_WMEMCPY},
+	{"wmempcpy", C64_LIBC_WMEMPCPY},
 	{"wmemmove", C64_LIBC_WMEMMOVE},
 	{"wmemset", C64_LIBC_WMEMSET},
 	{"wmemcmp", C64_LIBC_WMEMCMP},
+	{"wmemchr", C64_LIBC_WMEMCHR},
+	{"__wmemcpy_chk", C64_LIBC_WMEMCPY_CHK},
+	{"__wmempcpy_chk", C64_LIBC_WMEMPCPY_CHK},
+	{"__wmemmove_chk", C64_LIBC_WMEMMOVE_CHK},
+	{"__wmemset_chk", C64_LIBC_WMEMSET_CHK},
 	{"wcslen", C64_LIBC_WCSLEN},
 	{"strcasecmp", C64_LIBC_STRCASECMP},
+	{"__strcasecmp", C64_LIBC_STRCASECMP},
 	{"strncasecmp", C64_LIBC_STRNCASECMP},
 	{"clock_gettime", C64_LIBC_CLOCK_GETTIME},
 	{"__clock_gettime", C64_LIBC_CLOCK_GETTIME},
 	{"gettimeofday", C64_LIBC_GETTIMEOFDAY},
+	{"__gettimeofday", C64_LIBC_GETTIMEOFDAY},
 	{"clock_getres", C64_LIBC_CLOCK_GETRES},
+	{"__clock_getres", C64_LIBC_CLOCK_GETRES},
 };
 
 static const sym_kind_map libm_syms[] = {
@@ -146,8 +173,8 @@ static const sym_kind_map libm_syms[] = {
 	{"exp", C64_LIBM_EXP},             {"exp2", C64_LIBM_EXP2},
 	{"expm1", C64_LIBM_EXPM1},         {"log", C64_LIBM_LOG},
 	{"log2", C64_LIBM_LOG2},           {"log10", C64_LIBM_LOG10},
-	{"log1p", C64_LIBM_LOG1P},         {"cbrt", C64_LIBM_CBRT},
-	{"erf", C64_LIBM_ERF},             {"erfc", C64_LIBM_ERFC},
+	{"log1p", C64_LIBM_LOG1P},         {"sqrt", C64_LIBM_SQRT},
+	{"cbrt", C64_LIBM_CBRT},           {"erf", C64_LIBM_ERF},             {"erfc", C64_LIBM_ERFC},
 	{"tgamma", C64_LIBM_TGAMMA},       {"floor", C64_LIBM_FLOOR},
 	{"ceil", C64_LIBM_CEIL},           {"trunc", C64_LIBM_TRUNC},
 	{"round", C64_LIBM_ROUND},         {"rint", C64_LIBM_RINT},
@@ -165,8 +192,8 @@ static const sym_kind_map libm_syms[] = {
 	{"expf", C64_LIBM_EXPF},           {"exp2f", C64_LIBM_EXP2F},
 	{"expm1f", C64_LIBM_EXPM1F},       {"logf", C64_LIBM_LOGF},
 	{"log2f", C64_LIBM_LOG2F},         {"log10f", C64_LIBM_LOG10F},
-	{"log1pf", C64_LIBM_LOG1PF},       {"cbrtf", C64_LIBM_CBRTF},
-	{"erff", C64_LIBM_ERFF},           {"erfcf", C64_LIBM_ERFCF},
+	{"log1pf", C64_LIBM_LOG1PF},       {"sqrtf", C64_LIBM_SQRTF},
+	{"cbrtf", C64_LIBM_CBRTF},         {"erff", C64_LIBM_ERFF},           {"erfcf", C64_LIBM_ERFCF},
 	{"tgammaf", C64_LIBM_TGAMMAF},     {"floorf", C64_LIBM_FLOORF},
 	{"ceilf", C64_LIBM_CEILF},         {"truncf", C64_LIBM_TRUNCF},
 	{"roundf", C64_LIBM_ROUNDF},       {"rintf", C64_LIBM_RINTF},
@@ -186,20 +213,56 @@ static const sym_kind_map libm_syms[] = {
 	{"y1", C64_LIBM_Y1},               {"y1f", C64_LIBM_Y1F},
 	{"jn", C64_LIBM_JN},               {"jnf", C64_LIBM_JNF},
 	{"yn", C64_LIBM_YN},               {"ynf", C64_LIBM_YNF},
+	/* Legacy glibc -ffast-math __*_finite entry points (same ABI for finite inputs). */
+	{"__exp_finite", C64_LIBM_EXP},             {"__expf_finite", C64_LIBM_EXPF},
+	{"__exp2_finite", C64_LIBM_EXP2},           {"__exp2f_finite", C64_LIBM_EXP2F},
+	{"__exp10_finite", C64_LIBM_EXP10},         {"__exp10f_finite", C64_LIBM_EXP10F},
+	{"__log_finite", C64_LIBM_LOG},             {"__logf_finite", C64_LIBM_LOGF},
+	{"__log2_finite", C64_LIBM_LOG2},           {"__log2f_finite", C64_LIBM_LOG2F},
+	{"__log10_finite", C64_LIBM_LOG10},         {"__log10f_finite", C64_LIBM_LOG10F},
+	{"__pow_finite", C64_LIBM_POW},             {"__powf_finite", C64_LIBM_POWF},
+	{"__fmod_finite", C64_LIBM_FMOD},           {"__fmodf_finite", C64_LIBM_FMODF},
+	{"__remainder_finite", C64_LIBM_REMAINDER}, {"__remainderf_finite", C64_LIBM_REMAINDERF},
+	{"__atan2_finite", C64_LIBM_ATAN2},         {"__atan2f_finite", C64_LIBM_ATAN2F},
+	{"__acos_finite", C64_LIBM_ACOS},           {"__acosf_finite", C64_LIBM_ACOSF},
+	{"__asin_finite", C64_LIBM_ASIN},           {"__asinf_finite", C64_LIBM_ASINF},
+	{"__acosh_finite", C64_LIBM_ACOSH},         {"__acoshf_finite", C64_LIBM_ACOSHF},
+	{"__atanh_finite", C64_LIBM_ATANH},         {"__atanhf_finite", C64_LIBM_ATANHF},
+	{"__sinh_finite", C64_LIBM_SINH},           {"__sinhf_finite", C64_LIBM_SINHF},
+	{"__cosh_finite", C64_LIBM_COSH},           {"__coshf_finite", C64_LIBM_COSHF},
+	{"__hypot_finite", C64_LIBM_HYPOT},         {"__hypotf_finite", C64_LIBM_HYPOTF},
+	{"__j0_finite", C64_LIBM_J0},               {"__j0f_finite", C64_LIBM_J0F},
+	{"__j1_finite", C64_LIBM_J1},               {"__j1f_finite", C64_LIBM_J1F},
+	{"__y0_finite", C64_LIBM_Y0},               {"__y0f_finite", C64_LIBM_Y0F},
+	{"__y1_finite", C64_LIBM_Y1},               {"__y1f_finite", C64_LIBM_Y1F},
+	{"__jn_finite", C64_LIBM_JN},               {"__jnf_finite", C64_LIBM_JNF},
+	{"__yn_finite", C64_LIBM_YN},               {"__ynf_finite", C64_LIBM_YNF},
+	{"__tgamma_finite", C64_LIBM_TGAMMA},       {"__tgammaf_finite", C64_LIBM_TGAMMAF},
+	{"__lgamma_r_finite", C64_LIBC_LGAMMA_R},   {"__lgammaf_r_finite", C64_LIBC_LGAMMAF_R},
+	{"__sqrt_finite", C64_LIBM_SQRT},           {"__sqrtf_finite", C64_LIBM_SQRTF},
+	{"drem", C64_LIBM_REMAINDER},               {"dremf", C64_LIBM_REMAINDERF},
 #define C64_MV_UNARY(id, fn) \
-	{"_ZGVnN2v_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4v_" #fn "f", C64_LIBMVEC_##id##F},
+	{"_ZGVnN2v_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4v_" #fn "f", C64_LIBMVEC_##id##F}, \
+	{"_ZGVnN2v_" #fn "f", C64_LIBMVEC_##id##F2},
 #define C64_MV_BINARY(id, fn) \
-	{"_ZGVnN2vv_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4vv_" #fn "f", C64_LIBMVEC_##id##F},
+	{"_ZGVnN2vv_" #fn, C64_LIBMVEC_##id}, {"_ZGVnN4vv_" #fn "f", C64_LIBMVEC_##id##F}, \
+	{"_ZGVnN2vv_" #fn "f", C64_LIBMVEC_##id##F2},
 #include "core/vm/libmvec.def"
 #undef C64_MV_UNARY
 #undef C64_MV_BINARY
 };
 
-static bool math_soname(const char *name) {
-	return !strncmp(name, "libm.so", 7) || !strncmp(name, "libm-", 5) || !strncmp(name, "libmvec.so", 10);
+static bool libc_soname(const char *name) {
+	return !strncmp(name, "libc.so", 7) || !strncmp(name, "libc-", 5) ||
+			!strncmp(name, "librt.so", 8) || !strncmp(name, "librt-", 6);
 }
 
-enum { SYM_CAP = 512 };
+static bool math_soname(const char *name) {
+	return !strncmp(name, "libm.so", 7) || !strncmp(name, "libm-", 5) ||
+			!strncmp(name, "libmvec.so", 10) || !strncmp(name, "libmvec-", 8);
+}
+
+enum { SYM_CAP = 1024, ELF_CACHE_CAP = 8 };
 static_assert(sizeof(libm_syms) / sizeof(*libm_syms) <= SYM_CAP / 2);
 static_assert(sizeof(libc_syms) / sizeof(*libc_syms) <= SYM_CAP / 2);
 
@@ -284,6 +347,36 @@ static unsigned slot_lower_bound(const c64_libc_slot *slots, unsigned count, uin
 	return lo;
 }
 
+static void c64_vm_clone_libc_thunks(const c64_vm *src, c64_vm *dst) {
+	if (!src || !dst)
+		return;
+	pthread_mutex_lock(&thunk_lock);
+	unsigned count = __atomic_load_n(&src->libc_thunk_count, __ATOMIC_ACQUIRE);
+	if (count && src->libc_thunks) {
+		c64_libc_slot *copy = malloc((size_t)count * sizeof(*copy));
+		if (copy) {
+			memcpy(copy, src->libc_thunks, (size_t)count * sizeof(*copy));
+			dst->libc_thunks = copy;
+			dst->libc_thunk_cap = count;
+			dst->pending_ifuncs = __atomic_load_n(&src->pending_ifuncs, __ATOMIC_ACQUIRE);
+			memcpy(dst->thunk_bloom, src->thunk_bloom, sizeof(dst->thunk_bloom));
+			memcpy(dst->ifunc_bloom, src->ifunc_bloom, sizeof(dst->ifunc_bloom));
+			__atomic_store_n(&dst->libc_thunk_count, count, __ATOMIC_RELEASE);
+		}
+	}
+	pthread_mutex_unlock(&thunk_lock);
+}
+
+static const c64_thunk_hooks default_thunk_hooks = {
+	.lookup_libc = c64_vm_lookup_libc_thunk,
+	.resolve_ifunc = c64_vm_resolve_libc_ifunc,
+	.native_libc = c64_native_libc_thunk,
+	.native_libm_table = c64_native_libm_table,
+	.dispatch_host = c64_host_thunk_dispatch,
+	.on_vm_destroy = c64_host_thunk_vm_cleanup,
+	.clone_thunks = c64_vm_clone_libc_thunks,
+};
+
 static void register_slot(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc) {
 	unsigned count = vm->libc_thunk_count;
 	unsigned pos = slot_lower_bound(vm->libc_thunks, count, pc);
@@ -317,14 +410,6 @@ static void register_slot(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc)
 	thunk_bloom_add(vm, pc, is_ifunc);
 	if (is_ifunc)
 		__atomic_fetch_add(&vm->pending_ifuncs, 1, __ATOMIC_RELEASE);
-	static const c64_thunk_hooks default_thunk_hooks = {
-		.lookup_libc = c64_vm_lookup_libc_thunk,
-		.resolve_ifunc = c64_vm_resolve_libc_ifunc,
-		.native_libc = c64_native_libc_thunk,
-		.native_libm_table = c64_native_libm_table,
-		.dispatch_host = c64_host_thunk_dispatch,
-		.on_vm_destroy = c64_host_thunk_vm_cleanup,
-	};
 	__atomic_store_n(&vm->thunk_hooks, &default_thunk_hooks, __ATOMIC_RELEASE);
 	__atomic_store_n(&vm->libc_thunk_count, count + 1, __ATOMIC_RELEASE);
 }
@@ -353,13 +438,126 @@ typedef struct {
 	} syms[SYM_CAP];
 } libc_elf_cache_entry;
 
-static libc_elf_cache_entry libc_elf_cache[4];
+static libc_elf_cache_entry libc_elf_cache[ELF_CACHE_CAP];
 static unsigned libc_elf_cache_next;
 
 static bool builtin_libc_thunks_enabled(void) {
 	const char *env = getenv("CRAFT64_HOST_THUNKS");
 	if (env && (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false")))
 		return false;
+	return true;
+}
+
+typedef struct {
+	int fd;
+	const uint8_t *mem;
+	size_t size;
+} elf_src;
+
+static bool elf_src_read(const elf_src *src, void *buf, size_t n, uint64_t off) {
+	if (src->mem) {
+		if (off > src->size || n > src->size - off)
+			return false;
+		memcpy(buf, src->mem + off, n);
+		return true;
+	}
+	return pread_full(src->fd, buf, n, off);
+}
+
+static bool elf_vaddr_to_off(const uint8_t *phbuf, unsigned phnum, unsigned phent,
+							uint64_t vaddr, uint64_t *off_out) {
+	for (unsigned i = 0; i < phnum; ++i) {
+		const uint8_t *ph = phbuf + (size_t)i * phent;
+		if (rd32(ph) != 1u) /* PT_LOAD */
+			continue;
+		uint64_t poff = rd64(ph + 8), pvaddr = rd64(ph + 16), pfilesz = rd64(ph + 32);
+		if (vaddr >= pvaddr && vaddr - pvaddr < pfilesz) {
+			*off_out = poff + (vaddr - pvaddr);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool elf_dynsym_from_dynamic(const elf_src *src, const uint8_t *phbuf, unsigned phnum,
+									unsigned phent, const uint8_t *dynbuf, uint64_t dyn_sz,
+									uint64_t *sym_off_out, uint64_t *sym_sz_out,
+									uint64_t *sym_ent_out, uint64_t *str_off_out,
+									uint64_t *str_sz_out) {
+	uint64_t sym_va = 0, str_va = 0, str_sz = 0, sym_ent = 0, hash_va = 0, gnuhash_va = 0;
+	for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
+		uint64_t tag = rd64(dynbuf + off), val = rd64(dynbuf + off + 8);
+		if (!tag)
+			break;
+		switch (tag) {
+		case 4: hash_va = val; break;            /* DT_HASH */
+		case 5: str_va = val; break;             /* DT_STRTAB */
+		case 6: sym_va = val; break;             /* DT_SYMTAB */
+		case 10: str_sz = val; break;            /* DT_STRSZ */
+		case 11: sym_ent = val; break;           /* DT_SYMENT */
+		case 0x6ffffef5u: gnuhash_va = val; break; /* DT_GNU_HASH */
+		default: break;
+		}
+	}
+	uint64_t sym_off = 0, str_off = 0;
+	if (!sym_va || !str_va || !str_sz || sym_ent < 24 || sym_ent > 128 ||
+		!elf_vaddr_to_off(phbuf, phnum, phent, sym_va, &sym_off) ||
+		!elf_vaddr_to_off(phbuf, phnum, phent, str_va, &str_off))
+		return false;
+	uint64_t nsyms = 0;
+	uint64_t max_syms = (4u * 1024u * 1024u) / sym_ent;
+	if (hash_va) {
+		uint64_t hoff = 0;
+		uint8_t hhdr[8];
+		if (elf_vaddr_to_off(phbuf, phnum, phent, hash_va, &hoff) &&
+			elf_src_read(src, hhdr, sizeof(hhdr), hoff))
+			nsyms = rd32(hhdr + 4);
+	}
+	if (!nsyms && gnuhash_va) {
+		uint64_t ghoff = 0;
+		uint8_t gh[16];
+		if (elf_vaddr_to_off(phbuf, phnum, phent, gnuhash_va, &ghoff) &&
+			elf_src_read(src, gh, sizeof(gh), ghoff)) {
+			uint32_t nbuckets = rd32(gh), symndx = rd32(gh + 4), maskwords = rd32(gh + 8);
+			if (nbuckets > 0 && nbuckets <= 65536u && maskwords <= 65536u) {
+				uint64_t buckets_off = ghoff + 16u + (uint64_t)maskwords * 8u;
+				uint8_t *buckets = malloc((size_t)nbuckets * 4u);
+				if (buckets && elf_src_read(src, buckets, (size_t)nbuckets * 4u, buckets_off)) {
+					uint32_t max_sym = 0;
+					for (uint32_t bi = 0; bi < nbuckets; ++bi) {
+						uint32_t b = rd32(buckets + (size_t)bi * 4u);
+						if (b > max_sym)
+							max_sym = b;
+					}
+					if (max_sym < symndx) {
+						nsyms = symndx;
+					} else {
+						uint64_t chain_off = buckets_off + (uint64_t)nbuckets * 4u +
+											(uint64_t)(max_sym - symndx) * 4u;
+						while ((uint64_t)max_sym < max_syms) {
+							uint8_t cword[4];
+							if (!elf_src_read(src, cword, sizeof(cword), chain_off))
+								break;
+							++max_sym;
+							chain_off += 4u;
+							if (rd32(cword) & 1u) {
+								nsyms = max_sym;
+								break;
+							}
+						}
+					}
+				}
+				free(buckets);
+			}
+		}
+	}
+	if (!nsyms || nsyms > max_syms)
+		return false;
+	*sym_off_out = sym_off;
+	*sym_sz_out = nsyms * sym_ent;
+	*sym_ent_out = sym_ent;
+	*str_off_out = str_off;
+	*str_sz_out = str_sz;
 	return true;
 }
 
@@ -372,7 +570,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 	bool have_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 	if (allow_libc && have_stat) {
 		pthread_mutex_lock(&thunk_lock);
-		for (unsigned ci = 0; ci < 4; ++ci) {
+		for (unsigned ci = 0; ci < ELF_CACHE_CAP; ++ci) {
 			const libc_elf_cache_entry *ce = &libc_elf_cache[ci];
 			if (ce->valid && ce->dev == st.st_dev && ce->ino == st.st_ino &&
 				ce->size == st.st_size && ce->mtime.tv_sec == st.st_mtim.tv_sec &&
@@ -399,22 +597,28 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 	uint64_t phoff = rd64(eh + 32), shoff = rd64(eh + 40);
 	unsigned phent = rd16(eh + 54), phnum = rd16(eh + 56);
 	unsigned shent = rd16(eh + 58), shnum = rd16(eh + 60);
-	if (!phoff || !shoff || phent < 56 || phnum == 0 || phnum > 64 || shent < 64 || shnum == 0 ||
-		shnum > 256)
+	if (!phoff || phent < 56 || phnum == 0 || phnum > 64)
 		return;
 	uint8_t phbuf[64 * 64];
 	if ((size_t)phent * phnum > sizeof(phbuf) || !pread_full(fd, phbuf, (size_t)phent * phnum, phoff))
 		return;
-	bool found_load = false;
+	bool found_load = false, exact_load = false;
 	uint64_t load_bias = 0, dyn_off = 0, dyn_sz = 0;
 	for (unsigned i = 0; i < phnum; ++i) {
 		const uint8_t *ph = phbuf + (size_t)i * phent;
 		uint32_t ptype = rd32(ph), pflags = rd32(ph + 4);
 		uint64_t poff = rd64(ph + 8), pvaddr = rd64(ph + 16), pfilesz = rd64(ph + 32);
 		uint64_t poff_page = poff & ~(uint64_t)0xfffu;
-		if (ptype == 1 && (pflags & 1u) && map_off >= poff_page && map_off < poff + pfilesz) {
-			load_bias = map_addr + poff - pvaddr - map_off;
-			found_load = true;
+		if (ptype == 1 && (pflags & 1u) && pfilesz) {
+			if (map_off >= poff_page && map_off < poff + pfilesz) {
+				load_bias = map_addr + poff - pvaddr - map_off;
+				found_load = true;
+				exact_load = true;
+			} else if (!exact_load && map_off < poff + pfilesz &&
+						(map_off >= poff_page || map_size > poff_page - map_off)) {
+				load_bias = map_addr + poff - pvaddr - map_off;
+				found_load = true;
+			}
 		} else if (ptype == 2) {
 			dyn_off = poff;
 			dyn_sz = pfilesz;
@@ -422,59 +626,66 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 	}
 	if (!found_load || !dyn_off || !dyn_sz || dyn_sz > 65536)
 		return;
-	size_t sht_bytes = (size_t)shent * shnum;
-	uint8_t *shbuf = malloc(sht_bytes);
-	if (!shbuf)
-		return;
-	if (!pread_full(fd, shbuf, sht_bytes, shoff)) {
-		free(shbuf);
-		return;
-	}
-	uint64_t sym_off = 0, sym_sz = 0, sym_ent = 0, str_off = 0, str_sz = 0;
-	for (unsigned i = 0; i < shnum; ++i) {
-		const uint8_t *sh = shbuf + (size_t)i * shent;
-		if (rd32(sh + 4) == 11) { /* SHT_DYNSYM */
-			uint32_t link = rd32(sh + 40);
-			sym_off = rd64(sh + 24);
-			sym_sz = rd64(sh + 32);
-			sym_ent = rd64(sh + 56);
-			if (link < shnum) {
-				const uint8_t *lsh = shbuf + (size_t)link * shent;
-				if (rd32(lsh + 4) == 3) { /* SHT_STRTAB */
-					str_off = rd64(lsh + 24);
-					str_sz = rd64(lsh + 32);
-				}
-			}
-			break;
-		}
-	}
-	free(shbuf);
-	if (!sym_off || !sym_sz || sym_ent < 24 || sym_sz > 4u * 1024u * 1024u || !str_off || !str_sz ||
-		str_sz > 8u * 1024u * 1024u)
-		return;
 	uint8_t *dynbuf = malloc((size_t)dyn_sz);
 	if (!dynbuf)
 		return;
-	char soname[64] = {0};
-	bool is_libc = false, is_libm = false;
-	if (pread_full(fd, dynbuf, (size_t)dyn_sz, dyn_off)) {
-		for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
-			uint64_t tag = rd64(dynbuf + off), val = rd64(dynbuf + off + 8);
-			if (!tag)
-				break;
-			if (tag == 14 && val < str_sz) { /* DT_SONAME */
-				size_t want = str_sz - val < sizeof(soname) - 1 ? (size_t)(str_sz - val)
-																: sizeof(soname) - 1;
-				if (pread_full(fd, soname, want, str_off + val)) {
-					is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
-					is_libm = math_soname(soname);
-					if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
-						is_libc = true;
-						is_libm = true;
+	if (!pread_full(fd, dynbuf, (size_t)dyn_sz, dyn_off)) {
+		free(dynbuf);
+		return;
+	}
+	uint64_t sym_off = 0, sym_sz = 0, sym_ent = 0, str_off = 0, str_sz = 0;
+	if (shoff && shent >= 64 && shnum > 0 && shnum <= 4096) {
+		size_t sht_bytes = (size_t)shent * shnum;
+		uint8_t *shbuf = malloc(sht_bytes);
+		if (shbuf && pread_full(fd, shbuf, sht_bytes, shoff)) {
+			for (unsigned i = 0; i < shnum; ++i) {
+				const uint8_t *sh = shbuf + (size_t)i * shent;
+				if (rd32(sh + 4) == 11) { /* SHT_DYNSYM */
+					uint32_t link = rd32(sh + 40);
+					sym_off = rd64(sh + 24);
+					sym_sz = rd64(sh + 32);
+					sym_ent = rd64(sh + 56);
+					if (link < shnum) {
+						const uint8_t *lsh = shbuf + (size_t)link * shent;
+						if (rd32(lsh + 4) == 3) { /* SHT_STRTAB */
+							str_off = rd64(lsh + 24);
+							str_sz = rd64(lsh + 32);
+						}
 					}
+					break;
 				}
-				break;
 			}
+		}
+		free(shbuf);
+	}
+	if (!sym_off || !sym_sz || !str_off || !str_sz) {
+		elf_src src = {.fd = fd};
+		(void)elf_dynsym_from_dynamic(&src, phbuf, phnum, phent, dynbuf, dyn_sz,
+									&sym_off, &sym_sz, &sym_ent, &str_off, &str_sz);
+	}
+	if (!sym_off || !sym_sz || sym_ent < 24 || sym_sz > 4u * 1024u * 1024u || !str_off || !str_sz ||
+		str_sz > 8u * 1024u * 1024u) {
+		free(dynbuf);
+		return;
+	}
+	char soname[128] = {0};
+	bool is_libc = false, is_libm = false;
+	for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
+		uint64_t tag = rd64(dynbuf + off), val = rd64(dynbuf + off + 8);
+		if (!tag)
+			break;
+		if (tag == 14 && val < str_sz) { /* DT_SONAME */
+			size_t want = str_sz - val < sizeof(soname) - 1 ? (size_t)(str_sz - val)
+															: sizeof(soname) - 1;
+			if (pread_full(fd, soname, want, str_off + val)) {
+				is_libc = libc_soname(soname);
+				is_libm = math_soname(soname);
+				if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
+					is_libc = true;
+					is_libm = true;
+				}
+			}
+			break;
 		}
 	}
 	free(dynbuf);
@@ -521,23 +732,22 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 					kind = lookup_sym_hash(&libm_sym_ht, strbuf + st_name);
 				if (!kind)
 					continue;
-				uint64_t pc = load_bias + st_value;
-				if (pc >= map_addr && pc < map_addr + map_size) {
-					register_slot(vm, pc, kind, type == 10u);
-					if (cache_ok) {
-						if (cached.count < SYM_CAP) {
-							cached.syms[cached.count].st_value = st_value;
-							cached.syms[cached.count].kind = kind;
-							cached.syms[cached.count].is_ifunc = type == 10u;
-							++cached.count;
-						} else {
-							cache_ok = false;
-						}
+				if (cache_ok) {
+					if (cached.count < SYM_CAP) {
+						cached.syms[cached.count].st_value = st_value;
+						cached.syms[cached.count].kind = kind;
+						cached.syms[cached.count].is_ifunc = type == 10u;
+						++cached.count;
+					} else {
+						cache_ok = false;
 					}
 				}
+				uint64_t pc = load_bias + st_value;
+				if (pc >= map_addr && pc < map_addr + map_size)
+					register_slot(vm, pc, kind, type == 10u);
 			}
 			if (cache_ok) {
-				libc_elf_cache[libc_elf_cache_next & 3u] = cached;
+				libc_elf_cache[libc_elf_cache_next & (ELF_CACHE_CAP - 1u)] = cached;
 				++libc_elf_cache_next;
 			}
 			pthread_mutex_unlock(&thunk_lock);
@@ -560,9 +770,8 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 	uint64_t phoff = rd64(elf + 32), shoff = rd64(elf + 40);
 	unsigned phent = rd16(elf + 54), phnum = rd16(elf + 56);
 	unsigned shent = rd16(elf + 58), shnum = rd16(elf + 60);
-	if (!phoff || !shoff || phent < 56 || phnum == 0 || phnum > 64 || shent < 64 || shnum == 0 ||
-		shnum > 256 || phoff > size || (uint64_t)phent * phnum > size - phoff || shoff > size ||
-		(uint64_t)shent * shnum > size - shoff)
+	if (!phoff || phent < 56 || phnum == 0 || phnum > 64 || phoff > size ||
+		(uint64_t)phent * phnum > size - phoff)
 		return;
 	uint64_t exec_lo[16], exec_hi[16];
 	unsigned nexec = 0;
@@ -583,28 +792,36 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 	if (!nexec || !dyn_off || !dyn_sz || dyn_off > size || dyn_sz > size - dyn_off || dyn_sz > 65536)
 		return;
 	uint64_t sym_off = 0, sym_sz = 0, sym_ent = 0, str_off = 0, str_sz = 0;
-	for (unsigned i = 0; i < shnum; ++i) {
-		const uint8_t *sh = elf + shoff + (size_t)i * shent;
-		if (rd32(sh + 4) == 11) { /* SHT_DYNSYM */
-			uint32_t link = rd32(sh + 40);
-			sym_off = rd64(sh + 24);
-			sym_sz = rd64(sh + 32);
-			sym_ent = rd64(sh + 56);
-			if (link < shnum) {
-				const uint8_t *lsh = elf + shoff + (size_t)link * shent;
-				if (rd32(lsh + 4) == 3) { /* SHT_STRTAB */
-					str_off = rd64(lsh + 24);
-					str_sz = rd64(lsh + 32);
+	if (shoff && shent >= 64 && shnum > 0 && shnum <= 4096 && shoff <= size &&
+		(uint64_t)shent * shnum <= size - shoff) {
+		for (unsigned i = 0; i < shnum; ++i) {
+			const uint8_t *sh = elf + shoff + (size_t)i * shent;
+			if (rd32(sh + 4) == 11) { /* SHT_DYNSYM */
+				uint32_t link = rd32(sh + 40);
+				sym_off = rd64(sh + 24);
+				sym_sz = rd64(sh + 32);
+				sym_ent = rd64(sh + 56);
+				if (link < shnum) {
+					const uint8_t *lsh = elf + shoff + (size_t)link * shent;
+					if (rd32(lsh + 4) == 3) { /* SHT_STRTAB */
+						str_off = rd64(lsh + 24);
+						str_sz = rd64(lsh + 32);
+					}
 				}
+				break;
 			}
-			break;
 		}
+	}
+	if (!sym_off || !sym_sz || !str_off || !str_sz) {
+		elf_src src = {.fd = -1, .mem = elf, .size = size};
+		(void)elf_dynsym_from_dynamic(&src, elf + phoff, phnum, phent, elf + dyn_off, dyn_sz,
+									&sym_off, &sym_sz, &sym_ent, &str_off, &str_sz);
 	}
 	if (!sym_off || !sym_sz || sym_ent < 24 || sym_off > size || sym_sz > size - sym_off ||
 		sym_sz > 4u * 1024u * 1024u || !str_off || !str_sz || str_off > size ||
 		str_sz > size - str_off || str_sz > 8u * 1024u * 1024u)
 		return;
-	char soname[64] = {0};
+	char soname[128] = {0};
 	bool is_libc = false, is_libm = false;
 	const uint8_t *dynbuf = elf + dyn_off;
 	const char *strbuf = (const char *)(elf + str_off);
@@ -618,7 +835,7 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 				maxn = sizeof(soname) - 1;
 			memcpy(soname, strbuf + val, maxn);
 			soname[maxn] = '\0';
-			is_libc = !strncmp(soname, "libc.so", 7) || !strncmp(soname, "libc-", 5);
+			is_libc = libc_soname(soname);
 			is_libm = math_soname(soname);
 			if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
 				is_libc = true;

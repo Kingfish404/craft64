@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 enum {
@@ -55,8 +56,6 @@ typedef struct {
 	void *host_sym;
 	const c64_host_sym_desc *desc;
 	sig_plan plan;
-	uint64_t stub_vm_id;
-	uint64_t stub_pc;
 	uint8_t gl_gate; /* 0=always, 1=skip when guest GLX active, 2=only when host EGL active */
 } host_slot;
 
@@ -70,6 +69,24 @@ typedef struct {
 	const char *host_ptr;
 	uint64_t guest_addr;
 } str_cache_entry;
+
+typedef struct {
+	unsigned slot_idx;
+	uint64_t stub_pc;
+} stub_cache_entry;
+
+typedef struct vm_arena_state {
+	uint64_t vm_id;
+	uint64_t arena_cursor;
+	uint64_t stub_cursor;
+	str_cache_entry *str_cache;
+	unsigned str_cache_count;
+	unsigned str_cache_cap;
+	stub_cache_entry *stub_cache;
+	unsigned stub_cache_count;
+	unsigned stub_cache_cap;
+	struct vm_arena_state *next;
+} vm_arena_state;
 
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 static host_slot host_slots[HOST_SLOT_MAX];
@@ -88,12 +105,24 @@ static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static cb_slot cb_slots[CB_SLOT_MAX];
 
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t arena_cursor;
-static uint64_t arena_vm_id;
-static str_cache_entry str_cache[STR_CACHE_MAX];
-static unsigned str_cache_count;
-static uint64_t stub_cursor;
-static uint64_t stub_vm_id;
+static vm_arena_state *vm_arenas;
+
+static vm_arena_state *vm_arena_get_locked(uint64_t vm_id, bool create) {
+	for (vm_arena_state *st = vm_arenas; st; st = st->next) {
+		if (st->vm_id == vm_id)
+			return st;
+	}
+	if (!create)
+		return nullptr;
+	vm_arena_state *st = calloc(1, sizeof(*st));
+	if (!st)
+		return nullptr;
+	st->vm_id = vm_id;
+	st->stub_cursor = C64_THUNK_STUB_FIRST;
+	st->next = vm_arenas;
+	vm_arenas = st;
+	return st;
+}
 
 static thread_local c64_engine *active_thunk_engine;
 
@@ -324,21 +353,23 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 	if (len > C64_THUNK_ARENA_SIZE / 4)
 		return 0;
 	pthread_mutex_lock(&arena_lock);
-	if (arena_vm_id != vm->id) {
-		arena_vm_id = vm->id;
-		arena_cursor = 0;
-		str_cache_count = 0;
+	vm_arena_state *st = vm_arena_get_locked(vm->id, true);
+	if (!st) {
+		pthread_mutex_unlock(&arena_lock);
+		return 0;
 	}
-	for (unsigned i = 0; i < str_cache_count; ++i) {
-		if (str_cache[i].host_ptr == host_str) {
-			uint64_t cached = str_cache[i].guest_addr;
+	for (unsigned i = 0; i < st->str_cache_count; ++i) {
+		if (st->str_cache[i].host_ptr == host_str) {
+			uint64_t cached = st->str_cache[i].guest_addr;
 			pthread_mutex_unlock(&arena_lock);
 			return cached;
 		}
 	}
-	if (arena_cursor + len > C64_THUNK_ARENA_SIZE)
-		arena_cursor = 0;
-	uint64_t gaddr = C64_THUNK_ARENA_BASE + arena_cursor;
+	if (st->arena_cursor + len > C64_THUNK_ARENA_SIZE) {
+		st->arena_cursor = 0;
+		st->str_cache_count = 0;
+	}
+	uint64_t gaddr = C64_THUNK_ARENA_BASE + st->arena_cursor;
 	bool copied = false;
 	if (vm->direct.permissions && gaddr < c64_vm_aperture(vm) &&
 		(vm->direct.permissions[gaddr >> 12] & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
@@ -349,9 +380,21 @@ uint64_t c64_thunk_mirror_cstr(c64_vm *vm, const char *host_str) {
 		copied = true;
 	}
 	if (copied) {
-		arena_cursor = (arena_cursor + len + 7u) & ~UINT64_C(7);
-		if (str_cache_count < STR_CACHE_MAX)
-			str_cache[str_cache_count++] = (str_cache_entry){host_str, gaddr};
+		st->arena_cursor = (st->arena_cursor + len + 7u) & ~UINT64_C(7);
+		if (st->str_cache_count < STR_CACHE_MAX) {
+			if (st->str_cache_count == st->str_cache_cap) {
+				unsigned ncap = st->str_cache_cap ? st->str_cache_cap * 2u : 32u;
+				if (ncap > STR_CACHE_MAX)
+					ncap = STR_CACHE_MAX;
+				str_cache_entry *grown = realloc(st->str_cache, ncap * sizeof(*grown));
+				if (grown) {
+					st->str_cache = grown;
+					st->str_cache_cap = ncap;
+				}
+			}
+			if (st->str_cache_count < st->str_cache_cap)
+				st->str_cache[st->str_cache_count++] = (str_cache_entry){host_str, gaddr};
+		}
 	} else {
 		gaddr = 0;
 	}
@@ -455,23 +498,35 @@ uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host
 		return 0;
 	unsigned idx = (unsigned)((id & ~(uint16_t)C64_THUNK_HOST_LEAF) - C64_THUNK_HOST_BASE);
 	pthread_mutex_lock(&arena_lock);
-	if (stub_vm_id != vm->id) {
-		stub_vm_id = vm->id;
-		stub_cursor = C64_THUNK_STUB_FIRST;
-	}
-	if (host_slots[idx].stub_vm_id == vm->id && host_slots[idx].stub_pc) {
-		uint64_t cached = host_slots[idx].stub_pc;
-		pthread_mutex_unlock(&arena_lock);
-		return cached;
-	}
-	if (stub_cursor + 8 > C64_THUNK_STUB_BASE + C64_THUNK_STUB_SIZE) {
+	vm_arena_state *st = vm_arena_get_locked(vm->id, true);
+	if (!st) {
 		pthread_mutex_unlock(&arena_lock);
 		return 0;
 	}
-	uint64_t pc = stub_cursor;
-	stub_cursor += 8;
-	host_slots[idx].stub_vm_id = vm->id;
-	host_slots[idx].stub_pc = pc;
+	for (unsigned i = 0; i < st->stub_cache_count; ++i) {
+		if (st->stub_cache[i].slot_idx == idx) {
+			uint64_t cached = st->stub_cache[i].stub_pc;
+			pthread_mutex_unlock(&arena_lock);
+			return cached;
+		}
+	}
+	if (st->stub_cursor + 8 > C64_THUNK_STUB_BASE + C64_THUNK_STUB_SIZE) {
+		pthread_mutex_unlock(&arena_lock);
+		return 0;
+	}
+	if (st->stub_cache_count == st->stub_cache_cap) {
+		unsigned ncap = st->stub_cache_cap ? st->stub_cache_cap * 2u : 32u;
+		stub_cache_entry *grown = realloc(st->stub_cache, ncap * sizeof(*grown));
+		if (!grown) {
+			pthread_mutex_unlock(&arena_lock);
+			return 0;
+		}
+		st->stub_cache = grown;
+		st->stub_cache_cap = ncap;
+	}
+	uint64_t pc = st->stub_cursor;
+	st->stub_cursor += 8;
+	st->stub_cache[st->stub_cache_count++] = (stub_cache_entry){idx, pc};
 	pthread_mutex_unlock(&arena_lock);
 	c64_vm_register_thunk_pc(vm, pc, id, false);
 	return pc;
@@ -671,20 +726,14 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 	pthread_mutex_unlock(&cb_lock);
 
 	pthread_mutex_lock(&arena_lock);
-	if (arena_vm_id == vm_id) {
-		arena_vm_id = 0;
-		arena_cursor = 0;
-		str_cache_count = 0;
-	}
-	if (stub_vm_id == vm_id) {
-		stub_vm_id = 0;
-		stub_cursor = 0;
-	}
-	unsigned slots = __atomic_load_n(&host_slot_count, __ATOMIC_ACQUIRE);
-	for (unsigned i = 0; i < slots; ++i) {
-		if (host_slots[i].stub_vm_id == vm_id) {
-			host_slots[i].stub_vm_id = 0;
-			host_slots[i].stub_pc = 0;
+	for (vm_arena_state **pp = &vm_arenas; *pp; pp = &(*pp)->next) {
+		if ((*pp)->vm_id == vm_id) {
+			vm_arena_state *dead = *pp;
+			*pp = dead->next;
+			free(dead->str_cache);
+			free(dead->stub_cache);
+			free(dead);
+			break;
 		}
 	}
 	pthread_mutex_unlock(&arena_lock);
@@ -745,6 +794,20 @@ static uint64_t read_guest_arg(c64_native_frame *f, unsigned idx) {
 	return c64_thunk_read_arg(f, idx);
 }
 
+static inline uint64_t thunk_marshal_u32(uint64_t raw) {
+#if defined(__riscv) && __riscv_xlen == 64
+	/* RV64 LP64D psABI requires 32-bit unsigned arguments to be sign-extended to XLEN. */
+	return (uint64_t)(int64_t)(int32_t)raw;
+#else
+	return raw & UINT32_MAX;
+#endif
+}
+
+/* Generic ABI-level FFI dispatcher intentionally invokes host symbols through
+	canonical register-passing function pointer prototypes. */
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
 static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const sig_plan *plan,
 									bool require_exact_va) {
 	if (!f || !host_sym || !plan || !plan->valid)
@@ -761,7 +824,7 @@ static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const s
 			if (ak == SIG_ARG_I)
 				a[k] = (uint64_t)(int64_t)(int32_t)x[k];
 			else if (ak == SIG_ARG_U)
-				a[k] = x[k] & UINT32_MAX;
+				a[k] = thunk_marshal_u32(x[k]);
 			else
 				a[k] = x[k];
 		}
@@ -794,7 +857,7 @@ static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const s
 			iargs[ni++] = (uint64_t)(int64_t)(int32_t)raw;
 			break;
 		case SIG_ARG_U:
-			iargs[ni++] = raw & UINT32_MAX;
+			iargs[ni++] = thunk_marshal_u32(raw);
 			break;
 		case SIG_ARG_L:
 			iargs[ni++] = raw;
@@ -1035,12 +1098,36 @@ bool c64_media_open_file(uint64_t path, bool write, int *fd) {
 	return true;
 }
 
+static bool blas_is_ilp64_soname(const char *soname) {
+	if (strcasestr(soname, "ilp64"))
+		return true;
+	const char *so = strstr(soname, ".so");
+	const char *p = soname;
+	while ((p = strstr(p, "64")) != nullptr && (!so || p < so)) {
+		bool arch =
+			(p >= soname + 3 && !strncasecmp(p - 3, "arm", 3)) ||
+			(p >= soname + 5 && !strncasecmp(p - 5, "aarch", 5)) ||
+			(p >= soname + 4 && !strncasecmp(p - 4, "x86_", 4)) ||
+			(p >= soname + 5 && !strncasecmp(p - 5, "riscv", 5)) ||
+			(p >= soname + 3 && !strncasecmp(p - 3, "ppc", 3)) ||
+			(p >= soname + 4 && !strncasecmp(p - 4, "mips", 4)) ||
+			(p >= soname + 9 && !strncasecmp(p - 9, "loongarch", 9));
+		bool ver = p > soname && ((p[-1] >= '0' && p[-1] <= '9') || p[-1] == '.');
+		char next = p[2];
+		if (!arch && !ver &&
+			(next == '\0' || next == '_' || next == '-' || next == '.' ||
+			next == 'p' || next == 'o' || next == 's'))
+			return true;
+		p += 2;
+	}
+	return false;
+}
+
 static const c64_host_lib_desc *match_lib_desc(const char *soname, bool *from_cpu_out) {
 	if (from_cpu_out)
 		*from_cpu_out = false;
-	/* OpenBLAS builds can put the integer width after the architecture suffix. */
-	if (blas_soname(soname) && (strstr(soname, "64_") || strstr(soname, "openblas64") ||
-		strstr(soname, "_64.") || strcasestr(soname, "ilp64")))
+	/* Reject ILP64 BLAS/OpenBLAS SONAMEs without excluding LP64 arm64/aarch64 builds. */
+	if (blas_soname(soname) && blas_is_ilp64_soname(soname))
 		return nullptr;
 	size_t ccount = 0;
 	const c64_host_lib_desc *clibs = c64_cpu_lib_descs(&ccount);
@@ -1207,6 +1294,7 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 	void *(*egl_gpa)(const char *) = nullptr;
 	if (!strncmp(lib->soname_prefix, "libEGL.so", 9) ||
 		!strncmp(lib->soname_prefix, "libGLESv2.so", 12) ||
+		!strncmp(lib->soname_prefix, "libGLESv3.so", 12) ||
 		!strcmp(lib->soname_prefix, "libGL.so")) {
 		void *egl_h = !strncmp(lib->soname_prefix, "libEGL.so", 9) ? handle : nullptr;
 		if (!egl_h) {

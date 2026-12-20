@@ -588,24 +588,29 @@ void c64_chain_sync(c64_engine *e) {
 		j->code_epoch = vm_code;
 		return;
 	}
-	/* All mapping changes occur outside native calls. Sweep incoming links in
-		O(L) and reset the chain table in one pass before renewing valid blocks. */
+	/* All mapping changes occur outside native calls. Reset bound links in
+		sequential arena order via j->buckets instead of pointer-chasing the
+		incoming hash chains, then reset the chain table before renewing valid
+		blocks. */
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		c64_host_bucket *bk = &j->buckets[bi];
 		for (size_t i = 0; i < bk->count; ++i) {
 			c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 			if (b->key.mapping_epoch >= j->rebind_epoch)
 				b->published = false;
-		}
-	}
-	for (unsigned s = 0; s < j->set_count * C64_INCOMING_SCALE; ++s) {
-		for (uint32_t ref = j->incoming[s]; ref;) {
-			c64_bound_link *l = c64_jit_link_ptr(j, ref);
-			ref = l->next_ref;
-			l->count = UINT64_MAX;
-			l->entry = l->miss;
-			if (l->meta & C64_LINK_HAS_RW)
-				c64_link_patch(j, l, nullptr);
+			if (b->incoming_epoch != (uint32_t)j->incoming_epoch)
+				continue;
+			for (unsigned k = 0; k < b->rx.link_count; ++k) {
+				c64_bound_link *l = &b->rx.links[k];
+				if (l->meta & C64_LINK_IS_PIC)
+					continue;
+				if (l->entry != l->miss || (l->meta & C64_LINK_PATCHED)) {
+					l->count = UINT64_MAX;
+					l->entry = l->miss;
+					if (l->meta & C64_LINK_HAS_RW)
+						c64_link_patch(j, l, nullptr);
+				}
+			}
 		}
 	}
 	clear_pics(j);

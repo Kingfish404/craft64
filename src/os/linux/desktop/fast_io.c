@@ -350,9 +350,12 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		return true;
 	}
 	case 57: /* close */ {
-		pthread_mutex_lock(&p->fd_lock);
+		bool locked = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) > 1;
+		if (locked)
+			pthread_mutex_lock(&p->fd_lock);
 		int64_t rc = c64_fd_close(p, a[0]);
-		pthread_mutex_unlock(&p->fd_lock);
+		if (locked)
+			pthread_mutex_unlock(&p->fd_lock);
 		a[0] = (uint64_t)rc;
 		return true;
 	}
@@ -479,9 +482,12 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 	}
 	case 23: /* dup */
 	case 24: /* dup3 */ {
-		pthread_mutex_lock(&p->fd_lock);
+		bool locked = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) > 1;
+		if (locked)
+			pthread_mutex_lock(&p->fd_lock);
 		int64_t rc = nr == 23 ? c64_dup(p, a) : c64_dup3(p, a);
-		pthread_mutex_unlock(&p->fd_lock);
+		if (locked)
+			pthread_mutex_unlock(&p->fd_lock);
 		a[0] = (uint64_t)rc;
 		return true;
 	}

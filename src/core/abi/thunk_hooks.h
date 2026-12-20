@@ -16,6 +16,7 @@ typedef struct c64_thunk_hooks {
 	const c64_libm_fn *(*native_libm_table)(void);
 	uint64_t (*dispatch_host)(c64_native_frame *f, uint16_t kind);
 	void (*on_vm_destroy)(struct c64_vm *vm);
+	void (*clone_thunks)(const struct c64_vm *src, struct c64_vm *dst);
 } c64_thunk_hooks;
 
 static inline uint16_t c64_thunk_lookup(const c64_thunk_hooks *h, const struct c64_vm *vm,

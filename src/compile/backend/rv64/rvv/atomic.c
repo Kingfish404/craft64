@@ -314,16 +314,24 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 			vc->hi_tlb_write = true;
 			vc->hi_tlb_keep_t0 = true;
 			if (rv_has(e, C64_BIASED)) {
-				rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-				rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				if (e->bias_reg) {
+					rv_alu(e, R_A2, 0, R_A1, e->bias_reg, 0);
+				} else {
+					rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				}
 			} else
 				rv_move(e, R_A2, R_A1);
 			vc->hi_tlb_resume = rv_offset(e);
 		} else {
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
 			if (rv_has(e, C64_BIASED)) {
-				rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-				rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				if (e->bias_reg) {
+					rv_alu(e, R_A2, 0, R_A1, e->bias_reg, 0);
+				} else {
+					rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				}
 			} else
 				rv_move(e, R_A2, R_A1);
 		}
@@ -412,16 +420,24 @@ static void atomic_emit_mem(rv_emitter *e, const c64_helper *h, unsigned i) {
 			vc->has_hi_tlb = true;
 			vc->hi_tlb_write = is_write;
 			if (rv_has(e, C64_BIASED)) {
-				rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-				rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				if (e->bias_reg) {
+					rv_alu(e, R_A2, 0, R_A1, e->bias_reg, 0);
+				} else {
+					rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				}
 			} else
 				rv_move(e, R_A2, R_A1);
 			vc->hi_tlb_resume = rv_offset(e);
 		} else {
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 			if (rv_has(e, C64_BIASED)) {
-				rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-				rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				if (e->bias_reg) {
+					rv_alu(e, R_A2, 0, R_A1, e->bias_reg, 0);
+				} else {
+					rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(e, R_A2, 0, R_A1, R_A2, 0);
+				}
 			} else
 				rv_move(e, R_A2, R_A1);
 		}

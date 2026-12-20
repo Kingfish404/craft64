@@ -6,6 +6,27 @@
 
 static_assert(sizeof(wchar_t) == 4);
 
+static inline bool strcmp_chunk(const uint8_t *a, const uint8_t *b, size_t chunk, int *res) {
+	size_t i = 0;
+	while (i + 8u <= chunk) {
+		uint64_t wa, wb;
+		memcpy(&wa, a + i, 8u);
+		memcpy(&wb, b + i, 8u);
+		if (wa != wb ||
+			((wa - UINT64_C(0x0101010101010101)) & ~wa & UINT64_C(0x8080808080808080)))
+			break;
+		i += 8u;
+	}
+	for (; i < chunk; ++i) {
+		unsigned ca = a[i], cb = b[i];
+		if (ca != cb || ca == 0u) {
+			*res = (int)ca - (int)cb;
+			return true;
+		}
+	}
+	return false;
+}
+
 static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
 									uintptr_t bias, uint64_t x0, uint64_t x1, uint64_t x2,
 									c64_libc_kind kind) {
@@ -59,10 +80,8 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 			size_t c1 = C64_PAGE_SIZE - (size_t)(p1 & (C64_PAGE_SIZE - 1));
 			size_t c2 = C64_PAGE_SIZE - (size_t)(p2 & (C64_PAGE_SIZE - 1));
 			size_t chunk = c1 < c2 ? c1 : c2;
-			const uint8_t *z = memchr(a, 0, chunk);
-			size_t len = z ? (size_t)(z - a) + 1 : chunk;
-			int r = memcmp(a, b, len);
-			if (r || z) {
+			int r = 0;
+			if (strcmp_chunk(a, b, chunk, &r)) {
 				f->thunk_ret = (uint64_t)(int64_t)r;
 				return 1;
 			}
@@ -84,10 +103,8 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 			size_t chunk = c1 < c2 ? c1 : c2;
 			if ((uint64_t)chunk > rem)
 				chunk = (size_t)rem;
-			const uint8_t *z = memchr(a, 0, chunk);
-			size_t len = z ? (size_t)(z - a) + 1 : chunk;
-			int r = memcmp(a, b, len);
-			if (r || z) {
+			int r = 0;
+			if (strcmp_chunk(a, b, chunk, &r)) {
 				f->thunk_ret = (uint64_t)(int64_t)r;
 				return 1;
 			}
@@ -244,10 +261,13 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 		return 1;
 	}
 	case C64_LIBC_STRNCPY_CHK:
+	case C64_LIBC_STPNCPY_CHK:
 		if (x2 > f->ctx->x[3])
 			return 0;
 		[[fallthrough]];
-	case C64_LIBC_STRNCPY: {
+	case C64_LIBC_STRNCPY:
+	case C64_LIBC_STPNCPY: {
+		bool is_stp = kind == C64_LIBC_STPNCPY || kind == C64_LIBC_STPNCPY_CHK;
 		c64_thunk_range dst;
 		if (!c64_thunk_validate_range(vm, perm, bias, x0, x2, true, &dst))
 			return 0;
@@ -285,7 +305,75 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 			memset(dst.host + slen, 0, (size_t)(x2 - slen));
 		if (f->reservation)
 			c64_reservation_clear((c64_reservation *)f->reservation);
-		f->thunk_ret = x0;
+		f->thunk_ret = is_stp ? x0 + slen : x0;
+		return 1;
+	}
+	case C64_LIBC_STRLCPY_CHK:
+		if (x2 > f->ctx->x[3])
+			return 0;
+		[[fallthrough]];
+	case C64_LIBC_STRLCPY: {
+		uint64_t slen = 0;
+		if (!c64_thunk_guest_cstr_len(vm, perm, bias, x1, &slen))
+			return 0;
+		if (x2) {
+			uint64_t copy = slen < x2 - 1u ? slen : x2 - 1u;
+			c64_thunk_range dst, src;
+			if (!c64_thunk_validate_range(vm, perm, bias, x0, copy + 1u, true, &dst) || !dst.host ||
+				!c64_thunk_validate_range(vm, perm, bias, x1, copy, false, &src) || (copy && !src.host))
+				return 0;
+			if (copy)
+				memmove(dst.host, src.host, (size_t)copy);
+			dst.host[copy] = 0;
+			if (f->reservation)
+				c64_reservation_clear((c64_reservation *)f->reservation);
+		}
+		f->thunk_ret = slen;
+		return 1;
+	}
+	case C64_LIBC_STRLCAT_CHK:
+		if (x2 > f->ctx->x[3])
+			return 0;
+		[[fallthrough]];
+	case C64_LIBC_STRLCAT: {
+		uint64_t cur = x0, rem = x2, dlen = 0;
+		while (rem) {
+			const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+			if (!p)
+				return 0;
+			size_t chunk = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
+			if ((uint64_t)chunk > rem)
+				chunk = (size_t)rem;
+			const uint8_t *z = memchr(p, 0, chunk);
+			if (z) {
+				dlen += (uint64_t)(size_t)(z - p);
+				break;
+			}
+			dlen += chunk;
+			if ((uint64_t)chunk > UINT64_MAX - cur)
+				return 0;
+			cur += chunk;
+			rem -= chunk;
+		}
+		uint64_t slen = 0;
+		if (!c64_thunk_guest_cstr_len(vm, perm, bias, x1, &slen))
+			return 0;
+		if (dlen > UINT64_MAX - slen)
+			return 0;
+		if (dlen < x2) {
+			uint64_t avail = x2 - dlen - 1u;
+			uint64_t copy = slen < avail ? slen : avail;
+			c64_thunk_range dst, src;
+			if (!c64_thunk_validate_range(vm, perm, bias, x0 + dlen, copy + 1u, true, &dst) || !dst.host ||
+				!c64_thunk_validate_range(vm, perm, bias, x1, copy, false, &src) || (copy && !src.host))
+				return 0;
+			if (copy)
+				memmove(dst.host, src.host, (size_t)copy);
+			dst.host[copy] = 0;
+			if (f->reservation)
+				c64_reservation_clear((c64_reservation *)f->reservation);
+		}
+		f->thunk_ret = dlen + slen;
 		return 1;
 	}
 	case C64_LIBC_STRCAT_CHK:
@@ -402,8 +490,17 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 		}
 		return 1;
 	}
+	case C64_LIBC_WMEMCPY_CHK:
+	case C64_LIBC_WMEMPCPY_CHK:
+	case C64_LIBC_WMEMMOVE_CHK:
+		if (x2 > f->ctx->x[3])
+			return 0;
+		[[fallthrough]];
 	case C64_LIBC_WMEMCPY:
+	case C64_LIBC_WMEMPCPY:
 	case C64_LIBC_WMEMMOVE: {
+		bool is_pcpy = kind == C64_LIBC_WMEMPCPY || kind == C64_LIBC_WMEMPCPY_CHK;
+		bool is_cpy = kind == C64_LIBC_WMEMCPY || kind == C64_LIBC_WMEMCPY_CHK || is_pcpy;
 		if (x2 > UINT64_MAX / 4u)
 			return 0;
 		uint64_t bytes = x2 * 4u;
@@ -414,17 +511,20 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 		if (bytes) {
 			if (!dst.host || !src.host)
 				return 0;
-			if ((c64_libc_kind)kind == C64_LIBC_WMEMCPY &&
-				(dst.host + bytes <= src.host || src.host + bytes <= dst.host))
+			if (is_cpy && (dst.host + bytes <= src.host || src.host + bytes <= dst.host))
 				memcpy(dst.host, src.host, (size_t)bytes);
 			else
 				memmove(dst.host, src.host, (size_t)bytes);
 			if (f->reservation)
 				c64_reservation_clear((c64_reservation *)f->reservation);
 		}
-		f->thunk_ret = x0;
+		f->thunk_ret = is_pcpy ? x0 + bytes : x0;
 		return 1;
 	}
+	case C64_LIBC_WMEMSET_CHK:
+		if (x2 > f->ctx->x[3])
+			return 0;
+		[[fallthrough]];
 	case C64_LIBC_WMEMSET: {
 		if (x2 > UINT64_MAX / 4u)
 			return 0;
@@ -442,6 +542,35 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 		f->thunk_ret = x0;
 		return 1;
 	}
+	case C64_LIBC_WMEMCHR: {
+		if (x0 & 3u)
+			return 0;
+		uint64_t cur = x0, rem = x2;
+		uint32_t target = (uint32_t)x1;
+		while (rem) {
+			const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+			if (!p)
+				return 0;
+			size_t chunk_bytes = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
+			size_t nw = chunk_bytes / 4u;
+			if ((uint64_t)nw > rem)
+				nw = (size_t)rem;
+			const uint32_t *wp = (const uint32_t *)(const void *)p;
+			for (size_t i = 0; i < nw; ++i) {
+				if (wp[i] == target) {
+					f->thunk_ret = cur + (uint64_t)i * 4u;
+					return 1;
+				}
+			}
+			uint64_t step = (uint64_t)nw * 4u;
+			if (step > UINT64_MAX - cur)
+				return 0;
+			cur += step;
+			rem -= nw;
+		}
+		f->thunk_ret = 0;
+		return 1;
+	}
 	case C64_LIBC_WMEMCMP: {
 		if (x2 > UINT64_MAX / 4u)
 			return 0;
@@ -455,8 +584,15 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 			if (!a.host || !b.host || ((uintptr_t)a.host & 3u) != 0 ||
 				((uintptr_t)b.host & 3u) != 0)
 				return 0;
-			r = wmemcmp((const wchar_t *)(const void *)a.host,
-						(const wchar_t *)(const void *)b.host, (size_t)x2);
+			/* AArch64 Linux wchar_t is unsigned int; x86-64/RV64 host wchar_t is signed int. */
+			const uint32_t *wa = (const uint32_t *)(const void *)a.host;
+			const uint32_t *wb = (const uint32_t *)(const void *)b.host;
+			for (size_t i = 0; i < (size_t)x2; ++i) {
+				if (wa[i] != wb[i]) {
+					r = wa[i] < wb[i] ? -1 : 1;
+					break;
+				}
+			}
 		}
 		f->thunk_ret = (uint64_t)(int64_t)r;
 		return 1;
@@ -499,8 +635,8 @@ static uint64_t dispatch_string_copy_wide(c64_native_frame *f, c64_vm *vm, const
 				chunk = (size_t)rem;
 			for (size_t i = 0; i < chunk; ++i) {
 				unsigned char ca = a[i], cb = b[i];
-				if ((ca | cb) >= 0x80u)
-					return 0; /* Defer non-ASCII bytes to guest locale. */
+				if ((ca | cb) >= 0x80u || ((ca == 'I' || cb == 'I') && ca != cb))
+					return 0; /* Defer non-ASCII and Turkic dotted/dotless-I to guest locale. */
 				if (ca >= 'A' && ca <= 'Z')
 					ca = (unsigned char)(ca + ('a' - 'A'));
 				if (cb >= 'A' && cb <= 'Z')

@@ -15,9 +15,12 @@
 enum {
 	C64_SHARED_ARENA_MAX = 256,
 	C64_SHARED_ARENA_MAX_BLOCKS = 16384,
-	C64_SHARED_PC_BUCKETS = 32768,
-	C64_SHARED_INC_BUCKETS = 16384,
-	C64_SHARED_PENDING_FLUSH = 64,
+	C64_SHARED_PC_BITS = 18,
+	C64_SHARED_PC_BUCKETS = 1u << C64_SHARED_PC_BITS,
+	C64_SHARED_INC_BITS = 17,
+	C64_SHARED_INC_BUCKETS = 1u << C64_SHARED_INC_BITS,
+	C64_SHARED_PENDING_FLUSH = 512,
+	C64_SHARED_PENDING_POLLS = 2048,
 	C64_SHARED_BLOCK_CHUNK = 512,
 	C64_SHARED_LINK_BYTES = 512u << 10,
 	C64_SHARED_CODE_BYTES = 2304u << 10
@@ -79,17 +82,18 @@ struct c64_shared_rx {
 	c64_shared_block *pending[C64_SHARED_PENDING_FLUSH] C64_MEMBER_GUARDED_BY(lock);
 	unsigned pending_count;
 	unsigned pending_polls;
+	bool unpatch_dirty C64_MEMBER_GUARDED_BY(lock);
 	size_t total_blocks C64_MEMBER_GUARDED_BY(lock);
 	size_t total_bytes;
 	c64_sblock_chunk *block_chunks C64_MEMBER_GUARDED_BY(lock);
 };
 
 static inline size_t shared_pc_bucket(uint64_t pc) {
-	return (size_t)(((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (C64_SHARED_PC_BUCKETS - 1u));
+	return (size_t)(((pc >> 2) * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - C64_SHARED_PC_BITS));
 }
 
 static inline size_t shared_inc_bucket(uint64_t pc) {
-	return (size_t)(((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (C64_SHARED_INC_BUCKETS - 1u));
+	return (size_t)(((pc >> 2) * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - C64_SHARED_INC_BITS));
 }
 
 static inline size_t shared_hot_avail(const c64_shared_arena *a) {
@@ -372,7 +376,7 @@ static void shared_resolve_outgoing_locked(c64_shared_rx *srx, c64_shared_block 
 }
 
 static void shared_flush_pending_locked(c64_shared_rx *srx) C64_REQUIRES(srx->lock) {
-	if (!srx->pending_count && srx->flushed_epoch >= srx->publish_epoch)
+	if (!srx->pending_count && !srx->unpatch_dirty && srx->flushed_epoch >= srx->publish_epoch)
 		return;
 	if (c64_icache_syscall_blocked())
 		return;
@@ -383,6 +387,7 @@ static void shared_flush_pending_locked(c64_shared_rx *srx) C64_REQUIRES(srx->lo
 	}
 	if (c64_icache_flush_global(nullptr, nullptr) != 0)
 		return;
+	srx->unpatch_dirty = false;
 	srx->flushed_epoch = srx->publish_epoch;
 	bool patched_any = false;
 	unsigned n = __atomic_load_n(&srx->pending_count, __ATOMIC_RELAXED);
@@ -669,6 +674,13 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		page2_gen = c64_vm_page_generation(e->vm, p2_addr);
 	}
 
+	uint16_t comp[C64_CODE_WORDS];
+	uint16_t off_map[C64_CODE_WORDS + 1];
+	bool use_rvc = rv_rvc_enabled();
+	size_t raw_n = (size_t)a->word_count * 4u;
+	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, true, comp, off_map) : raw_n;
+	const uint16_t *omap = use_rvc ? off_map : nullptr;
+
 	c64_shared_rx *srx = e->jit->shared;
 	c64_mutex_lock(&srx->lock);
 	c64_shared_block *existing = shared_find_pc_locked(srx, r->key.pc.value, r->key.flags, true);
@@ -678,13 +690,6 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		c64_mutex_unlock(&srx->lock);
 		return C64_OK;
 	}
-
-	uint16_t comp[C64_CODE_WORDS];
-	uint16_t off_map[C64_CODE_WORDS + 1];
-	bool use_rvc = rv_rvc_enabled();
-	size_t raw_n = (size_t)a->word_count * 4u;
-	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, true, comp, off_map) : raw_n;
-	const uint16_t *omap = use_rvc ? off_map : nullptr;
 	c64_shared_arena *sa = srx->active_arena;
 	if (!sa || shared_hot_avail(sa) < n || sa->max_cells - sa->cells < a->link_count ||
 		__atomic_load_n(&sa->block_count, __ATOMIC_RELAXED) >= C64_SHARED_ARENA_MAX_BLOCKS) {
@@ -753,7 +758,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		uint32_t split_w = split ? cold_word : a->word_count;
 		rv_rvc_emit(a->words, 0, split_w, comp, off_map, rw_base);
 		if (cold_n)
-			rv_rvc_emit(a->words, split_w, a->word_count, comp, off_map, cold_rw);
+			memcpy(cold_rw, a->words + split_w, cold_n);
 	} else {
 		memcpy(rw_base, a->words, hot_n);
 		if (cold_n)
@@ -1092,8 +1097,10 @@ void c64_shared_rx_sync(c64_shared_rx *srx, c64_vm *vm) {
 			}
 		}
 	}
-	if (unpatched_any)
-		(void)c64_icache_flush_global(nullptr, nullptr);
+	if (unpatched_any || srx->unpatch_dirty) {
+		if (c64_icache_flush_global(nullptr, nullptr) == 0)
+			srx->unpatch_dirty = false;
+	}
 	if (any_hit)
 		__atomic_fetch_add(&srx->inval_epoch, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&srx->code_epoch, vm_code, __ATOMIC_RELEASE);
@@ -1124,7 +1131,7 @@ void c64_shared_rx_invalidate_pc(c64_shared_rx *srx, uint64_t pc) {
 		}
 	}
 	if (unpatched_any)
-		(void)c64_icache_flush_global(nullptr, nullptr);
+		srx->unpatch_dirty = true;
 	c64_mutex_unlock(&srx->lock);
 #else
 	(void)srx;
@@ -1157,11 +1164,11 @@ void c64_shared_rx_flush_pending(c64_shared_rx *srx) {
 #if C64_NATIVE
 	if (!srx || __atomic_load_n(&srx->pending_count, __ATOMIC_ACQUIRE) == 0)
 		return;
-	if (__atomic_add_fetch(&srx->pending_polls, 1u, __ATOMIC_RELAXED) < 32u)
+	if (__atomic_add_fetch(&srx->pending_polls, 1u, __ATOMIC_RELAXED) < C64_SHARED_PENDING_POLLS)
 		return;
 	c64_mutex_lock(&srx->lock);
 	if (__atomic_load_n(&srx->pending_count, __ATOMIC_RELAXED) != 0 &&
-		__atomic_load_n(&srx->pending_polls, __ATOMIC_RELAXED) >= 32u)
+		__atomic_load_n(&srx->pending_polls, __ATOMIC_RELAXED) >= C64_SHARED_PENDING_POLLS)
 		shared_flush_pending_locked(srx);
 	c64_mutex_unlock(&srx->lock);
 #else
@@ -1200,8 +1207,10 @@ void c64_shared_rx_prefork(c64_shared_rx *srx) {
 		c64_rx_mem_unmap(sa->rw, sa->code_bytes);
 		sa->rw = nullptr;
 	}
-	if (unpatched_any)
-		(void)c64_icache_flush_global(nullptr, nullptr);
+	if (unpatched_any || srx->unpatch_dirty) {
+		if (c64_icache_flush_global(nullptr, nullptr) == 0)
+			srx->unpatch_dirty = false;
+	}
 	srx->active_arena = nullptr;
 	c64_mutex_unlock(&srx->lock);
 #else
@@ -1220,6 +1229,7 @@ void c64_shared_rx_fork_child_keep(c64_shared_rx *srx) {
 	c64_mutex_sole_owner(&srx->lock);
 	srx->active_arena = nullptr;
 	srx->pending_count = 0;
+	srx->unpatch_dirty = false;
 #else
 	(void)srx;
 #endif

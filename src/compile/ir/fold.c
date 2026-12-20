@@ -242,6 +242,15 @@ void c64_ir_fold(c64_ir *u) {
 				op.a = op.b = 0;
 				op.imm = 0;
 			} else {
+				if (op.tag == C64_IR_AND && op.b && u->ops[right].tag == C64_IR_CONST &&
+					(u->ops[right].imm == 0xffffu ||
+					(op.type == C64_I64 && u->ops[right].imm == UINT32_MAX))) {
+					op.tag = C64_IR_EXTEND;
+					op.b = 0;
+					op.bits = u->ops[right].imm == UINT32_MAX ? 32u : 16u;
+					op.mode = 0;
+					op.imm = 0;
+				}
 				/* 2-way 256-slot direct-mapped CSE within a 128-op live-range cap. */
 				uint32_t s = expr_sig(&op);
 				h1 = (s ^ (s >> 16)) & 255u;

@@ -72,6 +72,7 @@ static void emit_fp_check_and_commit(rv_emitter *e, struct rv_vec_cold *vc, unsi
 									unsigned lanes, unsigned lane_size, bool write_hi_only,
 									bool check_tiny, bool check_fz, bool clean_nx_only) {
 	rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
+	e->loop_reads_fflags = true;
 	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
 	if (check_fz) {
@@ -503,8 +504,12 @@ void rv_v_scalar_q_mem_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_co
 				/* Verify aperture + single-page + READ permission so misaligned
 					loads cannot fault and never trigger C64_GUARD_EXIT on valid pages. */
 				if (rv_has(e, C64_BIASED)) {
-					rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-					rv_alu(e, R_T1, 0, q_addr, R_T0, 32); /* sub t1, q_addr, bias */
+					if (e->bias_reg) {
+						rv_alu(e, R_T1, 0, q_addr, e->bias_reg, 32); /* sub t1, q_addr, bias */
+					} else {
+						rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+						rv_alu(e, R_T1, 0, q_addr, R_T0, 32); /* sub t1, q_addr, bias */
+					}
 				} else {
 					rv_move(e, R_T1, q_addr);
 				}

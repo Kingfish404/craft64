@@ -91,6 +91,17 @@ static unsigned get_scalar_fp(rv_emitter *e, unsigned q, unsigned size, unsigned
 	if (fr) {
 		if ((e->f_loaded & rv_v_bit(q)) && ((bool)(e->f_double & rv_v_bit(q)) == dbl))
 			return fr;
+		if (rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(q)) && !(e->f_dirty & rv_v_bit(q))) {
+			rv_v_config(e, size);
+			rv_put(e, rv_vop(16, FVV, fr, q, 0)); /* vfmv.f.s fr, v_q */
+			e->f_loaded |= rv_v_bit(q);
+			if (dbl)
+				e->f_double |= rv_v_bit(q);
+			else
+				e->f_double &= ~rv_v_bit(q);
+			rv_f_mark_used(e, fr);
+			return fr;
+		}
 		rv_v_flush_scalar_one(e, q);
 		rv_v_flush_one(e, q);
 		rv_put(e, rv_i(RV_FLOAD, fr, dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
@@ -101,6 +112,11 @@ static unsigned get_scalar_fp(rv_emitter *e, unsigned q, unsigned size, unsigned
 			e->f_double &= ~rv_v_bit(q);
 		rv_f_mark_used(e, fr);
 		return fr;
+	}
+	if (rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(q)) && !(e->f_dirty & rv_v_bit(q))) {
+		rv_v_config(e, size);
+		rv_put(e, rv_vop(16, FVV, fallback, q, 0)); /* vfmv.f.s fallback, v_q */
+		return fallback;
 	}
 	rv_v_flush_one(e, q);
 	rv_put(e, rv_i(RV_FLOAD, fallback, dbl ? 3u : 2u, rv_ctx(e), rv_v_vec_offset(q)));
@@ -245,6 +261,16 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 				rv_v_write_gpr(e, h->rd, R_A0);
 			return true;
 		}
+		if (rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(h->rn)) &&
+			!(e->f_dirty & rv_v_bit(h->rn))) {
+			rv_v_config(e, dbl ? 8u : 4u);
+			rv_v_op(e, 16, MVV, R_A0, h->rn, 0); /* vmv.x.s a0, v_rn */
+			if (!dbl)
+				rv_extend(e, R_A0, R_A0, 32, false);
+			if (h->rd < 31)
+				rv_v_write_gpr(e, h->rd, R_A0);
+			return true;
+		}
 		rv_v_flush_scalar_one(e, h->rn);
 		rv_v_flush_one(e, h->rn);
 		rv_put(e, rv_i(RV_LOAD, R_A0, dbl ? 3u : 6u, rv_ctx(e), rv_v_vec_offset(h->rn)));
@@ -282,6 +308,17 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		return true;
 	}
 	case C64_H_HIGH_TO_X: {
+		if (rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(h->rn)) &&
+			!(e->f_dirty & rv_v_bit(h->rn))) {
+			rv_v_config(e, 8);
+			uint32_t reserved = rv_v_bit(h->rn);
+			unsigned tmp = rv_v_scratch(e, &reserved);
+			rv_v_op(e, 15, VI, tmp, h->rn, 1); /* vslidedown.vi tmp, rn, 1 */
+			rv_v_op(e, 16, MVV, R_A0, tmp, 0); /* vmv.x.s a0, tmp */
+			if (h->rd < 31)
+				rv_v_write_gpr(e, h->rd, R_A0);
+			return true;
+		}
 		rv_v_flush_scalar_one(e, h->rn);
 		rv_v_flush_one(e, h->rn);
 		rv_put(e, rv_i(RV_LOAD, R_A0, 3, rv_ctx(e), rv_v_vec_offset(h->rn) + 8));
@@ -313,6 +350,8 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 		return true;
 	}
 	case C64_H_INS_ELEMENT: {
+		if (rv_v_ins_element_emit(e, h))
+			return true;
 		rv_v_flush_scalar_one(e, h->rn);
 		rv_v_flush_one(e, h->rn);
 		rv_v_flush_scalar_one(e, h->rd);
@@ -352,6 +391,60 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 
 }
 
+static bool fcmp_branch_spec(c64_condition cond, unsigned *f3, bool *swap, bool *invert) {
+	static const uint8_t spec[16] = {
+		[C64_EQ] = 0x10 | 2u, [C64_NE] = 0x18 | 2u, [C64_CS] = 0x18 | 1u, [C64_CC] = 0x10 | 1u,
+		[C64_MI] = 0x10 | 1u, [C64_PL] = 0x18 | 1u, [C64_HI] = 0x18 | 0u, [C64_LS] = 0x10 | 0u,
+		[C64_GE] = 0x14 | 0u, [C64_LT] = 0x1c | 0u, [C64_GT] = 0x14 | 1u, [C64_LE] = 0x1c | 1u,
+	};
+	if ((unsigned)cond >= 16u || !spec[cond])
+		return false;
+	*f3 = spec[cond] & 3u;
+	*swap = (spec[cond] & 4u) != 0;
+	*invert = (spec[cond] & 8u) != 0;
+	return true;
+}
+
+static bool fcmp_kills_nzcv(const rv_emitter *e, uint32_t start, bool allow_mem, uint32_t src_mask) {
+	const c64_ir *u = e->unit;
+	unsigned flags = e->art->key.flags;
+	bool can_simd_load = (flags & (C64_DIRECT_VA | C64_GUARD)) == (C64_DIRECT_VA | C64_GUARD);
+	uint32_t op = 0;
+	while (op < u->count && u->ops[op].origin < start)
+		++op;
+	for (uint32_t o = start; o < u->instructions; ++o) {
+		if (!allow_mem && e->diamond_join[o])
+			return false;
+		if (u->origins[o].opcode == C64_OP_SIMD) {
+			c64_helper nh;
+			if (!rv_classify_helper(u->origins[o].word, &nh) || (nh.effects.read_state & C64_H_NZCV))
+				return false;
+			if (nh.effects.write_state & C64_H_NZCV)
+				return true;
+			if (!allow_mem &&
+				(rv_atomic_form(&nh, flags) || nh.id == C64_H_ISB ||
+				(nh.effects.write_vec & src_mask) ||
+				(nh.count && (!can_simd_load || !nh.load || nh.lane ||
+								(!(flags & C64_RVV) && nh.size == 16)))))
+				return false;
+			continue;
+		}
+		while (op < u->count && u->ops[op].origin < o)
+			++op;
+		while (op < u->count && u->ops[op].origin == o) {
+			c64_ir_tag tg = u->ops[op].tag;
+			if (tg == C64_IR_SELECT || tg == C64_IR_COND_FLAGS ||
+				(tg == C64_IR_SIDE_EXIT && (!allow_mem || !u->ops[op].mode)) ||
+				(!allow_mem && (tg == C64_IR_LOAD || tg == C64_IR_STORE)))
+				return false;
+			if (tg == C64_IR_FLAGS || tg == C64_IR_LOGIC_FLAGS)
+				return true;
+			++op;
+		}
+	}
+	return false;
+}
+
 static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i) {
 	enum { F0 = 29, F1 = 30, F2 = 31 };
 	if (h->id == C64_H_VFCMEQ || h->id == C64_H_VFCMEQ_ZERO ||
@@ -370,8 +463,7 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 		if (cmp.absolute) {
 			rv_put(e, rv_float(RV_FSGNJ, fmt, 2, F0, fn, fn));
 			rv_put(e, rv_float(RV_FSGNJ, fmt, 2, F1, fm, fm));
-			fn = F0;
-			fm = F1;
+			fn = F0; fm = F1;
 		}
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, cmp.predicate, R_A0,
 							cmp.reverse ? fm : fn, cmp.reverse ? fn : fm));
@@ -402,9 +494,60 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 			rv_predicate(e, (c64_condition)((h->word >> 12) & 15));
 			cond_false = rv_edge(e, rv_b(0, rv_bool(e), 0, 0));
 		}
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
-		if (!vc)
-			return true;
+		if (e->chain && !e->art->key.exact && rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) &&
+			(h->id == C64_H_FCMP || h->id == C64_H_FCMP_ZERO) &&
+			i + 1u < e->unit->instructions && !e->diamond_join[i + 1u]) {
+			const c64_ir *u = e->unit;
+			unsigned cmp_f3 = 0;
+			bool swap_ops = false, invert = false, can_fuse = false;
+			if (i + 2u == u->instructions && u->term.tag == C64_CONDITIONAL &&
+				fcmp_branch_spec(u->term.condition, &cmp_f3, &swap_ops, &invert)) {
+				bool self = u->entry.value == u->term.target.value ||
+							u->entry.value == u->term.next.value;
+				can_fuse = (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
+							rv_has(e, C64_DEAD_TAKEN) && rv_has(e, C64_DEAD_NEXT)) ||
+							(self && fcmp_kills_nzcv(e, 0, true, 0));
+			} else if (i + 2u < u->instructions && u->origins[i + 1u].opcode == C64_OP_B_COND) {
+				uint32_t src_mask =
+					rv_v_bit(h->rn) | (h->id == C64_H_FCMP ? rv_v_bit(h->rm) : 0u);
+				for (uint32_t k = 0; k < u->count; ++k) {
+					if (u->ops[k].origin == i + 1u && u->ops[k].tag == C64_IR_SIDE_EXIT &&
+						!u->ops[k].mode) {
+						if (fcmp_branch_spec(u->ops[k].condition, &cmp_f3, &swap_ops, &invert) &&
+							fcmp_kills_nzcv(e, i + 2u, false,
+											e->diamond_dst[k] ? UINT32_MAX : src_mask) &&
+							(!e->diamond_dst[k] ||
+							fcmp_kills_nzcv(e, e->diamond_dst[k], false, UINT32_MAX)))
+							can_fuse = true;
+						break;
+					}
+				}
+			}
+			if (can_fuse) {
+				if (!e->fpcr_checked) {
+					struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
+					if (!vc)
+						return true;
+					vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
+					e->fpcr_checked = true;
+				}
+				rv_put(e, rv_float(RV_FCOMPARE, fmt, cmp_f3, rv_bool(e),
+									swap_ops ? fm : fn, swap_ops ? fn : fm));
+				e->scalar_fp_pending = true;
+				e->incoming_compare = false;
+				e->fcmp_fused = true; e->fcmp_invert = invert; e->fcmp_origin = i;
+				e->fcmp_rn = (uint8_t)h->rn; e->fcmp_rm = (uint8_t)h->rm;
+				e->fcmp_fmt = (uint8_t)fmt; e->fcmp_zero = h->id == C64_H_FCMP_ZERO;
+				return true;
+			}
+		}
+		bool fast_nan = rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ);
+		struct rv_vec_cold *vc = nullptr;
+		if (!e->fpcr_checked || !fast_nan) {
+			vc = rv_v_alloc_vec_cold(e, i);
+			if (!vc)
+				return true;
+		}
 		if (!e->fpcr_checked) {
 			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 			if (h->id != C64_H_FCCMP)
@@ -417,9 +560,16 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 		rv_put(e, rv_float(RV_FCOMPARE, fmt, 1, R_T2, fm, fn));
 		rv_alu(e, R_A0, 6, R_T0, R_T1, 0);
 		rv_alu(e, R_A0, 6, R_A0, R_T2, 0);
-		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_A0, 0, 0));
+		if (fast_nan) {
+			rv_put(e, rv_i(RV_IMM, R_A0, 3, R_A0, 1));
+			rv_shift_i(e, R_A0, R_A0, 28, C64_SHIFT_LSL);
+			rv_shift_i(e, R_T2, R_T0, 31, C64_SHIFT_LSL);
+			rv_alu(e, R_A0, 6, R_A0, R_T2, 0);
+		} else {
+			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_A0, 0, 0));
+			rv_shift_i(e, R_A0, R_T0, 31, C64_SHIFT_LSL);
+		}
 		e->scalar_fp_pending = true;
-		rv_shift_i(e, R_A0, R_T0, 31, C64_SHIFT_LSL);
 		rv_shift_i(e, R_T1, R_T1, 30, C64_SHIFT_LSL);
 		rv_alu(e, R_A0, 6, R_A0, R_T1, 0);
 		rv_put(e, rv_i(RV_IMM, R_T0, 4, R_T0, 1));
@@ -650,11 +800,21 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		unsigned opbits = (h->word >> 12) & 3u;
 		bool across = !(h->word & (1u << 28));
 		unsigned fmt = h->size == 8 ? 1u : 0u;
-		rv_v_flush_scalar_one(e, h->rn);
-		rv_v_flush_one(e, h->rn);
 		int off = rv_v_vec_offset(h->rn);
-		rv_put(e, rv_i(RV_FLOAD, F0, fmt ? 3 : 2, rv_ctx(e), off));
-		rv_put(e, rv_i(RV_FLOAD, F1, fmt ? 3 : 2, rv_ctx(e), off + (int)h->size));
+		if (!across && rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(h->rn)) &&
+			!(e->f_dirty & rv_v_bit(h->rn))) {
+			rv_v_config(e, h->size);
+			uint32_t reserved = rv_v_bit(h->rn);
+			unsigned tmp = rv_v_scratch(e, &reserved);
+			rv_put(e, rv_vop(16, FVV, F0, h->rn, 0)); /* vfmv.f.s F0, v_rn */
+			rv_v_op(e, 15, VI, tmp, h->rn, 1);        /* vslidedown.vi tmp, v_rn, 1 */
+			rv_put(e, rv_vop(16, FVV, F1, tmp, 0));   /* vfmv.f.s F1, tmp */
+		} else {
+			rv_v_flush_scalar_one(e, h->rn);
+			rv_v_flush_one(e, h->rn);
+			rv_put(e, rv_i(RV_FLOAD, F0, fmt ? 3 : 2, rv_ctx(e), off));
+			rv_put(e, rv_i(RV_FLOAD, F1, fmt ? 3 : 2, rv_ctx(e), off + (int)h->size));
+		}
 		if (opbits != 1u) {
 			unsigned f3 = (h->word & (1u << 23)) ? 0u : 1u;
 			struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
@@ -690,8 +850,9 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
 			if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
 				return;
-			rv_put(e, rv_float(RV_FADD, fmt, 0, F0, F0, F1));
-			store_scalar_fp(e, h->rd, h->size, F0);
+			unsigned fd = e->f_reg[h->rd] ? e->f_reg[h->rd] : F0;
+			rv_put(e, rv_float(RV_FADD, fmt, 0, fd, F0, F1));
+			store_scalar_fp(e, h->rd, h->size, fd);
 			return;
 		}
 		if (rv_has(e, C64_FP_FZ))
@@ -763,12 +924,16 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		unsigned rm = fixed ? 1u : rmodes[idx / 2u];
 		unsigned kind = (is64 ? 2u : 0u) | (uns ? 1u : 0u);
 		unsigned fn = get_scalar_fp(e, h->rn, h->size, F0);
-		struct rv_vec_cold *vc = rv_v_alloc_vec_cold(e, i);
-		if (!vc)
-			return;
-		if (!e->fpcr_checked) {
-			vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
-			e->fpcr_checked = true;
+		bool fast_fp = rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ);
+		struct rv_vec_cold *vc = nullptr;
+		if (!fast_fp || !e->fpcr_checked) {
+			if (!fast_fp)
+				rv_v_save_batch_nx(e, i);
+			if (!(vc = rv_v_alloc_vec_cold(e, i)))
+				return;
+			vc->saved_nx = vc->flush_fflags;
+			if (!e->fpcr_checked && (e->fpcr_checked = true))
+				vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 		}
 		if (rv_has(e, C64_FP_FZ))
 			rv_v_scalar_fz_guard(e, vc, fmt, fn, 32u, 32u);
@@ -780,10 +945,16 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 			rv_put(e, rv_float(RV_FMUL, fmt, 0, F1, fn, F1));
 			fn = F1;
 		}
-		if (!fixed && !fmt && !is64 && !uns) {
-			/* Below 2^31 all binary32 values round into int32 for every
-				mode. Shift off the sign and compare sign-extended words
-				unsigned. This also rejects infinities and NaNs before FCVT. */
+		if (fast_fp) {
+			rv_put(e, rv_float(RV_FCOMPARE, fmt, 2, R_T0, fn, fn));
+			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
+			if (rv_has(e, C64_ZICOND))
+				rv_put(e, rv_scalar(RV_CZERO_EQZ, R_T2, R_T2, R_T0));
+			else {
+				rv_alu(e, R_T0, 0, 0, R_T0, 32);
+				rv_alu(e, R_T2, 7, R_T2, R_T0, 0);
+			}
+		} else if (!fixed && !fmt && !is64 && !uns) {
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, 0, 0, R_T0, fn, 0));
 			rv_put(e, rv_i(RV_IMMW, R_T0, 1, R_T0, 1));
 			rv_put(e, rv_u(RV_LUI, R_T1, 0x9e000));
@@ -793,25 +964,23 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 		} else {
 			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T2, fn, kind));
 			rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
-			e->scalar_fp_pending = false;
-			e->rvv_fp_pending = false;
+			e->loop_reads_fflags = true;
+			e->scalar_fp_pending = e->rvv_fp_pending = false;
 			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
-		if (!rv_has(e, C64_FAST_FP))
+		if (!fast_fp)
 			e->fflags_pending = true;
 		if (vec_dst) {
+			uint32_t db = rv_v_bit(h->rd);
+			e->q_loaded &= ~db;
+			e->q_dirty &= ~db;
 			unsigned fd = e->f_reg[h->rd];
 			if (fd) {
 				rv_put(e, rv_float(RV_FMOVE_FROM_INT, is64 ? 1u : 0u, 0, fd, R_T2, 0));
-				e->q_loaded &= ~rv_v_bit(h->rd);
-				e->q_dirty &= ~rv_v_bit(h->rd);
-				e->f_loaded |= rv_v_bit(h->rd);
-				e->f_dirty |= rv_v_bit(h->rd);
-				if (is64)
-					e->f_double |= rv_v_bit(h->rd);
-				else
-					e->f_double &= ~rv_v_bit(h->rd);
+				e->f_loaded |= db;
+				e->f_dirty |= db;
+				e->f_double = is64 ? (e->f_double | db) : (e->f_double & ~db);
 				rv_f_mark_used(e, fd);
 			} else {
 				if (!is64)
@@ -819,8 +988,6 @@ static void scalar_fp_emit_arith(rv_emitter *e, const c64_helper *h, unsigned i)
 				int off = rv_v_vec_offset(h->rd);
 				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T2, off));
 				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, off + 8));
-				e->q_loaded &= ~rv_v_bit(h->rd);
-				e->q_dirty &= ~rv_v_bit(h->rd);
 			}
 			return;
 		}

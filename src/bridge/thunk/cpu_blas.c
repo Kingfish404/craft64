@@ -453,6 +453,9 @@ static_assert(OPENBLAS_COUNT == BLAS_COUNT + LAPACK_COUNT + 5);
 const c64_host_lib_desc c64_blas_libs[] = {
 	{"libopenblas.so", openblas_names, symbols, OPENBLAS_COUNT},
 	{"libopenblas_", openblas_names, symbols, OPENBLAS_COUNT},
+	{"libopenblas-", openblas_names, symbols, OPENBLAS_COUNT},
+	{"libopenblasp-", openblas_names, symbols, OPENBLAS_COUNT},
+	{"libopenblaso-", openblas_names, symbols, OPENBLAS_COUNT},
 	{"libblas.so", blas_names, symbols, BLAS_COUNT},
 	{"libcblas.so", cblas_names, symbols, BLAS_COUNT},
 	{"liblapack.so", lapack_names, symbols + BLAS_COUNT, LAPACK_COUNT},

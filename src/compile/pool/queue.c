@@ -34,8 +34,8 @@ struct c64_pool {
 	pthread_cond_t ready, complete;
 	clockid_t wait_clock;
 	job *heads[4], **tails[4], *buckets[1024];
-	unsigned threads, keys, tickets, skipped[4];
-	bool stopping, joined;
+	unsigned threads, keys, tickets, active, skipped[4];
+	bool stopping, joined, paused;
 	char *path;
 	c64_compile_fn compile;
 	void *opaque;
@@ -79,6 +79,10 @@ static void *work(void *opaque) {
 	c64_pool *p = w->pool;
 	pthread_mutex_lock(&p->lock);
 	while (!p->stopping) {
+		if (p->paused) {
+			pthread_cond_wait(&p->ready, &p->lock);
+			continue;
+		}
 		unsigned selected = 4;
 		for (unsigned i = 0; i < (w->demand ? 1u : 4u); ++i) {
 			if (!p->heads[i])
@@ -96,6 +100,7 @@ static void *work(void *opaque) {
 				p->skipped[i] = i == selected || !p->heads[i] ? 0 : p->skipped[i] + 1;
 		unlink_queue(p, j);
 		j->running = true;
+		++p->active;
 		pthread_mutex_unlock(&p->lock);
 		c64_artifact *a = malloc(sizeof(*a));
 		c64_status st = !a                ? C64_ERR_NOMEM
@@ -103,6 +108,7 @@ static void *work(void *opaque) {
 						: w->process.path ? c64_worker_compile_retry(&w->process, &j->request, a)
 											: c64_compile_local(&j->request, a);
 		pthread_mutex_lock(&p->lock);
+		--p->active;
 		j->artifact = a;
 		finish(p, j, st);
 	}
@@ -198,6 +204,7 @@ void c64_pool_close(c64_pool *p) {
 		return;
 	pthread_mutex_lock(&p->lock);
 	p->stopping = true;
+	p->paused = false;
 	for (unsigned i = 0; i < 4; ++i)
 		while (p->heads[i]) {
 			job *j = p->heads[i];
@@ -214,6 +221,22 @@ void c64_pool_close(c64_pool *p) {
 	pthread_mutex_unlock(&p->lock);
 	if (last)
 		dispose(p);
+}
+bool c64_pool_prefork(c64_pool *p) {
+	if (!p || p->path)
+		return false;
+	pthread_mutex_lock(&p->lock);
+	p->paused = true;
+	while (p->active)
+		pthread_cond_wait(&p->complete, &p->lock);
+	return true;
+}
+void c64_pool_postfork(c64_pool *p, bool child) {
+	if (!p || child)
+		return;
+	p->paused = false;
+	pthread_cond_broadcast(&p->ready);
+	pthread_mutex_unlock(&p->lock);
 }
 c64_status c64_submit(c64_pool *p, const c64_frozen *r, c64_priority priority, c64_ticket **out) {
 	c64_digest id, profile;

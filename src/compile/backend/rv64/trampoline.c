@@ -139,7 +139,8 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
 	/* Every generated block accesses the same slots via ras_exit. */
 	static_assert(RV_SHADOW_COMPACT == -12 && RV_CHAIN_REFILL == -8 && RV_CHAIN_PROBE == -4);
-	static_assert(RV_CHAIN_BOUNDED == -16);
+	static_assert(RV_CHAIN_BOUNDED == -16 && RV_FAST_SYSCALL == -20);
+	uint32_t fast_sys = rv_edge(&e, rv_j(0, 0));
 	uint32_t bounded = rv_edge(&e, rv_j(0, 0));
 	uint32_t compact = rv_edge(&e, rv_j(0, 0));
 	uint32_t refill = rv_edge(&e, rv_j(0, 0));
@@ -260,7 +261,7 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_shift_i(&e, R_T2, R_T2, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
 	rv_alu(&e, R_A1, 0, R_A1, R_T2, 0);
 	rv_put(&e, rv_i(RV_LOAD, R_T2, 3, R_A1, offsetof(c64_hi_tlb_entry, tag)));
-	rv_shift_i(&e, R_A2, R_A2, 2, C64_SHIFT_LSL);
+	rv_shift_i(&e, R_A2, R_A2, C64_HI_TAG_SHIFT, C64_SHIFT_LSL);
 	rv_alu(&e, R_T2, 4, R_T2, R_A2, 0); /* t2 = flags if VPN matches, else upper bits != 0 */
 	/* Match the entire descriptor for loads (alignment 1, no store bit).
 		Mask only FAST_WRITE in the tag, so the comparison also requires READ. */
@@ -351,6 +352,34 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(&e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
 	rv_addi(&e, R_T4, R_T4, 1);
 	rv_put(&e, rv_i(RV_LOAD, R_A4, 6, R_FRAME, offsetof(c64_native_frame, status)));
+	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
+	/* Fast in-native svc #0 stub: calls j->fast_syscall(f) without tearing down
+		the trampoline frame, callee-saved FP regs, or host FCSR.
+		Entry: a1 = next_pc, t0 = return address in JIT block.
+		Exit:  a0 = 0 (not handled), 1 (handled, continue), 2 (handled, yield/exit). */
+	rv_bind(&e, fast_sys, rv_offset(&e));
+	rv_put(&e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
+	rv_put(&e, rv_i(RV_LOAD, R_T1, 3, R_T1, offsetof(c64_jit_hot, fast_syscall)));
+	uint32_t no_fast_sys = rv_edge(&e, rv_b(0, R_T1, 0, 0));
+	rv_put(&e, rv_s(RV_STORE, 3, R_T6, R_A1, offsetof(c64_guest_context, pc)));
+	for (unsigned g = 0; g <= 5u; ++g)
+		if (rv_core[g])
+			rv_put(&e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
+	const unsigned sys_save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7, R_T0};
+	for (unsigned i = 0; i < sizeof(sys_save) / sizeof(*sys_save); ++i)
+		rv_put(&e, rv_s(RV_STORE, 3, R_FRAME, sys_save[i],
+						(int)offsetof(c64_native_frame, saved) + (int)i * 8));
+	rv_move(&e, R_A0, R_FRAME);
+	rv_put(&e, rv_i(RV_JALR, R_RA, 0, R_T1, 0));
+	for (unsigned i = 0; i < sizeof(sys_save) / sizeof(*sys_save); ++i)
+		rv_put(&e, rv_i(RV_LOAD, sys_save[i], 3, R_FRAME,
+						(int)offsetof(c64_native_frame, saved) + (int)i * 8));
+	uint32_t fast_sys_zero = rv_edge(&e, rv_b(0, R_A0, 0, 0));
+	rv_put(&e, rv_i(RV_LOAD, rv_core[0], 3, R_T6, 0));
+	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
+	rv_bind(&e, no_fast_sys, rv_offset(&e));
+	rv_move(&e, R_A0, 0);
+	rv_bind(&e, fast_sys_zero, rv_offset(&e));
 	rv_put(&e, rv_i(RV_JALR, 0, 0, R_T0, 0));
 	if (e.status != C64_OK)
 		return e.status;

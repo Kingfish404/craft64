@@ -113,6 +113,10 @@ void c64_jit_fork_child(c64_jit *j) {
 		j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
 		j->shared_icache_epoch = 0;
 		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+		j->fork_cold_filter = !j->exact;
+		j->fork_repeats = 0;
+		j->fork_cold_steps = 0;
+		memset(j->fork_seen, 0, sizeof(j->fork_seen));
 	}
 }
 
@@ -125,6 +129,10 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 	j->mapping_epoch = vm->mapping_epoch;
 	j->use_memo = false;
 	j->keep_async_irq = (j->flags & C64_ASYNC_IRQ) != 0;
+	j->fork_cold_filter = !j->exact;
+	j->fork_repeats = 0;
+	j->fork_cold_steps = 0;
+	memset(j->fork_seen, 0, sizeof(j->fork_seen));
 	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	return true;
 }
@@ -137,6 +145,7 @@ void c64_jit_reset_exec(c64_jit *j) {
 	j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
 	j->shared_icache_epoch = 0;
 	j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+	j->fork_cold_filter = false;
 	if (j->backend) {
 		c64_bundle_close(&j->backend->bundle);
 		j->backend->bundle = (c64_bundle){0};
@@ -602,6 +611,7 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
 	j->has_suspended = false;
+	j->fork_cold_filter = false;
 	j->exec_ready_time = 0;
 	j->exec_dispatch_ns = 0;
 }

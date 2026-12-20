@@ -38,17 +38,7 @@ static c64_report_view jit_internal_exit(c64_engine *e, uint64_t retired, const 
 void c64_jit_fp_modes(const c64_jit *j, const c64_vm *vm, uint32_t fpcr, bool exact,
 					bool *fast_fp_out, bool *fp_fz_out) {
 	bool fz_only = !exact && (fpcr & ~UINT32_C(0x03000000)) == 0;
-	bool fast_fp = false;
-	if (j->desktop && !exact && !j->exact && fz_only) {
-		static int strict_env = -1;
-		int s = __atomic_load_n(&strict_env, __ATOMIC_RELAXED);
-		if (s < 0) {
-			const char *env = getenv("CRAFT64_STRICT_FP");
-			s = (env && env[0] && env[0] != '0') ? 1 : 0;
-			__atomic_store_n(&strict_env, s, __ATOMIC_RELAXED);
-		}
-		fast_fp = !s && __atomic_load_n(&vm->strict_fp_budget, __ATOMIC_RELAXED) == 0;
-	}
+	bool fast_fp = j->desktop && !exact && !j->exact && fz_only && !c64_vm_strict_fp(vm);
 	*fast_fp_out = fast_fp;
 	*fp_fz_out = !fast_fp && fz_only && fpcr != 0;
 }
@@ -500,6 +490,22 @@ static uint64_t c64_native_cntvct(c64_native_frame *f) {
 	return ++e->virtual_counter;
 }
 
+static uint64_t c64_native_fast_syscall(c64_native_frame *f) {
+	c64_jit *j = f->jit;
+	c64_engine *e = j->engine;
+	if (!e->fast_syscall || c64_interrupt_pending())
+		return 0;
+	if ((f->exact & 4u) && f->saved[1] == 0)
+		return 0;
+	e->fast_syscall_yield = false;
+	if (!e->fast_syscall(e->fast_syscall_opaque, e, 0))
+		return 0;
+	if (e->fast_syscall_yield || c64_interrupt_pending() ||
+		((f->exact & 4u) && f->saved[1] == 0))
+		return 2;
+	return 1;
+}
+
 static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bool exact,
 								bool real_open, bool async_irq) {
 	memset(f, 0, offsetof(c64_native_frame, saved));
@@ -510,12 +516,13 @@ static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bo
 	f->reservation = &e->reservation;
 	const c64_thunk_hooks *th = __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
 	f->libc_thunk = th ? th->native_libc : nullptr;
-	f->libm_table = (th && th->native_libm_table) ? th->native_libm_table() : nullptr;
+	f->libm_table = (!c64_vm_strict_fp(e->vm) && th && th->native_libm_table) ? th->native_libm_table() : nullptr;
 	f->resolve_flags = c64_native_resolve_flags;
 	j->engine = e;
 	j->ic_ivau = c64_native_ivau;
 	j->cntvct = c64_native_cntvct;
 	j->crypto = native_crypto;
+	j->fast_syscall = (!exact && e->fast_syscall) ? c64_native_fast_syscall : nullptr;
 	j->last_ivau_page = UINT64_MAX;
 	f->exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
 	f->jit = j;
@@ -557,7 +564,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			if (c64_thunk_lookup(th, e->vm, resolver_pc, &is_ifunc) && is_ifunc) {
 				uint64_t ret_pc = e->context.x[30];
 				uint64_t retired = 0;
-				for (unsigned step = 0; step < 256; ++step) {
+				for (unsigned step = 0; step < 4096; ++step) {
 					c64_report_view v = c64_interp_step(e);
 					retired += v.instructions;
 					if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
@@ -608,12 +615,30 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
 			uint64_t pc = e->context.pc.value;
 			const c64_chain_entry *ce = c64_jit_table_find(j, pc);
-			if (ce && j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared) &&
-				(admitted >= C64_BLOCK_INSNS ||
-						admitted >= rv_chain_meta_const(j->table)[ce - j->table].count)) {
-				entry = ce->entry;
-				if (c64_shared_rx_has_pending(j->shared))
-					c64_shared_rx_flush_pending(j->shared);
+			if (ce && j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared)) {
+				unsigned bcount = rv_chain_meta_const(j->table)[ce - j->table].count;
+				if (admitted >= C64_BLOCK_INSNS || admitted >= bcount) {
+					entry = ce->entry;
+					if (c64_shared_rx_has_pending(j->shared))
+						c64_shared_rx_flush_pending(j->shared);
+				} else {
+					/* Tail of a finite slice (< block length): step in interpreter
+						instead of compiling and leaking a throwaway RX prefix block. */
+					while (total_retired < limit && !c64_interrupt_pending()) {
+						c64_report_view v = fallback(j, c64_interp_step(e), false);
+						total_retired += v.instructions;
+						if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||
+							total_retired >= limit) {
+							v.instructions = total_retired;
+							return v;
+						}
+						if (v.kind == C64_EXIT_BRANCH)
+							break;
+					}
+					if (c64_interrupt_pending())
+						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+					continue;
+				}
 			} else if (!ce && !prof &&
 						j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared)) {
 				unsigned nslot = (unsigned)((pc >> 2) & 511u);
@@ -674,6 +699,39 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 					}
 					continue;
 				}
+			}
+		}
+		if (!entry && j->fork_cold_filter && !exact) {
+			c64_jit_block *hit = c64_jit_find(e, e->context.pc, nullptr);
+			if (hit && !hit->negative && hit->rx.base &&
+				(admitted >= C64_BLOCK_INSNS || admitted >= hit->key.count)) {
+				b = hit;
+				entry = hit->rx.base;
+			} else if (!hit) {
+				uint64_t fpc = e->context.pc.value;
+				uint64_t ftag = fpc | UINT64_C(1);
+				unsigned fslot = (unsigned)(((fpc >> 2) ^ (fpc >> 8)) & 63u);
+				if (j->fork_seen[fslot] != ftag && j->fork_cold_steps < 200u) {
+					j->fork_seen[fslot] = ftag;
+					++j->fork_cold_steps;
+					for (unsigned steps = 0; steps < 64u && !c64_interrupt_pending() &&
+											(open_budget || total_retired < limit);
+						++steps) {
+						c64_report_view v = c64_interp_step(e);
+						total_retired += v.instructions;
+						if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+							v.instructions = total_retired;
+							return v;
+						}
+						if (v.kind == C64_EXIT_BRANCH)
+							break;
+					}
+					if (!open_budget && total_retired >= limit)
+						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+					continue;
+				}
+				if (j->fork_cold_steps >= 200u || ++j->fork_repeats >= 16u)
+					j->fork_cold_filter = false;
 			}
 		}
 		if (!entry) {
@@ -742,6 +800,22 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				continue;
 			}
 			if (admitted < b->key.count) {
+				if (!exact) {
+					while (total_retired < limit && !c64_interrupt_pending()) {
+						c64_report_view v = fallback(j, c64_interp_step(e), false);
+						total_retired += v.instructions;
+						if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||
+							total_retired >= limit) {
+							v.instructions = total_retired;
+							return v;
+						}
+						if (v.kind == C64_EXIT_BRANCH)
+							break;
+					}
+					if (c64_interrupt_pending())
+						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+					continue;
+				}
 				c64_status pst = c64_chain_prefix(e, b, (unsigned)admitted, &b);
 				if (pst != C64_OK) {
 					if (pst == C64_ERR_FORMAT || pst == C64_ERR_CAPACITY) {
@@ -781,14 +855,18 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			f.replay_exit = 0;
 			f.stop = 0;
 			f.flag_kind = 0;
-			if (!f.libc_thunk) {
-				const c64_thunk_hooks *th =
-					__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
-				if (th) {
+			const c64_thunk_hooks *th =
+				__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+			if (th) {
+				if (!f.libc_thunk)
 					f.libc_thunk = th->native_libc;
-					f.libm_table = th->native_libm_table ? th->native_libm_table() : nullptr;
-				}
+				f.libm_table = (!c64_vm_strict_fp(e->vm) && th->native_libm_table)
+									? th->native_libm_table()
+									: nullptr;
+			} else {
+				f.libm_table = nullptr;
 			}
+			j->fast_syscall = (!exact && e->fast_syscall) ? c64_native_fast_syscall : nullptr;
 		}
 		f.entry = entry;
 		f.bias = e->vm->direct.bias;

@@ -140,6 +140,17 @@ static void zstd_roundtrip(fixture *t) {
 	EXPECT(t, ZSTD_decompressDCtx, INPUT, d, t->dst, INPUT, t->packed, packed);
 	C64_CHECK(!t->monitor);
 	check_bytes(t, INPUT);
+	EXPECT(t, ZSTD_CCtx_reset, 0, c, 3);
+	EXPECT(t, ZSTD_DCtx_reset, 0, d, 3);
+	C64_REQUIRE(CALL(t, ZSTD_CCtx_setParameter, c, 100, 1));
+	EXPECT(t, ZSTD_isError, 0, t->ctx.x[0]);
+	C64_REQUIRE(CALL(t, ZSTD_compress2, c, t->packed, CAPACITY, t->src, INPUT));
+	packed = t->ctx.x[0];
+	C64_REQUIRE(packed && packed <= CAPACITY);
+	if (t->frame.vm->direct.mapping && t->packed < c64_vm_aperture(t->frame.vm))
+		EXPECT(t, ZSTD_isFrame, 1, t->packed, packed);
+	EXPECT(t, ZSTD_decompressDCtx, INPUT, d, t->dst, INPUT, t->packed, packed);
+	check_bytes(t, INPUT);
 	EXPECT(t, ZSTD_freeCCtx, 0, c);
 	EXPECT(t, ZSTD_freeDCtx, 0, d);
 	C64_CHECK(!CALL(t, ZSTD_sizeof_DCtx, d));
@@ -444,6 +455,125 @@ static void cleanup(fixture *t, enum codec codec) {
 	c64_vm_destroy(other.frame.vm);
 }
 
+static void test_zlib_and_crypto_bounds(const c64_host_lib_desc *libs, size_t count) {
+	void *zh = c64_dlopen("libz.so.1");
+	if (zh) {
+		fixture t = {.handle = zh};
+		for (size_t j = 0; j < count; ++j)
+			if (!strcmp(libs[j].soname_prefix, "libz.so"))
+				t.lib = &libs[j];
+		c64_test_begin("zlib uncompress2 range validation and *64 combine aliases");
+		C64_REQUIRE(t.lib && open_vm(&t, 0x400000, 0xd0000, true));
+		const char sample[] = "craft64 zlib uncompress2 bounds check payload";
+		unsigned long slen = (unsigned long)(sizeof(sample) - 1);
+		unsigned long clen = 256;
+		C64_REQUIRE(c64_vm_write(t.frame.vm, t.src, sample, slen, nullptr) == C64_OK);
+		PUT(&t, t.scratch, clen);
+		EXPECT(&t, compress, 0, t.packed, t.scratch, t.src, slen);
+		GET(&t, t.scratch, clen);
+		C64_REQUIRE(clen > 0 && clen < 256);
+		unsigned long dlen = 256, in_len = clen;
+		PUT(&t, t.scratch, dlen);
+		PUT(&t, t.scratch + 16, in_len);
+		EXPECT(&t, uncompress2, 0, t.dst, t.scratch, t.packed, t.scratch + 16);
+		GET(&t, t.scratch, dlen);
+		GET(&t, t.scratch + 16, in_len);
+		char out[64] = {0};
+		C64_REQUIRE(c64_vm_read(t.frame.vm, t.dst, out, dlen, nullptr) == C64_OK);
+		C64_CHECK(dlen == slen && in_len == clen && !memcmp(out, sample, slen));
+		C64_REQUIRE(CALL(&t, crc32, 0, t.src, slen));
+		uint64_t full_crc = t.ctx.x[0];
+		C64_REQUIRE(CALL(&t, crc32, 0, t.src, 10));
+		uint64_t c1 = t.ctx.x[0];
+		C64_REQUIRE(CALL(&t, crc32, 0, t.src + 10, slen - 10));
+		uint64_t c2 = t.ctx.x[0];
+		EXPECT(&t, crc32_combine64, full_crc, c1, c2, slen - 10);
+
+		/* H3: custom zalloc/zfree must defer to guest zlib; stateful dict/copy/mark ops work. */
+		uint64_t zbase = t.scratch + 0x100;
+		uint64_t ver_g = zbase, strm1_g = zbase + 0x100, strm2_g = zbase + 0x200;
+		uint64_t dict_in_g = zbase + 0x300, dict_out_g = zbase + 0x400, dlen_g = zbase + 0x500;
+		uint64_t inf1_g = zbase + 0x600, inf2_g = zbase + 0x700;
+		const char zver[] = "1.3.1";
+		const char dict_str[] = "craft64-zlib-dict";
+		C64_REQUIRE(c64_vm_write(t.frame.vm, ver_g, zver, sizeof(zver), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_write(t.frame.vm, dict_in_g, dict_str, sizeof(dict_str) - 1, nullptr) == C64_OK);
+		uint8_t custom_z[112] = {0};
+		uint64_t fake_zalloc = 0x12340;
+		memcpy(custom_z + 64, &fake_zalloc, sizeof(fake_zalloc)); /* offsetof(z_stream, zalloc) == 64 */
+		C64_REQUIRE(c64_vm_write(t.frame.vm, strm1_g, custom_z, sizeof(custom_z), nullptr) == C64_OK);
+		C64_CHECK(!CALL(&t, deflateInit_, strm1_g, 6, ver_g, 112));
+		memset(custom_z, 0, sizeof(custom_z));
+		C64_REQUIRE(c64_vm_write(t.frame.vm, strm1_g, custom_z, sizeof(custom_z), nullptr) == C64_OK);
+		EXPECT(&t, deflateInit_, 0, strm1_g, 6, ver_g, 112);
+		EXPECT(&t, deflateSetDictionary, 0, strm1_g, dict_in_g, sizeof(dict_str) - 1);
+		if (c64_dlsym(zh, "deflateGetDictionary")) {
+			EXPECT(&t, deflateGetDictionary, 0, strm1_g, dict_out_g, dlen_g);
+			unsigned got_dlen = 0;
+			char got_dict[32] = {0};
+			C64_REQUIRE(c64_vm_read(t.frame.vm, dlen_g, &got_dlen, sizeof(got_dlen), nullptr) == C64_OK);
+			C64_CHECK(got_dlen == sizeof(dict_str) - 1);
+			C64_REQUIRE(c64_vm_read(t.frame.vm, dict_out_g, got_dict, got_dlen, nullptr) == C64_OK);
+			C64_CHECK(!memcmp(got_dict, dict_str, got_dlen));
+		}
+		if (c64_dlsym(zh, "deflateCopy")) {
+			EXPECT(&t, deflateCopy, 0, strm2_g, strm1_g);
+			EXPECT(&t, deflateEnd, 0, strm2_g);
+		}
+		if (c64_dlsym(zh, "deflateResetKeep"))
+			EXPECT(&t, deflateResetKeep, 0, strm1_g);
+		if (c64_dlsym(zh, "deflateTune"))
+			EXPECT(&t, deflateTune, 0, strm1_g, 4, 4, 8, 4);
+		EXPECT(&t, deflateEnd, 0, strm1_g);
+		C64_REQUIRE(c64_vm_write(t.frame.vm, inf1_g, custom_z, sizeof(custom_z), nullptr) == C64_OK);
+		EXPECT(&t, inflateInit_, 0, inf1_g, ver_g, 112);
+		if (c64_dlsym(zh, "inflateResetKeep"))
+			EXPECT(&t, inflateResetKeep, 0, inf1_g);
+		if (c64_dlsym(zh, "inflateValidate"))
+			EXPECT(&t, inflateValidate, 0, inf1_g, 1);
+		if (c64_dlsym(zh, "inflateMark"))
+			C64_CHECK(CALL(&t, inflateMark, inf1_g));
+		if (c64_dlsym(zh, "inflateCodesUsed"))
+			C64_CHECK(CALL(&t, inflateCodesUsed, inf1_g));
+		if (c64_dlsym(zh, "inflateCopy")) {
+			EXPECT(&t, inflateCopy, 0, inf2_g, inf1_g);
+			EXPECT(&t, inflateEnd, 0, inf2_g);
+		}
+		EXPECT(&t, inflateEnd, 0, inf1_g);
+
+		c64_vm_destroy(t.frame.vm);
+		c64_dlclose(zh);
+	}
+	void *ch = c64_dlopen("libcrypto.so.3");
+	if (ch) {
+		fixture t = {.handle = ch};
+		for (size_t j = 0; j < count; ++j)
+			if (!strcmp(libs[j].soname_prefix, "libcrypto.so"))
+				t.lib = &libs[j];
+		c64_test_begin("libcrypto exact digest bounds at page end and MD5_Transform");
+		uint64_t base = 0x400000;
+		C64_REQUIRE(t.lib && open_vm(&t, base, C64_PAGE_SIZE, true));
+		uint64_t tail_md = base + C64_PAGE_SIZE - 16u;
+		C64_REQUIRE(c64_vm_write(t.frame.vm, base, "abc", 3, nullptr) == C64_OK);
+		EXPECT(&t, MD5, tail_md, base, 3, tail_md);
+		uint8_t digest[16] = {0};
+		static const uint8_t want_md5[16] = {
+			0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0,
+			0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72,
+		};
+		C64_REQUIRE(c64_vm_read(t.frame.vm, tail_md, digest, sizeof(digest), nullptr) == C64_OK);
+		C64_CHECK(!memcmp(digest, want_md5, sizeof(want_md5)));
+		if (c64_dlsym(ch, "MD5_Transform")) {
+			EXPECT(&t, MD5_Init, 1, base + 64);
+			uint8_t blk[64] = {0};
+			C64_REQUIRE(c64_vm_write(t.frame.vm, base + 256, blk, sizeof(blk), nullptr) == C64_OK);
+			C64_CHECK(CALL(&t, MD5_Transform, base + 64, base + 256));
+		}
+		c64_vm_destroy(t.frame.vm);
+		c64_dlclose(ch);
+	}
+}
+
 void c64_test_thunk_compress(void) {
 	uint32_t state = 42;
 	for (size_t i = 0; i < sizeof(original); ++i) {
@@ -474,4 +604,5 @@ void c64_test_thunk_compress(void) {
 		cleanup(&t, (enum codec)i);
 		c64_dlclose(t.handle);
 	}
+	test_zlib_and_crypto_bounds(libs, count);
 }

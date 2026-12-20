@@ -155,6 +155,23 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 			rv_alu(e, out, 3, 0, v, 0); /* snez */
 		return;
 	}
+	if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c && (cond == C64_CS || cond == C64_CC)) {
+		unsigned r = rv_input(e, fp->c, R_A3), l = rv_input(e, fp->a, R_A4);
+		if (fp->type == C64_I32) {
+			if (r && !rv_is_zero32(e, fp->c)) {
+				rv_extend(e, R_A3, r, 32, false);
+				r = R_A3;
+			}
+			if (l && !rv_is_zero32(e, fp->a)) {
+				rv_extend(e, R_A4, l, 32, false);
+				l = R_A4;
+			}
+		}
+		rv_alu(e, out, 3u, r, l, 0); /* sltu out, result, a */
+		if (cond == C64_CC)
+			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
+		return;
+	}
 	bool sign = cond >= C64_GE;
 	bool swap = cond == C64_GT || cond == C64_LE || cond == C64_HI || cond == C64_LS;
 	if (rb && rb->tag == C64_IR_CONST && (fp->mode || sign)) {

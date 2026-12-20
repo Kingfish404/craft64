@@ -60,6 +60,7 @@ struct rv_vec_cold *rv_v_fp_cold(rv_emitter *e, unsigned i) {
 
 static void read_fflags(rv_emitter *e) {
 	rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
+	e->loop_reads_fflags = true;
 	e->scalar_fp_pending = false;
 	e->rvv_fp_pending = false;
 }
@@ -407,22 +408,24 @@ void rv_v_cmp_flags(rv_emitter *e) {
 void rv_v_fp_cmp_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
 	if (h->rd)
 		rv_v_flush_one(e, 0);
-	e->q_loaded &= ~1u;
-	e->q_dirty &= ~1u;
 	reserved |= 1u;
+	bool abs_cmp = h->id == C64_H_VFCMP_REG && (h->word & rv_v_bit(11)) != 0;
+	bool zero_rhs = h->id == C64_H_VFCMEQ_ZERO || h->id == C64_H_VFCMP_ZERO;
+	unsigned z = rv_v_scratch(e, &reserved);
+	unsigned n = abs_cmp ? rv_v_scratch(e, &reserved) : h->rn;
+	unsigned m = abs_cmp ? rv_v_scratch(e, &reserved) : zero_rhs ? z : h->rm;
+	unsigned fz_tmp = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
+	unsigned fz_mask = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
 	rv_fp_cmp cmp;
 	struct rv_vec_cold *vc = nullptr;
 	if (!rv_v_prepare_cmp(e, h, i, &cmp, &vc))
 		return;
-	unsigned z = rv_v_scratch(e, &reserved);
-	unsigned n = cmp.absolute ? rv_v_scratch(e, &reserved) : h->rn;
-	unsigned m = cmp.absolute ? rv_v_scratch(e, &reserved) : cmp.zero ? z : h->rm;
-	unsigned fz_tmp = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
-	unsigned fz_mask = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
 	if (h->length == 8)
 		rv_v_set_word(e, rv_v_two_s_config(), 0);
 	if (rv_has(e, C64_FP_FZ))
 		rv_v_emit_fz_guard(e, vc, h->rn, cmp.zero ? 32u : h->rm, 32u, fz_tmp, fz_mask);
+	e->q_loaded &= ~1u;
+	e->q_dirty &= ~1u;
 	if (cmp.absolute) {
 		rv_v_op(e, 10, FVV, n, h->rn, h->rn); /* vfabs.v */
 		rv_v_op(e, 10, FVV, m, h->rm, h->rm);
@@ -453,22 +456,29 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 		rv_v_op(e, 23, VV, n, 0, 0); /* preserve the source before using v0 as mask */
 	}
 	unsigned tmp = rv_v_scratch(e, &reserved);
-	struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
-	if (!vc)
-		return;
+	bool fast_fp = rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ);
+	struct rv_vec_cold *vc = nullptr;
+	if (!fast_fp || !e->fpcr_checked) {
+		vc = rv_v_fp_cold(e, i);
+		if (!vc)
+			return;
+	}
 	if (h->length == 8)
 		rv_v_set_word(e, rv_v_two_s_config(), 0);
-	if (rv_has(e, C64_FP_FZ))
-		rv_v_emit_fz_guard(e, vc, n, 32u, 32u, tmp, 0u);
-	/* A quiet self-compare detects sNaNs for payload-preserving replay.
-		Under C64_FP_FZ (which allows FPCR.DN), signal on qNaNs too.
-		Save the incoming NX so suppressing IXC never loses an earlier exception. */
-	rv_v_op(e, rv_has(e, C64_FP_FZ) ? 27u : 24u, FVV, 0, n, n);
-	rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
-	rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 16));
-	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	if (!fast_fp) {
+		if (rv_has(e, C64_FP_FZ))
+			rv_v_emit_fz_guard(e, vc, n, 32u, 32u, tmp, 0u);
+		/* A quiet self-compare detects sNaNs for payload-preserving replay.
+			Under C64_FP_FZ (which allows FPCR.DN), signal on qNaNs too.
+			Save the incoming NX so suppressing IXC never loses an earlier exception. */
+		rv_v_op(e, rv_has(e, C64_FP_FZ) ? 27u : 24u, FVV, 0, n, n);
+		rv_put(e, rv_csr(R_T0, 2, 0, 1)); /* frflags t0 */
+		e->loop_reads_fflags = true;
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, 16));
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	}
 	/* Only |x| < 2^fraction_bits can have a fractional part. With mask
-		undisturbed, larger integers, infinities and qNaNs retain their bits. */
+		undisturbed, larger integers, infinities and NaNs retain their bits. */
 	rv_v_op(e, 10, FVV, tmp, n, n); /* vfabs.v */
 	rv_li(e, R_A0, h->size == 8 ? UINT64_C(0x4330000000000000) : UINT64_C(0x4b000000));
 	rv_v_op(e, 26, VX, 0, tmp, R_A0); /* vmsltu.vx */
@@ -479,11 +489,13 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	if (rm > 1)
 		rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
 	rv_v_op(e, 8, FVV, h->rd, tmp, n); /* vfsgnj.vv also restores -0 */
-	if (mode == 5) {
-		e->fflags_pending = true;
-	} else {
-		rv_put(e, rv_csr(0, 1, R_T0, 1)); /* fsflags t0 */
-		e->rvv_fp_pending = false;
+	if (!fast_fp) {
+		if (mode == 5) {
+			e->fflags_pending = true;
+		} else {
+			rv_put(e, rv_csr(0, 1, R_T0, 1)); /* fsflags t0 */
+			e->rvv_fp_pending = false;
+		}
 	}
 }
 
@@ -709,7 +721,83 @@ static void widen_emit(rv_emitter *e, const c64_helper *h, struct rv_vec_cold *v
 	rv_v_config(e, dst_size);
 }
 
+static void recip_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
+	if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+		return;
+	bool is_step = h->id == C64_H_VFDIV;
+	bool is_rsqrt = is_step ? ((h->word & rv_v_bit(23)) != 0) : (h->id == C64_H_VUCVTF);
+	bool d64 = h->size == 8;
+	unsigned n = h->rn, m = is_step ? h->rm : 0u;
+	rv_v_flush_one(e, 0);
+	e->q_loaded &= ~1u;
+	e->q_dirty &= ~1u;
+	reserved |= 1u;
+	if (!n) {
+		n = rv_v_scratch(e, &reserved);
+		rv_v_op(e, 23, VV, n, 0, 0);
+	}
+	if (is_step && !m) {
+		m = h->rn == 0 ? n : rv_v_scratch(e, &reserved);
+		if (m != n)
+			rv_v_op(e, 23, VV, m, 0, 0);
+	}
+	unsigned out = (h->rd && h->rd != n && (!is_step || h->rd != m))
+						? h->rd
+						: rv_v_scratch(e, &reserved);
+	unsigned s1 = rv_v_scratch(e, &reserved);
+	unsigned s2 = rv_v_scratch(e, &reserved);
+	if (h->length == 8)
+		rv_v_set_word(e, rv_v_two_s_config(), 0);
+	if (is_step) {
+		/* FRECPS: fma(-a, b, 2.0) with 0*inf -> 2.0;
+			FRSQRTS: fma(-a, b, 3.0) * 0.5 with 0*inf -> 1.5. */
+		uint64_t k_init = is_rsqrt ? (d64 ? UINT64_C(0x4008000000000000) : UINT64_C(0x40400000))
+									: (d64 ? UINT64_C(0x4000000000000000) : UINT64_C(0x40000000));
+		rv_li(e, R_A0, k_init);
+		rv_v_op(e, 23, VX, out, 0, R_A0);
+		rv_v_op(e, 47, FVV, out, n, m);
+		if (is_rsqrt) {
+			rv_li(e, R_A0, d64 ? UINT64_C(0x3fe0000000000000) : UINT64_C(0x3f000000));
+			rv_v_op(e, 23, VX, s1, 0, R_A0);
+			rv_v_op(e, 36, FVV, out, out, s1);
+			rv_li(e, R_A0, d64 ? UINT64_C(0x3ff8000000000000) : UINT64_C(0x3fc00000));
+		}
+		rv_v_op(e, 24, FVV, s1, n, n);
+		rv_v_op(e, 24, FVV, s2, m, m);
+		rv_v_op(e, 25, MVV, s1, s1, s2);
+		rv_v_op(e, 28, FVV, s2, out, out);
+		rv_v_op(e, 25, MVV, 0, s1, s2);
+		rv_put(e, rv_vop(23, VX, out, out, R_A0) & ~rv_v_bit(25));
+	} else {
+		/* FRECPE / FRSQRTE: hardware 7-bit estimate + 1 finite-guarded Newton step (~14-bit). */
+		rv_v_op(e, 19, FVV, out, n, is_rsqrt ? 4u : 5u);
+		if (is_rsqrt) {
+			rv_v_op(e, 36, FVV, s2, out, out);
+			rv_li(e, R_A0, d64 ? UINT64_C(0x4008000000000000) : UINT64_C(0x40400000));
+			rv_v_op(e, 23, VX, s1, 0, R_A0);
+			rv_v_op(e, 47, FVV, s1, n, s2);
+			rv_li(e, R_A0, d64 ? UINT64_C(0x3fe0000000000000) : UINT64_C(0x3f000000));
+			rv_v_op(e, 23, VX, s2, 0, R_A0);
+			rv_v_op(e, 36, FVV, s1, s1, s2);
+		} else {
+			rv_li(e, R_A0, d64 ? UINT64_C(0x4000000000000000) : UINT64_C(0x40000000));
+			rv_v_op(e, 23, VX, s1, 0, R_A0);
+			rv_v_op(e, 47, FVV, s1, n, out);
+		}
+		rv_v_op(e, 2, FVV, s2, s1, s1);
+		rv_v_op(e, 24, FVV, 0, s2, s2);
+		rv_v_op(e, 36, FVV, s1, out, s1);
+		rv_put(e, rv_vop(23, VV, out, out, s1) & ~rv_v_bit(25));
+	}
+	if (out != h->rd)
+		rv_v_op(e, 23, VV, h->rd, 0, out);
+}
+
 void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t reserved) {
+	if (rv_fast_fp_vec_form(h)) {
+		recip_emit(e, h, i, reserved);
+		return;
+	}
 	bool widen = h->id == C64_H_VFP_PRECISION;
 	if (widen && !(h->word & rv_v_bit(12))) {
 		narrow_emit(e, h, i, reserved);
@@ -778,13 +866,31 @@ void rv_v_floating(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t rese
 			widen_emit(e, h, nullptr, h->rd, mask, 0u, 0u);
 			return;
 		}
+		if (pair && h->rn == h->rm && h->length == 16 && (h->size == 4 || h->size == 8)) {
+			unsigned pa = rv_v_scratch(e, &reserved);
+			rv_v_op(e, 15, VI, pa, h->rn, 1);
+			rv_v_op(e, op_fn, FVV, pa, h->rn, pa);
+			if (h->size == 4) {
+				unsigned t1 = rv_v_scratch(e, &reserved);
+				rv_v_op(e, 15, VI, t1, pa, 2);
+				rv_v_op(e, 14, VI, pa, t1, 1);
+				rv_v_op(e, 23, VV, h->rd, 0, pa);
+				rv_v_op(e, 14, VI, h->rd, pa, 2);
+			} else {
+				rv_v_op(e, 12, VI, h->rd, pa, 0);
+			}
+			return;
+		}
 		unsigned pa = pair ? rv_v_scratch(e, &reserved) : h->rn;
-		unsigned rhs = (elem || pair) ? rv_v_scratch(e, &reserved) : (is_sqrt ? 0u : h->rm);
+		bool cache_elem = elem && !pair && h->length == 16;
+		unsigned rhs = cache_elem ? rv_v_bcast_get(e, h->rm, h->lane_index, h->size, &reserved)
+					: (elem || pair) ? rv_v_scratch(e, &reserved)
+									: (is_sqrt ? 0u : h->rm);
 		unsigned pair_idx = (pair && h->length == 16 && h->size == 4) ? rv_v_scratch(e, &reserved) : 0u;
 		unsigned mask = pair ? rv_v_scratch(e, &reserved) : 0u;
 		if (h->length == 8)
 			rv_v_set_word(e, h->size == 2 ? rv_v_m1_half_config(2) : rv_v_two_s_config(), 0);
-		if (elem)
+		if (elem && !cache_elem)
 			rv_v_op(e, 12, VI, rhs, h->rm, h->lane_index);
 		if (pair) {
 			if (h->length == 16 && h->size == 4) {

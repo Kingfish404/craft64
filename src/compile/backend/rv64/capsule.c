@@ -126,6 +126,40 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 		load dirty non-core registers once before the loop so iteration-1 exits stay exact. */
 	e->local_load_mask = (e->local_mask & read_before_write) | (loop ? e->dirty : 0u);
 	e->word_mask = !rv_has(e, C64_ZBA) && (rv_skip_budget(e) ? extra < 2 : extra < 1);
+	/* On biased Direct-VA (Sv39), pin frame->bias in an unused argument register
+		(preferring free R_A7 with Zba, else displacing unused core x5/x6) so memory-heavy
+		loops avoid reloading bias on every access. */
+	if (e->chain && rv_has(e, C64_DIRECT_VA) && rv_has(e, C64_BIASED)) {
+		unsigned mem_ops = 0;
+		for (uint32_t i = 0; i < u->count && mem_ops < 4u; ++i)
+			mem_ops += u->ops[i].tag == C64_IR_LOAD || u->ops[i].tag == C64_IR_STORE;
+		for (uint32_t i = 0; u->vector_prefix && i < u->instructions && mem_ops < 4u; ++i) {
+			c64_helper h;
+			if (u->origins[i].opcode == C64_OP_SIMD &&
+				c64_helper_classify(u->origins[i].word, &h) && h.count)
+				++mem_ops;
+		}
+		if ((loop && mem_ops >= 2u) || mem_ops >= 4u) {
+			if (rv_has(e, C64_ZBA)) {
+				bool a7_used = false;
+				for (unsigned g = 0; g < 32 && !a7_used; ++g)
+					a7_used |= host[g] == R_A7;
+				if (!a7_used)
+					e->bias_reg = R_A7;
+			}
+			if (!e->bias_reg) {
+				const unsigned victims[2] = {5u, 6u};
+				for (unsigned k = 0; k < 2u && !e->bias_reg; ++k) {
+					unsigned v = victims[k];
+					if (host[v] && host[v] == rv_core[v] && !score[v]) {
+						e->bias_reg = host[v];
+						host[v] = 0;
+						e->displaced |= UINT32_C(1) << v;
+					}
+				}
+			}
+		}
+	}
 }
 
 void rv_capsule_exit(rv_emitter *e, uint32_t dirty_mask) {

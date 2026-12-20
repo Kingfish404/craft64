@@ -15,15 +15,13 @@ void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissi
 							uint64_t offset);
 void c64_direct_zero(c64_vm *vm, c64_guest_range range);
 
-enum { C64_PERM_MAY_BUS = 0x08u };
-
 static inline uint8_t c64_direct_perm_bits(unsigned perm, bool aliased, bool may_bus) {
 	if (!(perm & C64_PERM_READ))
 		return 0;
-	if (may_bus)
-		return C64_PERM_MAY_BUS;
 	if (aliased)
 		perm &= ~(unsigned)C64_PERM_WRITE;
+	if (may_bus)
+		return (uint8_t)(C64_PERM_MAY_BUS | ((perm & 7u) << 4));
 	return (uint8_t)perm;
 }
 

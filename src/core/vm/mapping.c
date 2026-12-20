@@ -183,6 +183,9 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 		c64_vm_unlock(vm);
 		return C64_ERR_ARGUMENT;
 	}
+	int seals = fcntl(fd, F_GET_SEALS);
+	bool shrink_sealed = seals > 0 && (seals & F_SEAL_SHRINK) != 0;
+	uint64_t file_size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0;
 	bool writable = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR;
 	if ((perm & C64_PERM_WRITE) && !writable) {
 		c64_vm_unlock(vm);
@@ -238,7 +241,8 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 		p->inode = (uint64_t)sb.st_ino;
 		p->file_page = offset / C64_PAGE_SIZE + i;
 		p->shared_writable = writable;
-		p->may_bus = !S_ISCHR(sb.st_mode);
+		uint64_t page_off = offset + i * C64_PAGE_SIZE;
+		p->may_bus = !S_ISCHR(sb.st_mode) && !(shrink_sealed && page_off < file_size);
 		p->shared_host = (uint8_t *)host + i * C64_PAGE_SIZE;
 		added[i] = p;
 	}

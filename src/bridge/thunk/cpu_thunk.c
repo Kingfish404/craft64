@@ -359,7 +359,7 @@ static uint64_t thunk_zlib_crc_z(c64_native_frame *f, void *host_sym) {
 }
 
 static uint64_t thunk_zlib_buf(c64_native_frame *f, void *host_sym, bool has_level) {
-	unsigned long *dlen_p = c64_thunk_g2h(f, f->ctx->x[1], sizeof(*dlen_p), true);
+	void *dlen_p = c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned long), true);
 	if (!dlen_p)
 		return 0;
 	unsigned long dlen = 0;
@@ -392,6 +392,29 @@ static uint64_t thunk_zlib_buf4(c64_native_frame *f, void *host_sym) {
 
 static uint64_t thunk_zlib_buf5(c64_native_frame *f, void *host_sym) {
 	return thunk_zlib_buf(f, host_sym, true);
+}
+
+static uint64_t thunk_zlib_uncompress2(c64_native_frame *f, void *host_sym) {
+	void *dlen_p = c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned long), true);
+	void *slen_p = c64_thunk_g2h(f, f->ctx->x[3], sizeof(unsigned long), true);
+	if (!dlen_p || !slen_p)
+		return 0;
+	unsigned long dlen = 0, slen = 0;
+	memcpy(&dlen, dlen_p, sizeof(dlen));
+	memcpy(&slen, slen_p, sizeof(slen));
+	void *dst = dlen ? c64_thunk_g2h(f, f->ctx->x[0], dlen, true) : nullptr;
+	const void *src = slen ? c64_thunk_g2h(f, f->ctx->x[2], slen, false) : nullptr;
+	if ((dlen && !dst) || (slen && !src))
+		return 0;
+	int (*fn)(unsigned char *, unsigned long *, const unsigned char *, unsigned long *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	int rc = fn((unsigned char *)dst, &dlen, (const unsigned char *)src, &slen);
+	memcpy(dlen_p, &dlen, sizeof(dlen));
+	memcpy(slen_p, &slen, sizeof(slen));
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
 }
 
 static uint64_t thunk_zstd_comp(c64_native_frame *f, void *host_sym) {
@@ -484,24 +507,35 @@ static uint64_t thunk_pixman_blt(c64_native_frame *f, void *host_sym) {
 static const char *const libz_names[] = {"libz.so.1", "libz.so", nullptr};
 static const c64_host_sym_desc libz_syms[] = {
 	{"zlibVersion", "s:", nullptr, false},
+	{"zlibCompileFlags", "l:", nullptr, false},
+	{"zError", "s:i", nullptr, false},
 	{"crc32", nullptr, thunk_zlib_crc_u32, false},
 	{"crc32_z", nullptr, thunk_zlib_crc_z, false},
 	{"adler32", nullptr, thunk_zlib_crc_u32, false},
 	{"adler32_z", nullptr, thunk_zlib_crc_z, false},
 	{"crc32_combine", "l:lll", nullptr, false},
+	{"crc32_combine64", "l:lll", nullptr, false},
+	{"crc32_combine_gen", "l:l", nullptr, false},
+	{"crc32_combine_gen64", "l:l", nullptr, false},
+	{"crc32_combine_op", "l:lll", nullptr, false},
 	{"adler32_combine", "l:lll", nullptr, false},
+	{"adler32_combine64", "l:lll", nullptr, false},
 	{"compressBound", "l:l", nullptr, false},
 	{"compress", nullptr, thunk_zlib_buf4, false},
 	{"compress2", nullptr, thunk_zlib_buf5, false},
 	{"uncompress", nullptr, thunk_zlib_buf4, false},
-	{"uncompress2", "i:wwpw", nullptr, false},
+	{"uncompress2", nullptr, thunk_zlib_uncompress2, false},
 	{"deflateInit_", nullptr, c64_thunk_deflate_init, false},
 	{"deflateInit2_", nullptr, c64_thunk_deflate_init2, false},
 	{"deflate", nullptr, c64_thunk_deflate, false},
 	{"deflateEnd", nullptr, c64_thunk_deflate_end, false},
 	{"deflateReset", nullptr, c64_thunk_deflate_reset, false},
+	{"deflateResetKeep", nullptr, c64_thunk_deflate_reset_keep, false},
 	{"deflateBound", nullptr, c64_thunk_deflate_bound, false},
 	{"deflateSetDictionary", nullptr, c64_thunk_deflate_set_dict, false},
+	{"deflateGetDictionary", nullptr, c64_thunk_deflate_get_dict, false},
+	{"deflateCopy", nullptr, c64_thunk_deflate_copy, false},
+	{"deflateTune", nullptr, c64_thunk_deflate_tune, false},
 	{"deflateParams", nullptr, c64_thunk_deflate_params, false},
 	{"deflatePrime", nullptr, c64_thunk_deflate_prime, false},
 	{"deflatePending", nullptr, c64_thunk_deflate_pending, false},
@@ -510,8 +544,15 @@ static const c64_host_sym_desc libz_syms[] = {
 	{"inflate", nullptr, c64_thunk_inflate, false},
 	{"inflateEnd", nullptr, c64_thunk_inflate_end, false},
 	{"inflateReset", nullptr, c64_thunk_inflate_reset, false},
+	{"inflateResetKeep", nullptr, c64_thunk_inflate_reset_keep, false},
 	{"inflateReset2", nullptr, c64_thunk_inflate_reset2, false},
 	{"inflateSetDictionary", nullptr, c64_thunk_inflate_set_dict, false},
+	{"inflateGetDictionary", nullptr, c64_thunk_inflate_get_dict, false},
+	{"inflateCopy", nullptr, c64_thunk_inflate_copy, false},
+	{"inflatePrime", nullptr, c64_thunk_inflate_prime, false},
+	{"inflateMark", nullptr, c64_thunk_inflate_mark, false},
+	{"inflateValidate", nullptr, c64_thunk_inflate_validate, false},
+	{"inflateCodesUsed", nullptr, c64_thunk_inflate_codes_used, false},
 	{"inflateSync", nullptr, c64_thunk_inflate_sync, false},
 	{"inflateSyncPoint", nullptr, c64_thunk_inflate_sync_point, false},
 };
@@ -522,6 +563,9 @@ static const c64_host_sym_desc libzstd_syms[] = {
 	{"ZSTD_versionString", "s:", nullptr, false},
 	{"ZSTD_isError", "u:l", nullptr, false},
 	{"ZSTD_getErrorName", "s:l", nullptr, false},
+	{"ZSTD_getErrorCode", "u:l", nullptr, false},
+	{"ZSTD_getErrorString", "s:u", nullptr, false},
+	{"ZSTD_isFrame", "u:pl", nullptr, false},
 	{"ZSTD_compressBound", "l:l", nullptr, false},
 	{"ZSTD_getFrameContentSize", "l:pl", nullptr, false},
 	{"ZSTD_getDecompressedSize", "l:pl", nullptr, false},
@@ -553,6 +597,7 @@ static const c64_host_sym_desc libzstd_syms[] = {
 	{"ZSTD_CCtx_loadDictionary", nullptr, c64_thunk_zstd_dict_c, false},
 	{"ZSTD_DCtx_loadDictionary", nullptr, c64_thunk_zstd_dict_d, false},
 	{"ZSTD_compressCCtx", nullptr, c64_thunk_zstd_compress, false},
+	{"ZSTD_compress2", nullptr, c64_thunk_zstd_compress2, false},
 	{"ZSTD_decompressDCtx", nullptr, c64_thunk_zstd_decompress, false},
 	{"ZSTD_compressStream", nullptr, c64_thunk_zstd_stream_c, false},
 	{"ZSTD_compressStream2", nullptr, c64_thunk_zstd_stream2, false},
@@ -570,29 +615,30 @@ static const c64_host_sym_desc libzstd_syms[] = {
 static const char *const libcrypto_names[] = {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
 											nullptr};
 static const c64_host_sym_desc libcrypto_syms[] = {
-	{"MD5", nullptr, c64_thunk_openssl_hash, false},
+	{"MD5", nullptr, c64_thunk_md5, false},
 	{"MD5_Init", nullptr, c64_thunk_md5_init, false},
 	{"MD5_Update", nullptr, c64_thunk_md5_update, false},
 	{"MD5_Final", nullptr, c64_thunk_md5_final, false},
-	{"SHA1", nullptr, c64_thunk_openssl_hash, false},
+	{"MD5_Transform", nullptr, c64_thunk_md5_transform, false},
+	{"SHA1", nullptr, c64_thunk_sha1, false},
 	{"SHA1_Init", nullptr, c64_thunk_sha1_init, false},
 	{"SHA1_Update", nullptr, c64_thunk_sha1_update, false},
 	{"SHA1_Final", nullptr, c64_thunk_sha1_final, false},
 	{"SHA1_Transform", nullptr, c64_thunk_sha1_transform, false},
-	{"SHA224", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA224", nullptr, c64_thunk_sha224, false},
 	{"SHA224_Init", nullptr, c64_thunk_sha256_init, false},
 	{"SHA224_Update", nullptr, c64_thunk_sha256_update, false},
 	{"SHA224_Final", nullptr, c64_thunk_sha224_final, false},
-	{"SHA256", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA256", nullptr, c64_thunk_sha256, false},
 	{"SHA256_Init", nullptr, c64_thunk_sha256_init, false},
 	{"SHA256_Update", nullptr, c64_thunk_sha256_update, false},
 	{"SHA256_Final", nullptr, c64_thunk_sha256_final, false},
 	{"SHA256_Transform", nullptr, c64_thunk_sha256_transform, false},
-	{"SHA384", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA384", nullptr, c64_thunk_sha384, false},
 	{"SHA384_Init", nullptr, c64_thunk_sha512_init, false},
 	{"SHA384_Update", nullptr, c64_thunk_sha512_update, false},
 	{"SHA384_Final", nullptr, c64_thunk_sha384_final, false},
-	{"SHA512", nullptr, c64_thunk_openssl_hash, false},
+	{"SHA512", nullptr, c64_thunk_sha512, false},
 	{"SHA512_Init", nullptr, c64_thunk_sha512_init, false},
 	{"SHA512_Update", nullptr, c64_thunk_sha512_update, false},
 	{"SHA512_Final", nullptr, c64_thunk_sha512_final, false},
@@ -604,6 +650,7 @@ static const c64_host_sym_desc libcrypto_syms[] = {
 	{"CRYPTO_memcmp", "i:ppl", nullptr, false},
 	{"RAND_bytes", nullptr, c64_thunk_rand_bytes, false},
 	{"RAND_priv_bytes", nullptr, c64_thunk_rand_bytes, false},
+	{"RAND_pseudo_bytes", nullptr, c64_thunk_rand_bytes, false},
 	{"AES_set_encrypt_key", nullptr, c64_thunk_aes_set_key, false},
 	{"AES_set_decrypt_key", nullptr, c64_thunk_aes_set_key, false},
 	{"AES_encrypt", nullptr, c64_thunk_aes_block, false},
@@ -673,7 +720,7 @@ static const c64_host_sym_desc libpng_syms[] = {
 	{"png_sig_cmp", "i:pll", nullptr, false},
 	{"png_get_header_ver", "s:l", nullptr, false},
 	{"png_image_begin_read_from_memory", "i:wpl", nullptr, true},
-	{"png_image_finish_read", "i:wpiwiw", nullptr, true},
+	{"png_image_finish_read", "i:wpwiw", nullptr, true},
 	{"png_image_free", "v:w", nullptr, true},
 };
 
@@ -750,6 +797,8 @@ static const c64_host_sym_desc libbz2_syms[] = {
 };
 
 static const char *const libwebp_names[] = {"libwebp.so.7", "libwebp.so.6", "libwebp.so", nullptr};
+static const char *const libwebpdec_names[] = {"libwebpdecoder.so.3", "libwebpdecoder.so",
+											"libwebp.so.7", "libwebp.so.6", "libwebp.so", nullptr};
 static const c64_host_sym_desc libwebp_syms[] = {
 	{"WebPGetDecoderVersion", "i:", nullptr, false},
 	{"WebPGetInfo", nullptr, thunk_webp_info, false},
@@ -789,6 +838,8 @@ static const c64_host_lib_desc base_libs[] = {
 	{"liblzma.so", liblzma_names, liblzma_syms, sizeof(liblzma_syms) / sizeof(*liblzma_syms)},
 	{"libbz2.so", libbz2_names, libbz2_syms, sizeof(libbz2_syms) / sizeof(*libbz2_syms)},
 	{"libwebp.so", libwebp_names, libwebp_syms, sizeof(libwebp_syms) / sizeof(*libwebp_syms)},
+	{"libwebpdecoder.so", libwebpdec_names, libwebp_syms,
+	sizeof(libwebp_syms) / sizeof(*libwebp_syms)},
 	{"libxxhash.so", libxxhash_names, libxxhash_syms,
 	sizeof(libxxhash_syms) / sizeof(*libxxhash_syms)},
 };

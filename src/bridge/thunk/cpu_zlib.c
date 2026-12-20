@@ -157,6 +157,9 @@ static uint64_t z_init_common(c64_native_frame *f, void *host_sym, bool is_defla
 	c64_guest_z_stream gz = {0};
 	if (!z_read_guest(f, strm_g, &gz))
 		return 0;
+	/* Custom guest allocators must run in guest zlib so callbacks execute natively. */
+	if (gz.zalloc || gz.zfree)
+		return 0;
 
 	pthread_mutex_lock(&z_lock);
 	z_cache_end_fns();
@@ -362,6 +365,113 @@ static uint64_t z_set_dict_common(c64_native_frame *f, void *host_sym, bool is_d
 	return 1;
 }
 
+static uint64_t z_get_dict_common(c64_native_frame *f, void *host_sym, bool is_deflate) {
+	uint64_t strm_g = f->ctx->x[0];
+	uint64_t dict_g = f->ctx->x[1];
+	uint64_t len_g = f->ctx->x[2];
+	if (!strm_g)
+		return 0;
+	int (*fn)(c64_host_z_stream *, unsigned char *, unsigned *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	uint8_t *tmp = dict_g ? malloc(32768u) : nullptr;
+	if (dict_g && !tmp)
+		return 0;
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, is_deflate);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		free(tmp);
+		return 0;
+	}
+	unsigned dlen = 0;
+	int rc = fn(&ent->host, tmp, &dlen);
+	pthread_mutex_unlock(&z_lock);
+	if (rc == 0) {
+		if (dict_g && dlen) {
+			void *dst = c64_thunk_g2h(f, dict_g, dlen, true);
+			if (dst) {
+				memcpy(dst, tmp, dlen);
+			} else if (c64_vm_write(f->vm, dict_g, tmp, dlen, nullptr) != C64_OK) {
+				free(tmp);
+				return 0;
+			}
+		}
+		if (len_g) {
+			void *lp = c64_thunk_g2h(f, len_g, sizeof(dlen), true);
+			if (lp) {
+				memcpy(lp, &dlen, sizeof(dlen));
+			} else if (c64_vm_write(f->vm, len_g, &dlen, sizeof(dlen), nullptr) != C64_OK) {
+				free(tmp);
+				return 0;
+			}
+		}
+		if ((dict_g || len_g) && f->reservation)
+			c64_reservation_clear((c64_reservation *)f->reservation);
+	}
+	free(tmp);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t z_prime_common(c64_native_frame *f, void *host_sym, bool is_deflate) {
+	uint64_t strm_g = f->ctx->x[0];
+	if (!strm_g)
+		return 0;
+	int (*fn)(c64_host_z_stream *, int, int);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, is_deflate);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	int rc = fn(&ent->host, (int)f->ctx->x[1], (int)f->ctx->x[2]);
+	pthread_mutex_unlock(&z_lock);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+
+static uint64_t z_copy_common(c64_native_frame *f, void *host_sym, bool is_deflate) {
+	uint64_t dst_g = f->ctx->x[0];
+	uint64_t src_g = f->ctx->x[1];
+	if (!dst_g || !src_g || dst_g == src_g)
+		return 0;
+	c64_guest_z_stream gz_src = {0};
+	if (!z_read_guest(f, src_g, &gz_src))
+		return 0;
+	int (*fn)(c64_host_z_stream *, c64_host_z_stream *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_cache_end_fns();
+	z_shadow_entry *src_ent = z_find_locked(f->vm->id, src_g, is_deflate);
+	if (!src_ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	z_shadow_entry *dst_ent = z_alloc_locked(f->vm->id, dst_g, is_deflate);
+	if (!dst_ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	dst_ent->host = (c64_host_z_stream){0};
+	int rc = fn(&dst_ent->host, &src_ent->host);
+	if (rc != 0) {
+		dst_ent->in_use = false;
+		pthread_mutex_unlock(&z_lock);
+		f->ctx->x[0] = (uint64_t)(int64_t)rc;
+		return 1;
+	}
+	c64_host_z_stream hz = dst_ent->host;
+	pthread_mutex_unlock(&z_lock);
+	c64_guest_z_stream gz_dst = gz_src;
+	z_sync_to_guest(f->vm, &gz_dst, &hz, gz_src.next_in, gz_src.next_out);
+	(void)z_write_guest(f, dst_g, &gz_dst);
+	if (f->reservation)
+		c64_reservation_clear((c64_reservation *)f->reservation);
+	f->ctx->x[0] = 0;
+	return 1;
+}
+
 uint64_t c64_thunk_deflate_init(c64_native_frame *f, void *host_sym) {
 	return z_init_common(f, host_sym, true, false);
 }
@@ -375,6 +485,9 @@ uint64_t c64_thunk_deflate_end(c64_native_frame *f, void *host_sym) {
 	return z_end_common(f, host_sym, true);
 }
 uint64_t c64_thunk_deflate_reset(c64_native_frame *f, void *host_sym) {
+	return z_simple_op(f, host_sym, true);
+}
+uint64_t c64_thunk_deflate_reset_keep(c64_native_frame *f, void *host_sym) {
 	return z_simple_op(f, host_sym, true);
 }
 uint64_t c64_thunk_deflate_bound(c64_native_frame *f, void *host_sym) {
@@ -399,6 +512,30 @@ uint64_t c64_thunk_deflate_bound(c64_native_frame *f, void *host_sym) {
 }
 uint64_t c64_thunk_deflate_set_dict(c64_native_frame *f, void *host_sym) {
 	return z_set_dict_common(f, host_sym, true);
+}
+uint64_t c64_thunk_deflate_get_dict(c64_native_frame *f, void *host_sym) {
+	return z_get_dict_common(f, host_sym, true);
+}
+uint64_t c64_thunk_deflate_copy(c64_native_frame *f, void *host_sym) {
+	return z_copy_common(f, host_sym, true);
+}
+uint64_t c64_thunk_deflate_tune(c64_native_frame *f, void *host_sym) {
+	uint64_t strm_g = f->ctx->x[0];
+	if (!strm_g)
+		return 0;
+	int (*fn)(c64_host_z_stream *, int, int, int, int);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, true);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	int rc = fn(&ent->host, (int)f->ctx->x[1], (int)f->ctx->x[2],
+				(int)f->ctx->x[3], (int)f->ctx->x[4]);
+	pthread_mutex_unlock(&z_lock);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
 }
 uint64_t c64_thunk_deflate_params(c64_native_frame *f, void *host_sym) {
 	uint64_t strm_g = f->ctx->x[0];
@@ -434,26 +571,12 @@ uint64_t c64_thunk_deflate_params(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 uint64_t c64_thunk_deflate_prime(c64_native_frame *f, void *host_sym) {
-	uint64_t strm_g = f->ctx->x[0];
-	if (!strm_g)
-		return 0;
-	int (*fn)(c64_host_z_stream *, int, int);
-	memcpy(&fn, &host_sym, sizeof(fn));
-	pthread_mutex_lock(&z_lock);
-	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, true);
-	if (!ent) {
-		pthread_mutex_unlock(&z_lock);
-		return 0;
-	}
-	int rc = fn(&ent->host, (int)f->ctx->x[1], (int)f->ctx->x[2]);
-	pthread_mutex_unlock(&z_lock);
-	f->ctx->x[0] = (uint64_t)(int64_t)rc;
-	return 1;
+	return z_prime_common(f, host_sym, true);
 }
 uint64_t c64_thunk_deflate_pending(c64_native_frame *f, void *host_sym) {
 	uint64_t strm_g = f->ctx->x[0];
-	unsigned *pend_p = f->ctx->x[1] ? c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned), true) : nullptr;
-	int *bits_p = f->ctx->x[2] ? c64_thunk_g2h(f, f->ctx->x[2], sizeof(int), true) : nullptr;
+	void *pend_p = f->ctx->x[1] ? c64_thunk_g2h(f, f->ctx->x[1], sizeof(unsigned), true) : nullptr;
+	void *bits_p = f->ctx->x[2] ? c64_thunk_g2h(f, f->ctx->x[2], sizeof(int), true) : nullptr;
 	if (!strm_g || (f->ctx->x[1] && !pend_p) || (f->ctx->x[2] && !bits_p))
 		return 0;
 	int (*fn)(c64_host_z_stream *, unsigned *, int *);
@@ -491,6 +614,9 @@ uint64_t c64_thunk_inflate_end(c64_native_frame *f, void *host_sym) {
 uint64_t c64_thunk_inflate_reset(c64_native_frame *f, void *host_sym) {
 	return z_simple_op(f, host_sym, false);
 }
+uint64_t c64_thunk_inflate_reset_keep(c64_native_frame *f, void *host_sym) {
+	return z_simple_op(f, host_sym, false);
+}
 uint64_t c64_thunk_inflate_reset2(c64_native_frame *f, void *host_sym) {
 	uint64_t strm_g = f->ctx->x[0];
 	if (!strm_g)
@@ -515,6 +641,66 @@ uint64_t c64_thunk_inflate_reset2(c64_native_frame *f, void *host_sym) {
 }
 uint64_t c64_thunk_inflate_set_dict(c64_native_frame *f, void *host_sym) {
 	return z_set_dict_common(f, host_sym, false);
+}
+uint64_t c64_thunk_inflate_get_dict(c64_native_frame *f, void *host_sym) {
+	return z_get_dict_common(f, host_sym, false);
+}
+uint64_t c64_thunk_inflate_copy(c64_native_frame *f, void *host_sym) {
+	return z_copy_common(f, host_sym, false);
+}
+uint64_t c64_thunk_inflate_prime(c64_native_frame *f, void *host_sym) {
+	return z_prime_common(f, host_sym, false);
+}
+uint64_t c64_thunk_inflate_mark(c64_native_frame *f, void *host_sym) {
+	uint64_t strm_g = f->ctx->x[0];
+	if (!strm_g)
+		return 0;
+	long (*fn)(c64_host_z_stream *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, false);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	long res = fn(&ent->host);
+	pthread_mutex_unlock(&z_lock);
+	f->ctx->x[0] = (uint64_t)res;
+	return 1;
+}
+uint64_t c64_thunk_inflate_validate(c64_native_frame *f, void *host_sym) {
+	uint64_t strm_g = f->ctx->x[0];
+	if (!strm_g)
+		return 0;
+	int (*fn)(c64_host_z_stream *, int);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, false);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	int rc = fn(&ent->host, (int)f->ctx->x[1]);
+	pthread_mutex_unlock(&z_lock);
+	f->ctx->x[0] = (uint64_t)(int64_t)rc;
+	return 1;
+}
+uint64_t c64_thunk_inflate_codes_used(c64_native_frame *f, void *host_sym) {
+	uint64_t strm_g = f->ctx->x[0];
+	if (!strm_g)
+		return 0;
+	unsigned long (*fn)(c64_host_z_stream *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	pthread_mutex_lock(&z_lock);
+	z_shadow_entry *ent = z_find_locked(f->vm->id, strm_g, false);
+	if (!ent) {
+		pthread_mutex_unlock(&z_lock);
+		return 0;
+	}
+	unsigned long res = fn(&ent->host);
+	pthread_mutex_unlock(&z_lock);
+	f->ctx->x[0] = (uint64_t)res;
+	return 1;
 }
 uint64_t c64_thunk_inflate_sync(c64_native_frame *f, void *host_sym) {
 	return z_simple_op(f, host_sym, false);

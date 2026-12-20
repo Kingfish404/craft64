@@ -66,6 +66,21 @@ static bool mops_direct_read_ok(const c64_vm *vm, uint64_t addr, uint64_t n) {
 	return true;
 }
 
+static bool is_fenv_pair_fpsr(c64_vm *vm, uint64_t pc, uint32_t fpcr_op) {
+	if (!vm || (pc & 3u) != 0 || pc < 4u)
+		return false;
+	for (uint64_t back = 4u; back <= 20u && pc >= back; back += 4u) {
+		uint32_t w = 0;
+		if (c64_vm_fetch(vm, pc - back, &w, nullptr) != C64_OK)
+			break;
+		if ((w & 0xffffffe0u) == fpcr_op)
+			return true;
+		if (w == 0xd65f03c0u || (w & 0xffe0001fu) == 0xd4000001u)
+			break;
+	}
+	return false;
+}
+
 c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *fault) {
 	c64_guest_context *c = &e->context;
 	uint64_t value = c64_gpr(c, h->rd);
@@ -269,13 +284,13 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		c->fpcr = (uint32_t)value;
 		break;
 	case C64_H_READ_FPSR:
-		if (e->vm)
-			__atomic_store_n(&e->vm->strict_fp_budget, 2048u, __ATOMIC_RELAXED);
+		if (e->vm && !is_fenv_pair_fpsr(e->vm, c->pc.value, 0xd53b4400u))
+			__atomic_store_n(&e->vm->strict_fp_budget, 65536u, __ATOMIC_RELAXED);
 		c64_set_gpr(c, h->rd, c->fpsr);
 		break;
 	case C64_H_WRITE_FPSR:
-		if (e->vm)
-			__atomic_store_n(&e->vm->strict_fp_budget, 2048u, __ATOMIC_RELAXED);
+		if (e->vm && !is_fenv_pair_fpsr(e->vm, c->pc.value, 0xd51b4400u))
+			__atomic_store_n(&e->vm->strict_fp_budget, 65536u, __ATOMIC_RELAXED);
 		c->fpsr = (uint32_t)value;
 		break;
 	case C64_H_ZVA: {

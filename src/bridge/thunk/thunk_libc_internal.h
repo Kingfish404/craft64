@@ -11,6 +11,7 @@
 typedef struct {
 	uint8_t *host;
 	size_t first_idx;
+	bool may_bus;
 } c64_thunk_range;
 
 static inline const uint8_t *readable_page_ptr(c64_vm *vm, const uint8_t *perm, uintptr_t bias,

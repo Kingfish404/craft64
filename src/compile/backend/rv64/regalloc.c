@@ -182,8 +182,9 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			++e->uses[fp1->a - 1];
 			if (fp1->b)
 				++e->uses[fp1->b - 1];
-			if (fp1->c && ((!fp1->mode && cc->condition <= C64_NE) || cc->condition == C64_MI ||
-							cc->condition == C64_PL))
+			if (fp1->c && ((!fp1->mode && (cc->condition <= C64_NE || cc->condition == C64_CS ||
+											cc->condition == C64_CC)) ||
+							cc->condition == C64_MI || cc->condition == C64_PL))
 				++e->uses[fp1->c - 1];
 		}
 		if (e->side_flag[i] > 0) {
@@ -191,8 +192,9 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			++e->uses[fp->a - 1];
 			if (fp->b)
 				++e->uses[fp->b - 1];
-			if (fp->c && ((!fp->mode && p->condition <= C64_NE) || p->condition == C64_MI ||
-							p->condition == C64_PL))
+			if (fp->c && ((!fp->mode && (p->condition <= C64_NE || p->condition == C64_CS ||
+										p->condition == C64_CC)) ||
+							p->condition == C64_MI || p->condition == C64_PL))
 				++e->uses[fp->c - 1];
 			if (p->tag == C64_IR_SIDE_EXIT)
 				continue;
@@ -296,8 +298,9 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 				e->last[fp1->a - 1] = i;
 				if (fp1->b)
 					e->last[fp1->b - 1] = i;
-				if (fp1->c && ((!fp1->mode && cc->condition <= C64_NE) || cc->condition == C64_MI ||
-								cc->condition == C64_PL))
+				if (fp1->c && ((!fp1->mode && (cc->condition <= C64_NE || cc->condition == C64_CS ||
+												cc->condition == C64_CC)) ||
+								cc->condition == C64_MI || cc->condition == C64_PL))
 					e->last[fp1->c - 1] = i;
 			}
 			if (e->side_flag[i] > 0) {
@@ -305,8 +308,9 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 				e->last[fp->a - 1] = i;
 				if (fp->b)
 					e->last[fp->b - 1] = i;
-				if (fp->c && ((!fp->mode && p->condition <= C64_NE) || p->condition == C64_MI ||
-								p->condition == C64_PL))
+				if (fp->c && ((!fp->mode && (p->condition <= C64_NE || p->condition == C64_CS ||
+											p->condition == C64_CC)) ||
+								p->condition == C64_MI || p->condition == C64_PL))
 					e->last[fp->c - 1] = i;
 				if (p->tag == C64_IR_SIDE_EXIT)
 					continue;
@@ -384,8 +388,9 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 				e->last[fp1->a - 1] = u->count;
 				if (fp1->b)
 					e->last[fp1->b - 1] = u->count;
-				if (fp1->c && ((!fp1->mode && p->condition <= C64_NE) || p->condition == C64_MI ||
-								p->condition == C64_PL))
+				if (fp1->c && ((!fp1->mode && (p->condition <= C64_NE || p->condition == C64_CS ||
+												p->condition == C64_CC)) ||
+								p->condition == C64_MI || p->condition == C64_PL))
 					e->last[fp1->c - 1] = u->count;
 			}
 		}
@@ -731,6 +736,38 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 		if (stores > 1 || (stores && ((n && successors[0].value == u->entry.value) ||
 										(n == 2 && successors[1].value == u->entry.value))))
 			e->generation_reg = pool[e->registers];
+	}
+	/* On biased Direct-VA (Sv39), pin frame->bias in an idle argument register
+		to eliminate repeated bias loads across scalar and vector memory loops. */
+	if (e->chain && !e->bias_reg && rv_has(e, C64_DIRECT_VA) && rv_has(e, C64_BIASED)) {
+		c64_guest_pc successors[2];
+		size_t n = c64_ir_successors(&u->term, successors);
+		bool self = (n && successors[0].value == u->entry.value) ||
+					(n == 2 && successors[1].value == u->entry.value);
+		unsigned mem_ops = 0;
+		for (uint32_t i = 0; i < u->count && mem_ops < 2; ++i)
+			mem_ops += u->ops[i].tag == C64_IR_LOAD || u->ops[i].tag == C64_IR_STORE;
+		for (uint32_t i = 0; u->vector_prefix && i < u->instructions && mem_ops < 2; ++i) {
+			c64_helper h;
+			if (u->origins[i].opcode == C64_OP_SIMD &&
+				rv_classify_helper(u->origins[i].word, &h) && h.count)
+				++mem_ops;
+		}
+		if (mem_ops > 1 || (mem_ops && self)) {
+			const unsigned cands[] = {R_A5, R_A6, R_A7};
+			for (unsigned c = 0; c < 3 && !e->bias_reg; ++c) {
+				unsigned cand = cands[c];
+				if (cand == R_A7 && !rv_has(e, C64_ZBA))
+					continue;
+				bool used = cand == e->generation_reg;
+				for (unsigned g = 0; g < 32 && !used; ++g)
+					used |= e->art->host[g] == cand;
+				for (uint32_t v = 0; v < u->values && !used; ++v)
+					used |= !e->omit[v] && e->locations[v] == (int)cand;
+				if (!used)
+					e->bias_reg = cand;
+			}
+		}
 	}
 	e->frame_bytes = ((4 + e->registers + e->spills) * 8 + 15) & ~15u;
 	if ((e->chain && e->spills > 183) || e->frame_bytes > 2032 ||

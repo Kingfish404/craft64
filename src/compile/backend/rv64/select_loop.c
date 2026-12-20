@@ -46,7 +46,7 @@ static unsigned loop_flag_temp(const rv_emitter *e, const c64_ir *u) {
 		unsigned cand = cands[c];
 		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
 			continue;
-		bool used = cand == e->generation_reg;
+		bool used = cand == e->generation_reg || cand == e->bias_reg;
 		for (unsigned g = 0; g < 32 && !used; ++g)
 			used |= e->art->host[g] == cand;
 		for (uint32_t v = 0; v < u->values && !used; ++v)
@@ -57,12 +57,32 @@ static unsigned loop_flag_temp(const rv_emitter *e, const c64_ir *u) {
 	return sreg;
 }
 
+static bool vector_loop_flag_safe(const rv_emitter *e, const c64_ir *u, unsigned ga,
+									unsigned gb, bool has_imm, uint32_t flag_origin) {
+	uint32_t watch = rv_v_bit(ga) | (has_imm ? 0u : rv_v_bit(gb));
+	unsigned cold_before = 0;
+	for (uint32_t i = 0; i < u->instructions; ++i) {
+		if (u->origins[i].opcode != C64_OP_SIMD)
+			continue;
+		c64_helper h;
+		if (!rv_classify_helper(u->origins[i].word, &h) ||
+			((h.effects.read_state | h.effects.write_state) & C64_H_NZCV) ||
+			rv_atomic_form(&h, e->art->key.flags) || (h.effects.write_gpr & watch))
+			return false;
+		if (i < flag_origin &&
+			(h.count || (!rv_has(e, C64_FAST_FP) && (h.effects.write_state & C64_H_FPSR))))
+			++cold_before;
+	}
+	return cold_before <= 20;
+}
+
 void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 	if (e->art->key.exact || !rv_has(e, C64_DIRECT_VA) || !e->fused || e->edge_flags ||
 		u->term.tag != C64_CONDITIONAL ||
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
-	if (u->vector_prefix && !rv_has(e, C64_INDEX_GUARD))
+	if (u->vector_prefix && !rv_has(e, C64_INDEX_GUARD) &&
+		!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES))
 		return;
 	if (!u->vector_prefix &&
 		(!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || c64_ir_flags_killed(u)))
@@ -82,15 +102,24 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 	for (unsigned swap = 0; swap < 2; ++swap) {
 		c64_value ind = swap ? fp->b : fp->a;
 		c64_value inv = swap ? fp->a : fp->b;
-		if (!ind || !inv || e->locations[ind - 1] <= 0)
+		if (!ind || !inv)
 			continue;
-		unsigned ra = (unsigned)e->locations[ind - 1];
-		unsigned ga = 32;
-		for (unsigned g = 0; g < 32; ++g)
-			if (e->art->host[g] == ra) {
-				ga = g;
-				break;
+		unsigned ra = 0, ga = 32;
+		if (e->locations[ind - 1] > 0) {
+			ra = (unsigned)e->locations[ind - 1];
+			for (unsigned g = 0; g < 32; ++g)
+				if (e->art->host[g] == ra) {
+					ga = g;
+					break;
+				}
+		}
+		if (ga >= 32 && !swap) {
+			const c64_ir_op *ind_def = &u->ops[u->definitions[ind - 1]];
+			if (ind_def->tag == C64_IR_IMPORT && ind_def->reg < 31 && e->art->host[ind_def->reg] > 0) {
+				ga = ind_def->reg;
+				ra = e->art->host[ga];
 			}
+		}
 		if (ga >= 32)
 			continue;
 		bool has_imm = false;
@@ -126,15 +155,21 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 				}
 			}
 		}
-		if (gb_written || w_cnt != 1 || w_idx >= e->flag_op || u->ops[w_idx].type != fp->type)
+		if (gb_written || w_cnt != 1 ||
+			(w_idx >= e->flag_op && u->ops[w_idx].origin != fp->origin) ||
+			u->ops[w_idx].type != fp->type)
 			continue;
 		const c64_ir_op *ind_def = &u->ops[u->definitions[ind - 1]];
-		bool ind_matches = (ind == u->ops[w_idx].a) ||
-							(ind_def->tag == C64_IR_IMPORT && ind_def->reg == ga &&
-							u->definitions[ind - 1] > w_idx);
-		if (!ind_matches)
-			continue;
 		const c64_ir_op *step = &u->ops[u->definitions[u->ops[w_idx].a - 1]];
+		bool pre_step = !swap && has_imm && step->tag == C64_IR_SUB && step->type == fp->type &&
+						ind == step->a && fp->b == step->b && u->ops[w_idx].origin == fp->origin &&
+						e->art->host[ga] == ra;
+		bool ind_matches = w_idx < e->flag_op &&
+							((ind == u->ops[w_idx].a) ||
+							(ind_def->tag == C64_IR_IMPORT && ind_def->reg == ga &&
+								u->definitions[ind - 1] > w_idx));
+		if (!ind_matches && !pre_step)
+			continue;
 		if ((step->tag != C64_IR_ADD && step->tag != C64_IR_SUB) || step->type != fp->type)
 			continue;
 		const c64_ir_op *op_a = &u->ops[u->definitions[step->a - 1]];
@@ -146,23 +181,40 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 			continue;
 		if (step->tag == C64_IR_SUB)
 			raw = -raw;
+		if (pre_step && !wide && raw != 1 && raw != -1)
+			continue;
+		bool indexed = false;
 		if (u->vector_prefix) {
-			if (wide || swap || has_imm || raw <= 0 || step->tag != C64_IR_ADD ||
-				op_a->type != C64_I32 || e->dead_write[w_idx] ||
-				!indexed_word_loop(e, u, w_idx, gb, (unsigned)raw))
+			if (!pre_step && !wide && !swap && !has_imm && raw > 0 && step->tag == C64_IR_ADD &&
+				op_a->type == C64_I32 && !e->dead_write[w_idx] && rv_has(e, C64_INDEX_GUARD) &&
+				indexed_word_loop(e, u, w_idx, gb, (unsigned)raw)) {
+				indexed = true;
+				e->nonneg32_guards |= rv_v_bit(gb);
+				e->word_guards &= ~rv_v_bit(ga); /* the unsigned entry comparison covers all 64 bits */
+			} else if (!rv_has(e, C64_FAST_FP) || !rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) ||
+						raw < -2047 || raw > 2047 || (!wide && raw != 1 && raw != -1) ||
+						!vector_loop_flag_safe(e, u, ga, gb, has_imm, fp->origin)) {
 				continue;
-			e->nonneg32_guards |= rv_v_bit(gb);
-			e->word_guards &= ~rv_v_bit(ga); /* the unsigned entry comparison covers all 64 bits */
+			}
 		}
 		/* Cold reconstruction subtracts the step with a single ADDI. */
 		unsigned sreg = raw > 2048 ? 0 : loop_flag_temp(e, u);
 		bool is_fp = false;
+		if (!sreg && u->vector_prefix && !indexed && raw >= -2047 && raw <= 2047)
+			sreg = RV_LOOP_FLAG_SLOT_REG;
 		if (!sreg && !u->vector_prefix) {
 			/* f10 is untouched by scalar blocks and preserved by memory_slow. */
 			sreg = 10u;
 			is_fp = true;
 		}
-		if (is_fp) {
+		if (sreg == RV_LOOP_FLAG_SLOT_REG) {
+			unsigned src = ra;
+			if (!wide && !indexed) {
+				rv_extend(e, R_T0, ra, 32, false);
+				src = R_T0;
+			}
+			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, src, RV_LOOP_FLAG_OFF));
+		} else if (is_fp) {
 			unsigned src = ra;
 			if (!wide) {
 				rv_extend(e, R_T0, ra, 32, false);
@@ -172,14 +224,20 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		} else if (u->vector_prefix) {
 			/* SIMD owns a1/a2 and may use f10. With no spare register
 				keep the address proof but defer NZCV on every iteration. */
-			if (sreg)
-				rv_move(e, sreg, ra);
+			if (sreg) {
+				if (wide || indexed)
+					rv_move(e, sreg, ra);
+				else
+					rv_extend(e, sreg, ra, 32, false);
+			}
 		} else if (wide)
 			rv_move(e, sreg, ra);
 		else
 			rv_extend(e, sreg, ra, 32, false);
 		e->loop_flag_sreg = sreg;
 		e->loop_flag_is_fp = is_fp;
+		e->loop_flag_indexed = indexed;
+		e->loop_flag_pre_step = pre_step;
 		e->loop_flag_ra = ra;
 		e->loop_flag_rb = rb;
 		e->loop_flag_write_op = w_idx;
@@ -265,9 +323,9 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		return;
 	bool has_rvv = rv_has(e, C64_RVV);
 	bool reads_fpsr = false, has_vxsat = false;
-	/* For SIMD blocks only indexed_word_loop sets a nonzero delta, even
+	/* For SIMD blocks only indexed_word_loop sets loop_flag_indexed, even
 		when register pressure prevents hoisting the flag recipe. */
-	bool counted = e->loop_flag_delta != 0;
+	bool counted = e->loop_flag_indexed;
 	bool defer_fma = counted;
 	/* A scalar memory slow call can return to the loop with a changed FCSR. */
 	for (uint32_t j = 0; defer_fma && j < u->count; ++j)
@@ -306,12 +364,16 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 						h.id == C64_H_VFP_PRECISION))
 			reads_fpsr = true;
 		if (has_rvv && (h.id == C64_H_UQADD_SUB || h.id == C64_H_QXTN || h.id == C64_H_QSHRN ||
+						h.id == C64_H_QSHL_IMM || h.id == C64_H_QSHL ||
+						h.id == C64_H_SQDMULL || h.id == C64_H_SQDMULL_ELEM ||
 						h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM))
 			has_vxsat = true;
 		/* FCVTL/N use length to select the half. All four stay in Q registers. */
-		bool is_128 = has_rvv && (native_crypto || (h.count && h.size == 16) ||
+		bool is_128 = has_rvv && (native_crypto || (h.count && h.size == 16) || h.id == C64_H_LD1R ||
+						(h.id == C64_H_INS_ELEMENT && h.size == 8 && h.lane_index == 1 && h.second <= 1) ||
 						(!h.count && (h.length == 16 || h.id == C64_H_VFP_PRECISION) &&
-						(rv_vector_form(&h) || (rv_has(e, C64_ZVFH) && rv_zvfh_form(&h))) &&
+						(rv_vector_form(&h) || (rv_has(e, C64_ZVFH) && rv_zvfh_form(&h)) ||
+						(rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) && rv_fast_fp_vec_form(&h))) &&
 						!rv_v_scalar_fp_form(&h)));
 		if (is_128) {
 			vec_read |= h.effects.read_vec;
@@ -319,12 +381,36 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 				Keep it pinned through an in-place multiply and the back edge. */
 			if (h.id == C64_H_V_INDEXED && h.load)
 				indexed_loads |= h.effects.write_vec;
-			if (!h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL &&
+			if (!rv_has(e, C64_FAST_FP) && !h.count && h.id >= C64_H_VFADD && h.id <= C64_H_VFMUL &&
 				!(indexed_loads & h.effects.write_vec))
 				scalar_touched |= h.effects.write_vec;
 			else
 				vec_written |= h.effects.write_vec;
 			sfp_bad |= h.effects.read_vec | h.effects.write_vec;
+			continue;
+		}
+		if (has_rvv && h.id == C64_H_DUP_SCALAR && (h.size == 4 || h.size == 8)) {
+			vec_read |= UINT32_C(1) << h.rn;
+			sfp_bad |= UINT32_C(1) << h.rn;
+			uint32_t db = UINT32_C(1) << h.rd;
+			scalar_touched |= db;
+			sfp_written |= db;
+			if (h.size == 8)
+				sfp_f64 |= db;
+			else
+				sfp_f32 |= db;
+			continue;
+		}
+		if (h.id == C64_H_INS_ELEMENT && (h.size == 4 || h.size == 8) && h.second == 0) {
+			uint32_t db = UINT32_C(1) << h.rd, rb = UINT32_C(1) << h.rn;
+			scalar_touched |= db | rb;
+			sfp_bad |= db;
+			sfp_live_in |= rb & ~sfp_written;
+			sfp_read |= rb;
+			if (h.size == 8)
+				sfp_f64 |= rb;
+			else
+				sfp_f32 |= rb;
 			continue;
 		}
 		scalar_touched |= h.effects.read_vec | h.effects.write_vec;
@@ -336,7 +422,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 				uint32_t bit = UINT32_C(1) << q;
 				if (h.load) {
 					sfp_written |= bit;
-					if (h.count == 1)
+					if (h.count == 1 || (h.count == 2 && rv_has(e, C64_FAST_FP)))
 						sfp_loads |= bit;
 				} else {
 					sfp_live_in |= bit & ~sfp_written;
@@ -403,15 +489,23 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		e->vxsat_pending = true;
 	}
 	uint32_t pin = vec_written & ~scalar_touched;
+	uint32_t acc_pin = pin & vec_read;
+	uint32_t wo_pin = pin & ~vec_read;
 	uint32_t ro_pin = vec_read & ~vec_written & ~scalar_touched;
+	unsigned max_pin = rv_has(e, C64_FAST_FP) ? 24u : 16u;
 	unsigned pinned = 0;
 	uint32_t kept = 0, kept_ro = 0;
-	for (unsigned q = 0; q < 32 && pinned < 16; ++q)
-		if (pin & (UINT32_C(1) << q)) {
+	for (unsigned q = 0; q < 32 && pinned < max_pin; ++q)
+		if (acc_pin & (UINT32_C(1) << q)) {
 			kept |= UINT32_C(1) << q;
 			++pinned;
 		}
-	for (unsigned q = 0; q < 32 && pinned < 16; ++q)
+	for (unsigned q = 0; q < 32 && pinned < max_pin; ++q)
+		if (wo_pin & (UINT32_C(1) << q)) {
+			kept |= UINT32_C(1) << q;
+			++pinned;
+		}
+	for (unsigned q = 0; q < 32 && pinned < max_pin; ++q)
 		if (ro_pin & (UINT32_C(1) << q)) {
 			kept_ro |= UINT32_C(1) << q;
 			++pinned;
@@ -426,7 +520,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	/* In counted loops keep consumed scalar loads across the back edge.
 		The entry load and upper-lane guard preserve the old destination
 		on a first-iteration fault, then cold snapshots see the last load. */
-	if (counted)
+	if (counted || rv_has(e, C64_FAST_FP))
 		sfp_live_in |= sfp_loads & sfp_read;
 	uint32_t f_pin = sfp_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
 	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
@@ -509,7 +603,7 @@ void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
 			(cand == R_A2 && clobbers_a2))
 			continue;
-		bool used = cand == e->generation_reg || cand == e->loop_flag_sreg ||
+		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->loop_flag_sreg ||
 					cand == e->page_base_reg;
 		for (unsigned g = 0; g < 32u && !used; ++g)
 			used |= e->art->host[g] == cand;

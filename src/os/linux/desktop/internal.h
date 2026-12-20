@@ -99,7 +99,7 @@ static inline void *c64_fast_direct_ptr(c64_vm *vm, uint64_t addr, size_t len, b
 }
 
 static inline void c64_fast_clear_reservation(c64_vm *vm) {
-	if (!__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) && vm->monitor)
+	if (!__atomic_load_n(&vm->threaded, __ATOMIC_RELAXED) && vm->monitor && vm->monitor->size)
 		c64_reservation_clear(vm->monitor);
 }
 

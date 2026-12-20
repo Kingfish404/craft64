@@ -22,6 +22,10 @@ void rv_v_flush_fflags_nx(rv_emitter *e);
 void rv_v_flush_one(rv_emitter *e, unsigned q);
 void rv_v_load(rv_emitter *e, unsigned q);
 unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved);
+void rv_v_bcast_clear(rv_emitter *e);
+void rv_v_bcast_inv(rv_emitter *e, uint32_t mask);
+unsigned rv_v_bcast_get(rv_emitter *e, unsigned rm, unsigned lane, unsigned size,
+						uint32_t *reserved);
 unsigned rv_v_gpr(rv_emitter *e, unsigned guest, unsigned temp, bool sp);
 void rv_v_write_gpr(rv_emitter *e, unsigned guest, unsigned src);
 bool rv_v_needs_defer_flag(const rv_emitter *e, unsigned i);
@@ -71,4 +75,7 @@ void rv_v_elem_int_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_permute_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_dot_mmla_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
 void rv_v_shift_var_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
+void rv_v_qshl_imm_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
+void rv_v_sqdmull_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved);
+bool rv_v_ins_element_emit(rv_emitter *e, const c64_helper *h);
 #endif

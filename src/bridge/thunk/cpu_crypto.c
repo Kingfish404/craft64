@@ -13,7 +13,7 @@ enum {
 	C64_AES_KEY_BYTES = 244,
 };
 
-uint64_t c64_thunk_openssl_hash(c64_native_frame *f, void *host_sym) {
+static uint64_t thunk_openssl_hash(c64_native_frame *f, void *host_sym, size_t md_bytes) {
 	uint64_t data_g = f->ctx->x[0];
 	size_t len = (size_t)f->ctx->x[1];
 	uint64_t md_g = f->ctx->x[2];
@@ -23,7 +23,7 @@ uint64_t c64_thunk_openssl_hash(c64_native_frame *f, void *host_sym) {
 	const void *data = len ? c64_thunk_g2h(f, data_g, len, false) : nullptr;
 	if (len && !data)
 		return 0;
-	void *md = c64_thunk_g2h(f, md_g, 64, true);
+	void *md = c64_thunk_g2h(f, md_g, md_bytes, true);
 	if (!md)
 		return 0;
 	void *(*fn)(const void *, size_t, void *);
@@ -33,6 +33,25 @@ uint64_t c64_thunk_openssl_hash(c64_native_frame *f, void *host_sym) {
 		c64_reservation_clear((c64_reservation *)f->reservation);
 	f->ctx->x[0] = ret ? md_g : 0;
 	return 1;
+}
+
+uint64_t c64_thunk_md5(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 16);
+}
+uint64_t c64_thunk_sha1(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 20);
+}
+uint64_t c64_thunk_sha224(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 28);
+}
+uint64_t c64_thunk_sha256(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 32);
+}
+uint64_t c64_thunk_sha384(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 48);
+}
+uint64_t c64_thunk_sha512(c64_native_frame *f, void *s) {
+	return thunk_openssl_hash(f, s, 64);
 }
 
 static uint64_t thunk_hash_init(c64_native_frame *f, void *host_sym, size_t ctx_bytes) {
@@ -100,6 +119,9 @@ uint64_t c64_thunk_md5_update(c64_native_frame *f, void *s) {
 }
 uint64_t c64_thunk_md5_final(c64_native_frame *f, void *s) {
 	return thunk_hash_final(f, s, C64_MD5_CTX_BYTES, 16);
+}
+uint64_t c64_thunk_md5_transform(c64_native_frame *f, void *s) {
+	return thunk_hash_transform(f, s, C64_MD5_CTX_BYTES, 64);
 }
 uint64_t c64_thunk_sha1_init(c64_native_frame *f, void *s) {
 	return thunk_hash_init(f, s, C64_SHA1_CTX_BYTES);
@@ -213,7 +235,7 @@ uint64_t c64_thunk_aes_cfb128(c64_native_frame *f, void *host_sym) {
 	void *out = len ? c64_thunk_g2h(f, f->ctx->x[1], len, true) : nullptr;
 	const void *key = c64_thunk_g2h(f, f->ctx->x[3], C64_AES_KEY_BYTES, false);
 	void *ivec = c64_thunk_g2h(f, f->ctx->x[4], 16, true);
-	int *num_p = c64_thunk_g2h(f, f->ctx->x[5], sizeof(int), true);
+	void *num_p = c64_thunk_g2h(f, f->ctx->x[5], sizeof(int), true);
 	if ((len && (!in || !out)) || !key || !ivec || !num_p)
 		return 0;
 	int num = 0;
@@ -233,7 +255,7 @@ uint64_t c64_thunk_aes_ofb128(c64_native_frame *f, void *host_sym) {
 	void *out = len ? c64_thunk_g2h(f, f->ctx->x[1], len, true) : nullptr;
 	const void *key = c64_thunk_g2h(f, f->ctx->x[3], C64_AES_KEY_BYTES, false);
 	void *ivec = c64_thunk_g2h(f, f->ctx->x[4], 16, true);
-	int *num_p = c64_thunk_g2h(f, f->ctx->x[5], sizeof(int), true);
+	void *num_p = c64_thunk_g2h(f, f->ctx->x[5], sizeof(int), true);
 	if ((len && (!in || !out)) || !key || !ivec || !num_p)
 		return 0;
 	int num = 0;
@@ -293,7 +315,7 @@ uint64_t c64_thunk_evp_q_digest(c64_native_frame *f, void *host_sym) {
 	void *md = c64_thunk_g2h(f, f->ctx->x[5], 64, true);
 	if (!md)
 		return 0;
-	size_t *mdlen_p = f->ctx->x[6] ? c64_thunk_g2h(f, f->ctx->x[6], sizeof(size_t), true) : nullptr;
+	void *mdlen_p = f->ctx->x[6] ? c64_thunk_g2h(f, f->ctx->x[6], sizeof(size_t), true) : nullptr;
 	if (f->ctx->x[6] && !mdlen_p)
 		return 0;
 	size_t mdlen = 0;

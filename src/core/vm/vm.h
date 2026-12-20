@@ -82,6 +82,8 @@ static inline uint64_t c64_vm_untag(uint64_t address) {
 
 void c64_vm_close_ro_files(c64_vm *vm);
 
+bool c64_vm_strict_fp(const c64_vm *vm);
+
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);
 typedef struct {
 	uint64_t bytes, remaps;

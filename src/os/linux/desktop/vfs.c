@@ -758,11 +758,19 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			uint64_t msize = (a[1] + (C64_PAGE_SIZE - 1)) & ~UINT64_C(4095);
 			bool advisory = a[2] <= 3 || a[2] == 8 || (a[2] >= 12 && a[2] <= 17) ||
 							(a[2] >= 20 && a[2] <= 23) || a[2] == 25;
-			bool mut_safe = !threaded && (a[2] == 4 || a[2] == 24) &&
+			c64_thread *t = c64_current_thread;
+			bool entered = threaded && t && t->process == p && !c64_vm_gate_held;
+			if (entered)
+				c64_gate_enter_shared(p, t);
+			bool mut_safe = (a[2] == 4 || a[2] == 24) && a[0] <= UINT64_MAX - msize &&
 							!c64_vma_range_sealed(p, a[0], a[0] + msize) &&
 							!c64_vma_range_has_file_or_shared(p, a[0], a[0] + msize);
-			if ((advisory || mut_safe) &&
-				c64_vm_madvise_fast(p->vm, (c64_guest_range){{a[0]}, {msize}}, advisory) == C64_OK)
+			bool fast_ok =
+				(advisory || mut_safe) &&
+				c64_vm_madvise_fast(p->vm, (c64_guest_range){{a[0]}, {msize}}, advisory) == C64_OK;
+			if (entered)
+				c64_gate_leave_shared(t);
+			if (fast_ok)
 				return 0;
 		}
 		bool need_fd = nr == 222 && !(a[3] & 0x20u); /* File-backed mmap only. */

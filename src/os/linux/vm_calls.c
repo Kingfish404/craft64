@@ -156,6 +156,89 @@ bool c64_free_range(const c64_process *p, uint64_t start, uint64_t size, uint64_
 	return false;
 }
 
+static uint64_t top_used_below(const c64_process *p, uint64_t floor, uint64_t limit) {
+	uint64_t top = floor;
+	size_t pi = c64_page_position(p->vm, limit / C64_PAGE_SIZE);
+	if (pi) {
+		uint64_t end = (p->vm->pages[pi - 1]->number + 1) * C64_PAGE_SIZE;
+		if (end > top)
+			top = end;
+	}
+	size_t lo = 0, hi = p->sparse_count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (p->sparse[mid].start < limit)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo && p->sparse[lo - 1].end > top)
+		top = p->sparse[lo - 1].end;
+	return top > limit ? limit : top;
+}
+
+static bool free_range_top(const c64_process *p, uint64_t floor, uint64_t limit, uint64_t size,
+						uint64_t *out) {
+	if (limit < floor || size > limit - floor)
+		return false;
+	const c64_vm *vm = p->vm;
+	uint64_t hi_end = limit;
+	while (hi_end >= floor && hi_end - floor >= size) {
+		size_t pi = c64_page_position(vm, hi_end / C64_PAGE_SIZE);
+		uint64_t pg_end = floor;
+		if (pi) {
+			uint64_t e = (vm->pages[pi - 1]->number + 1) * C64_PAGE_SIZE;
+			if (e > pg_end)
+				pg_end = e;
+		}
+		size_t slo = 0, shi = p->sparse_count;
+		while (slo < shi) {
+			size_t mid = slo + (shi - slo) / 2;
+			if (p->sparse[mid].start < hi_end)
+				slo = mid + 1;
+			else
+				shi = mid;
+		}
+		uint64_t sp_end =
+			(slo && p->sparse[slo - 1].end > floor) ? p->sparse[slo - 1].end : floor;
+		uint64_t gap_lo = pg_end > sp_end ? pg_end : sp_end;
+		if (gap_lo <= hi_end && hi_end - gap_lo >= size) {
+			*out = gap_lo;
+			return true;
+		}
+		if (sp_end >= pg_end && slo) {
+			uint64_t next_hi = p->sparse[slo - 1].start;
+			if (next_hi >= hi_end)
+				return false;
+			hi_end = next_hi;
+		} else if (pi) {
+			size_t cur = pi - 1;
+			uint64_t base = vm->pages[cur]->number;
+			size_t step = 1;
+			while (cur >= step && base - vm->pages[cur - step]->number == step) {
+				cur -= step;
+				base = vm->pages[cur]->number;
+				step <<= 1;
+			}
+			size_t lo = cur >= step ? cur - step : 0, hi = cur;
+			while (lo < hi) {
+				size_t mid = lo + (hi - lo) / 2;
+				if (vm->pages[cur]->number - vm->pages[mid]->number == cur - mid)
+					hi = mid;
+				else
+					lo = mid + 1;
+			}
+			uint64_t next_hi = vm->pages[lo]->number * C64_PAGE_SIZE;
+			if (next_hi >= hi_end)
+				return false;
+			hi_end = next_hi;
+		} else {
+			return false;
+		}
+	}
+	return false;
+}
+
 static bool free_range_aligned(const c64_process *p, uint64_t start, uint64_t size,
 								uint64_t align, uint64_t *out) {
 	uint64_t mask = align - 1;
@@ -292,7 +375,7 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 	}
 	bool reserve = p->desktop && anon && !shared_anon && !a[2];
 	bool high_shared = p->desktop && (shared_ro || shared_anon) && !a[0] && size > (UINT64_C(1) << 28);
-	bool placed = false;
+	bool placed = false, wrapped = false;
 	const uint64_t ap = c64_vm_aperture(p->vm);
 	if (!fixed) {
 		/* Advisory non-MAP_FIXED hints above the Direct-VA aperture (e.g. Chromium
@@ -305,8 +388,19 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 		if (p->desktop && reserve && size >= (UINT64_C(1) << 20) &&
 			(size & (size - 1)) == 0 && size <= (ap >> 1)) {
 			uint64_t aligned_addr;
-			if (free_range_aligned(p, p->mmap_floor, size, size, &aligned_addr) &&
+			uint64_t top = top_used_below(p, p->mmap_floor, ap);
+			if (free_range_aligned(p, p->mmap_cursor, size, size, &aligned_addr) &&
 				aligned_addr <= ap - size) {
+				addr = aligned_addr;
+				placed = true;
+			} else if (top < p->mmap_cursor &&
+						free_range_aligned(p, top, size, size, &aligned_addr) &&
+						aligned_addr <= ap - size) {
+				addr = aligned_addr;
+				placed = true;
+				wrapped = true;
+			} else if (free_range_aligned(p, p->mmap_floor, size, size, &aligned_addr) &&
+						aligned_addr <= ap - size) {
 				addr = aligned_addr;
 				placed = true;
 			}
@@ -329,9 +423,10 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 					let a non-fixed mapping straddle the aperture boundary. */
 				if (p->desktop && size < ap && addr > ap - size) {
 					uint64_t low;
-					if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
+					if (free_range_top(p, p->mmap_floor, ap, size, &low)) {
 						addr = low;
-					else if (addr < ap && !c64_free_range(p, ap, size, &addr))
+						wrapped = true;
+					} else if (addr < ap && !c64_free_range(p, ap, size, &addr))
 						return -C64_ENOMEM;
 				}
 			}
@@ -394,13 +489,16 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 #ifdef __linux__
 		if (size > INT64_MAX)
 			return -C64_ENOMEM;
-		int mfd = memfd_create("c64-anon-shared", MFD_CLOEXEC);
+		int mfd = memfd_create("c64-anon-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+		if (mfd < 0)
+			mfd = memfd_create("c64-anon-shared", MFD_CLOEXEC);
 		if (mfd < 0)
 			return -C64_ENOMEM;
 		if (ftruncate(mfd, (off_t)size) != 0) {
 			close(mfd);
 			return -C64_ENOMEM;
 		}
+		(void)fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
 		vma_back = c64_vma_backing_create(mfd, true, false, true, "/dev/zero (deleted)");
 		if (sparse_shared) {
 			if (replaced && c64_exec_unmap(p->vm, range) != C64_OK) {
@@ -501,7 +599,8 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 		c64_vm_unregister_libc_range(p->vm, addr, size);
 	if (file && (perm & C64_PERM_EXEC) && !reserve)
 		c64_vm_register_libc_elf(p->vm, file->host, addr, a[5], size);
-	if (!fixed && !placed && (!p->desktop || !a[0]) && addr + size > p->mmap_cursor &&
+	if (!fixed && (!placed || size <= (UINT64_C(1) << 28)) && (!p->desktop || !a[0]) &&
+		(wrapped || addr + size > p->mmap_cursor) &&
 		(!p->desktop || addr + size <= ap))
 		p->mmap_cursor = addr + size;
 	return (int64_t)addr;
@@ -536,6 +635,9 @@ int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect) {
 		if (sparse)
 			c64_sparse_edit(p, a[0], end, false);
 		(void)c64_vma_remove(p, a[0], end);
+		const uint64_t ap = c64_vm_aperture(p->vm);
+		if (a[0] < ap && end >= p->mmap_cursor)
+			p->mmap_cursor = top_used_below(p, p->mmap_floor, ap);
 		return 0;
 	}
 	unsigned perm = (unsigned)(a[2] & 7);
@@ -556,8 +658,6 @@ int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect) {
 			}
 		}
 	}
-	if (!(perm & C64_PERM_EXEC))
-		c64_vm_unregister_libc_range(p->vm, a[0], size);
 	for (uint64_t addr = a[0]; addr < end;) {
 		i = c64_sparse_next(p, addr);
 		uint64_t next = end;
@@ -601,7 +701,34 @@ int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect) {
 					pg->dont_fork = (ff & C64_FORK_DONTFORK) != 0;
 					pg->wipe_on_fork = (ff & C64_FORK_WIPEONFORK) != 0;
 				}
-				c64_sparse_edit(p, addr, next, false);
+				uint64_t edit_end = next;
+				/* Pre-map up to 32 MiB ahead as zero-RAM PROT_NONE slim pages when
+					growing a PROT_NONE anonymous sparse extent (e.g. glibc 64 MiB
+					thread arenas) inside Direct-VA so subsequent 128 KiB mprotect
+					chunks update permissions in place without memmove(vm->pages[]). */
+				const uint64_t ap = c64_vm_aperture(p->vm);
+				if (p->desktop && !p->vm->remote && p->vm->direct.mapping &&
+					p->sparse[i].perm == 0 && next < p->sparse[i].end && next < ap) {
+					uint64_t tail = next + (UINT64_C(32) << 20);
+					if (tail > p->sparse[i].end)
+						tail = p->sparse[i].end;
+					if (tail > ap)
+						tail = ap;
+					uint64_t tpages = (tail - next) / C64_PAGE_SIZE;
+					if (tpages && p->vm->count + tpages <= C64_VM_LIMIT_PAGES / 2u &&
+						c64_backing_fits(p->vm, tail - next, 0) &&
+						c64_exec_map(p->vm, (c64_guest_range){{next}, {tail - next}}, 0) == C64_OK) {
+						size_t tpos = c64_page_position(p->vm, next / C64_PAGE_SIZE);
+						for (size_t j = 0; j < tpages; ++j) {
+							c64_page *pg = p->vm->pages[tpos + j];
+							pg->anon_id = p->vm->mapping_epoch;
+							pg->dont_fork = (ff & C64_FORK_DONTFORK) != 0;
+							pg->wipe_on_fork = (ff & C64_FORK_WIPEONFORK) != 0;
+						}
+						edit_end = tail;
+					}
+				}
+				c64_sparse_edit(p, addr, edit_end, false);
 			}
 		} else {
 			c64_status st = c64_exec_protect(p->vm, part, perm);
@@ -611,6 +738,20 @@ int64_t c64_page_call(c64_process *p, const uint64_t a[6], bool protect) {
 		addr = next;
 	}
 	(void)c64_vma_set_perm(p, a[0], end, (uint8_t)perm);
+	if (!(perm & C64_PERM_EXEC)) {
+		c64_vm_unregister_libc_range(p->vm, a[0], size);
+	} else {
+		for (size_t vi = c64_vma_find(p, a[0]); vi < p->vma_count && p->vmas[vi].start < end; ++vi) {
+			const c64_vma *v = &p->vmas[vi];
+			if (!v->backing || !v->backing->is_file || v->backing->fd < 0)
+				continue;
+			uint64_t lo = v->start > a[0] ? v->start : a[0];
+			uint64_t hi = v->end < end ? v->end : end;
+			if (lo < hi)
+				c64_vm_register_libc_elf(p->vm, v->backing->fd, lo,
+										v->file_offset + (lo - v->start), hi - lo);
+		}
+	}
 	return 0;
 }
 
@@ -686,7 +827,7 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
 			const uint64_t ap = c64_vm_aperture(p->vm);
 			if (size < ap && dst > ap - size) {
 				uint64_t low;
-				if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
+				if (free_range_top(p, p->mmap_floor, ap, size, &low))
 					dst = low;
 				else if (dst < ap && !c64_free_range(p, ap, size, &dst))
 					return -C64_ENOMEM;
@@ -761,7 +902,7 @@ int64_t c64_mremap(c64_process *p, const uint64_t a[6]) {
 			const uint64_t ap = c64_vm_aperture(p->vm);
 			if (size < ap && dst > ap - size) {
 				uint64_t low;
-				if (c64_free_range(p, p->mmap_floor, size, &low) && low <= ap - size)
+				if (free_range_top(p, p->mmap_floor, ap, size, &low))
 					dst = low;
 				else if (dst < ap && !c64_free_range(p, ap, size, &dst))
 					return -C64_ENOMEM;

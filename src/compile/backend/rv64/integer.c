@@ -287,7 +287,10 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 				bool swap = p->condition == C64_GT || p->condition == C64_LE ||
 							p->condition == C64_HI || p->condition == C64_LS;
 				bool imm_inv = false;
-				if (rb && rb->tag == C64_IR_CONST) {
+				if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c &&
+					(p->condition == C64_CS || p->condition == C64_CC)) {
+					imm_inv = p->condition == C64_CC;
+				} else if (rb && rb->tag == C64_IR_CONST) {
 					int64_t k = fp->type == C64_I32 ? (int64_t)(int32_t)rb->imm : (int64_t)rb->imm;
 					uint64_t uk = fp->type == C64_I32 ? (uint32_t)rb->imm : rb->imm;
 					if (!fp->mode) {

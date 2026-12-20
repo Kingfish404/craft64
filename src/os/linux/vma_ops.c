@@ -286,6 +286,8 @@ int64_t c64_vma_mremap_special(c64_process *p, const uint64_t a[6], uint64_t old
 	}
 	(void)c64_vma_insert(p, dst, dst + new_size, perm, max_perm, ff, mid, backing, file_off,
 						nullptr, false);
+	if ((perm & C64_PERM_EXEC) && backing && backing->is_file && backing->fd >= 0)
+		c64_vm_register_libc_elf(p->vm, backing->fd, dst, file_off, new_size);
 	c64_vma_backing_release(backing);
 	if (!fixed && (!p->desktop || dst + new_size <= c64_vm_aperture(p->vm)))
 		p->mmap_cursor = dst + new_size;

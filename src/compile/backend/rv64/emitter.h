@@ -5,7 +5,19 @@
 #include "core/abi/va.h"
 
 /* Private state for lowering one already lifted unit. */
-enum { RV_LOCAL_REGS = 10, RV_SIDE_LIMIT = 40, RV_COLD_TRAMPS = 128, RV_SPARSE_FAULT_OPS = 32 };
+enum {
+	RV_LOCAL_REGS = 10,
+	RV_SIDE_LIMIT = 40,
+	RV_COLD_TRAMPS = 128,
+	RV_SPARSE_FAULT_OPS = 32,
+	RV_LOOP_FLAG_SLOT_REG = 32,
+	RV_LOOP_FLAG_SLOT = 2,
+};
+static_assert((unsigned)RV_LOOP_FLAG_SLOT >=
+					(unsigned)RV_NEON_SCRATCH_FIRST + (unsigned)RV_NEON_SCRATCH_SLOTS &&
+				(unsigned)RV_LOOP_FLAG_SLOT < (unsigned)RV_FLOAT_CALLEE);
+#define RV_LOOP_FLAG_OFF \
+	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_LOOP_FLAG_SLOT * sizeof(uint64_t)))
 enum { RV_SF_ADD = 1, RV_SF_SUB = 2, RV_SF_OR = 3, RV_SF_XOR = 4 };
 enum { RV_FP_TINY_LIMIT = 8 };
 typedef struct {
@@ -27,6 +39,11 @@ typedef struct {
 	uint32_t vset_word, vset_pos;
 	uint8_t vxrm_mode;
 	bool vxsat_pending, loop_defers_vxsat;
+	struct {
+		uint8_t src, lane, size, reg;
+		bool valid;
+	} v_bcast[4];
+	uint8_t v_bcast_next;
 	uint32_t f_loaded, f_dirty, f_double;
 	uint8_t f_reg[32];
 	bool word_mask, edge_flags, incoming_compare, fused, term_ccmp, lazy_result, chain, fpcr_checked,
@@ -37,11 +54,15 @@ typedef struct {
 		bool sets_nx;
 	} fp_batch;
 	rv_fp_nx prior_fma;
-	bool loop_defers_fflags, scalar_fp_pending, rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp;
+	bool loop_defers_fflags, scalar_fp_pending, rvv_fp_pending, loop_has_scalar_fp, loop_has_vec_fp,
+		loop_reads_fflags;
 	uint32_t loop_q_pin, loop_q_ro, loop_f_pin, loop_f_ro, loop_f_double, last_simd;
 	uint32_t last_aes_origin, last_aes_word_off;
 	uint8_t last_aes_rd;
 	bool last_aes_valid, last_aes_dec;
+	uint32_t fcmp_origin;
+	uint8_t fcmp_rn, fcmp_rm, fcmp_fmt, fcmp_def_rn, fcmp_def_rm, fcmp_def_fmt;
+	bool fcmp_fused, fcmp_invert, fcmp_zero, fcmp_deferred, fcmp_def_zero;
 	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, nx_in_a0_at, nx_in_a3_at;
 	bool has_fp_flags;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
@@ -54,14 +75,14 @@ typedef struct {
 		uint8_t reg;
 	} loop_const[4];
 	bool loop_flag_wide, loop_flag_swapped, loop_flag_has_imm, loop_flag_is_fp, loop_flag_save,
-		const_mem_active, page_base_live, loop_const_live;
+		loop_flag_indexed, loop_flag_pre_step, const_mem_active, page_base_live, loop_const_live;
 	struct {
 		uint32_t dispatch, admit, ready, kind, local, budget_miss, flag_op;
 		bool has_budget_miss;
 	} edge_path[C64_LINKS];
 	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
 	c64_status status;
-	unsigned registers, spills, frame_bytes, alignment, generation_reg, pass1_guards;
+	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, pass1_guards;
 	uint32_t aligned_bases;
 	uint32_t exit_count, faults, pred_flag_op;
 	c64_value a0_val;
@@ -72,6 +93,8 @@ typedef struct {
 	/* Per guest origin, zero means no indexed address proof. Otherwise
 		the value is the permitted RVV element width in bytes. */
 	uint8_t vec_indexed[C64_BLOCK_INSNS];
+	uint8_t vec_q_elem[C64_BLOCK_INSNS];
+	bool q_range_ok[C64_BLOCK_INSNS];
 	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
 		and cold records are initialized by their producers. */
 	uint8_t instrumentation[C64_CODE_WORDS];
@@ -81,7 +104,8 @@ typedef struct {
 		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
 		uint64_t target;
 		uint32_t f_dirty, f_double;
-		bool defer_in_stub, fallback_nzcv, flush_fflags, flush_vxsat;
+		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
+		bool defer_in_stub, fallback_nzcv, flush_fflags, flush_vxsat, fcmp_materialize, fcmp_zero;
 	} side[RV_SIDE_LIMIT];
 	uint32_t origin_pc[C64_BLOCK_INSNS];
 	uint32_t diamond_checked[C64_BLOCK_INSNS];
@@ -97,8 +121,9 @@ typedef struct {
 		uint8_t fp_acc, fp_backup; /* Distinct only for an in-place speculative FMA. */
 		uint32_t hi_tlb_br, hi_tlb_resume;
 		uint32_t f_dirty, f_double;
+		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
 		bool sync_exit, flush_fflags, flush_vxsat, defer_flag, saved_nx, replay_fail;
-		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0;
+		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0, fcmp_materialize, fcmp_zero;
 	} vec_cold[C64_BLOCK_INSNS];
 	uint16_t sve_p_checked[8];
 	uint32_t last[RV_VALUES], uses[RV_VALUES];
@@ -157,6 +182,7 @@ void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
 void rv_vector_f_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask, uint32_t dbl_mask);
 void rv_vector_loop_sync(rv_emitter *e);
+void rv_v_materialize_fcmp_nzcv(rv_emitter *e, uint8_t rn, uint8_t rm, uint8_t fmt, bool zero);
 void rv_vector_cold_reload(rv_emitter *e, uint32_t q_loaded, uint8_t q_size, uint32_t vset_word,
 							uint8_t vxrm_mode, bool clear_vxsat);
 void rv_vector_cold_f_reload(rv_emitter *e);

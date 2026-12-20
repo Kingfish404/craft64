@@ -14,6 +14,8 @@ typedef c64_status (*c64_compile_fn)(void *, const c64_frozen *, c64_artifact *)
 c64_status c64_pool_create(const c64_run_config *config, c64_pool_role role, c64_compile_fn compile,
 							void *opaque, c64_pool **out);
 void c64_pool_close(c64_pool *pool);
+bool c64_pool_prefork(c64_pool *pool);
+void c64_pool_postfork(c64_pool *pool, bool child);
 c64_status c64_submit(c64_pool *pool, const c64_frozen *request, c64_priority priority, c64_ticket **out);
 c64_status c64_ticket_wait(c64_ticket *ticket, int timeout_ms, const c64_artifact **out);
 void c64_ticket_cancel(c64_ticket *ticket);

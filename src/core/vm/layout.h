@@ -50,6 +50,13 @@ typedef struct {
 	int fd;
 } c64_direct_va;
 
+enum {
+	C64_PERM_MAY_BUS = 0x08u,
+	C64_PERM_MAY_BUS_READ = 0x10u,
+	C64_PERM_MAY_BUS_WRITE = 0x20u,
+	C64_PERM_MAY_BUS_EXEC = 0x40u,
+};
+
 /* Machine-code-visible prefix of struct c64_vm. Verified against struct c64_vm by
 	static_assert in vm/vm.h so compile/backend/rv64 never includes vm/vm.h. */
 typedef struct c64_vm_hot {
@@ -70,7 +77,9 @@ typedef enum {
 	C64_LIBC_NONE = 0,
 	/* Fast-path libc memory & string thunks (return in x0 via thunk_ret). */
 	C64_LIBC_MEMCPY,
+	C64_LIBC_MEMPCPY,
 	C64_LIBC_MEMMOVE,
+	C64_LIBC_BCOPY,
 	C64_LIBC_MEMSET,
 	C64_LIBC_MEMCMP,
 	C64_LIBC_BCMP,
@@ -87,26 +96,40 @@ typedef enum {
 	C64_LIBC_STRCPY,
 	C64_LIBC_STPCPY,
 	C64_LIBC_STRNCPY,
+	C64_LIBC_STPNCPY,
 	C64_LIBC_STRCAT,
 	C64_LIBC_STRNCAT,
+	C64_LIBC_STRLCPY,
+	C64_LIBC_STRLCAT,
 	C64_LIBC_STRSTR,
 	C64_LIBC_MEMMEM,
 	C64_LIBC_STRSPN,
 	C64_LIBC_STRCSPN,
 	C64_LIBC_STRPBRK,
 	C64_LIBC_MEMCPY_CHK,
+	C64_LIBC_MEMPCPY_CHK,
 	C64_LIBC_MEMMOVE_CHK,
 	C64_LIBC_MEMSET_CHK,
 	C64_LIBC_STRCPY_CHK,
 	C64_LIBC_STPCPY_CHK,
 	C64_LIBC_STRNCPY_CHK,
+	C64_LIBC_STPNCPY_CHK,
 	C64_LIBC_STRCAT_CHK,
 	C64_LIBC_STRNCAT_CHK,
+	C64_LIBC_STRLCPY_CHK,
+	C64_LIBC_STRLCAT_CHK,
 	C64_LIBC_BZERO,
+	C64_LIBC_EXPLICIT_BZERO_CHK,
 	C64_LIBC_WMEMCPY,
+	C64_LIBC_WMEMPCPY,
 	C64_LIBC_WMEMMOVE,
 	C64_LIBC_WMEMSET,
 	C64_LIBC_WMEMCMP,
+	C64_LIBC_WMEMCHR,
+	C64_LIBC_WMEMCPY_CHK,
+	C64_LIBC_WMEMPCPY_CHK,
+	C64_LIBC_WMEMMOVE_CHK,
+	C64_LIBC_WMEMSET_CHK,
 	C64_LIBC_WCSLEN,
 	C64_LIBC_STRCASECMP,
 	C64_LIBC_STRNCASECMP,
@@ -140,6 +163,7 @@ typedef enum {
 	C64_LIBM_LOG2,
 	C64_LIBM_LOG10,
 	C64_LIBM_LOG1P,
+	C64_LIBM_SQRT,
 	C64_LIBM_CBRT,
 	C64_LIBM_ERF,
 	C64_LIBM_ERFC,
@@ -185,6 +209,7 @@ typedef enum {
 	C64_LIBM_LOG2F,
 	C64_LIBM_LOG10F,
 	C64_LIBM_LOG1PF,
+	C64_LIBM_SQRTF,
 	C64_LIBM_CBRTF,
 	C64_LIBM_ERFF,
 	C64_LIBM_ERFCF,
@@ -212,13 +237,13 @@ typedef enum {
 	C64_LIBM_SCALBNF,
 	C64_LIBM_LAST = C64_LIBM_SCALBNF,
 	/* Vector calls use the C dispatcher, outside the scalar trampoline range. */
-#define C64_MV_UNARY(id, fn) C64_LIBMVEC_##id, C64_LIBMVEC_##id##F,
+#define C64_MV_UNARY(id, fn) C64_LIBMVEC_##id, C64_LIBMVEC_##id##F, C64_LIBMVEC_##id##F2,
 #define C64_MV_BINARY(id, fn) C64_MV_UNARY(id, fn)
 #include "core/vm/libmvec.def"
 #undef C64_MV_UNARY
 #undef C64_MV_BINARY
 	C64_LIBMVEC_FIRST = C64_LIBMVEC_SIN,
-	C64_LIBMVEC_LAST = C64_LIBMVEC_HYPOTF,
+	C64_LIBMVEC_LAST = C64_LIBMVEC_HYPOTF2,
 	/* General host-library thunks (full AAPCS64 context sync + reverse callbacks). */
 	C64_THUNK_HOST_BASE = 512,
 	/* Flag bit on kind >= C64_THUNK_HOST_BASE for leaf host thunks (no guest

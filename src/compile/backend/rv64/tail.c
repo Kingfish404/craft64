@@ -363,6 +363,23 @@ unsigned rv_tail_compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition c
 		}
 		return cond == C64_MI ? 4u : 5u;
 	}
+	if (p->tag == C64_IR_FLAGS && !p->mode && p->c && (cond == C64_CS || cond == C64_CC)) {
+		unsigned r = rv_input(e, p->c, R_T0);
+		unsigned l = rv_input(e, p->a, R_T1);
+		if (p->type == C64_I32) {
+			if (r && !rv_is_zero32(e, p->c)) {
+				rv_extend(e, R_T0, r, 32, false);
+				r = R_T0;
+			}
+			if (l && !rv_is_zero32(e, p->a)) {
+				rv_extend(e, R_T1, l, 32, false);
+				l = R_T1;
+			}
+		}
+		*left = r;
+		*right = l;
+		return cond == C64_CS ? 6u : 7u;
+	}
 	bool sign = cond >= C64_GE;
 	bool a_sign = p->type == C64_I32 && rv_is_sign32(e, p->a);
 	bool b_sign = p->type == C64_I32 && rv_is_sign32(e, p->b);
@@ -443,7 +460,8 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 	uint32_t op = (uint32_t)(p - e->unit->ops);
 	unsigned value, right = 0, f;
 	uint32_t flag_op = UINT32_MAX;
-	bool defer_in_stub = false;
+	bool defer_in_stub = false, fcmp_mat = false, fcmp_zero = false;
+	uint8_t fcmp_rn = 0, fcmp_rm = 0, fcmp_fmt = 0;
 	if (p->mode) {
 		f = rv_tail_test_zero_branch(e, p->a, p->mode == 2, &value, &right);
 		for (uint32_t k = op; k--;) {
@@ -582,6 +600,22 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 							e->unit->ops[flag_op].origin + 1 == p->origin) &&
 						!prev_same;
 		f = rv_tail_compare_branch(e, flag_op, p->condition, need_load, &value, &right);
+	} else if (e->fcmp_fused && e->fcmp_origin + 1u == p->origin) {
+		value = rv_bool(e);
+		f = e->fcmp_invert ? 0u : 1u;
+		fcmp_mat = !e->diamond_dst[op];
+		fcmp_rn = e->fcmp_rn;
+		fcmp_rm = e->fcmp_rm;
+		fcmp_fmt = e->fcmp_fmt;
+		fcmp_zero = e->fcmp_zero;
+		e->fcmp_fused = false;
+		if (fcmp_mat) {
+			e->fcmp_deferred = true;
+			e->fcmp_def_rn = fcmp_rn;
+			e->fcmp_def_rm = fcmp_rm;
+			e->fcmp_def_fmt = fcmp_fmt;
+			e->fcmp_def_zero = fcmp_zero;
+		}
 	} else {
 		bool invert = p->condition < C64_AL && ((p->condition & 1u) != (p->condition >= C64_GE));
 		rv_predicate(e, (c64_condition)(p->condition ^ (unsigned)invert));
@@ -600,10 +634,15 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 													.target = p->imm,
 													.f_dirty = e->f_dirty,
 													.f_double = e->f_double,
+													.fcmp_rn = fcmp_rn,
+													.fcmp_rm = fcmp_rm,
+													.fcmp_fmt = fcmp_fmt,
 													.defer_in_stub = defer_in_stub,
 													.flush_fflags = e->fflags_pending ||
 																	e->loop_defers_fflags,
 													.flush_vxsat = e->vxsat_pending ||
-																	e->loop_defers_vxsat};
+																	e->loop_defers_vxsat,
+													.fcmp_materialize = fcmp_mat,
+													.fcmp_zero = fcmp_zero};
 }
 

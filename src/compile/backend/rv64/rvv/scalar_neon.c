@@ -324,6 +324,7 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	}
 
 	rv_put(e, rv_csr(R_A0, 2, 0, 1)); /* frflags a0 */
+	e->loop_reads_fflags = true;
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_A0, 0x1e));
 	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	if (fz) {

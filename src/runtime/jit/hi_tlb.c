@@ -27,7 +27,7 @@ void c64_hi_tlb_fill(c64_jit *j, const c64_vm *vm, c64_page *p, bool fast_stores
 	}
 	unsigned slot = (unsigned)(p->number & (C64_HI_TLB_SIZE - 1u));
 	c64_hi_tlb_entry *entry = &j->hi_tlb[slot];
-	entry->tag = (p->number << 2) | flags;
+	entry->tag = (p->number << C64_HI_TAG_SHIFT) | flags;
 	entry->host = (uintptr_t)c64_page_data(vm, p) - (uintptr_t)(p->number * C64_PAGE_SIZE);
 	j->hi_tlb_dirty |= UINT64_C(1) << (slot / GROUP);
 }

@@ -7,12 +7,12 @@ typedef struct {
 	c64_page *page;
 } c64_local_tlb_entry;
 
-enum { C64_LOCAL_TLB_SIZE = 512 };
+enum { C64_LOCAL_TLB_SIZE = 2048 };
 static thread_local c64_local_tlb_entry local_tlb[C64_LOCAL_TLB_SIZE];
 
 /* Callers either hold the VM lock or the desktop execution gate, so the page
 	array is stable here. Under Direct-VA, JIT generated code never reads
-	vm->tlb[64], so each thread keeps a private 512-entry (16 KiB) direct-mapped
+	vm->tlb[64], so each thread keeps a private 2048-entry (64 KiB) direct-mapped
 	cache keyed by (vm->id, mapping_epoch, page_number) with zero cross-thread
 	traffic. In portable mode, guest threads share vm->tlb[64] so generated
 	portable code can hit directly. A refill invalidates the epoch, stores the
@@ -22,7 +22,7 @@ static thread_local c64_local_tlb_entry local_tlb[C64_LOCAL_TLB_SIZE];
 c64_page *c64_translate_page(c64_vm *vm, uint64_t number) {
 	uint64_t epoch = vm->mapping_epoch;
 	if (vm->direct.mapping) {
-		c64_local_tlb_entry *slot = &local_tlb[(number ^ (number >> 9)) & (C64_LOCAL_TLB_SIZE - 1)];
+		c64_local_tlb_entry *slot = &local_tlb[(number ^ (number >> 11)) & (C64_LOCAL_TLB_SIZE - 1)];
 		if (slot->number == number && slot->epoch == epoch && slot->vm_id == vm->id)
 			return slot->page;
 		size_t index = c64_page_position(vm, number);

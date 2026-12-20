@@ -1,5 +1,6 @@
 #include "core/base/checked.h"
 #include "core/base/endian.h"
+#include "core/host/linux/fault.h"
 #include "runtime/jit/jit.h"
 #include "runtime/jit/hi_tlb.h"
 #include "core/vm/vm.h"
@@ -170,6 +171,12 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
 				f->hi_tlb = f->jit->hi_tlb;
 			if (!store && (tlb_flags & C64_HI_READ))
 				return load_le_sized(host_page + off, size);
+			if (!store && (tlb_flags & C64_HI_BUS_READ)) {
+				uint8_t buf[8] = {0};
+				if (c64_host_bus_copy(buf, host_page + off, size, host_page + off, size, threaded,
+										false))
+					return load_le_sized(buf, size);
+			}
 			if (store && (tlb_flags & C64_HI_FAST_WRITE)) {
 				store_le_sized(host_page + off, value, size);
 				if (!threaded) {
@@ -178,6 +185,19 @@ uint64_t c64_native_memory(c64_native_frame *f, uint64_t address, uint64_t value
 						c64_reservation_clear(r);
 				}
 				return 0;
+			}
+			if (store && (tlb_flags & C64_HI_BUS_WRITE)) {
+				uint8_t buf[8];
+				c64_store_le64(buf, value);
+				if (c64_host_bus_copy(host_page + off, buf, size, host_page + off, size, threaded,
+										true)) {
+					if (!threaded) {
+						c64_reservation *r = (c64_reservation *)f->reservation;
+						if (r && (r->size || *r->address))
+							c64_reservation_clear(r);
+					}
+					return 0;
+				}
 			}
 		}
 	}
@@ -192,8 +212,10 @@ uint8_t *c64_native_vector_address(c64_native_frame *f, uint64_t addr, unsigned 
 	if (!valid || addr % C64_PAGE_SIZE > C64_PAGE_SIZE - size)
 		return nullptr;
 	c64_vm *vm = f->vm;
+	bool allow_bus = (desc & 512) != 0 && !(f->exact & 1u) && vm->direct.mapping != nullptr;
 	c64_page *p = c64_translate_page(vm, addr / C64_PAGE_SIZE);
-	if (!p || p->may_bus || !(p->permissions & (store ? C64_PERM_WRITE : C64_PERM_READ)))
+	if (!p || (p->may_bus && !allow_bus) ||
+		!(p->permissions & (store ? C64_PERM_WRITE : C64_PERM_READ)))
 		return nullptr;
 	if (store && (c64_page_aliased(p) || (p->permissions & C64_PERM_EXEC) ||
 				!c64_page_materialize(vm, p)))

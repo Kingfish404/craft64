@@ -106,7 +106,9 @@ static bool side_cond_fuses(const c64_ir *u, const c64_ir_op *fp, c64_condition 
 	bool sign = cond == C64_MI || cond == C64_PL;
 	bool order = cond == C64_CS || cond == C64_CC || (cond >= C64_HI && cond <= C64_LE);
 	bool sub = (fp->tag == C64_IR_FLAGS || fp->tag == C64_IR_COND_FLAGS) && fp->mode;
-	return cond <= C64_NE || sign || (sub && order) || cmn_const_signed(u, fp, cond);
+	bool add_carry =
+		fp->tag == C64_IR_FLAGS && !fp->mode && fp->c && (cond == C64_CS || cond == C64_CC);
+	return cond <= C64_NE || sign || (sub && order) || add_carry || cmn_const_signed(u, fp, cond);
 }
 
 static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
@@ -157,7 +159,7 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 		for (unsigned g = 0; g < 32; ++g)
 			guest[e->art->host[g]] = (uint8_t)g;
 		for (unsigned r = R_A5; r <= (rv_has(e, C64_ZBA) ? R_A7 : R_A6); ++r)
-			if (guest[r] == 32)
+			if (guest[r] == 32 && r != e->bias_reg)
 				pool[size++] = r;
 		if (rv_skip_budget(e) && guest[R_T3] == 32)
 			pool[size++] = R_T3;
@@ -240,10 +242,12 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 				bool sign = u->term.condition == C64_MI || u->term.condition == C64_PL;
 				bool order = (u->term.condition == C64_CS || u->term.condition == C64_CC ||
 								(u->term.condition >= C64_HI && u->term.condition <= C64_LE));
+				bool add_carry = p->tag == C64_IR_FLAGS && !p->mode && p->c &&
+								(u->term.condition == C64_CS || u->term.condition == C64_CC);
 				bool compare =
 					u->term.tag == C64_CONDITIONAL &&
 					(u->term.condition <= C64_NE || sign ||
-					(p->tag == C64_IR_FLAGS && p->mode && order) ||
+					(p->tag == C64_IR_FLAGS && p->mode && order) || add_carry ||
 					cmn_const_signed(u, p, u->term.condition));
 				if (direct || compare) {
 					e->fused = true;
@@ -296,14 +300,15 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				while (scanned < q->origin) {
 					if (u->origins[scanned].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+						if (!rv_classify_helper(u->origins[scanned].word, &h) ||
 							(h.effects.read_state & C64_H_NZCV)) {
 							read = true;
 							break;
 						}
-						if (h.count || h.id == C64_H_ISB ||
-							(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
-							(h.effects.write_state & C64_H_MEM))
+						if (h.id == C64_H_ISB || rv_atomic_form(&h, e->art->key.flags) ||
+							(!rv_has(e, C64_DIRECT_VA) &&
+							(h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM))))
 							saw_effect = true;
 						if (h.effects.write_state & C64_H_NZCV) {
 							killed = true;
@@ -346,13 +351,14 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			while (!read && !killed && scanned < u->instructions) {
 				if (u->origins[scanned].opcode == C64_OP_SIMD) {
 					c64_helper h;
-					if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+					if (!rv_classify_helper(u->origins[scanned].word, &h) ||
 						(h.effects.read_state & C64_H_NZCV))
 						read = true;
 					else {
-						if (h.count || h.id == C64_H_ISB ||
-							(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
-							(h.effects.write_state & C64_H_MEM))
+						if (h.id == C64_H_ISB || rv_atomic_form(&h, e->art->key.flags) ||
+							(!rv_has(e, C64_DIRECT_VA) &&
+							(h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM))))
 							saw_effect = true;
 						if (h.effects.write_state & C64_H_NZCV)
 							killed = true;

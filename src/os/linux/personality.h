@@ -132,6 +132,7 @@ struct c64_process {
 	uint8_t gate_pad0[64];
 	uint32_t gate_writers;
 	uint8_t gate_pad1[60];
+	uint32_t gate_drain_seq;
 	pthread_cond_t thread_cond;
 	unsigned live_threads;
 	c64_jit_totals worker_stats;

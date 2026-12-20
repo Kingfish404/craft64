@@ -22,6 +22,7 @@ done
 
 ./tools/check/names.sh
 ./tests/oracle/check-corpus.sh
+python3 -B ./tools/check/thunks.py
 
 # Verify RV64 ISA profile auto-detection across representative silicon tiers.
 check_isa() {

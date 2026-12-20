@@ -87,7 +87,15 @@ static int rv_v_alu_emit_perm_arith(rv_emitter *e, const c64_helper *h, unsigned
 		rv_v_elem_int_emit(e, h, reserved);
 		break;
 	case C64_H_USHL:
+	case C64_H_QSHL:
 		rv_v_shift_var_emit(e, h, reserved);
+		break;
+	case C64_H_QSHL_IMM:
+		rv_v_qshl_imm_emit(e, h, reserved);
+		break;
+	case C64_H_SQDMULL:
+	case C64_H_SQDMULL_ELEM:
+		rv_v_sqdmull_emit(e, h, reserved);
 		break;
 	case C64_H_VFRINTM:
 		rv_v_vfrint_emit(e, h, i, reserved);
@@ -343,6 +351,20 @@ static int rv_v_alu_emit_perm_arith(rv_emitter *e, const c64_helper *h, unsigned
 			t = rv_v_scratch(e, &reserved);
 			rv_v_op(e, 15, VI, t, n, h->lane_index);
 		}
+		if ((size == 4 || size == 8) && e->f_reg[d]) {
+			unsigned fd = e->f_reg[d];
+			rv_put(e, rv_vop(16, FVV, fd, t, 0)); /* vfmv.f.s fd, t */
+			rv_f_mark_used(e, fd);
+			e->f_loaded |= rv_v_bit(d);
+			e->f_dirty |= rv_v_bit(d);
+			if (size == 8)
+				e->f_double |= rv_v_bit(d);
+			else
+				e->f_double &= ~rv_v_bit(d);
+			e->q_loaded &= ~rv_v_bit(d);
+			e->q_dirty &= ~rv_v_bit(d);
+			return 2;
+		}
 		rv_v_op(e, 16, MVV, R_A0, t, 0);
 		if (size < 8)
 			rv_extend(e, R_A0, R_A0, 8u * size, false);
@@ -474,7 +496,7 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 		break;
 	case C64_H_VSCVTF:
 	case C64_H_VUCVTF:
-		if (h->id == C64_H_VUCVTF && (h->word & rv_v_bit(23))) {
+		if (h->word & rv_v_bit(23)) {
 			rv_v_floating(e, h, i, reserved);
 			break;
 		}
@@ -494,18 +516,45 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 							: (((h->word >> 11) & 2u) | ((h->word >> 23) & 1u));
 		bool uns = h->id == C64_H_VFCVTA ? ((h->word & (1u << 29)) != 0) : (h->id == C64_H_VFCVTZU);
 		unsigned vs1 = mode == 3u ? (uns ? 6u : 7u) : (uns ? 0u : 1u);
+		unsigned frm = mode == 1u ? 3u : mode == 2u ? 2u : mode == 4u ? 4u : 0u;
+		if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+			if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+				return 2;
+			rv_v_flush_one(e, 0);
+			e->q_loaded &= ~1u;
+			e->q_dirty &= ~1u;
+			reserved |= 1u;
+			if (!n) {
+				n = rv_v_scratch(e, &reserved);
+				rv_v_op(e, 23, VV, n, 0, 0);
+			}
+			unsigned out = d ? d : rv_v_scratch(e, &reserved);
+			if (h->length == 8)
+				rv_v_set_word(e, rv_v_two_s_config(), 0);
+			rv_v_op(e, 28, FVV, 0, n, n); /* vmfne.vv v0, n, n (1 iff NaN) */
+			if (frm)
+				rv_put(e, rv_csr(0, 5, frm, 2)); /* fsrmi rup / rdn / rmm */
+			rv_v_op(e, 18, FVV, out, n, vs1);
+			if (frm)
+				rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
+			rv_put(e, rv_vop(23, VI, out, out, 0) & ~rv_v_bit(25)); /* vmerge.vim: zero NaN lanes */
+			if (!d)
+				rv_v_op(e, 23, VV, 0, 0, out);
+			break;
+		}
 		bool direct_dst = !(e->q_dirty & rv_v_bit(d)) && d != n;
 		unsigned result = direct_dst ? d : rv_v_scratch(e, &reserved);
 		unsigned fz_tmp = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
 		unsigned fz_mask = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
+		rv_v_save_batch_nx(e, i);
 		struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
 		if (!vc)
 			return 2;
+		vc->saved_nx = vc->flush_fflags;
 		if (h->length == 8)
 			rv_v_set_word(e, rv_v_two_s_config(), 0);
 		if (rv_has(e, C64_FP_FZ))
 			rv_v_emit_fz_guard(e, vc, n, 32u, 32u, fz_tmp, fz_mask);
-		unsigned frm = mode == 1u ? 3u : mode == 2u ? 2u : mode == 4u ? 4u : 0u;
 		if (frm)
 			rv_put(e, rv_csr(0, 5, frm, 2)); /* fsrmi rup / rdn / rmm */
 		rv_v_op(e, 18, FVV, result, n, vs1);
@@ -536,14 +585,43 @@ static int rv_v_alu_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned i,
 				e->fflags_pending = true;
 			break;
 		}
+		if (rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+			if (!e->fpcr_checked && !rv_v_fp_cold(e, i))
+				return 2;
+			rv_v_flush_one(e, 0);
+			e->q_loaded &= ~1u;
+			e->q_dirty &= ~1u;
+			reserved |= 1u;
+			if (!n) {
+				n = rv_v_scratch(e, &reserved);
+				rv_v_op(e, 23, VV, n, 0, 0);
+			}
+			unsigned scale_v = rv_v_scratch(e, &reserved);
+			unsigned out = d ? d : rv_v_scratch(e, &reserved);
+			if (h->length == 8)
+				rv_v_set_word(e, rv_v_two_s_config(), 0);
+			uint64_t scale = size == 8 ? ((uint64_t)(1023u + h->shift) << 52)
+										: ((uint64_t)(127u + h->shift) << 23);
+			rv_li(e, R_A0, scale);
+			rv_v_op(e, 23, VX, scale_v, 0, R_A0);
+			rv_v_op(e, 36, FVV, scale_v, n, scale_v);
+			rv_v_op(e, 28, FVV, 0, scale_v, scale_v); /* vmfne.vv v0 (1 iff NaN) */
+			rv_v_op(e, 18, FVV, out, scale_v, uns ? 6u : 7u);
+			rv_put(e, rv_vop(23, VI, out, out, 0) & ~rv_v_bit(25)); /* zero NaN lanes */
+			if (!d)
+				rv_v_op(e, 23, VV, 0, 0, out);
+			break;
+		}
 		bool direct_dst = !(e->q_dirty & rv_v_bit(d)) && d != n;
 		unsigned result = direct_dst ? d : rv_v_scratch(e, &reserved);
 		unsigned scale_v = rv_v_scratch(e, &reserved);
 		unsigned fz_tmp = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
 		unsigned fz_mask = rv_has(e, C64_FP_FZ) ? rv_v_scratch(e, &reserved) : 0u;
+		rv_v_save_batch_nx(e, i);
 		struct rv_vec_cold *vc = rv_v_fp_cold(e, i);
 		if (!vc)
 			return 2;
+		vc->saved_nx = vc->flush_fflags;
 		if (h->length == 8)
 			rv_v_set_word(e, rv_v_two_s_config(), 0);
 		if (rv_has(e, C64_FP_FZ))
@@ -924,7 +1002,8 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 		h->id == C64_H_UMULL || h->id == C64_H_SMULL || h->id == C64_H_UADDL ||
 		h->id == C64_H_SSUBL || h->id == C64_H_USHLL || h->id == C64_H_SSHLL ||
 		h->id == C64_H_SHLL || h->id == C64_H_DOT || h->id == C64_H_DOT_ELEM ||
-		h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM || h->id == C64_H_MMLA;
+		h->id == C64_H_USDOT || h->id == C64_H_USDOT_ELEM || h->id == C64_H_MMLA ||
+		h->id == C64_H_SQDMULL || h->id == C64_H_SQDMULL_ELEM;
 	if (!defer_vset)
 		rv_v_config(e, size);
 	uint64_t reads = h->effects.read_vec;
@@ -952,6 +1031,7 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 						h->id == C64_H_USHLL || h->id == C64_H_SSHLL || h->id == C64_H_SHLL ||
 						h->id == C64_H_UADDW || h->id == C64_H_UADDL || h->id == C64_H_SSUBL ||
 						h->id == C64_H_UABDL || h->id == C64_H_ABAL ||
+						h->id == C64_H_SQDMULL || h->id == C64_H_SQDMULL_ELEM ||
 						((h->id == C64_H_VMUL_ELEM || h->id == C64_H_MLA_ELEM) && (h->word & rv_v_bit(13)));
 	bool skip_zero_hi = false;
 	if (h->length == 8 && !full_result && !e->art->key.exact &&

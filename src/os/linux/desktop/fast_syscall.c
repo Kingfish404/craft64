@@ -29,6 +29,24 @@
 #endif
 #endif
 
+#if defined(__riscv) && __riscv_xlen == 64
+static inline int64_t raw_syscall0(long nr) {
+	register long x_a0 __asm__("a0");
+	register long x_a7 __asm__("a7") = nr;
+	__asm__ volatile("ecall" : "=r"(x_a0) : "r"(x_a7) : "memory");
+	return (int64_t)x_a0;
+}
+
+static inline int64_t raw_syscall3(long nr, long a0, long a1, long a2) {
+	register long x_a0 __asm__("a0") = a0;
+	register long x_a1 __asm__("a1") = a1;
+	register long x_a2 __asm__("a2") = a2;
+	register long x_a7 __asm__("a7") = nr;
+	__asm__ volatile("ecall" : "+r"(x_a0) : "r"(x_a1), "r"(x_a2), "r"(x_a7) : "memory");
+	return (int64_t)x_a0;
+}
+#endif
+
 static inline c64_page *fast_futex_page(c64_thread *t, c64_vm *vm, uint64_t addr) {
 	uint64_t pgno = addr >> 12;
 	if (t->futex_cache_epoch == vm->mapping_epoch && t->futex_cache_pg == pgno)
@@ -64,16 +82,18 @@ static inline bool fast_rseq_check(c64_thread *t) {
 }
 
 static inline bool fast_signal_pending(c64_thread *t) {
-	uint64_t pend = __atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) |
-					__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE);
+	uint64_t pend = __atomic_load_n(&t->pending, __ATOMIC_RELAXED) |
+					__atomic_load_n(&t->host_pending, __ATOMIC_RELAXED);
 	if (!pend)
 		return false;
+	pend = __atomic_load_n(&t->pending, __ATOMIC_ACQUIRE) |
+			__atomic_load_n(&t->host_pending, __ATOMIC_ACQUIRE);
 	return (pend & ~__atomic_load_n(&t->sigmask, __ATOMIC_ACQUIRE)) != 0;
 }
 
 void c64_fast_yield_check(c64_process *p, c64_thread *t, c64_engine *e) {
 	if (!fast_rseq_check(t) || fast_signal_pending(t) ||
-		__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+		__atomic_load_n(&p->exited, __ATOMIC_RELAXED))
 		e->fast_syscall_yield = true;
 }
 
@@ -126,22 +146,46 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 		a[0] = (uint64_t)(int64_t)t->tid;
 		return true;
 	case 172: /* getpid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_getpid);
+#else
 		a[0] = (uint64_t)(int64_t)getpid();
+#endif
 		return true;
 	case 173: /* getppid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_getppid);
+#else
 		a[0] = (uint64_t)(int64_t)getppid();
+#endif
 		return true;
 	case 174: /* getuid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_getuid);
+#else
 		a[0] = (uint64_t)getuid();
+#endif
 		return true;
 	case 175: /* geteuid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_geteuid);
+#else
 		a[0] = (uint64_t)geteuid();
+#endif
 		return true;
 	case 176: /* getgid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_getgid);
+#else
 		a[0] = (uint64_t)getgid();
+#endif
 		return true;
 	case 177: /* getegid */
+#if defined(__riscv) && __riscv_xlen == 64
+		a[0] = (uint64_t)raw_syscall0(SYS_getegid);
+#else
 		a[0] = (uint64_t)getegid();
+#endif
 		return true;
 	case 124: /* sched_yield */
 		a[0] = (uint64_t)c64_host_result(sched_yield());
@@ -804,10 +848,78 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	(void)svc;
 	c64_thread *t = opaque;
 	c64_process *p = t->process;
-	if (fast_signal_pending(t) || __atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+	if (fast_signal_pending(t) || __atomic_load_n(&p->exited, __ATOMIC_RELAXED))
 		return false;
 	uint64_t *a = e->context.x;
 	uint64_t orig_x0 = a[0], nr = a[8];
+	if ((nr == 63u || nr == 64u) &&
+		__atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) <= 1) {
+		uint64_t fd = a[0], addr = a[1], len = a[2];
+		if (fd < C64_FD_LIMIT && len && len <= C64_IO_LIMIT) {
+			c64_file *f = c64_fd_slots(p)[fd].file;
+			if (f && !f->fanotify_fd && f->host >= 0) {
+				c64_vm *vm = p->vm;
+				bool is_read = nr == 63u;
+				uint64_t ap = c64_vm_aperture(vm);
+				const uint8_t *perm = vm->direct.permissions;
+				void *buf = nullptr;
+				if (addr && perm && vm->direct.mapping && addr < ap && len <= ap - addr) {
+					uint64_t first = addr >> 12, last = (addr + len - 1u) >> 12;
+					if (first == last) {
+						uint8_t pgp = perm[first];
+						bool ok = is_read
+									? ((pgp & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
+										(C64_PERM_READ | C64_PERM_WRITE))
+									: ((pgp & C64_PERM_READ) != 0);
+						if (ok)
+							buf = (void *)(vm->direct.bias + addr);
+					} else {
+						buf = c64_fast_direct_ptr(vm, addr, (size_t)len, is_read);
+					}
+				}
+				if (buf) {
+					int64_t rc;
+#if defined(__riscv) && __riscv_xlen == 64
+					long sys = is_read ? SYS_read : SYS_write;
+					do {
+						rc = raw_syscall3(sys, f->host, (long)(uintptr_t)buf, (long)len);
+					} while (rc == -EINTR && !c64_interrupt_requested(p));
+#else
+					if (is_read)
+						C64_RETRY_INTR(rc, p, read(f->host, buf, (size_t)len));
+					else
+						C64_RETRY_INTR(rc, p, write(f->host, buf, (size_t)len));
+#endif
+					if (is_read && rc > 0 && vm->monitor && vm->monitor->size)
+						c64_reservation_clear(vm->monitor);
+					a[0] = (uint64_t)rc;
+					if ((t->rseq_area && !fast_rseq_check(t)) || fast_signal_pending(t) ||
+						__atomic_load_n(&p->exited, __ATOMIC_RELAXED))
+						e->fast_syscall_yield = true;
+					if (rc == -EINTR &&
+						c64_desktop_should_restart(
+							t, nr, (uint64_t[6]){orig_x0, a[1], a[2], a[3], a[4], a[5]})) {
+						a[0] = orig_x0;
+						e->context.pc.value -= 4u;
+						e->fast_syscall_yield = true;
+					}
+					return true;
+				}
+			}
+		}
+	} else if (nr == 62u && __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) <= 1) {
+		if (a[0] < C64_FD_LIMIT) {
+			c64_file *f = c64_fd_slots(p)[a[0]].file;
+			if (f && f->host >= 0) {
+#if defined(__riscv) && __riscv_xlen == 64
+				a[0] = (uint64_t)raw_syscall3(SYS_lseek, f->host, (long)a[1], (long)a[2]);
+#else
+				a[0] = (uint64_t)c64_host_result(lseek(f->host, (off_t)a[1], (int)a[2]));
+#endif
+				return true;
+			}
+		}
+	}
 	if (!fast_syscall_body(t, p, e, a, nr))
 		return false;
 	if ((int64_t)a[0] == -EINTR &&

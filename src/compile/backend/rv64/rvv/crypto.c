@@ -11,8 +11,10 @@ bool rv_v_crypto_native(const c64_helper *h, unsigned flags) {
 			return (flags & C64_RVV) != 0;
 		return op < 2u && (flags & (C64_RVV | C64_ZVCRYPTO)) == (C64_RVV | C64_ZVCRYPTO);
 	}
+	case C64_H_SHA1_3:
+		return (flags & C64_RVV) != 0;
 	case C64_H_SHA_2:
-		return ((h->word >> 12) & 3u) == 2u && (flags & C64_RVV) != 0;
+		return ((h->word >> 12) & 3u) <= 2u && (flags & C64_RVV) != 0;
 	case C64_H_PMULL_64:
 		return (flags & (C64_RVV | C64_ZVCRYPTO)) == (C64_RVV | C64_ZVCRYPTO) ||
 			(flags & C64_ZBC) != 0;
@@ -45,8 +47,8 @@ static void crypto_vror32(rv_emitter *e, unsigned dst, unsigned src, unsigned ro
 	if (rv_has(e, C64_ZVBB)) {
 		rv_v_op(e, 20, VI, dst, src, rot); /* vror.vi */
 	} else {
+		rv_v_op(e, 37, VI, tmp, src, 32u - rot); /* vsll.vi (before dst overwrites src) */
 		rv_v_op(e, 40, VI, dst, src, rot);       /* vsrl.vi */
-		rv_v_op(e, 37, VI, tmp, src, 32u - rot); /* vsll.vi */
 		rv_v_op(e, 10, VV, dst, dst, tmp);       /* vor.vv */
 	}
 }
@@ -92,6 +94,117 @@ static void emit_aes(rv_emitter *e, const c64_helper *h, unsigned i) {
 	e->last_aes_rd = (uint8_t)d;
 	e->last_aes_dec = dec;
 	e->last_aes_valid = true;
+}
+
+static void crypto_ror32_gpr(rv_emitter *e, unsigned dst, unsigned src, unsigned ror, unsigned tmp) {
+	if (rv_has(e, C64_ZBB)) {
+		rv_put(e, rv_scalar(RV_RORIW, dst, src, ror));
+	} else {
+		rv_put(e, rv_i(RV_IMMW, tmp, 5, src, (int)ror));
+		rv_put(e, rv_i(RV_IMMW, dst, 1, src, (int)(32u - ror)));
+		rv_alu(e, dst, 6, dst, tmp, 0);
+	}
+}
+
+static void emit_sha1_h(rv_emitter *e, const c64_helper *h) {
+	unsigned d = h->rd, n = h->rn;
+	rv_v_config(e, 4);
+	crypto_load_reads(e, rv_v_bit(n));
+	rv_v_op(e, 16, MVV, R_T0, n, 0);
+	crypto_ror32_gpr(e, R_T0, R_T0, 2u, R_T1);
+	rv_v_op(e, 23, VI, d, 0, 0);
+	rv_v_op(e, 16, MVX, d, 0, R_T0);
+	crypto_mark_written(e, d);
+}
+
+static void emit_sha1_su0(rv_emitter *e, const c64_helper *h) {
+	unsigned d = h->rd, n = h->rn, m = h->rm;
+	rv_v_config(e, 4);
+	crypto_load_reads(e, h->effects.read_vec);
+	uint32_t reserved = h->effects.read_vec | rv_v_bit(d);
+	unsigned t = rv_v_scratch(e, &reserved);
+	rv_v_op(e, 15, VI, t, d, 2); /* {x2, x3, ?, ?} */
+	rv_v_op(e, 14, VI, t, n, 2); /* {x2, x3, y0, y1} */
+	rv_v_op(e, 11, VV, t, t, d); /* {x2^x0, x3^x1, y0^x2, y1^x3} */
+	rv_v_op(e, 11, VV, d, t, m); /* xor z[0..3] */
+	crypto_mark_written(e, d);
+}
+
+static void emit_sha1_su1(rv_emitter *e, const c64_helper *h) {
+	unsigned d = h->rd, n = h->rn;
+	rv_v_config(e, 4);
+	crypto_load_reads(e, h->effects.read_vec);
+	uint32_t reserved = h->effects.read_vec | rv_v_bit(d);
+	unsigned t = rv_v_scratch(e, &reserved);
+	unsigned s = rv_v_scratch(e, &reserved);
+	unsigned tmp = rv_has(e, C64_ZVBB) ? 0u : rv_v_scratch(e, &reserved);
+	rv_v_op(e, 15, VI, s, d, 3); /* s[0] = x3 */
+	rv_v_op(e, 15, VI, t, n, 1); /* t[0..2] = y[1..3] */
+	rv_v_op(e, 11, VV, t, d, t); /* t[0..2] = x[0..2] ^ y[1..3] */
+	crypto_vror32(e, d, t, 31u, tmp); /* d[0..2] = rol1(t[0..2]) = o[0..2] */
+	rv_v_op(e, 11, VV, s, s, d); /* s[0] = x3 ^ o0 */
+	crypto_vror32(e, s, s, 31u, tmp); /* s[0] = rol1(x3 ^ o0) = o3 */
+	rv_v_op(e, 14, VI, d, s, 3); /* d[3] = o3 */
+	crypto_mark_written(e, d);
+}
+
+static void emit_sha1_round4(rv_emitter *e, const c64_helper *h, unsigned op) {
+	unsigned d = h->rd, n = h->rn, m = h->rm;
+	rv_v_config(e, 8);
+	crypto_load_reads(e, h->effects.read_vec);
+	uint32_t reserved = h->effects.read_vec | rv_v_bit(d);
+	unsigned vt = rv_v_scratch(e, &reserved);
+	unsigned st[5] = {R_A0, R_A1, R_A2, R_A3, R_A4};
+	/* Unpack x[0..3] from Vd and e0 = y[0] from Vn using e64 moves. */
+	rv_v_op(e, 16, MVV, st[0], d, 0);
+	rv_shift_i(e, st[1], st[0], 32, C64_SHIFT_LSR);
+	rv_v_op(e, 15, VI, vt, d, 1);
+	rv_v_op(e, 16, MVV, st[2], vt, 0);
+	rv_shift_i(e, st[3], st[2], 32, C64_SHIFT_LSR);
+	rv_v_op(e, 16, MVV, st[4], n, 0);
+	for (unsigned r = 0; r < 4u; ++r) {
+		if (r == 0u) {
+			rv_v_op(e, 16, MVV, R_T2, m, 0);
+		} else if (r == 2u) {
+			rv_v_op(e, 15, VI, vt, m, 1);
+			rv_v_op(e, 16, MVV, R_T2, vt, 0);
+		} else {
+			rv_shift_i(e, R_T2, R_T2, 32, C64_SHIFT_LSR);
+		}
+		unsigned ra = st[(5u - r) % 5u];
+		unsigned rb = st[(6u - r) % 5u];
+		unsigned rc = st[(7u - r) % 5u];
+		unsigned rd = st[(8u - r) % 5u];
+		unsigned re = st[(9u - r) % 5u];
+		rv_put(e, rv_r(RV_OPW, re, 0, re, R_T2, 0)); /* addw re, re, z[r] */
+		crypto_ror32_gpr(e, R_T0, ra, 27u, R_T1);    /* rol32(a, 5) */
+		rv_put(e, rv_r(RV_OPW, re, 0, re, R_T0, 0)); /* addw re, re, rol5(a) */
+		if (op == 0u) {
+			rv_alu(e, R_T0, 4, rc, rd, 0); /* c ^ d */
+			rv_alu(e, R_T0, 7, R_T0, rb, 0);
+			rv_alu(e, R_T0, 4, R_T0, rd, 0); /* (b & (c ^ d)) ^ d */
+		} else if (op == 1u) {
+			rv_alu(e, R_T0, 4, rb, rc, 0);
+			rv_alu(e, R_T0, 4, R_T0, rd, 0); /* b ^ c ^ d */
+		} else {
+			rv_alu(e, R_T0, 7, rb, rc, 0); /* b & c */
+			rv_alu(e, R_T1, 6, rb, rc, 0); /* b | c */
+			rv_alu(e, R_T1, 7, R_T1, rd, 0);
+			rv_alu(e, R_T0, 6, R_T0, R_T1, 0); /* (b & c) | ((b | c) & d) */
+		}
+		rv_put(e, rv_r(RV_OPW, re, 0, re, R_T0, 0)); /* new_a = t */
+		crypto_ror32_gpr(e, rb, rb, 2u, R_T1);       /* new_c = rol32(b, 30) */
+	}
+	rv_extend(e, R_T0, st[1], 32, false);
+	rv_shift_i(e, R_T1, st[2], 32, C64_SHIFT_LSL);
+	rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+	rv_extend(e, R_T1, st[3], 32, false);
+	rv_shift_i(e, R_T2, st[4], 32, C64_SHIFT_LSL);
+	rv_alu(e, R_T1, 6, R_T1, R_T2, 0);
+	rv_v_op(e, 16, MVX, d, 0, R_T0);
+	rv_v_op(e, 16, MVX, vt, 0, R_T1);
+	rv_v_op(e, 14, VI, d, vt, 1);
+	crypto_mark_written(e, d);
 }
 
 static void emit_sha256_su0(rv_emitter *e, const c64_helper *h) {
@@ -238,10 +351,26 @@ bool rv_v_crypto_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	case C64_H_AES_MC:
 		emit_aes(e, h, i);
 		return true;
-	case C64_H_SHA_2:
+	case C64_H_SHA1_3: {
 		e->last_aes_valid = false;
-		emit_sha256_su0(e, h);
+		unsigned op = (h->word >> 12) & 3u;
+		if (op == 3u)
+			emit_sha1_su0(e, h);
+		else
+			emit_sha1_round4(e, h, op);
 		return true;
+	}
+	case C64_H_SHA_2: {
+		e->last_aes_valid = false;
+		unsigned op = (h->word >> 12) & 3u;
+		if (op == 0u)
+			emit_sha1_h(e, h);
+		else if (op == 1u)
+			emit_sha1_su1(e, h);
+		else
+			emit_sha256_su0(e, h);
+		return true;
+	}
 	case C64_H_SHA256_3: {
 		e->last_aes_valid = false;
 		unsigned op = (h->word >> 12) & 3u;

@@ -126,6 +126,17 @@ void c64_reservation_clear(c64_reservation *r) {
 		*r->address = 0;
 	}
 }
+
+bool c64_vm_strict_fp(const c64_vm *vm) {
+	static int strict_env = -1;
+	int s = __atomic_load_n(&strict_env, __ATOMIC_RELAXED);
+	if (s < 0) {
+		const char *env = getenv("CRAFT64_STRICT_FP");
+		s = (env && env[0] && env[0] != '0') ? 1 : 0;
+		__atomic_store_n(&strict_env, s, __ATOMIC_RELAXED);
+	}
+	return s != 0 || (vm && __atomic_load_n(&vm->strict_fp_budget, __ATOMIC_RELAXED) != 0);
+}
 void c64_vm_mutated(c64_vm *vm) {
 	if (__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE))
 		__atomic_fetch_add(&vm->mutation, 1, __ATOMIC_RELAXED);
@@ -209,6 +220,8 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	copy->prefer_wide_aperture = source->prefer_wide_aperture;
 	copy->thunk_hooks = __atomic_load_n(&source->thunk_hooks, __ATOMIC_ACQUIRE);
 	copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
+	if (copy->thunk_hooks && copy->thunk_hooks->clone_thunks)
+		copy->thunk_hooks->clone_thunks(source, copy);
 	if (source->count) {
 		copy->pages = calloc(source->count, sizeof(*copy->pages));
 		if (!copy->pages)

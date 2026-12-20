@@ -134,7 +134,9 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			}
 			rv_helper_kind kind = rv_helper_lowering(&h, a->key.flags);
 			if (kind != RV_HL_UNSUPPORTED && kind != RV_HL_ATOMIC_SYS) {
-				if (h.count && (a->key.flags & C64_DIRECT_VA) && (a->key.flags & C64_GUARD)) {
+				bool has_vec_deopt = (a->key.flags & C64_DIRECT_VA) &&
+									((a->key.flags & C64_GUARD) || !a->key.exact);
+				if (h.count && has_vec_deopt) {
 					if (!(a->key.flags & C64_RVV) && h.size == 16) {
 						if (h.load && h.count <= 2) {
 							unsigned n = (unsigned)h.count * 2u;

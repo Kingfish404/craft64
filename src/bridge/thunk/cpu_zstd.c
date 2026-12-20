@@ -25,7 +25,8 @@ enum { ZSTD_SHADOW_CAP = 256 };
 enum { ZSTD_CONTINUE, ZSTD_FLUSH, ZSTD_END };
 enum zstd_op {
 	ZSTD_FREE, ZSTD_SIZEOF, ZSTD_INIT_C, ZSTD_INIT_D, ZSTD_RESET, ZSTD_PLEDGE,
-	ZSTD_SET, ZSTD_GET, ZSTD_DICT, ZSTD_ONESHOT, ZSTD_STREAM, ZSTD_STREAM2, ZSTD_DRAIN
+	ZSTD_SET, ZSTD_GET, ZSTD_DICT, ZSTD_ONESHOT, ZSTD_COMPRESS2, ZSTD_STREAM, ZSTD_STREAM2,
+	ZSTD_DRAIN
 };
 
 typedef struct {
@@ -133,12 +134,12 @@ static bool zstd_stream(c64_native_frame *f, void *sym, zstd_shadow *s, enum zst
 		c64_stream_store(f, x[1] + offsetof(zstd_buffer, pos), &out.pos, sizeof(out.pos));
 }
 
-static bool zstd_oneshot(c64_native_frame *f, void *sym, zstd_shadow *s, size_t *rc) {
+static bool zstd_oneshot(c64_native_frame *f, void *sym, zstd_shadow *s, bool has_level, size_t *rc) {
 	const uint64_t *x = f->ctx->x;
 	c64_stream_io io;
 	if (!c64_stream_open(f, &io, x[3], x[4], x[1], x[2], C64_STREAM_WHOLE))
 		return false;
-	if (s->compress) {
+	if (has_level) {
 		size_t (*fn)(void *, void *, size_t, const void *, size_t, int);
 		memcpy(&fn, &sym, sizeof(fn));
 		*rc = fn(s->ctx, io.out.data, io.out.size, io.in.data, io.in.size, (int)x[5]);
@@ -219,7 +220,9 @@ static bool zstd_invoke(c64_native_frame *f, void *sym, zstd_shadow *s, enum zst
 		break;
 	}
 	case ZSTD_ONESHOT:
-		return zstd_oneshot(f, sym, s, rc);
+		return zstd_oneshot(f, sym, s, s->compress, rc);
+	case ZSTD_COMPRESS2:
+		return zstd_oneshot(f, sym, s, false, rc);
 	case ZSTD_STREAM:
 	case ZSTD_STREAM2:
 	case ZSTD_DRAIN:
@@ -303,6 +306,10 @@ uint64_t c64_thunk_zstd_dict_d(c64_native_frame *f, void *host_sym) {
 
 uint64_t c64_thunk_zstd_compress(c64_native_frame *f, void *host_sym) {
 	return zstd_call(f, host_sym, true, ZSTD_ONESHOT);
+}
+
+uint64_t c64_thunk_zstd_compress2(c64_native_frame *f, void *host_sym) {
+	return zstd_call(f, host_sym, true, ZSTD_COMPRESS2);
 }
 
 uint64_t c64_thunk_zstd_decompress(c64_native_frame *f, void *host_sym) {

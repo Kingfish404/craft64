@@ -132,6 +132,7 @@ typedef struct c64_jit {
 	void (*ic_ivau)(c64_native_frame *, uint64_t);
 	uint64_t (*cntvct)(c64_native_frame *);
 	void (*crypto)(c64_native_frame *, uint32_t, c64_helper_id);
+	uint64_t (*fast_syscall)(c64_native_frame *);
 	c64_engine *engine;
 	c64_executable trampoline;
 	size_t exit_offset, ras_offset, slow_offset;
@@ -152,9 +153,13 @@ typedef struct c64_jit {
 	c64_rx_slab *building;
 	struct c64_backend *backend;
 	bool batching, open_budget, async_irq, keep_async_irq, desktop, icache_dirty,
-		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed, is_worker;
+		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed,
+		is_worker, fork_cold_filter;
 	unsigned batch_cap, negative_count;
+	uint8_t fork_repeats;
+	uint16_t fork_cold_steps;
 	uint32_t neg_slots[64];
+	uint64_t fork_seen[64];
 	bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
 	int perf_fd;
 	c64_rx_slab *profiled_slabs;
@@ -180,7 +185,8 @@ static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, last_ivau_page) == offsetof(c64_jit_hot, last_ivau_page) &&
 				offsetof(c64_jit, ic_ivau) == offsetof(c64_jit_hot, ic_ivau) &&
 				offsetof(c64_jit, cntvct) == offsetof(c64_jit_hot, cntvct) &&
-				offsetof(c64_jit, crypto) == offsetof(c64_jit_hot, crypto));
+				offsetof(c64_jit, crypto) == offsetof(c64_jit_hot, crypto) &&
+				offsetof(c64_jit, fast_syscall) == offsetof(c64_jit_hot, fast_syscall));
 
 static inline size_t c64_jit_cache_index(const c64_jit *j, uint64_t pc) {
 	return ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (j->set_count - 1u);

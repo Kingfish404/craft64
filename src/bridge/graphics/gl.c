@@ -288,7 +288,7 @@ static const c64_host_sym_desc gl_syms[] = {
 	{"glGetProgramInterfaceiv", nullptr, c64_thunk_gl_get_3u_i32, false},
 	{"glGetProgramResourceIndex", "u:uup", nullptr, false},
 	{"glGetProgramResourceName", "v:uuuiww", nullptr, false},
-	{"glGetProgramResourceiv", "v:uuuipiw", nullptr, false},
+	{"glGetProgramResourceiv", "v:uuuipiww", nullptr, false},
 	{"glGetProgramResourceLocation", "i:uup", nullptr, false},
 	/* Uniforms (Scalar, Vector, Unsigned, Non-Square Matrices) */
 	{"glUniform1i", "v:ii", nullptr, false},

@@ -26,11 +26,15 @@ enum {
 	RV_CHAIN_REFILL = -8,
 	RV_SHADOW_COMPACT = -12,
 	RV_CHAIN_BOUNDED = -16,
+	RV_FAST_SYSCALL = -20,
 	RV_SHADOW_DEPTH = 128,
-	C64_HI_TLB_BITS = 12,
+	C64_HI_TLB_BITS = 13,
 	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
 	C64_HI_READ = 1,
 	C64_HI_FAST_WRITE = 2,
+	C64_HI_BUS_READ = 4,
+	C64_HI_BUS_WRITE = 8,
+	C64_HI_TAG_SHIFT = 4,
 	C64_PIC_LOG_CAP = 1024
 };
 
@@ -41,7 +45,7 @@ static inline size_t rv_chain_slot(uint64_t pc) {
 }
 
 typedef struct {
-	uint64_t tag;   /* (vpn << 2) | flags (bit0=READ, bit1=FAST_WRITE); zero grants no access */
+	uint64_t tag;   /* (vpn << 4) | flags (READ/FAST_WRITE/BUS_READ/BUS_WRITE); zero grants no access */
 	uintptr_t host; /* (uintptr_t)host_page - (vpn << 12) */
 } c64_hi_tlb_entry;
 static_assert(sizeof(c64_hi_tlb_entry) == 16 || sizeof(void *) != 8);

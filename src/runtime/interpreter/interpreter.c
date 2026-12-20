@@ -174,7 +174,8 @@ c64_report_view c64_interp_step(c64_engine *e) {
 		bool host = tk >= C64_THUNK_HOST_BASE;
 		bool math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
 					(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
-		if (!is_ifunc && (host || (math && th && th->native_libc))) {
+		bool math_ok = math && th && th->native_libc && e->context.fpcr == 0 && !c64_vm_strict_fp(e->vm);
+		if (!is_ifunc && (host || math_ok)) {
 			c64_native_frame nf = {
 				.ctx = &e->context,
 				.vm = e->vm,

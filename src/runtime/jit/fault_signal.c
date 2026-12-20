@@ -213,6 +213,7 @@ static bool try_jit_fault(int sig, siginfo_t *info, void *opaque, const c64_nati
 		p = c64_fault_find(map, pc);
 		if (p) {
 			uint16_t h0 = 0;
+			bool vec = false;
 			memcpy(&h0, (const void *)pc, sizeof(h0));
 			if ((h0 & 3u) == 3u) {
 				uint16_t h1 = 0;
@@ -220,7 +221,7 @@ static bool try_jit_fault(int sig, siginfo_t *info, void *opaque, const c64_nati
 				uint32_t word = (uint32_t)h0 | ((uint32_t)h1 << 16);
 				unsigned op = word & 127, mode = word >> 12 & 7;
 				unsigned rs = word >> 15 & 31;
-				bool vec = (op == RV_FLOAD || op == RV_FSTORE) && (mode == 0 || mode >= 5);
+				vec = (op == RV_FLOAD || op == RV_FSTORE) && (mode == 0 || mode >= 5);
 				bool no_imm = vec || op == RV_AMO;
 				uint32_t imm =
 					p->access == C64_ACCESS_WRITE ? (word >> 25 << 5) | (word >> 7 & 31) : word >> 20;
@@ -250,10 +251,14 @@ static bool try_jit_fault(int sig, siginfo_t *info, void *opaque, const c64_nati
 				}
 				first = (rs ? regs[rs] : 0) + imm;
 			}
-			/* Some RV64 Linux 6.6 kernels report si_addr == pc for BUS_ADRALN. */
+			/* Some RV64 Linux 6.6 kernels report si_addr == pc for BUS_ADRALN, and
+				unaligned RVV loads/stores can report si_addr aligned down within
+				the same 8-byte word (same 4 KiB page). */
 			bool aligned_pc =
 				sig == SIGBUS && info->si_code == BUS_ADRALN && (uintptr_t)info->si_addr == pc;
-			if (!aligned_pc && (uintptr_t)info->si_addr - first >= p->size)
+			uintptr_t lo = vec ? (first & ~(uintptr_t)7u) : first;
+			size_t span = (size_t)p->size + (size_t)(first - lo);
+			if (!aligned_pc && (uintptr_t)info->si_addr - lo >= span)
 				goto miss;
 			c64_jit_project(f->ctx, map, p, regs);
 			if (f->exact & 1u) {

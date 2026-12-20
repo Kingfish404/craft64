@@ -1086,9 +1086,73 @@ static void chain_source_skips_stale_mode_block(void) {
 	dispose_pair(peer, e);
 }
 
+static void fenv_save_restore_preserves_fast_fp(void) {
+	c64_test_begin("fegetenv/fesetenv preserve fast-FP while standalone FPSR access triggers strict FP");
+	const uint32_t prog[] = {
+		/* 0x40000: fegetenv pair (mrs fpcr + mrs fpsr) */
+		0xd53b4400u, /* mrs x0, fpcr */
+		0xd53b4421u, /* mrs x1, fpsr */
+		/* 0x40008: fesetenv pair (msr fpcr + ldr w1,[x2,#4] + msr fpsr) */
+		0xd51b4404u, /* msr fpcr, x4 */
+		0xb9400445u, /* ldr w5, [x2, #4] */
+		0xd51b4425u, /* msr fpsr, x5 */
+		/* glibc libm SET_RESTORE_ROUND / fesetenv pair (16-byte gap) */
+		0xd51b4404u, /* msr fpcr, x4 */
+		0xd503201fu, /* nop */
+		0xd503201fu, /* nop */
+		0xb9400445u, /* ldr w5, [x2, #4] */
+		0xd51b4425u, /* msr fpsr, x5 */
+		0xd4000001u, /* svc #0 (check budget == 0) */
+		/* Standalone fetestexcept (mrs fpsr) across svc boundary */
+		0xd503201fu, /* nop */
+		0xd53b4426u, /* mrs x6, fpsr */
+		0xd4000001u, /* svc #0 (check budget > 0) */
+		/* Standalone msr fpsr immediately after msr fpcr + svc must trigger */
+		0xd51b4404u, /* msr fpcr, x4 */
+		0xd4000001u, /* svc #0 (boundary) */
+		0xd51b4427u, /* msr fpsr, x7 */
+		0xd4000001u, /* svc #0 (check budget > 0) */
+	};
+	c64_engine *e = PROGRAM(prog);
+	C64_REQUIRE(e);
+	c64_guest_range data = {{0x50000}, {4096}};
+	C64_REQUIRE(c64_vm_map(e->vm, data, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	uint32_t saved_fpsr = 0x10u;
+	C64_REQUIRE(c64_vm_write(e->vm, 0x50004, &saved_fpsr, sizeof(saved_fpsr), nullptr) == C64_OK);
+	e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	e->context.fpcr = 0;
+	e->context.fpsr = 0x01u;
+	e->context.x[2] = 0x50000;
+	e->context.x[4] = 0x01000000u; /* FZ */
+	e->context.x[7] = 0x04u;
+	if (c64_native_available()) {
+		C64_REQUIRE(native(e, false, C64_VA_PORTABLE));
+		e->jit->desktop = true;
+	}
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(e->context.x[0] == 0 && e->context.x[1] == 0x01u);
+	C64_CHECK(e->context.fpcr == 0x01000000u && e->context.fpsr == 0x10u);
+	C64_CHECK(__atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_ACQUIRE) == 0u);
+	if (c64_native_available())
+		C64_CHECK((e->jit->flags & C64_FAST_FP) != 0 && (e->jit->flags & C64_FP_FZ) == 0);
+	/* Standalone mrs fpsr must trigger strict_fp_budget. */
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(e->context.x[6] == 0x10u);
+	C64_CHECK(__atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_ACQUIRE) != 0u);
+	/* Reset budget and verify standalone msr fpsr across svc boundary still triggers. */
+	__atomic_store_n(&e->vm->strict_fp_budget, 0u, __ATOMIC_RELEASE);
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(__atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_ACQUIRE) == 0u);
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL);
+	C64_CHECK(e->context.fpsr == 0x04u);
+	C64_CHECK(__atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_ACQUIRE) != 0u);
+	c64_engine_destroy(e);
+}
+
 void c64_test_chain(void) {
 	layout();
 	compact_jit_metadata_and_chain_meta();
+	fenv_save_restore_preserves_fast_fp();
 	if (!c64_native_available())
 		return;
 	crypto_calls();

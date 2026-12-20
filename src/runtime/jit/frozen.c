@@ -158,7 +158,9 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 		__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE))) {
 		bool is_ifunc = false;
 		uint16_t tk = c64_thunk_lookup(__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, pc.value, &is_ifunc);
-		if (tk && !is_ifunc)
+		bool is_math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
+						(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
+		if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm)))
 			r->libc_thunk = tk;
 	}
 	r->static_code = c64_vm_mark_translated(e->vm, pc.value);

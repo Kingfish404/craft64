@@ -41,18 +41,8 @@ static const uint8_t aes_inv_sbox[256] = {
 	0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
 };
 
-static uint8_t gf_mul(uint8_t a, uint8_t b) {
-	uint8_t p = 0;
-	for (unsigned i = 0; i < 8; ++i) {
-		if (b & 1u)
-			p ^= a;
-		uint8_t hi = a & 0x80u;
-		a = (uint8_t)(a << 1);
-		if (hi)
-			a ^= 0x1bu;
-		b >>= 1;
-	}
-	return p;
+static uint32_t aes_xtime4(uint32_t w) {
+	return ((w & 0x7f7f7f7fu) << 1) ^ (((w & 0x80808080u) >> 7) * 0x1bu);
 }
 
 static void v_to_bytes(c64_vector128 v, uint8_t b[16]) {
@@ -104,11 +94,8 @@ c64_exit_kind c64_crypto(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		static const uint8_t shift_dec[16] = {0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3};
 		const uint8_t *sbox = dec ? aes_inv_sbox : aes_sbox;
 		const uint8_t *perm = dec ? shift_dec : shift_enc;
-		uint8_t state[16], key[16], out[16];
-		v_to_bytes(d, state);
-		v_to_bytes(n, key);
-		for (unsigned i = 0; i < 16; ++i)
-			state[i] ^= key[i];
+		uint8_t state[16], out[16];
+		v_to_bytes((c64_vector128){d.lo ^ n.lo, d.hi ^ n.hi}, state);
 		for (unsigned i = 0; i < 16; ++i)
 			out[i] = sbox[state[perm[i]]];
 		c->v[h->rd] = bytes_to_v(out);
@@ -116,24 +103,25 @@ c64_exit_kind c64_crypto(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 	}
 	case C64_H_AES_MC: {
 		bool inv = (h->word & (1u << 12)) != 0;
-		uint8_t in[16], out[16];
-		v_to_bytes(n, in);
-		for (unsigned col = 0; col < 4; ++col) {
-			uint8_t s0 = in[4 * col + 0], s1 = in[4 * col + 1];
-			uint8_t s2 = in[4 * col + 2], s3 = in[4 * col + 3];
+		uint32_t col[4];
+		v_to_u32(n, col);
+		for (unsigned i = 0; i < 4; ++i) {
+			uint32_t w = col[i];
+			uint32_t w2 = aes_xtime4(w);
 			if (!inv) {
-				out[4 * col + 0] = (uint8_t)(gf_mul(s0, 2) ^ gf_mul(s1, 3) ^ s2 ^ s3);
-				out[4 * col + 1] = (uint8_t)(s0 ^ gf_mul(s1, 2) ^ gf_mul(s2, 3) ^ s3);
-				out[4 * col + 2] = (uint8_t)(s0 ^ s1 ^ gf_mul(s2, 2) ^ gf_mul(s3, 3));
-				out[4 * col + 3] = (uint8_t)(gf_mul(s0, 3) ^ s1 ^ s2 ^ gf_mul(s3, 2));
+				uint32_t w3 = w2 ^ w;
+				col[i] = w2 ^ ror32(w3, 8) ^ ror32(w, 16) ^ ror32(w, 24);
 			} else {
-				out[4 * col + 0] = (uint8_t)(gf_mul(s0, 14) ^ gf_mul(s1, 11) ^ gf_mul(s2, 13) ^ gf_mul(s3, 9));
-				out[4 * col + 1] = (uint8_t)(gf_mul(s0, 9) ^ gf_mul(s1, 14) ^ gf_mul(s2, 11) ^ gf_mul(s3, 13));
-				out[4 * col + 2] = (uint8_t)(gf_mul(s0, 13) ^ gf_mul(s1, 9) ^ gf_mul(s2, 14) ^ gf_mul(s3, 11));
-				out[4 * col + 3] = (uint8_t)(gf_mul(s0, 11) ^ gf_mul(s1, 13) ^ gf_mul(s2, 9) ^ gf_mul(s3, 14));
+				uint32_t w4 = aes_xtime4(w2);
+				uint32_t w8 = aes_xtime4(w4);
+				uint32_t w9 = w8 ^ w;
+				uint32_t w11 = w9 ^ w2;
+				uint32_t w13 = w9 ^ w4;
+				uint32_t w14 = w8 ^ w4 ^ w2;
+				col[i] = w14 ^ ror32(w11, 8) ^ ror32(w13, 16) ^ ror32(w9, 24);
 			}
 		}
-		c->v[h->rd] = bytes_to_v(out);
+		c->v[h->rd] = u32_to_v(col);
 		break;
 	}
 	case C64_H_PMULL_64: {

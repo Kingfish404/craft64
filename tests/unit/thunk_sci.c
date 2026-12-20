@@ -83,11 +83,16 @@ static void test_full_flag(c64_vm *vm) {
 
 static void descriptors(void) {
 	c64_test_begin("LP64 scientific SONAMEs and precision-specific symbol sets");
-	const char *const names[] = {"libopenblas.so.0", "libopenblas_pthread.so.0", "libblas.so.3",
-								"libcblas.so.3", "liblapack.so.3", "libfftw3.so.3", "libfftw3f.so.3"};
+	const char *const names[] = {"libopenblas.so.0", "libopenblas_pthread.so.0",
+								"libopenblas-r0.3.26.so", "libopenblasp-r0.3.26.so",
+								"libopenblaso-r0.3.26.so", "libblas.so.3",
+								"libcblas.so.3", "liblapack.so.3", "libfftw3.so.3",
+								"libfftw3f.so.3", "libwebpdecoder.so.3"};
 	for (unsigned i = 0; i < C64_COUNT(names); ++i)
 		C64_CHECK(c64_host_thunk_matches_soname(names[i]));
 	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas64_.so.0"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas64.so.0"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblasp64-r0.3.26.so"));
 	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas_haswell64_.so.0"));
 	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas_ilp64.so.0"));
 	C64_CHECK(!c64_host_thunk_matches_soname("libblas64.so.3"));
@@ -472,6 +477,335 @@ static void test_math_vectors(c64_native_frame *f) {
 	memcpy(&f->ctx->v[0], x, sizeof(x));
 	C64_CHECK(!c64_native_libc_thunk(f, 0, 0, 0, C64_LIBMVEC_EXPF));
 	C64_CHECK(!memcmp(&f->ctx->v[0], x, sizeof(x)));
+	/* 64-bit 2-lane float NEON (_ZGVnN2v_*f / _ZGVnN2vv_*f) must zero the upper 64 bits. */
+	float f2_in[4] = {0.5f, -0.25f, 99.0f, 88.0f}, f2_y[4] = {1.0f, 2.0f, NAN, NAN};
+	memcpy(&f->ctx->v[0], f2_in, sizeof(f2_in));
+	C64_REQUIRE(c64_native_libc_thunk(f, 17, 0, 0, C64_LIBMVEC_SINF2));
+	uint64_t hi = 0;
+	memcpy(s, &f->ctx->v[0], sizeof(s));
+	memcpy(&hi, (const uint8_t *)&f->ctx->v[0] + 8, sizeof(hi));
+	C64_CHECK(f->thunk_ret == 17 && hi == 0 && fabsf(s[0] - sinf(0.5f)) < 1e-6f &&
+			fabsf(s[1] - sinf(-0.25f)) < 1e-6f);
+	memcpy(&f->ctx->v[0], f2_in, sizeof(f2_in));
+	memcpy(&f->ctx->v[1], f2_y, sizeof(f2_y));
+	C64_REQUIRE(c64_native_libc_thunk(f, 0, 0, 0, C64_LIBMVEC_ATAN2F2));
+	memcpy(s, &f->ctx->v[0], sizeof(s));
+	memcpy(&hi, (const uint8_t *)&f->ctx->v[0] + 8, sizeof(hi));
+	C64_CHECK(hi == 0 && fabsf(s[0] - atan2f(0.5f, 1.0f)) < 1e-6f &&
+			fabsf(s[1] - atan2f(-0.25f, 2.0f)) < 1e-6f);
+}
+
+static void test_libc_aliases_and_fortify(void) {
+	c64_test_begin("libc mempcpy/stpncpy/strlcpy/strlcat/bcopy/wmem/fortify thunks");
+	c64_vm *vm = data_vm();
+	C64_REQUIRE(vm);
+	c64_direct_open(vm, C64_VA_AUTO);
+	C64_REQUIRE(vm->direct.permissions);
+	c64_guest_context ctx = {0};
+	c64_reservation r = {.address = &ctx.exclusive_address};
+	c64_native_frame frame = {.vm = vm, .ctx = &ctx, .bias = vm->direct.bias, .reservation = &r};
+	c64_native_frame *f = &frame;
+	char buf[64] = {0};
+	const char msg[] = "craft64-thunk-audit";
+	C64_REQUIRE(c64_vm_write(vm, A, msg, sizeof(msg), nullptr) == C64_OK);
+
+	/* mempcpy & __mempcpy_chk */
+	f->ctx->x[3] = 32;
+	C64_REQUIRE(c64_native_libc_thunk(f, B, A, sizeof(msg), C64_LIBC_MEMPCPY_CHK));
+	C64_CHECK(f->thunk_ret == B + sizeof(msg));
+	C64_REQUIRE(c64_vm_read(vm, B, buf, sizeof(msg), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(buf, msg, sizeof(msg)));
+	f->ctx->x[3] = 4;
+	C64_CHECK(!c64_native_libc_thunk(f, B, A, sizeof(msg), C64_LIBC_MEMPCPY_CHK));
+
+	/* bcopy overlapping */
+	C64_REQUIRE(c64_native_libc_thunk(f, B, B + 4, sizeof(msg), C64_LIBC_BCOPY));
+	C64_CHECK(f->thunk_ret == B);
+	C64_REQUIRE(c64_vm_read(vm, B + 4, buf, sizeof(msg), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(buf, msg, sizeof(msg)));
+
+	/* __explicit_bzero_chk */
+	C64_CHECK(!c64_native_libc_thunk(f, B, 16, 8, C64_LIBC_EXPLICIT_BZERO_CHK));
+	C64_REQUIRE(c64_native_libc_thunk(f, B, 16, 16, C64_LIBC_EXPLICIT_BZERO_CHK));
+	C64_REQUIRE(c64_vm_read(vm, B, buf, 16, nullptr) == C64_OK);
+	for (unsigned i = 0; i < 16; ++i)
+		C64_CHECK(buf[i] == 0);
+
+	/* stpncpy & __stpncpy_chk */
+	f->ctx->x[3] = 32;
+	C64_REQUIRE(c64_native_libc_thunk(f, C, A, 24, C64_LIBC_STPNCPY_CHK));
+	C64_CHECK(f->thunk_ret == C + strlen(msg));
+	C64_REQUIRE(c64_vm_read(vm, C, buf, 24, nullptr) == C64_OK);
+	C64_CHECK(!strcmp(buf, msg) && buf[23] == 0);
+	f->ctx->x[3] = 8;
+	C64_CHECK(!c64_native_libc_thunk(f, C, A, 24, C64_LIBC_STPNCPY_CHK));
+
+	/* strlcpy / __strlcpy_chk / strlcat / __strlcat_chk */
+	f->ctx->x[3] = 8;
+	C64_REQUIRE(c64_native_libc_thunk(f, C, A, 8, C64_LIBC_STRLCPY_CHK));
+	C64_CHECK(f->thunk_ret == strlen(msg));
+	C64_REQUIRE(c64_vm_read(vm, C, buf, 8, nullptr) == C64_OK);
+	C64_CHECK(!strcmp(buf, "craft64"));
+	f->ctx->x[3] = 4;
+	C64_CHECK(!c64_native_libc_thunk(f, C, A, 8, C64_LIBC_STRLCPY_CHK));
+	f->ctx->x[3] = 16;
+	C64_REQUIRE(c64_native_libc_thunk(f, C, A, 12, C64_LIBC_STRLCAT_CHK));
+	C64_CHECK(f->thunk_ret == 7 + strlen(msg));
+	C64_REQUIRE(c64_vm_read(vm, C, buf, 12, nullptr) == C64_OK);
+	C64_CHECK(!strcmp(buf, "craft64craf"));
+
+	/* wmempcpy / __wmemcpy_chk / __wmemset_chk / wmemchr */
+	const uint32_t wsrc[4] = {10, 20, 30, 40};
+	uint32_t wdst[4] = {0};
+	C64_REQUIRE(c64_vm_write(vm, A, wsrc, sizeof(wsrc), nullptr) == C64_OK);
+	f->ctx->x[3] = 4;
+	C64_REQUIRE(c64_native_libc_thunk(f, B, A, 4, C64_LIBC_WMEMPCPY_CHK));
+	C64_CHECK(f->thunk_ret == B + 16);
+	C64_REQUIRE(c64_vm_read(vm, B, wdst, sizeof(wdst), nullptr) == C64_OK);
+	C64_CHECK(!memcmp(wdst, wsrc, sizeof(wsrc)));
+	C64_REQUIRE(c64_native_libc_thunk(f, B, 30, 4, C64_LIBC_WMEMCHR));
+	C64_CHECK(f->thunk_ret == B + 8);
+	f->ctx->x[3] = 2;
+	C64_CHECK(!c64_native_libc_thunk(f, B, 0x55, 4, C64_LIBC_WMEMSET_CHK));
+	f->ctx->x[3] = 4;
+	C64_REQUIRE(c64_native_libc_thunk(f, B, 0x55, 4, C64_LIBC_WMEMSET_CHK));
+	C64_REQUIRE(c64_vm_read(vm, B, wdst, sizeof(wdst), nullptr) == C64_OK);
+	C64_CHECK(wdst[0] == 0x55 && wdst[3] == 0x55);
+
+	/* M1: wmemcmp must use AArch64 unsigned uint32_t ordering (0x80000000u > 1u). */
+	const uint32_t wu_hi[2] = {0x80000000u, 0u}, wu_lo[2] = {1u, 0u};
+	C64_REQUIRE(c64_vm_write(vm, A, wu_hi, sizeof(wu_hi), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, B, wu_lo, sizeof(wu_lo), nullptr) == C64_OK);
+	C64_REQUIRE(c64_native_libc_thunk(f, A, B, 1, C64_LIBC_WMEMCMP));
+	C64_CHECK((int64_t)f->thunk_ret > 0);
+	C64_REQUIRE(c64_native_libc_thunk(f, B, A, 1, C64_LIBC_WMEMCMP));
+	C64_CHECK((int64_t)f->thunk_ret < 0);
+
+	/* M2: strcasecmp/strncasecmp must defer ASCII 'I' vs 'i' mismatch to guest locale. */
+	C64_REQUIRE(c64_vm_write(vm, A, "I", 2, nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, B, "i", 2, nullptr) == C64_OK);
+	C64_CHECK(!c64_native_libc_thunk(f, A, B, 0, C64_LIBC_STRCASECMP));
+	C64_CHECK(!c64_native_libc_thunk(f, A, B, 1, C64_LIBC_STRNCASECMP));
+	C64_REQUIRE(c64_vm_write(vm, A, "Abc", 4, nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_write(vm, B, "aBC", 4, nullptr) == C64_OK);
+	C64_REQUIRE(c64_native_libc_thunk(f, A, B, 0, C64_LIBC_STRCASECMP));
+	C64_CHECK(f->thunk_ret == 0);
+	c64_vm_destroy(vm);
+}
+
+static int check_u32_pure_fn(uint32_t u) {
+	return u == UINT32_C(0x80000000) ? 1 : -1;
+}
+
+static int check_u32_mixed_fn(uint32_t u, const void *p) {
+	return (u == UINT32_C(0x80000000) && p != nullptr) ? 1 : -1;
+}
+
+static void test_audit_regressions(void) {
+	c64_test_begin("audit regressions: FPCR/strict-FP, RV64 u32 ABI, multi-VM stubs, ELF cache/clone/stripped, BLAS SONAME");
+
+	/* H1: math thunks must defer when FPCR != 0 or vm->strict_fp_budget != 0. */
+	c64_vm *vm = data_vm();
+	C64_REQUIRE(vm);
+	c64_direct_open(vm, C64_VA_AUTO);
+	c64_guest_context ctx = {0};
+	c64_reservation r = {.address = &ctx.exclusive_address};
+	c64_native_frame f = {.vm = vm, .ctx = &ctx, .bias = vm->direct.bias, .reservation = &r};
+	double d_in = 1.25;
+	memcpy(&ctx.v[0], &d_in, sizeof(d_in));
+	ctx.fpcr = UINT32_C(1) << 22; /* RMode = RP */
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBM_RINT));
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBM_SQRT));
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBMVEC_SIN));
+	C64_CHECK(!c64_native_libc_thunk(&f, A, B, 0, C64_LIBC_SINCOS));
+	C64_CHECK(!c64_native_libc_thunk(&f, A, 0, 0, C64_LIBC_LGAMMA_R));
+	ctx.fpcr = UINT32_C(1) << 24; /* FZ */
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBM_FMA));
+	ctx.fpcr = 0;
+	vm->strict_fp_budget = 64u;
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBM_SIN));
+	C64_CHECK(!c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBMVEC_SIN));
+	C64_CHECK(!c64_native_libc_thunk(&f, A, B, 0, C64_LIBC_SINCOS));
+	vm->strict_fp_budget = 0;
+	C64_CHECK(c64_native_libc_thunk(&f, 0, 0, 0, C64_LIBM_RINT));
+
+	/* H1 on engine (JIT on RV64 / interpreter on host): FPCR != 0 and strict_fp_budget != 0
+		must bypass the host libm thunk and execute guest instructions instead. */
+	{
+		/* Guest function returns 2.0 (fmov d0, #2.0 -> 0x1e601000; ret -> 0xd65f03c0). */
+		const uint32_t prog[] = {0xd63f0120, 0xd4000001, [16] = 0x1e601000, [17] = 0xd65f03c0};
+		c64_engine *e = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+		C64_REQUIRE(e);
+		e->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = c64_native_available() ? C64_ENGINE_JIT : C64_ENGINE_INTERP;
+		cfg.va_mode = C64_VA_BIASED;
+		C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK);
+		e->vm->wall_clock = true;
+		c64_vm_register_thunk_pc(e->vm, 0x40040, C64_LIBM_RINT, false);
+		double x = 1.25, out = 0.0;
+		/* Default FPCR=0, strict_fp_budget=0 -> host thunk rint(1.25) == 1.0 */
+		e->context.pc.value = 0x40000;
+		e->context.x[9] = 0x40040;
+		e->context.fpcr = 0;
+		memcpy(&e->context.v[0], &x, sizeof(x));
+		C64_REQUIRE(c64_engine_run(e, (c64_budget){0}).kind == C64_EXIT_SYSCALL);
+		memcpy(&out, &e->context.v[0], sizeof(out));
+		C64_CHECK(out == 1.0);
+		/* Non-zero FPCR -> must execute guest code returning 2.0 */
+		e->context.pc.value = 0x40000;
+		e->context.x[9] = 0x40040;
+		e->context.fpcr = UINT32_C(1) << 22;
+		memcpy(&e->context.v[0], &x, sizeof(x));
+		C64_REQUIRE(c64_engine_run(e, (c64_budget){0}).kind == C64_EXIT_SYSCALL);
+		memcpy(&out, &e->context.v[0], sizeof(out));
+		C64_CHECK(out == 2.0);
+		/* strict_fp_budget != 0 -> must execute guest code returning 2.0 even with FPCR=0 */
+		e->context.pc.value = 0x40000;
+		e->context.x[9] = 0x40040;
+		e->context.fpcr = 0;
+		e->vm->strict_fp_budget = 64u;
+		memcpy(&e->context.v[0], &x, sizeof(x));
+		C64_REQUIRE(c64_engine_run(e, (c64_budget){0}).kind == C64_EXIT_SYSCALL);
+		memcpy(&out, &e->context.v[0], sizeof(out));
+		C64_CHECK(out == 2.0);
+		c64_engine_destroy(e);
+	}
+
+	/* H2: RV64 LP64D psABI sign-extension for SIG_ARG_U (0x80000000u). */
+	{
+		static const c64_host_sym_desc d_pure = {"test_u32_pure", "i:u", nullptr, 0};
+		static const c64_host_sym_desc d_mixed = {"test_u32_mixed", "i:up", nullptr, 0};
+		C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{C64_THUNK_STUB_BASE}, {C64_THUNK_STUB_SIZE}}, 5) == C64_OK);
+		C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{C64_THUNK_ARENA_BASE}, {C64_THUNK_ARENA_SIZE}}, 3) == C64_OK);
+		void *fn1 = nullptr, *fn2 = nullptr;
+		int (*fp1)(uint32_t) = check_u32_pure_fn;
+		int (*fp2)(uint32_t, const void *) = check_u32_mixed_fn;
+		memcpy(&fn1, &fp1, sizeof(fn1));
+		memcpy(&fn2, &fp2, sizeof(fn2));
+		uint64_t pc1 = c64_thunk_alloc_dynamic_stub(vm, fn1, &d_pure);
+		uint64_t pc2 = c64_thunk_alloc_dynamic_stub(vm, fn2, &d_mixed);
+		C64_REQUIRE(pc1 && pc2 && pc1 != pc2);
+		uint16_t id1 = c64_vm_lookup_libc_thunk(vm, pc1, nullptr);
+		uint16_t id2 = c64_vm_lookup_libc_thunk(vm, pc2, nullptr);
+		C64_REQUIRE(id1 >= C64_THUNK_HOST_BASE && id2 >= C64_THUNK_HOST_BASE);
+		ctx.x[0] = UINT64_C(0x1234000080000000);
+		C64_REQUIRE(c64_host_thunk_dispatch(&f, id1));
+		C64_CHECK((int64_t)ctx.x[0] == 1);
+		ctx.x[0] = UINT64_C(0x1234000080000000);
+		ctx.x[1] = A;
+		C64_REQUIRE(c64_host_thunk_dispatch(&f, id2));
+		C64_CHECK((int64_t)ctx.x[0] == 1);
+
+		/* H4: two simultaneous VMs must keep independent dynamic stubs and mirrored strings. */
+		c64_vm *vm2 = data_vm();
+		C64_REQUIRE(vm2);
+		C64_REQUIRE(c64_vm_map(vm2, (c64_guest_range){{C64_THUNK_STUB_BASE}, {C64_THUNK_STUB_SIZE}}, 5) == C64_OK);
+		C64_REQUIRE(c64_vm_map(vm2, (c64_guest_range){{C64_THUNK_ARENA_BASE}, {C64_THUNK_ARENA_SIZE}}, 3) == C64_OK);
+		static const char str_a1[] = "vm-a-first", str_a2[] = "vm-a-second", str_b1[] = "vm-b-first";
+		uint64_t sa1 = c64_thunk_mirror_cstr(vm, str_a1);
+		uint64_t sb1 = c64_thunk_mirror_cstr(vm2, str_b1);
+		uint64_t sa2 = c64_thunk_mirror_cstr(vm, str_a2);
+		uint64_t pc1_vm2 = c64_thunk_alloc_dynamic_stub(vm2, fn1, &d_pure);
+		uint64_t pc1_again = c64_thunk_alloc_dynamic_stub(vm, fn1, &d_pure);
+		uint64_t pc2_vm2 = c64_thunk_alloc_dynamic_stub(vm2, fn2, &d_mixed);
+		C64_CHECK(pc1_again == pc1 && pc1_vm2 && pc2_vm2 && pc1_vm2 != pc2_vm2);
+		C64_CHECK(sa1 && sb1 && sa2 && sa1 != sa2);
+		char rbuf[32] = {0};
+		C64_REQUIRE(c64_vm_read(vm, sa1, rbuf, sizeof(str_a1), nullptr) == C64_OK);
+		C64_CHECK(!strcmp(rbuf, str_a1));
+		C64_REQUIRE(c64_vm_read(vm, sa2, rbuf, sizeof(str_a2), nullptr) == C64_OK);
+		C64_CHECK(!strcmp(rbuf, str_a2));
+		C64_REQUIRE(c64_vm_read(vm2, sb1, rbuf, sizeof(str_b1), nullptr) == C64_OK);
+		C64_CHECK(!strcmp(rbuf, str_b1));
+		c64_vm_destroy(vm2);
+	}
+
+	/* M4 (partial then full ELF cache) + M7 (c64_vm_clone preserves thunks). */
+	{
+		uint8_t elf[8192] = {0};
+		c64_test_elf_header(elf, 3, 0, 2);
+		c64_test_phdr(elf + 64, 1, 5, 0, 0, sizeof(elf), sizeof(elf), 4096);
+		c64_test_phdr(elf + 120, 2, 4, 320, 320, 32, 32, 8);
+		c64_store_le64(elf + 40, 192);
+		c64_store_le16(elf + 58, 64);
+		c64_store_le16(elf + 60, 2);
+		c64_store_le32(elf + 192 + 4, 11);
+		c64_store_le64(elf + 192 + 24, 352);
+		c64_store_le64(elf + 192 + 32, 24);
+		c64_store_le32(elf + 192 + 40, 1);
+		c64_store_le64(elf + 192 + 56, 24);
+		c64_store_le32(elf + 256 + 4, 3);
+		c64_store_le64(elf + 256 + 24, 384);
+		c64_store_le64(elf + 256 + 32, 128);
+		c64_store_le64(elf + 320, 14);
+		c64_store_le32(elf + 352, 32);
+		elf[356] = 2;
+		elf[358] = 1;
+		c64_store_le64(elf + 360, 0x1100); /* second page */
+		memcpy(elf + 384, "libm.so.6", 10);
+		memcpy(elf + 416, "__exp_finite", 13);
+		FILE *fp = tmpfile();
+		C64_REQUIRE(fp && fwrite(elf, 1, sizeof(elf), fp) == sizeof(elf) && !fflush(fp));
+		/* First register only the first 4 KiB (does not cover 0x1100). */
+		c64_vm_register_libc_elf(vm, fileno(fp), 0x60000, 0, 4096);
+		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x61100, nullptr) == 0);
+		/* Then register the full 8 KiB: cache must NOT have poisoned 0x1100. */
+		c64_vm_register_libc_elf(vm, fileno(fp), 0x60000, 0, sizeof(elf));
+		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x61100, nullptr) == C64_LIBM_EXP);
+		/* M7: cloning VM must preserve registered thunks. */
+		c64_vm *cloned = nullptr;
+		C64_REQUIRE(c64_vm_clone(vm, &cloned) == C64_OK);
+		C64_CHECK(c64_vm_lookup_libc_thunk(cloned, 0x61100, nullptr) == C64_LIBM_EXP);
+		c64_vm_destroy(cloned);
+		c64_vm_unregister_libc_range(vm, 0x60000, sizeof(elf));
+		fclose(fp);
+	}
+
+	/* Section-header-stripped ELF (shoff == 0, shnum == 0) via PT_DYNAMIC + DT_HASH. */
+	{
+		uint8_t elf[512] = {0};
+		c64_test_elf_header(elf, 3, 0, 2);
+		c64_test_phdr(elf + 64, 1, 5, 0, 0, sizeof(elf), sizeof(elf), 4096);
+		c64_test_phdr(elf + 120, 2, 4, 192, 192, 128, 128, 8);
+		/* PT_DYNAMIC entries at 192: DT_STRTAB(5)=384, DT_SYMTAB(6)=320, DT_STRSZ(10)=128,
+			DT_SYMENT(11)=24, DT_HASH(4)=368, DT_SONAME(14)=0, DT_NULL(0) */
+		c64_store_le64(elf + 192 + 0, 5);   c64_store_le64(elf + 192 + 8, 384);
+		c64_store_le64(elf + 192 + 16, 6);  c64_store_le64(elf + 192 + 24, 320);
+		c64_store_le64(elf + 192 + 32, 10); c64_store_le64(elf + 192 + 40, 128);
+		c64_store_le64(elf + 192 + 48, 11); c64_store_le64(elf + 192 + 56, 24);
+		c64_store_le64(elf + 192 + 64, 4);  c64_store_le64(elf + 192 + 72, 368);
+		c64_store_le64(elf + 192 + 80, 14); c64_store_le64(elf + 192 + 88, 0);
+		/* 2 dynsym entries at 320 (index 0 = null, index 1 = __sqrt_finite at 0x100) */
+		c64_store_le32(elf + 344, 32);
+		elf[348] = 2;
+		elf[350] = 1;
+		c64_store_le64(elf + 352, 0x100);
+		/* DT_HASH at 368: nbucket=1, nchain=2 */
+		c64_store_le32(elf + 368, 1);
+		c64_store_le32(elf + 372, 2);
+		memcpy(elf + 384, "libm.so.6", 10);
+		memcpy(elf + 416, "__sqrt_finite", 14);
+		c64_vm_register_libc_memory(vm, elf, sizeof(elf), 0x70000);
+		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x70100, nullptr) == C64_LIBM_SQRT);
+		c64_vm_unregister_libc_range(vm, 0x70000, 4096);
+		FILE *fp = tmpfile();
+		C64_REQUIRE(fp && fwrite(elf, 1, sizeof(elf), fp) == sizeof(elf) && !fflush(fp));
+		c64_vm_register_libc_elf(vm, fileno(fp), 0x70000, 0, sizeof(elf));
+		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x70100, nullptr) == C64_LIBM_SQRT);
+		c64_vm_unregister_libc_range(vm, 0x70000, 4096);
+		fclose(fp);
+	}
+
+	/* OpenBLAS LP64 arm64/aarch64 SONAMEs must match while ILP64 SONAMEs stay rejected. */
+	C64_CHECK(c64_host_thunk_matches_soname("libopenblas_arm64.so.0"));
+	C64_CHECK(c64_host_thunk_matches_soname("libopenblas_aarch64-r0.3.26.so"));
+	C64_CHECK(c64_host_thunk_matches_soname("libopenblasp-r0.3.26.so"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas64.so.0"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas64_.so.0"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas_aarch64_64_.so"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libopenblas_ilp64.so.0"));
+	c64_vm_destroy(vm);
 }
 
 static void math_elf(c64_vm *vm, const char *soname, const char *name, uint16_t expected) {
@@ -592,6 +926,14 @@ static void test_libm_errno_fallback(void) {
 	C64_CHECK(errno == EAGAIN);
 	C64_CHECK(isnan(expf_fn(-200.0f)));
 	C64_CHECK(errno == EAGAIN);
+
+	d1_fn sqrt_fn = (d1_fn)tbl[C64_LIBM_SQRT - C64_LIBM_FIRST];
+	f1_fn sqrtf_fn = (f1_fn)tbl[C64_LIBM_SQRTF - C64_LIBM_FIRST];
+	errno = EAGAIN;
+	C64_CHECK(isnan(sqrt_fn(-1.0)) && errno == EAGAIN);
+	C64_CHECK(fabs(sqrt_fn(9.0) - 3.0) < 1e-14 && errno == EAGAIN);
+	C64_CHECK(isnan(sqrtf_fn(-1.0f)) && errno == EAGAIN);
+	C64_CHECK(fabsf(sqrtf_fn(9.0f) - 3.0f) < 1e-6f && errno == EAGAIN);
 }
 
 void c64_test_thunk_sci(void) {
@@ -627,17 +969,37 @@ void c64_test_thunk_sci(void) {
 		test_scalar(&f, i != 0);
 	}
 	test_math_vectors(&f);
-	c64_test_begin("registration from memory and disk including pow10 aliases and guest signgam");
+	test_libc_aliases_and_fortify();
+	c64_test_begin("registration from memory and disk including aliases, __*_finite and librt");
 	math_elf(vm, "libm.so.6", "pow10", C64_LIBM_EXP10);
 	math_elf(vm, "libm.so.6", "pow10f", C64_LIBM_EXP10F);
+	math_elf(vm, "libm.so.6", "__exp_finite", C64_LIBM_EXP);
+	math_elf(vm, "libm.so.6", "__sqrt_finite", C64_LIBM_SQRT);
+	math_elf(vm, "libm.so.6", "__sqrtf_finite", C64_LIBM_SQRTF);
+	math_elf(vm, "libm.so.6", "drem", C64_LIBM_REMAINDER);
+	math_elf(vm, "libm.so.6", "dremf", C64_LIBM_REMAINDERF);
 	math_elf(vm, "libm.so.6", "lgamma", 0);
 	math_elf(vm, "libm.so.6", "lgammaf", 0);
 	math_elf(vm, "libm.so.6", "lgamma_r", C64_LIBC_LGAMMA_R);
+	math_elf(vm, "libm.so.6", "__lgamma_r_finite", C64_LIBC_LGAMMA_R);
 	math_elf(vm, "libmvec.so.1", "_ZGVnN2v_sin", C64_LIBMVEC_SIN);
+	math_elf(vm, "libmvec.so.1", "_ZGVnN2v_sinf", C64_LIBMVEC_SINF2);
+	math_elf(vm, "libmvec-2.31.so", "_ZGVnN2vv_atan2f", C64_LIBMVEC_ATAN2F2);
 	math_elf(vm, "libmvec.so.1", "_ZGVnN2vv_pow", C64_LIBMVEC_POW);
 	math_elf(vm, "libmvec.so.1", "_ZGVnN4v_expf", C64_LIBMVEC_EXPF);
 	math_elf(vm, "libmvec.so.1", "_ZGVnN4vv_atan2f", C64_LIBMVEC_ATAN2F);
+	math_elf(vm, "libmvec.so.1", "_ZGVnN2v_asinh", C64_LIBMVEC_ASINH);
+	math_elf(vm, "libmvec.so.1", "_ZGVnN4v_acoshf", C64_LIBMVEC_ACOSHF);
+	math_elf(vm, "libmvec.so.1", "_ZGVnN2v_atanhf", C64_LIBMVEC_ATANHF2);
+	math_elf(vm, "libc.so.6", "__memcmpeq", C64_LIBC_BCMP);
+	math_elf(vm, "libc.so.6", "mempcpy", C64_LIBC_MEMPCPY);
+	math_elf(vm, "libc.so.6", "__mempcpy_chk", C64_LIBC_MEMPCPY_CHK);
+	math_elf(vm, "libc.so.6", "__explicit_bzero_chk", C64_LIBC_EXPLICIT_BZERO_CHK);
+	math_elf(vm, "libc.so.6", "__wmemcpy_chk", C64_LIBC_WMEMCPY_CHK);
+	math_elf(vm, "libc.so.6", "strlcpy", C64_LIBC_STRLCPY);
+	math_elf(vm, "librt.so.1", "clock_gettime", C64_LIBC_CLOCK_GETTIME);
 	c64_vm_destroy(vm);
 	test_libm_errno_fallback();
+	test_audit_regressions();
 	engine_math();
 }

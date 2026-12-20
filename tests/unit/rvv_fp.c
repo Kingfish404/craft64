@@ -869,6 +869,16 @@ static void fp_mask_comparisons(void) {
 			}
 		}
 	}
+	/* Dirty v0 written earlier in the same block must survive FPCR/FZ cold deopt in rv_v_fp_cmp_emit. */
+	const uint32_t dirty_v0_eq[] = {0x0f078540u, 0x4ea0d800u}; /* movi v0.4h, #234; fcmeq v0.4s, v0.4s, #0.0 */
+	const uint32_t dirty_v0_lt[] = {0x0f04c7c0u, 0x4ee0e800u}; /* movi v0.2s, #158, msl #8; fcmlt v0.2d, v0.2d, #0.0 */
+	const c64_vector128 poison_v0 = {UINT64_C(0x1122334455667788), UINT64_C(0x8000000000000001)};
+	fp_differential(dirty_v0_eq, 2, poison_v0, (c64_vector128){0}, 0x00c00000u, 0, false);
+	fp_differential(dirty_v0_lt, 2, poison_v0, (c64_vector128){0}, 0x00400000u, 0, false);
+	fp_differential(dirty_v0_lt, 2, poison_v0, (c64_vector128){0}, FZ, IDC, false);
+	/* Fixed-point FCVTZU overflow replay must not leak speculative fmul NX into FPSR. */
+	const uint32_t fix_ovf[] = {0x9e43387cu, 0x9e19e80du}; /* ucvtf d28, x3, #50; fcvtzu x13, s0, #6 */
+	fp_differential(fix_ovf, 2, (c64_vector128){0x7f7fffffu, 0}, (c64_vector128){0}, 0, IOC, false);
 }
 
 static void mixed_fp_flags(void) {
@@ -1033,7 +1043,114 @@ static void fp_register_reads(bool loop) {
 	c64_engine_destroy(jit);
 }
 
+static void fast_fp_vfrint_fcvt_and_ld1r_pin(void) {
+	c64_test_begin("Fast-FP VFRINT, VFCVT/VFIX_FCVT, scalar FCVT* and LD1R loop pin match interpreter");
+	/* Test normal, -0.0, +inf, -inf, out-of-range, and qNaN lanes across vector & scalar paths. */
+	const uint32_t prog[] = {
+		0x4ddfca01u, /* ld1r {v1.4s}, [x16], #4 */
+		0x4e218a02u, /* frintn v2.4s, v0.4s */
+		0x4ea19a03u, /* frintz v3.4s, v0.4s */
+		0x4ea1ba04u, /* fcvtzs v4.4s, v0.4s */
+		0x6ea1ba05u, /* fcvtzu v5.4s, v0.4s */
+		0x4f1cfc06u, /* fcvtzs v6.4s, v0.4s, #4 (fixed-point) */
+		0x6f1cfc07u, /* fcvtzu v7.4s, v0.4s, #4 (fixed-point) */
+		0x9e380008u, /* fcvtzs x8, s0 */
+		0x9e390009u, /* fcvtzu x9, s0 */
+		0x1e78002au, /* fcvtzs w10, d1 */
+		0x1e79002bu, /* fcvtzu w11, d1 */
+		0x9e18f00cu, /* fcvtzs x12, s0, #4 */
+		0x4e21d421u, /* fadd v1.4s, v1.4s, v1.4s */
+		0xf10004e7u, /* subs x7, x7, #1 */
+		0x54fffe41u, /* b.ne -56 (back to ld1r) */
+		0xd4000001u, /* svc #0 */
+	};
+	static const uint32_t cases[2][4] = {
+		{0xbfc00000u, 0x80000000u, 0x7f800000u, 0x7fc00123u}, /* -1.5, -0.0, +inf, qNaN */
+		{0xff800000u, 0x4f800000u, 0xcf800000u, 0x40200000u}, /* -inf, +2^32, -2^32, +2.5 */
+	};
+	for (unsigned c = 0; c < 2; ++c) {
+		c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+		C64_REQUIRE(ref);
+		c64_guest_range data = {{0x50000}, {4096}};
+		C64_REQUIRE(c64_vm_map(ref->vm, data, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		const uint32_t vals[2] = {0x3fc00000u, 0x40400000u}; /* 1.5f, 3.0f */
+		C64_REQUIRE(c64_vm_write(ref->vm, 0x50000, vals, sizeof(vals), nullptr) == C64_OK);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		memcpy(&ref->context.v[0], cases[c], sizeof(cases[c]));
+		ref->context.v[1].lo = c ? UINT64_C(0x7ff8000000000001) : UINT64_C(0xc029000000000000);
+		ref->context.x[7] = 2;
+		ref->context.x[16] = 0x50000;
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.va_mode = C64_VA_AUTO;
+		cfg.cache_mode = C64_CACHE_OFF;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		jit->jit->desktop = true;
+		c64_report_view rv = c64_engine_run(ref, (c64_budget){true, 64});
+		c64_report_view jv = c64_engine_run(jit, (c64_budget){false, 0});
+		C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jv.kind == C64_EXIT_SYSCALL);
+		C64_CHECK(jit->context.x[8] == ref->context.x[8] && jit->context.x[9] == ref->context.x[9]);
+		C64_CHECK(jit->context.x[10] == ref->context.x[10] && jit->context.x[11] == ref->context.x[11]);
+		C64_CHECK(jit->context.x[12] == ref->context.x[12]);
+		for (unsigned r = 1; r <= 7; ++r)
+			C64_CHECK(!memcmp(&ref->context.v[r], &jit->context.v[r], sizeof(c64_vector128)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
+static void sha1_native_rvv_lowering(void) {
+	const uint32_t prog[] = {
+		0x5e280820u, /* sha1h s0, s1 (distinct) */
+		0x5e280821u, /* sha1h s1, s1 (d==n) */
+		0x5e043062u, /* sha1su0 v2.4s, v3.4s, v4.4s (distinct) */
+		0x5e043042u, /* sha1su0 v2.4s, v2.4s, v4.4s (d==n) */
+		0x5e023062u, /* sha1su0 v2.4s, v3.4s, v2.4s (d==m) */
+		0x5e023042u, /* sha1su0 v2.4s, v2.4s, v2.4s (d==n==m) */
+		0x5e2818a5u, /* sha1su1 v5.4s, v5.4s (d==n) */
+		0x5e2818c5u, /* sha1su1 v5.4s, v6.4s (distinct) */
+		0x5e090107u, /* sha1c q7, s8, v9.4s (distinct) */
+		0x5e091107u, /* sha1p q7, s8, v9.4s (distinct) */
+		0x5e092107u, /* sha1m q7, s8, v9.4s (distinct) */
+		0x5e0900e7u, /* sha1c q7, s7, v9.4s (d==n) */
+		0x5e071107u, /* sha1p q7, s8, v7.4s (d==m) */
+		0x5e082107u, /* sha1m q7, s8, v8.4s (n==m) */
+		0x5e0700e7u, /* sha1c q7, s7, v7.4s (d==n==m) */
+		0xd4200000u, /* brk #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	for (unsigned r = 0; r < 12; ++r) {
+		ref->context.v[r].lo =
+			UINT64_C(0x13579bdf2468ace0) ^ ((uint64_t)r * UINT64_C(0x9e3779b97f4a7c15));
+		ref->context.v[r].hi =
+			UINT64_C(0xfedcba9876543210) ^ ((uint64_t)r * UINT64_C(0xbf58476d1ce4e5b9));
+	}
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.va_mode = C64_VA_AUTO;
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.desktop = true;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 64});
+	c64_report_view j0 = c64_engine_run(jit, (c64_budget){true, 64});
+	C64_CHECK(r0.kind == j0.kind);
+	C64_CHECK(ref->context.pc.value == jit->context.pc.value);
+	for (unsigned r = 0; r < 12; ++r) {
+		C64_CHECK(ref->context.v[r].lo == jit->context.v[r].lo);
+		C64_CHECK(ref->context.v[r].hi == jit->context.v[r].hi);
+	}
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 void c64_test_rvv_fp_exec(void) {
+	fast_fp_vfrint_fcvt_and_ld1r_pin();
+	sha1_native_rvv_lowering();
 	fp_register_reads(false);
 	fp_register_reads(true);
 	scalar_load_stream(false, true);

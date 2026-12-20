@@ -103,6 +103,8 @@ void c64_gate_enter_shared(c64_process *p, c64_thread *t) {
 			return;
 		}
 		__atomic_store_n(&t->in_gate, 0u, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&p->gate_drain_seq, 1u, __ATOMIC_SEQ_CST);
+		(void)syscall(SYS_futex, &p->gate_drain_seq, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 		pthread_mutex_lock(&p->gate_writer_lock);
 		while (__atomic_load_n(&p->gate_writers, __ATOMIC_ACQUIRE) != 0)
 			pthread_cond_wait(&p->gate_cond, &p->gate_writer_lock);
@@ -112,14 +114,32 @@ void c64_gate_enter_shared(c64_process *p, c64_thread *t) {
 
 void c64_gate_leave_shared(c64_thread *t) {
 	c64_vm_gate_held = false;
-	if (t)
-		__atomic_store_n(&t->in_gate, 0u, __ATOMIC_RELEASE);
+	if (!t)
+		return;
+#ifdef C64_TSAN_ENABLED
+	__atomic_exchange_n(&t->in_gate, 0u, __ATOMIC_SEQ_CST);
+#else
+	__atomic_store_n(&t->in_gate, 0u, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+	c64_process *p = t->process;
+	if (p && __builtin_expect(__atomic_load_n(&p->gate_writers, __ATOMIC_ACQUIRE) != 0, 0)) {
+		__atomic_fetch_add(&p->gate_drain_seq, 1u, __ATOMIC_SEQ_CST);
+		(void)syscall(SYS_futex, &p->gate_drain_seq, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+	}
 }
 
 void c64_gate_exclusive(c64_process *p) {
 	pthread_mutex_lock(&p->gate_writer_lock);
 	__atomic_fetch_add(&p->gate_writers, 1u, __ATOMIC_SEQ_CST);
 	if (!__atomic_load_n(&p->vm->threaded, __ATOMIC_ACQUIRE)) {
+		c64_files_drain_retired(p);
+		return;
+	}
+	pthread_mutex_lock(&p->thread_lock);
+	bool only_self = !p->threads || (p->threads == c64_current_thread && !p->threads->next);
+	pthread_mutex_unlock(&p->thread_lock);
+	if (only_self) {
 		c64_files_drain_retired(p);
 		return;
 	}
@@ -131,6 +151,7 @@ void c64_gate_exclusive(c64_process *p) {
 		executing guest slices with SIGURG so long slices drain promptly. */
 	unsigned spins = 0;
 	for (;;) {
+		uint32_t seq = __atomic_load_n(&p->gate_drain_seq, __ATOMIC_ACQUIRE);
 		bool busy = false;
 		pthread_mutex_lock(&p->thread_lock);
 		for (c64_thread *t = p->threads; t; t = t->next) {
@@ -139,7 +160,7 @@ void c64_gate_exclusive(c64_process *p) {
 			if (__atomic_load_n(&t->in_gate, __ATOMIC_SEQ_CST) != 0) {
 				busy = true;
 				if (__atomic_load_n(&t->executing, __ATOMIC_ACQUIRE) &&
-					(spins == 0 || (spins & 7u) == 0))
+					(spins == 0 || (spins & 3u) == 0))
 					(void)pthread_kill(t->host, SIGURG);
 			}
 		}
@@ -149,11 +170,11 @@ void c64_gate_exclusive(c64_process *p) {
 			return;
 		}
 		++spins;
-		if (spins < 16) {
+		if (spins < 4) {
 			sched_yield();
 		} else {
-			struct timespec ts = {.tv_sec = 0, .tv_nsec = 200000};
-			nanosleep(&ts, nullptr);
+			struct timespec ts = {.tv_sec = 0, .tv_nsec = 100000};
+			(void)syscall(SYS_futex, &p->gate_drain_seq, FUTEX_WAIT_PRIVATE, seq, &ts, nullptr, 0);
 		}
 	}
 }
@@ -504,13 +525,17 @@ typedef struct {
 
 static const uint64_t C64_IDLE_JIT_TTL_NS = UINT64_C(30) * 1000000000u;
 
-static unsigned idle_jit_cap(unsigned live) {
+static unsigned idle_jit_cap(void) {
 	uint64_t avail = c64_host_memory_available();
 	if (avail && avail < (UINT64_C(512) << 20))
 		return 1;
-	if ((avail && avail < (UINT64_C(2) << 30)) || live <= 2)
+	if (avail && avail < (UINT64_C(2) << 30))
 		return 2;
-	return 4;
+	if (avail && avail < (UINT64_C(4) << 30))
+		return 4;
+	if (avail && avail < (UINT64_C(8) << 30))
+		return 8;
+	return 16;
 }
 
 static unsigned jit_pool_evict_stale(c64_process *p, uint64_t now_ns, c64_jit *reclaim[16],
@@ -596,8 +621,7 @@ static void *worker(void *opaque) {
 		wj->recompile_source = 0;
 		wj->recompile_epoch = 0;
 	}
-	unsigned cur_live = __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED);
-	unsigned pool_cap = idle_jit_cap(cur_live > 1 ? cur_live - 1 : 0);
+	unsigned pool_cap = idle_jit_cap();
 	uint64_t now_ns = c64_monotonic_ns();
 	c64_jit *reclaim[16];
 	unsigned reclaim_n = 0;
@@ -616,7 +640,8 @@ static void *worker(void *opaque) {
 		while (p->jit_pool_count > pool_cap && reclaim_n < 16u)
 			reclaim[reclaim_n++] = p->jit_pool[--p->jit_pool_count];
 	}
-	c64_engine_destroy(t->engine);
+	c64_engine *dead_engine = t->engine;
+	t->engine = nullptr;
 	c64_desktop_clear_pending(t);
 	free(t);
 	c64_current_thread = nullptr;
@@ -638,6 +663,7 @@ static void *worker(void *opaque) {
 	}
 	pthread_cond_broadcast(&p->thread_cond);
 	pthread_mutex_unlock(&p->thread_lock);
+	c64_engine_destroy(dead_engine);
 	for (unsigned ri = 0; ri < reclaim_n; ++ri)
 		c64_jit_destroy(reclaim[ri]);
 	if (reclaim_n)
@@ -829,7 +855,8 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		uint64_t gated = timing ? c64_monotonic_ns() : 0;
 		pthread_mutex_lock(&p->thread_lock);
 		c64_backend *backend = cur->engine->jit ? cur->engine->jit->backend : nullptr;
-		bool restart_pool = backend && backend->pool;
+		bool pool_paused = backend && backend->pool && c64_pool_prefork(backend->pool);
+		bool restart_pool = backend && backend->pool && !pool_paused;
 		if (restart_pool) {
 			c64_pool_close(backend->pool);
 			backend->pool = nullptr;
@@ -869,6 +896,11 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		}
 		int fork_error = errno;
 		c64_jit_pool_postfork(pid == 0);
+		if (pool_paused) {
+			c64_pool_postfork(backend->pool, pid == 0);
+			if (pid == 0)
+				backend->pool = nullptr;
+		}
 		if (pid != 0)
 			c64_memo_postfork_parent();
 		if (pid == 0) {

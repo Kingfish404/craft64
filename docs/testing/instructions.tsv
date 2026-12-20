@@ -932,18 +932,18 @@ D1	neon.sqabs.16b	0	4e207820	-	SQABS_NEG	helper	-	-	236d262ad3a9ecfae8eb37b2f2e7
 D1	neon.sqabs.scalar.d	0	5ee07820	-	SQABS_NEG	helper	-	-	fc2f21c6b878ca9c557e9c2b6b0a3229dfe6ef5042f741589a2648c9acaed7ea
 D1	neon.sqadd.2s	0	0ea00c20	-	UQADD_SUB	RVV eligible / GC helper	-	-	079420cf6d56500c6c76958fd78319f8f59916f6b36c7c329e46f46982962c0f
 D1	neon.sqadd.scalar.d	0	5ee20c20	-	UQADD_SUB	RVV eligible / GC helper	-	-	2ebbf9002c44d51a572720cbdd54f0c15360feb3a5d34298de2ac097de488c51
-D1	neon.sqdmlal.2d.sat	0	0ea29020	-	SQDMULL	helper	-	-	7950997abd4009b011d4d68ab6358cbb28c60357580ad5272162769a1f70c416
+D1	neon.sqdmlal.2d.sat	0	0ea29020	-	SQDMULL	RVV eligible / GC helper	-	-	7950997abd4009b011d4d68ab6358cbb28c60357580ad5272162769a1f70c416
 D1	neon.sqdmlal.elem.scalar.d	0	5fa23020	-	SQDMULL_ELEM	helper	-	-	c5e5403adc010913c0ca3a106d2eef9069aedc062cb4efbd89f878ec4ca483fe
-D1	neon.sqdmlsl.4s	0	0e62b020	-	SQDMULL	helper	-	-	3e5e178365d4d900d8f47260a4cc2b9147f39fc783a23bbb997bd5cd9a503420
-D1	neon.sqdmlsl.elem.2d	0	0fa27020	-	SQDMULL_ELEM	helper	-	-	bded07196e9632c21b5de5cf88796d7773686cd39215b3b48dfbe143439bf532
+D1	neon.sqdmlsl.4s	0	0e62b020	-	SQDMULL	RVV eligible / GC helper	-	-	3e5e178365d4d900d8f47260a4cc2b9147f39fc783a23bbb997bd5cd9a503420
+D1	neon.sqdmlsl.elem.2d	0	0fa27020	-	SQDMULL_ELEM	RVV eligible / GC helper	-	-	bded07196e9632c21b5de5cf88796d7773686cd39215b3b48dfbe143439bf532
 D1	neon.sqdmlsl.scalar.d.min	0	5ea2b020	-	SQDMULL	helper	-	-	8f9d9cfc2a7e49e797891d08ad92b265caa688280fb681d301b5af422e7de326
 D1	neon.sqdmulh.4h	0	0e62b420	-	QDMULH	RVV eligible / GC helper	-	-	25dbc43980f34239a0198798064841fe52b859a1fa525c15b956ece9a4afd4e5
 D1	neon.sqdmulh.elem.8h	0	4f52c820	-	QDMULH_ELEM	RVV eligible / GC helper	-	-	88042dc4966466ae63bf17d0cc5cf251590e47e900e7a9c48e67f1b5e6813e78
 D1	neon.sqdmulh.scalar.elem.h	0	5f62c020	-	QDMULH_ELEM	helper	-	-	f9dcbb52fcfb010f7ca76694c60b51541b269f238ebc82e16d4236c3081af9db
 D1	neon.sqdmulh.scalar.h	0	5e62b420	-	QDMULH	helper	-	-	02807384daabbe5b7925ea24bed4c48453c8dcae676902ac68083a6333360bc8
-D1	neon.sqdmull2.2d	0	4ea2d020	-	SQDMULL	helper	-	-	97c849f3cae1f79844feeda742e21bb9c7a6093384d926c06280678ad74e6bd3
-D1	neon.sqdmull.4s	0	0e62d020	-	SQDMULL	helper	-	-	fbf89506ada3cd0551809095edbc51644ce160991528c0f55f0d0b1964823cc8
-D1	neon.sqdmull.elem.4s	0	0f62b020	-	SQDMULL_ELEM	helper	-	-	a49295158d7776319ec36ef71ceab27297a9fc97aec56d4ee3b0238ce9172755
+D1	neon.sqdmull2.2d	0	4ea2d020	-	SQDMULL	RVV eligible / GC helper	-	-	97c849f3cae1f79844feeda742e21bb9c7a6093384d926c06280678ad74e6bd3
+D1	neon.sqdmull.4s	0	0e62d020	-	SQDMULL	RVV eligible / GC helper	-	-	fbf89506ada3cd0551809095edbc51644ce160991528c0f55f0d0b1964823cc8
+D1	neon.sqdmull.elem.4s	0	0f62b020	-	SQDMULL_ELEM	RVV eligible / GC helper	-	-	a49295158d7776319ec36ef71ceab27297a9fc97aec56d4ee3b0238ce9172755
 D1	neon.sqdmull.scalar.d	0	5ea2d020	-	SQDMULL	helper	-	-	fc25f030125b5f35c94366316548680c68161e49a0b1c00be58762a38548813f
 D1	neon.sqneg.4s	0	6ea07820	-	SQABS_NEG	helper	-	-	b41e33dec0cc09f2d224704b10526531436e7cd3289dd987642f60c8a2f01246
 D1	neon.sqneg.scalar.b	0	7e207820	-	SQABS_NEG	helper	-	-	b1d82b7b0a5c377db2756f03a9478f91cfdd2b026fc23515d25f03969ebb0f5d
@@ -954,10 +954,10 @@ D1	neon.sqrdmulh.scalar.s	0	7ea2b420	-	QDMULH	helper	-	-	ad96279835e351f28bb6fcd
 D1	neon.sqrshrn.scalar.b	0	5f0d9c20	-	QSHRN	helper	-	-	97ca9416006bdaae617540e48c3e541e8810362d319a1c446925591a984f188e
 D1	neon.sqrshrun.2s	0	2f398c20	-	QSHRN	RVV eligible / GC helper	-	-	24ac94d85b79d1abf23455cf0f754c69cfa04401daa23a6ca2c91f09f4018c19
 D1	neon.sqrshrun.scalar.h	0	7f1d8c20	-	QSHRN	helper	-	-	cf6561c94973e692c91d05049b47ae4fd95eb417da5039a1c64d5266063cff76
-D1	neon.sqshl.8b	0	0e224c20	-	QSHL	helper	-	-	a64501690723fe56c038acab168522f27bce7fdf3fd1261f65ae26a7d9d49e12
-D1	neon.sqshl.imm.8b	0	0f0b7420	-	QSHL_IMM	helper	-	-	ba91d0d16fa95a7373b00ea3a7c5e70cdf07722b3f81e07f48ca37f32b3c1f69
+D1	neon.sqshl.8b	0	0e224c20	-	QSHL	RVV eligible / GC helper	-	-	a64501690723fe56c038acab168522f27bce7fdf3fd1261f65ae26a7d9d49e12
+D1	neon.sqshl.imm.8b	0	0f0b7420	-	QSHL_IMM	RVV eligible / GC helper	-	-	ba91d0d16fa95a7373b00ea3a7c5e70cdf07722b3f81e07f48ca37f32b3c1f69
 D1	neon.sqshl.scalar.b	0	5e224c20	-	QSHL	helper	-	-	bf990ddd338eab8a74c24946fd4207557c6c83708dc22f22e0970f43fba12a87
-D1	neon.sqshlu.imm.2d	0	6f476420	-	QSHL_IMM	helper	-	-	f9c7bee3988bf3d5afae363c13f7e937bc892ada70b082ace94ac3857c14d5f2
+D1	neon.sqshlu.imm.2d	0	6f476420	-	QSHL_IMM	RVV eligible / GC helper	-	-	f9c7bee3988bf3d5afae363c13f7e937bc892ada70b082ace94ac3857c14d5f2
 D1	neon.sqshrn.8b	0	0f0d9420	-	QSHRN	RVV eligible / GC helper	-	-	d5cac9005f716bdc2d9f25fb325e4296fd6f9180ed39d7dfcc3f68baec510078
 D1	neon.sqshrn.scalar.h	0	5f199420	-	QSHRN	helper	-	-	1bcb866d3371723668ebe217b78698a8f5aa94c376d88a54941260021e42a16c
 D1	neon.sqshrn.scalar.s	0	5f3d9420	-	QSHRN	helper	-	-	8cb3b4d8be8521f4dbc17178614d586aba8154aa8f98e453a9bbd7ba7b5ef6c1
@@ -1004,11 +1004,11 @@ D1	neon.umull2.43	0	6ea3c022	-	UMULL	RVV eligible / GC helper	-	-	b26b7f047988f1
 D1	neon.umull.42	0	2e23c022	-	UMULL	RVV eligible / GC helper	-	-	2f3c19daa151f0f25c3766de42f1b32709f97b34c8342bfc905590ccf2949382
 D1	neon.uqadd.1	0	2e230cd2	-	UQADD_SUB	RVV eligible / GC helper	-	-	bbffbfa666f302915b4ef6a4ec30de8fdeae6b907c04fe1ab1af0833299f0623
 D1	neon.uqadd.scalar.s	0	7ea20c20	-	UQADD_SUB	RVV eligible / GC helper	-	-	36bfbbe41f09e5da7039857ef8babc36b6e89305f2227174d8b96d3d826c253d
-D1	neon.uqrshl.4s	0	6ea25c20	-	QSHL	helper	-	-	5fb4d40f2dae1a21aa752ae39d0557fe3e913ee10b2c9cd5d9f8538918188f0e
+D1	neon.uqrshl.4s	0	6ea25c20	-	QSHL	RVV eligible / GC helper	-	-	5fb4d40f2dae1a21aa752ae39d0557fe3e913ee10b2c9cd5d9f8538918188f0e
 D1	neon.uqrshl.scalar.d	0	7ee25c20	-	QSHL	helper	-	-	0b5ff3bd4aa15a1904bc4a29ca1a0e9cdefc9b95f89790231bbb482ed179d7af
 D1	neon.uqrshrn2.8h	0	6f1b9c20	-	QSHRN	RVV eligible / GC helper	-	-	eae3c3982f92432ee4bab26e2a6ab0a5bcb97c87dd38f436ee9a6c8798e28f7a
 D1	neon.uqrshrn.scalar.s	0	7f3d9c20	-	QSHRN	helper	-	-	fb9f55d79ea70c4ad445a77e281a1e58906829ec47b1720374202018752e366d
-D1	neon.uqshl.imm.4s	0	6f257420	-	QSHL_IMM	helper	-	-	d9a72e3e88c6973c5ffb1e051a3b02c6906e26750a7f4baf46e8bd83fd30689f
+D1	neon.uqshl.imm.4s	0	6f257420	-	QSHL_IMM	RVV eligible / GC helper	-	-	d9a72e3e88c6973c5ffb1e051a3b02c6906e26750a7f4baf46e8bd83fd30689f
 D1	neon.uqshl.scalar.d	0	7f477420	-	QSHL_IMM_SCALAR	helper	-	-	bea02b3ec74a625116fabfd80cdf282ded53ffefe50dbe612783aaed3f5459a7
 D1	neon.uqshrn.scalar.b	0	7f0c9420	-	QSHRN	helper	-	-	b4240d680ad5a3883e7f5cbc619df9a6dd70e37c27a563cfa6fa6d1b10718e00
 D1	neon.uqsub.2	0	2e212c00	-	UQADD_SUB	RVV eligible / GC helper	-	-	b46fccf19c330440cd1b99d0bf7823a764def29ae86470d2a71827c059f9070b
