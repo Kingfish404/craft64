@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -554,3 +555,273 @@ def rebuild_binfmt_profiles(cache_home, records, load_manifest_fn, resolve_plan_
 	tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
 	os.replace(tmp, out_path)
 	return len(written_sections), str(out_path)
+
+
+def _virgl_use_fork_mode():
+	override = os.environ.get("CRAFT64_VIRGL_FORK", "auto").strip().lower()
+	if override in ("1", "yes", "true"):
+		return True
+	if override in ("0", "no", "false"):
+		return False
+	for base in (Path("/usr/lib"), Path("/usr/lib/riscv64-linux-gnu"), Path("/usr/lib/x86_64-linux-gnu")):
+		cand = base / "libvirglrenderer.so.1"
+		if cand.is_symlink():
+			m = re.match(r"^libvirglrenderer\.so\.1\.([0-9]+)\.", cand.resolve().name)
+			if m:
+				return int(m.group(1)) < 9
+	return False
+
+
+def ensure_virgl_server():
+	explicit = os.environ.get("CRAFT64_GPU_MODE", "").strip()
+	if explicit and explicit != "virgl":
+		return False
+	sock = Path(os.environ.get("CRAFT64_VIRGL_SOCKET") or "/tmp/.virgl_test")
+	if sock.exists():
+		return True
+	node = os.environ.get("CRAFT64_VIRGL_RENDERNODE") or "/dev/dri/renderD128"
+	srv = shutil.which("virgl_test_server")
+	if not srv or not os.access(node, os.R_OK | os.W_OK):
+		return False
+	args = [srv]
+	if not _virgl_use_fork_mode():
+		args += ["--no-fork", "--multi-clients"]
+	args += ["--use-egl-surfaceless", "--rendernode", node, "--socket-path", str(sock), "--use-gles"]
+	log_path = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "craft64-virgl-server.log"
+	try:
+		with open(log_path, "ab") as lf:
+			subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+	except OSError:
+		return False
+	for _ in range(15):
+		if sock.exists():
+			return True
+		time.sleep(0.05)
+	return sock.exists()
+
+
+def _desktop_quote(arg):
+	needs = any(c in arg for c in ' \t\n"\'\\><~|&;$*?#()`')
+	if not needs:
+		return arg
+	escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+	return f'"{escaped}"'
+
+
+def _sanitize_shortcut_name(name):
+	cleaned = "".join(c if c.isalnum() or c in "-_." else "-" for c in name.strip())
+	cleaned = "-".join(part for part in cleaned.split("-") if part)
+	if not cleaned:
+		cleaned = "App"
+	if not cleaned.endswith(".desktop"):
+		cleaned += ".desktop"
+	return cleaned
+
+
+def trust_desktop_files(paths):
+	existing = [str(p) for p in paths if Path(p).is_file()]
+	if not existing:
+		return
+	for p in existing:
+		try:
+			os.chmod(p, 0o755)
+		except OSError:
+			pass
+	gio = shutil.which("gio")
+	if gio:
+		env = dict(os.environ)
+		if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+			sock = f"/run/user/{os.getuid()}/bus"
+			if os.path.exists(sock):
+				env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={sock}"
+		for p in existing:
+			subprocess.run([gio, "set", "-t", "string", p, "metadata::trust", "true"],
+				env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+			subprocess.run([gio, "set", "-t", "string", p, "metadata::trusted", "true"],
+				env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+	for p in existing:
+		try:
+			Path(p).touch(exist_ok=True)
+		except OSError:
+			pass
+
+
+def _refresh_desktop_caches(data_home):
+	hicolor = data_home / "icons/hicolor"
+	apps_dir = data_home / "applications"
+	gtk_cache = shutil.which("gtk-update-icon-cache")
+	if gtk_cache and hicolor.is_dir():
+		subprocess.run([gtk_cache, "-f", "-t", str(hicolor)],
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+	update_db = shutil.which("update-desktop-database")
+	if update_db and apps_dir.is_dir():
+		subprocess.run([update_db, str(apps_dir)],
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def _install_icon(app_id, icon_src, data_home):
+	managed = []
+	if not icon_src:
+		return "", managed
+	src = Path(icon_src)
+	if not src.is_file():
+		return "", managed
+	suffix = src.suffix.lower()
+	if suffix == ".svg":
+		targets = [data_home / "icons/hicolor/scalable/apps" / f"craft64-{app_id}.svg"]
+	else:
+		ext = suffix if suffix in (".png", ".xpm") else ".png"
+		targets = [
+			data_home / "icons/hicolor/256x256/apps" / f"craft64-{app_id}{ext}",
+			data_home / "icons/hicolor/128x128/apps" / f"craft64-{app_id}{ext}",
+		]
+	primary = ""
+	for dst in targets:
+		dst.parent.mkdir(parents=True, exist_ok=True)
+		shutil.copy2(src, dst)
+		os.chmod(dst, 0o644)
+		managed.append(str(dst))
+		if not primary:
+			primary = str(dst)
+	return primary, managed
+
+
+def _format_exec_prefix(exec_prefix):
+	if isinstance(exec_prefix, (list, tuple)):
+		return " ".join(_desktop_quote(str(a)) for a in exec_prefix)
+	return _desktop_quote(str(exec_prefix))
+
+
+def _build_desktop_text(manifest, exec_prefix, icon_path):
+	app_id = manifest["id"]
+	name = manifest["name"]
+	ui = manifest.get("ui", "gui")
+	wm_class = manifest.get("wm_class")
+	categories = manifest.get("categories") or ["Utility"]
+	mime_types = manifest.get("mime_types") or []
+	components = manifest.get("components") or {}
+
+	quoted_cmd = _format_exec_prefix(exec_prefix)
+	exec_line = f"{quoted_cmd} run {_desktop_quote(app_id)}"
+	if ui != "terminal":
+		exec_line += " -- %U"
+
+	actions = []
+	action_blocks = []
+	for comp_key, comp_cfg in components.items():
+		if comp_key == manifest.get("default_component"):
+			continue
+		act_id = "Comp-" + "".join(c if c.isalnum() or c == "-" else "-" for c in comp_key)
+		label = comp_cfg.get("label") or comp_key
+		actions.append(act_id)
+		action_blocks.append(
+			f"\n[Desktop Action {act_id}]\n"
+			f"Name={label}\n"
+			f"Exec={quoted_cmd} run {_desktop_quote(app_id)} --component {_desktop_quote(comp_key)} -- %U\n"
+		)
+
+	actions.extend(["Restart", "Quit"])
+	action_blocks.append(
+		f"\n[Desktop Action Restart]\n"
+		f"Name=Restart {name}\n"
+		f"Exec={quoted_cmd} restart {_desktop_quote(app_id)}\n"
+	)
+	action_blocks.append(
+		f"\n[Desktop Action Quit]\n"
+		f"Name=Quit {name} Completely\n"
+		f"Exec={quoted_cmd} quit {_desktop_quote(app_id)}\n"
+	)
+
+	lines = [
+		"[Desktop Entry]",
+		"Type=Application",
+		"Version=1.5",
+		f"Name={name}",
+		f"Exec={exec_line}",
+		f"Terminal={'true' if ui == 'terminal' else 'false'}",
+		f"Categories={';'.join(categories)};",
+	]
+	if icon_path:
+		lines.append(f"Icon={icon_path}")
+	if wm_class:
+		lines.append(f"StartupWMClass={wm_class}")
+	if mime_types:
+		lines.append(f"MimeType={';'.join(mime_types)};")
+	lines.append(f"Actions={';'.join(actions)};")
+	return "\n".join(lines) + "\n" + "".join(action_blocks)
+
+
+def register_desktop(manifest, app_dir, exec_prefix, data_home, create_shortcut=True):
+	if manifest.get("ui", "gui") == "cli":
+		return []
+	data_home = Path(data_home)
+	managed = []
+
+	icon_rel = manifest.get("icon")
+	icon_src = str((Path(app_dir) / icon_rel).resolve()) if icon_rel else ""
+	icon_path, icon_files = _install_icon(manifest["id"], icon_src, data_home)
+	managed.extend(icon_files)
+
+	desktop_name = manifest.get("desktop_file") or f"craft64-{manifest['id']}.desktop"
+	if not desktop_name.endswith(".desktop"):
+		desktop_name += ".desktop"
+	apps_dir = data_home / "applications"
+	apps_dir.mkdir(parents=True, exist_ok=True)
+	desktop_path = apps_dir / desktop_name
+	desktop_path.write_text(_build_desktop_text(manifest, exec_prefix, icon_path), encoding="utf-8")
+	os.chmod(desktop_path, 0o755)
+	managed.append(str(desktop_path))
+
+	desktop_dir = Path.home() / "Desktop"
+	if create_shortcut and desktop_dir.is_dir():
+		shortcut_name = manifest.get("shortcut") or _sanitize_shortcut_name(manifest["name"])
+		if not shortcut_name.endswith(".desktop"):
+			shortcut_name += ".desktop"
+		shortcut_path = desktop_dir / shortcut_name
+		shutil.copy2(desktop_path, shortcut_path)
+		trust_desktop_files([shortcut_path])
+		managed.append(str(shortcut_path))
+
+	_refresh_desktop_caches(data_home)
+	return managed
+
+
+def unregister_files(files, data_home):
+	removed = []
+	for raw in files:
+		p = Path(raw)
+		if p.is_file() or p.is_symlink():
+			try:
+				p.unlink()
+				removed.append(str(p))
+			except OSError:
+				pass
+	_refresh_desktop_caches(Path(data_home))
+	return removed
+
+
+def register_apk_mime_handler(exec_prefix, data_home):
+	data_home = Path(data_home)
+	apps_dir = data_home / "applications"
+	apps_dir.mkdir(parents=True, exist_ok=True)
+	handler = apps_dir / "craft64-apk-handler.desktop"
+	text = (
+		"[Desktop Entry]\n"
+		"Type=Application\n"
+		"Version=1.5\n"
+		"Name=CRaft64 Android APK Installer\n"
+		f"Exec={_format_exec_prefix(exec_prefix)} install %f\n"
+		"MimeType=application/vnd.android.package-archive;\n"
+		"NoDisplay=true\n"
+		"Terminal=false\n"
+	)
+	handler.write_text(text, encoding="utf-8")
+	os.chmod(handler, 0o755)
+	_refresh_desktop_caches(data_home)
+	xdg_mime = shutil.which("xdg-mime")
+	if xdg_mime:
+		subprocess.run(
+			[xdg_mime, "default", "craft64-apk-handler.desktop", "application/vnd.android.package-archive"],
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+		)
+	return str(handler)

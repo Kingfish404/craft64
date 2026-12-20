@@ -6,7 +6,7 @@
 		deb: [
 			"# Install Debian package (rv64gc, rva22, or rva23)",
 			"sudo apt install ./craft64*_riscv64.deb",
-			"craft64-binfmt status"
+			"craft64 binfmt status"
 		].join("\n"),
 		container: [
 			"# Register craft64-static (POCF) once, then run rootless ARM64 containers",

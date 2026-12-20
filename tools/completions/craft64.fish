@@ -1,4 +1,4 @@
-# Fish completion for craft64, craft64-app, craft64-shell and craft64-binfmt.
+# Fish completion for craft64 (including app, shell and binfmt subcommands).
 # Reads apps.tsv directly without invoking Python.
 
 function __craft64_tsv_path
@@ -62,7 +62,7 @@ complete -c craft64-app -n "__fish_use_subcommand" -a "$app_actions"
 complete -c craft64-app -n "__fish_seen_subcommand_from run info status quit restart upgrade unregister uninstall validate" -a "(__craft64_app_ids)"
 complete -c craft64-app -n "__fish_seen_subcommand_from run" -l component -xa "(__craft64_app_components)"
 
-# craft64 shell / craft64-shell
+# craft64 shell
 set -l shell_envs linux android darwin container
 complete -c craft64 -n "__fish_seen_subcommand_from shell; and not __fish_seen_subcommand_from $shell_envs" -a "$shell_envs"
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -s c -r -d "Run shell command string"
@@ -78,9 +78,7 @@ complete -c craft64 -n "__fish_seen_subcommand_from shell" -l hold -d "Wait for 
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l gui -d "Auto-configure X11 DISPLAY and graphics thunks"
 complete -c craft64 -n "__fish_seen_subcommand_from shell" -l title -r -d "Window title for GUI launches"
 
-complete -c craft64-shell -n "__fish_use_subcommand" -a "$shell_envs"
-
-# craft64 binfmt / craft64-binfmt
+# craft64 binfmt
 set -l binfmt_cmds print systemd-conf status register reload unregister verify
 complete -c craft64 -n "__fish_seen_subcommand_from binfmt; and not __fish_seen_subcommand_from $binfmt_cmds" -a "$binfmt_cmds"
 complete -c craft64 -n "__fish_seen_subcommand_from binfmt" -l interpreter -r -d "Absolute path to craft64"
@@ -91,5 +89,3 @@ complete -c craft64 -n "__fish_seen_subcommand_from binfmt" -l all -d "Target EL
 complete -c craft64 -n "__fish_seen_subcommand_from binfmt" -l flags -xa "POCF POC PO OCF" -d "binfmt_misc flags"
 complete -c craft64 -n "__fish_seen_subcommand_from binfmt" -l systemd -d "Install or remove systemd-binfmt drop-in"
 complete -c craft64 -n "__fish_seen_subcommand_from binfmt" -l disable-competing -d "Disable competing AArch64 handlers"
-
-complete -c craft64-binfmt -n "__fish_use_subcommand" -a "$binfmt_cmds"

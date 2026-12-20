@@ -200,7 +200,7 @@ def build_notes(version, calver, tag, prev_tag, repo, commits, sha_login, email_
 		"```sh",
 		"sha256sum --strict -c SHA256SUMS --ignore-missing",
 		f"sudo apt install ./craft64_{version}_riscv64.deb",
-		"craft64-binfmt status",
+		"craft64 binfmt status",
 		"```",
 	]
 

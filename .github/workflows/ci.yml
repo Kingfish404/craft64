@@ -69,12 +69,12 @@ jobs:
           make install DESTDIR="$stage" PREFIX=/usr
           test -x "$stage/usr/bin/craft64"
           test -x "$stage/usr/bin/craft64-compiler-worker"
-          test -x "$stage/usr/bin/craft64-binfmt"
+          test -x "$stage/usr/libexec/craft64/craft64-app"
           test -f "$stage/usr/lib/libcraft64.a"
           test -f "$stage/usr/lib/pkgconfig/craft64.pc"
           test -f "$stage/usr/lib/binfmt.d/craft64-aarch64.conf"
           PKG_CONFIG_PATH="$stage/usr/lib/pkgconfig" pkg-config --cflags --libs craft64
-          "$stage/usr/bin/craft64-binfmt" systemd-conf --interpreter /usr/bin/craft64 --flags POCF | grep -q ':craft64-aarch64:M:'
+          "$stage/usr/bin/craft64" binfmt systemd-conf --interpreter /usr/bin/craft64 --flags POCF | grep -q ':craft64-aarch64:M:'
           make uninstall DESTDIR="$stage" PREFIX=/usr
           test ! -e "$stage/usr/bin/craft64"
           rm -rf "$stage"

@@ -1,4 +1,4 @@
-# Bash completion for craft64, craft64-app, craft64-shell and craft64-binfmt.
+# Bash completion for craft64 (including app, shell and binfmt subcommands).
 # Reads apps.tsv and runtime instance ledgers directly in pure shell (no Python).
 
 _craft64_tsv_path() {
@@ -231,15 +231,5 @@ _craft64_app_standalone() {
 	_craft64_complete_app "${COMP_WORDS[COMP_CWORD]:-}" "${COMP_WORDS[COMP_CWORD - 1]:-}" 1
 }
 
-_craft64_shell_standalone() {
-	_craft64_complete_shell "${COMP_WORDS[COMP_CWORD]:-}" "${COMP_WORDS[COMP_CWORD - 1]:-}" 1
-}
-
-_craft64_binfmt_standalone() {
-	_craft64_complete_binfmt "${COMP_WORDS[COMP_CWORD]:-}" "${COMP_WORDS[COMP_CWORD - 1]:-}" 1
-}
-
 complete -F _craft64 craft64
 complete -F _craft64_app_standalone craft64-app
-complete -F _craft64_shell_standalone craft64-shell
-complete -F _craft64_binfmt_standalone craft64-binfmt

@@ -92,6 +92,26 @@ filter_ld_library_path() {
 	printf '%s' "$out"
 }
 
+filter_vk_layers() {
+	local raw="$1"
+	local out="" seg
+	local IFS=":"
+	for seg in $raw; do
+		[[ -z "$seg" ]] && continue
+		case "$seg" in
+		VK_LAYER_VALVE_*)
+			continue
+			;;
+		esac
+		if [[ -n "$out" ]]; then
+			out="${out}:${seg}"
+		else
+			out="$seg"
+		fi
+	done
+	printf '%s' "$out"
+}
+
 run_native_x86() {
 	local runner_path="$1"
 	local x86_rootfs="$2"
@@ -108,7 +128,7 @@ run_native_x86() {
 	local kind
 	kind=$(detect_runner_kind "$runner_path")
 
-	# 1. Strip ARM64 LD_LIBRARY_PATH pollution and incompatible host LD_PRELOAD.
+	# 1. Strip ARM64 LD_LIBRARY_PATH, Vulkan ICD/layer pollution, and incompatible host LD_PRELOAD.
 	local filtered_ld=""
 	if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
 		filtered_ld=$(filter_ld_library_path "$LD_LIBRARY_PATH")
@@ -117,14 +137,36 @@ run_native_x86() {
 		export CRAFT64_ORIG_LD_PRELOAD="${CRAFT64_ORIG_LD_PRELOAD:-$LD_PRELOAD}"
 		unset LD_PRELOAD
 	fi
+	local vk_var vk_cur vk_clean
+	for vk_var in VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_DRIVER_FILES VK_LAYER_PATH VK_ADD_LAYER_PATH; do
+		vk_cur="${!vk_var:-}"
+		if [[ -n "$vk_cur" ]]; then
+			vk_clean=$(filter_ld_library_path "$vk_cur")
+			if [[ -n "$vk_clean" ]]; then
+				export "$vk_var=$vk_clean"
+			else
+				unset "$vk_var"
+			fi
+		fi
+	done
+	if [[ -n "${VK_INSTANCE_LAYERS:-}" ]]; then
+		vk_clean=$(filter_vk_layers "$VK_INSTANCE_LAYERS")
+		if [[ -n "$vk_clean" ]]; then
+			export VK_INSTANCE_LAYERS="$vk_clean"
+		else
+			unset VK_INSTANCE_LAYERS
+		fi
+	fi
+	# Prevent libdbus assertion warnings (e.g. SDL3 RTKit/DBus probes under box64) from calling abort().
+	export DBUS_FATAL_WARNINGS="${DBUS_FATAL_WARNINGS:-0}"
 
-	# 2. Force X11 SDL driver under X11/VNC sessions (prevents SDL2 Wayland probe failures in MonoGame/FNA).
+	# 2. Force X11 SDL driver under X11/VNC sessions (prevents SDL2/SDL3 Wayland probe failures in MonoGame/FNA).
 	if [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
 		export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
 		export SDL_VIDEO_DRIVER="${SDL_VIDEO_DRIVER:-x11}"
 	fi
 
-	# 3. Select GPU mode (auto prefers live craft64-virgl-server socket).
+	# 3. Select GPU mode (auto prefers a live virgl_test_server socket).
 	local sock="${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
 	if [[ "$gpu_mode" == "auto" ]]; then
 		if [[ -S "$sock" ]]; then
@@ -142,6 +184,10 @@ run_native_x86() {
 		export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
 		export MESA_GLSL_VERSION_OVERRIDE="${MESA_GLSL_VERSION_OVERRIDE:-330}"
 		export MESA_GLES_VERSION_OVERRIDE="${MESA_GLES_VERSION_OVERRIDE:-3.2}"
+		# virgl_test_server (--use-gles) accelerates OpenGL/GLES via virpipe, not Vulkan WSI.
+		# Steer FNA3D and SDL3 GPU away from host Vulkan (which fails vkCreateSwapchainKHR on VNC/PowerVR).
+		export FNA3D_FORCE_DRIVER="${FNA3D_FORCE_DRIVER:-OpenGL}"
+		export SDL_GPU_DRIVER="${SDL_GPU_DRIVER:-opengl}"
 		unset MESA_LOADER_DRIVER_OVERRIDE || true
 		;;
 	native)
@@ -152,6 +198,8 @@ run_native_x86() {
 		export LIBGL_ALWAYS_SOFTWARE=1
 		export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
 		export MESA_LOADER_DRIVER_OVERRIDE=swrast
+		export FNA3D_FORCE_DRIVER="${FNA3D_FORCE_DRIVER:-OpenGL}"
+		export SDL_GPU_DRIVER="${SDL_GPU_DRIVER:-opengl}"
 		;;
 	*)
 		echo "craft64-steam-compat: unknown GPU mode: $gpu_mode" >&2
@@ -159,10 +207,26 @@ run_native_x86() {
 		;;
 	esac
 
-	# 3. Runner-specific environment setup.
+	# 4. Runner-specific environment setup.
+	local target_dir=""
+	local target_libs=""
+	if [[ -e "$1" ]]; then
+		target_dir=$(cd "$(dirname "$1")" 2>/dev/null && pwd || true)
+		if [[ -n "$target_dir" ]]; then
+			local cand_dir
+			for cand_dir in "$target_dir" "$target_dir/lib64" "$target_dir/lib"; do
+				if [[ -d "$cand_dir" ]] && compgen -G "$cand_dir/*.so*" >/dev/null 2>&1; then
+					target_libs="${target_libs:+${target_libs}:}${cand_dir}"
+				fi
+			done
+		fi
+	fi
 	export CRAFT64_X86_64_RUNNER="$runner_path"
 	if [[ "$kind" == "box64" ]]; then
-		local box_ld="${BOX64_LD_LIBRARY_PATH:-}"
+		local box_ld=""
+		[[ -n "$target_libs" ]] && box_ld="$target_libs"
+		[[ -n "$filtered_ld" ]] && box_ld="${box_ld:+${box_ld}:}${filtered_ld}"
+		[[ -n "${BOX64_LD_LIBRARY_PATH:-}" ]] && box_ld="${box_ld:+${box_ld}:}${BOX64_LD_LIBRARY_PATH}"
 		local extra_dir
 		for extra_dir in "$HOME/.steam/sdk64" "$HOME/.steam/sdk32" \
 			"${x86_rootfs:+$x86_rootfs/usr/lib/x86_64-linux-gnu}" \
@@ -171,9 +235,6 @@ run_native_x86() {
 				box_ld="${box_ld:+${box_ld}:}${extra_dir}"
 			fi
 		done
-		if [[ -n "$filtered_ld" ]]; then
-			box_ld="${box_ld:+${box_ld}:}${filtered_ld}"
-		fi
 		if [[ -n "$box_ld" ]]; then
 			export BOX64_LD_LIBRARY_PATH="$box_ld"
 		fi
@@ -184,8 +245,11 @@ run_native_x86() {
 		export BOX64_DYNAREC="${BOX64_DYNAREC:-1}"
 		export BOX64_LOG="${BOX64_LOG:-0}"
 	else
-		if [[ -n "$filtered_ld" ]]; then
-			export LD_LIBRARY_PATH="$filtered_ld"
+		local merged_ld=""
+		[[ -n "$target_libs" ]] && merged_ld="$target_libs"
+		[[ -n "$filtered_ld" ]] && merged_ld="${merged_ld:+${merged_ld}:}${filtered_ld}"
+		if [[ -n "$merged_ld" ]]; then
+			export LD_LIBRARY_PATH="$merged_ld"
 		else
 			unset LD_LIBRARY_PATH
 		fi
@@ -199,7 +263,7 @@ run_native_x86() {
 		fi
 	fi
 
-	# 4. Build final native RV64 command (handle #! shell-script game launchers cleanly).
+	# 5. Build final native RV64 command (handle #! shell-script game launchers cleanly).
 	local cmd=()
 	local target="$1"
 	local is_script=0
@@ -223,6 +287,8 @@ run_native_x86() {
 		else
 			cmd=("$runner_path" "$@")
 		fi
+	elif [[ "$kind" == "box64" && "$is_script" == "1" && -n "${BOX64_BASH:-}" && -x "${BOX64_BASH:-}" ]]; then
+		cmd=("$runner_path" "$BOX64_BASH" "$@")
 	else
 		cmd=("$runner_path" "$@")
 	fi
@@ -237,10 +303,24 @@ run_native_x86() {
 		printf 'BOX64_LD_LIBRARY_PATH=%s\n' "${BOX64_LD_LIBRARY_PATH:-}"
 		printf 'FELIX86_ROOTFS=%s\n' "${FELIX86_ROOTFS:-}"
 		printf 'GALLIUM_DRIVER=%s\n' "${GALLIUM_DRIVER:-}"
+		printf 'VK_ICD_FILENAMES=%s\n' "${VK_ICD_FILENAMES:-}"
+		printf 'VK_INSTANCE_LAYERS=%s\n' "${VK_INSTANCE_LAYERS:-}"
+		printf 'DBUS_FATAL_WARNINGS=%s\n' "${DBUS_FATAL_WARNINGS:-}"
+		printf 'FNA3D_FORCE_DRIVER=%s\n' "${FNA3D_FORCE_DRIVER:-}"
+		printf 'SDL_GPU_DRIVER=%s\n' "${SDL_GPU_DRIVER:-}"
 		printf 'exec='
 		printf '%q ' "${cmd[@]}"
 		printf '\n'
 		return 0
+	fi
+
+	if [[ -n "${CRAFT64_COMPAT_LOG:-}" && "${CRAFT64_COMPAT_LOG}" != "0" ]]; then
+		local log_path="$CRAFT64_COMPAT_LOG"
+		if [[ "$log_path" == "1" ]]; then
+			log_path="${STEAM_HOME:-$HOME/.local/share/Steam}/logs/craft64-compat-${SteamAppId:-last}.log"
+		fi
+		mkdir -p "$(dirname "$log_path")" 2>/dev/null || true
+		exec >"$log_path" 2>&1
 	fi
 
 	exec "${cmd[@]}"
@@ -294,12 +374,20 @@ EOF
 
 	cat >"$compat_dir/launch.sh" <<EOF
 #!/usr/bin/env bash
+# Self-contained Steam compatibility launcher generated by craft64-steam-compat.
+# Requires no external craft64-steam-compat installation at runtime.
 set -euo pipefail
+export PATH="\$HOME/.local/bin:\$PATH"
 RUNNER=$(printf '%q' "$runner_path")
+RUNNER_NAME=$(printf '%q' "$(basename "$runner_path")")
 X86_ROOTFS=$(printf '%q' "$x86_rootfs")
 GPU_MODE=$(printf '%q' "$gpu_mode")
 PROTON_SCRIPT=$(printf '%q' "$proton_script")
-SELF_HELPER=$(printf '%q' "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")")
+
+if [[ ! -x "\$RUNNER" ]]; then
+	fallback_runner=\$(command -v "\$RUNNER_NAME" 2>/dev/null || true)
+	[[ -n "\$fallback_runner" ]] && RUNNER="\$fallback_runner"
+fi
 
 verb="\${1:-}"
 case "\$verb" in
@@ -320,27 +408,172 @@ if [[ "\$#" -lt 1 ]]; then
 	exit 2
 fi
 
-if command -v craft64-steam-compat >/dev/null 2>&1; then
-	args=(--runner "\$RUNNER" --gpu "\$GPU_MODE")
-	[[ -n "\$X86_ROOTFS" ]] && args+=(--rootfs "\$X86_ROOTFS")
-	[[ -n "\$PROTON_SCRIPT" ]] && args+=(--proton "\$PROTON_SCRIPT")
-	exec craft64-steam-compat run "\${args[@]}" -- "\$@"
+filter_arm64_paths() {
+	local raw="\$1" rootfs="\${CRAFT64_ROOTFS:-}" out="" seg
+	local IFS=":"
+	for seg in \$raw; do
+		[[ -z "\$seg" ]] && continue
+		if [[ -n "\$rootfs" && ( "\$seg" == "\$rootfs" || "\$seg" == "\$rootfs"/* ) ]]; then
+			continue
+		fi
+		case "\$seg" in
+		*aarch64-linux-gnu*|*riscv64-linux-gnu*|*/steamrtarm64*|steamrtarm64|steamrtarm64/*|*/linuxarm64*|linuxarm64|linuxarm64/*)
+			continue ;;
+		esac
+		out="\${out:+\${out}:}\${seg}"
+	done
+	printf '%s' "\$out"
+}
+
+filter_vk_layers() {
+	local raw="\$1" out="" seg
+	local IFS=":"
+	for seg in \$raw; do
+		[[ -z "\$seg" ]] && continue
+		case "\$seg" in VK_LAYER_VALVE_*) continue ;; esac
+		out="\${out:+\${out}:}\${seg}"
+	done
+	printf '%s' "\$out"
+}
+
+kind="generic"
+case "\$(basename "\$RUNNER" | tr '[:upper:]' '[:lower:]')" in
+*box64*|*box32*) kind="box64" ;;
+*felix86*)       kind="felix86" ;;
+esac
+
+filtered_ld=""
+[[ -n "\${LD_LIBRARY_PATH:-}" ]] && filtered_ld=\$(filter_arm64_paths "\$LD_LIBRARY_PATH")
+if [[ "\${CRAFT64_X86_KEEP_PRELOAD:-0}" != "1" && -n "\${LD_PRELOAD:-}" ]]; then
+	export CRAFT64_ORIG_LD_PRELOAD="\${CRAFT64_ORIG_LD_PRELOAD:-\$LD_PRELOAD}"
+	unset LD_PRELOAD
+fi
+for vk_var in VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_DRIVER_FILES VK_LAYER_PATH VK_ADD_LAYER_PATH; do
+	vk_cur="\${!vk_var:-}"
+	if [[ -n "\$vk_cur" ]]; then
+		vk_clean=\$(filter_arm64_paths "\$vk_cur")
+		if [[ -n "\$vk_clean" ]]; then export "\$vk_var=\$vk_clean"; else unset "\$vk_var"; fi
+	fi
+done
+if [[ -n "\${VK_INSTANCE_LAYERS:-}" ]]; then
+	vk_clean=\$(filter_vk_layers "\$VK_INSTANCE_LAYERS")
+	if [[ -n "\$vk_clean" ]]; then export VK_INSTANCE_LAYERS="\$vk_clean"; else unset VK_INSTANCE_LAYERS; fi
+fi
+export DBUS_FATAL_WARNINGS="\${DBUS_FATAL_WARNINGS:-0}"
+
+if [[ -n "\${DISPLAY:-}" && -z "\${WAYLAND_DISPLAY:-}" ]]; then
+	export SDL_VIDEODRIVER="\${SDL_VIDEODRIVER:-x11}"
+	export SDL_VIDEO_DRIVER="\${SDL_VIDEO_DRIVER:-x11}"
 fi
 
-if [[ -x "\$SELF_HELPER" ]]; then
-	args=(--runner "\$RUNNER" --gpu "\$GPU_MODE")
-	[[ -n "\$X86_ROOTFS" ]] && args+=(--rootfs "\$X86_ROOTFS")
-	[[ -n "\$PROTON_SCRIPT" ]] && args+=(--proton "\$PROTON_SCRIPT")
-	exec "\$SELF_HELPER" run "\${args[@]}" -- "\$@"
+sock="\${CRAFT64_VIRGL_SOCKET:-/tmp/.virgl_test}"
+gpu_mode="\$GPU_MODE"
+if [[ "\$gpu_mode" == "auto" ]]; then
+	if [[ -S "\$sock" ]]; then gpu_mode="virgl"
+	elif [[ "\$kind" == "box64" ]]; then gpu_mode="native"
+	else gpu_mode="sw"; fi
 fi
+case "\$gpu_mode" in
+virgl)
+	export LIBGL_ALWAYS_SOFTWARE=1
+	export GALLIUM_DRIVER=virpipe
+	export MESA_GL_VERSION_OVERRIDE="\${MESA_GL_VERSION_OVERRIDE:-3.3}"
+	export MESA_GLSL_VERSION_OVERRIDE="\${MESA_GLSL_VERSION_OVERRIDE:-330}"
+	export MESA_GLES_VERSION_OVERRIDE="\${MESA_GLES_VERSION_OVERRIDE:-3.2}"
+	export FNA3D_FORCE_DRIVER="\${FNA3D_FORCE_DRIVER:-OpenGL}"
+	export SDL_GPU_DRIVER="\${SDL_GPU_DRIVER:-opengl}"
+	unset MESA_LOADER_DRIVER_OVERRIDE || true
+	;;
+native)
+	export LIBGL_ALWAYS_SOFTWARE=0
+	unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE || true
+	;;
+sw)
+	export LIBGL_ALWAYS_SOFTWARE=1
+	export GALLIUM_DRIVER="\${GALLIUM_DRIVER:-llvmpipe}"
+	export MESA_LOADER_DRIVER_OVERRIDE=swrast
+	export FNA3D_FORCE_DRIVER="\${FNA3D_FORCE_DRIVER:-OpenGL}"
+	export SDL_GPU_DRIVER="\${SDL_GPU_DRIVER:-opengl}"
+	;;
+esac
 
-# Minimal standalone fallback if craft64-steam-compat is moved.
-unset LD_PRELOAD LD_LIBRARY_PATH
+target_libs=""
+if [[ -e "\$1" ]]; then
+	target_dir=\$(cd "\$(dirname "\$1")" 2>/dev/null && pwd || true)
+	if [[ -n "\$target_dir" ]]; then
+		for cand_dir in "\$target_dir" "\$target_dir/lib64" "\$target_dir/lib"; do
+			if [[ -d "\$cand_dir" ]] && compgen -G "\$cand_dir/*.so*" >/dev/null 2>&1; then
+				target_libs="\${target_libs:+\${target_libs}:}\${cand_dir}"
+			fi
+		done
+	fi
+fi
 export CRAFT64_X86_64_RUNNER="\$RUNNER"
-if [[ -n "\$PROTON_SCRIPT" ]]; then
-	exec "\$RUNNER" "\$PROTON_SCRIPT" "\$@"
+if [[ "\$kind" == "box64" ]]; then
+	box_ld=""
+	[[ -n "\$target_libs" ]] && box_ld="\$target_libs"
+	[[ -n "\$filtered_ld" ]] && box_ld="\${box_ld:+\${box_ld}:}\${filtered_ld}"
+	[[ -n "\${BOX64_LD_LIBRARY_PATH:-}" ]] && box_ld="\${box_ld:+\${box_ld}:}\${BOX64_LD_LIBRARY_PATH}"
+	for extra_dir in "\$HOME/.steam/sdk64" "\$HOME/.steam/sdk32" \
+		"\${X86_ROOTFS:+\$X86_ROOTFS/usr/lib/x86_64-linux-gnu}" \
+		"\${X86_ROOTFS:+\$X86_ROOTFS/lib/x86_64-linux-gnu}"; do
+		[[ -n "\$extra_dir" && -d "\$extra_dir" ]] && box_ld="\${box_ld:+\${box_ld}:}\${extra_dir}"
+	done
+	[[ -n "\$box_ld" ]] && export BOX64_LD_LIBRARY_PATH="\$box_ld"
+	if [[ -z "\${BOX64_BASH:-}" && -n "\$X86_ROOTFS" && -x "\$X86_ROOTFS/usr/bin/bash" ]]; then
+		export BOX64_BASH="\$X86_ROOTFS/usr/bin/bash"
+	fi
+	unset LD_LIBRARY_PATH
+	export BOX64_DYNAREC="\${BOX64_DYNAREC:-1}"
+	export BOX64_LOG="\${BOX64_LOG:-0}"
+else
+	merged_ld=""
+	[[ -n "\$target_libs" ]] && merged_ld="\$target_libs"
+	[[ -n "\$filtered_ld" ]] && merged_ld="\${merged_ld:+\${merged_ld}:}\${filtered_ld}"
+	if [[ -n "\$merged_ld" ]]; then export LD_LIBRARY_PATH="\$merged_ld"; else unset LD_LIBRARY_PATH; fi
+	if [[ "\$kind" == "felix86" ]]; then
+		[[ -z "\${FELIX86_NO_CONFIG_FILE:-}" && ! -r /etc/opt/felix86/config.toml ]] && export FELIX86_NO_CONFIG_FILE=1
+		[[ -z "\${FELIX86_ROOTFS:-}" && -n "\$X86_ROOTFS" && -d "\$X86_ROOTFS" ]] && export FELIX86_ROOTFS="\$X86_ROOTFS"
+	fi
 fi
-exec "\$RUNNER" "\$@"
+
+is_script=0
+if [[ -f "\$1" ]] && [[ "\$(LC_ALL=C head -c 2 "\$1" 2>/dev/null || true)" == "#!" ]]; then
+	is_script=1
+fi
+if [[ -n "\$PROTON_SCRIPT" ]]; then
+	cmd=("\$RUNNER" "\$PROTON_SCRIPT" "\$@")
+elif [[ "\$kind" == "felix86" && "\$is_script" == "1" ]]; then
+	rfs="\${FELIX86_ROOTFS:-\$X86_ROOTFS}"
+	if [[ -n "\$rfs" && -x "\$rfs/usr/bin/bash" ]]; then cmd=("\$RUNNER" "\$rfs/usr/bin/bash" "\$@")
+	elif [[ -n "\$rfs" && -x "\$rfs/bin/sh" ]]; then cmd=("\$RUNNER" "\$rfs/bin/sh" "\$@")
+	else cmd=("\$RUNNER" "\$@"); fi
+elif [[ "\$kind" == "box64" && "\$is_script" == "1" && -n "\${BOX64_BASH:-}" && -x "\${BOX64_BASH:-}" ]]; then
+	cmd=("\$RUNNER" "\$BOX64_BASH" "\$@")
+else
+	cmd=("\$RUNNER" "\$@")
+fi
+
+if [[ "\${CRAFT64_COMPAT_DRY_RUN:-0}" == "1" ]]; then
+	printf 'runner=%s\nkind=%s\ngpu_mode=%s\nLD_LIBRARY_PATH=%s\nLD_PRELOAD=%s\n' \
+		"\$RUNNER" "\$kind" "\$gpu_mode" "\${LD_LIBRARY_PATH:-}" "\${LD_PRELOAD:-}"
+	printf 'BOX64_LD_LIBRARY_PATH=%s\nFELIX86_ROOTFS=%s\nGALLIUM_DRIVER=%s\n' \
+		"\${BOX64_LD_LIBRARY_PATH:-}" "\${FELIX86_ROOTFS:-}" "\${GALLIUM_DRIVER:-}"
+	printf 'VK_ICD_FILENAMES=%s\nVK_INSTANCE_LAYERS=%s\nDBUS_FATAL_WARNINGS=%s\nFNA3D_FORCE_DRIVER=%s\nSDL_GPU_DRIVER=%s\n' \
+		"\${VK_ICD_FILENAMES:-}" "\${VK_INSTANCE_LAYERS:-}" "\${DBUS_FATAL_WARNINGS:-}" \
+		"\${FNA3D_FORCE_DRIVER:-}" "\${SDL_GPU_DRIVER:-}"
+	printf 'exec='; printf '%q ' "\${cmd[@]}"; printf '\n'
+	exit 0
+fi
+
+if [[ -n "\${CRAFT64_COMPAT_LOG:-}" && "\${CRAFT64_COMPAT_LOG}" != "0" ]]; then
+	log_path="\$CRAFT64_COMPAT_LOG"
+	[[ "\$log_path" == "1" ]] && log_path="\${STEAM_HOME:-\$HOME/.local/share/Steam}/logs/craft64-compat-\${SteamAppId:-last}.log"
+	mkdir -p "\$(dirname "\$log_path")" 2>/dev/null || true
+	exec >"\$log_path" 2>&1
+fi
+
+exec "\${cmd[@]}"
 EOF
 	chmod 0755 "$compat_dir/launch.sh"
 	echo "Installed Steam compatibility tool: $tool_name -> $runner_path ($compat_dir)"

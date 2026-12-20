@@ -251,8 +251,8 @@ def check_subcmd_parity():
 	if CLI_DOC.is_file():
 		cli_text = CLI_DOC.read_text(encoding="utf-8")
 		for sc in subcmds:
-			if f"`craft64-{sc}`" not in cli_text or f"`{sc}`" not in cli_text:
-				errors.append(f"docs/cli.md missing subcommand documentation for '{sc}' / 'craft64-{sc}'")
+			if f"| `{sc}` |" not in cli_text:
+				errors.append(f"docs/cli.md missing subcommand documentation for '{sc}'")
 
 	comp_files = [
 		ROOT / "tools/completions/craft64.bash",

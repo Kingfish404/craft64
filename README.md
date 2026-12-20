@@ -21,30 +21,26 @@ Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates
 
 Measured on **SpacemiT K3**, **SiFive Premier P550**, and **UltraRISC UR-CP100**:
 
-| Workload | K3 | P550 | UR-CP100 | % Native | K3 vs Translators |
-| --- | ---: | ---: | ---: | ---: | --- |
-| CoreMark | **10,304.45** iter/s | **8,514.59** iter/s | **7,965.82** iter/s | **75.0% / 77.0% / 71.3%** | **4.17x** QEMU, **1.02x** box64, **1.36x** felix86 |
-| Embench-IoT | **95.85** ms | **135.82** ms | **129.22** ms | **65.5% / 61.4% / 52.4%** | **4.77x** QEMU, **1.07x** box64, **1.68x** felix86 |
-| UnixBench 1C | **433.6 / 334.5** | **259.0 / 201.6** | **374.4 / 294.5** | **58.3% / 52.1% / 52.3%** | **2.64x** QEMU, **1.12-1.20x** box64, **1.19-1.43x** felix86 |
-| NEON steady | **119.37** ms | **208.64** ms | **199.34** ms | **69.5%** K3 RVV | **12.79x** K3 / **16.71x** P550 QEMU |
-| MT compute | **3,555.55** Mop/s | **1,418.17** Mop/s | **2,558.15** Mop/s | **90.6% / 85.8% / 97.6%** | **2.14x** QEMU, **1.16x** box64, **1.32x** felix86 |
-| IPC pipe / exec | **341.9 MiB/s / 51.9 op/s** | **249.2 MiB/s / 44.8 op/s** | **223.5 MiB/s / 47.4 op/s** | **79.1% / 79.0% / 84.0%** | **1.01x** box64 pipe, **1.05x** box64 / **3.22x** felix86 exec |
-| Syscalls & thunks | **1,051.98** ms | **2,714.19** ms | **1,989.77** ms | **100.3% / 95.0% / 90.5%** | **34.9x** QEMU, **1.61x** felix86, **0.99x** box64 |
-| Hardware GPU | **111.0 / 79.8** FPS | **241.4** FPS | - | **94.9% / 100.0% / -** | **405x** vs `llvmpipe` |
+| Workload | K3 | P550 | UR-CP100 | vs QEMU | % Native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CoreMark (iter/s, higher is better) | **10,304.45** | **8,514.59** | **7,965.82** | **4.17x** | **75.0% / 77.0% / 71.3%** |
+| Embench-IoT (ms, lower is better) | **95.85** | **135.82** | **129.22** | **4.77x** | **65.5% / 61.4% / 52.4%** |
+| UnixBench 1C (index, higher is better) | **433.6 / 334.5** | **259.0 / 201.6** | **374.4 / 294.5** | **2.64x** | **58.3% / 52.1% / 52.3%** |
 
 Notes:
-- Platforms: K3 is 8x `X100` at 2.4 GHz with RVA23 + RVV 1.0 `VLEN=256` and PowerVR `BXM-4-64`; P550 is 4-core scalar `rv64gc_zba_zbb` without RVV on `Sv48` with PowerVR `AXM-8-256`; UR-CP100 is 8-core scalar RVA22 without RVV on `Sv48` on a headless server with no GPU.
-- `% Native` lists K3 / P550 / UR-CP100 against native RV64 on each board. `MT compute` runs 8T on K3 and UR-CP100, and 4T on 4-core P550. `UnixBench 1C` reports `Common Binary Index / Binary Index` with `% Native` on Common9. `IPC` `% Native` is pipe throughput. `Syscalls & thunks` sums all 15 `sysperf` workloads on all three boards. `Hardware GPU` reports Host EGL/GLES3 thunk / Mesa `virpipe` FPS on K3 (`% Native` against native `virpipe`) and Host EGL/GLES3 thunk FPS on P550 (`% Native` against native PowerVR `241.4 FPS`); the UR-CP100 testbed has no GPU.
-- Full 5-engine tables, K1 data, workload parameters, methodology, desktop apps, and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
+- Platforms: K3 is 8x `X100` at 2.4 GHz with RVA23 + RVV 1.0 `VLEN=256`; P550 is 4-core scalar `rv64gc_zba_zbb` without RVV on `Sv48`; UR-CP100 is 8-core scalar RVA22 without RVV on `Sv48`.
+- Higher is better for `vs QEMU` (speedup over `qemu-aarch64` on K3; P550 CoreMark is **4.51x** QEMU) and `% Native` (K3 / P550 / UR-CP100 against native RV64 on each board). `UnixBench 1C` reports `Common Binary Index / Binary Index` with `vs QEMU` and `% Native` on Common9.
+- Full 5-engine cross-translator tables, K1 data, NEON/RVV, multi-thread compute, IPC, syscalls and host thunks, hardware GPU, desktop apps, and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
 
 ## Quick Start
 
 On RV64 Linux, install the `.deb` package matching your ISA tier (`craft64` for RV64GC, `craft64-rva22` for K1/P550, or `craft64-rva23` for K3; see [binfmt guide](docs/binfmt.md) / [offline kits](docs/testing/rv64-kit.md)):
 
+<!-- no-run -->
 ```text
 sha256sum --strict -c SHA256SUMS --ignore-missing
 sudo apt install ./craft64_<version>_riscv64.deb
-craft64-binfmt status
+craft64 binfmt status
 ```
 
 From source on Linux, build the host tools and run a dynamic AArch64 fixture ([build prerequisites](docs/build.md)):

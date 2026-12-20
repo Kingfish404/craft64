@@ -29,9 +29,9 @@ Once `craft64-static` is registered with the kernel `POCF` flags (especially `F`
 | Purpose | Standard Path | Notes |
 | --- | --- | --- |
 | Static RV64 container interpreter | `/usr/local/bin/craft64-static` (or `/usr/bin/craft64-static` via `.deb`) | Zero `PT_INTERP` static ELF (`make static-cli`). Always stage and atomically `mv -f`, then re-register `binfmt_misc`. |
-| `binfmt_misc` management CLI | `/usr/local/bin/craft64-binfmt` (or `/usr/bin/craft64-binfmt`) | Deployed from [tools/binfmt/craft64-binfmt](../../tools/binfmt/craft64-binfmt). |
+| `binfmt_misc` management CLI | `craft64 binfmt` | Built into `craft64` ([src/cli/binfmt_cmd.c](../../src/cli/binfmt_cmd.c)). |
 | Persistent systemd registration | `/etc/binfmt.d/zz-craft64-aarch64.conf` | Uses `zz-` prefix so `systemd-binfmt` loads it after `/usr/lib/binfmt.d/qemu-aarch64.conf` (Linux `binfmt_misc` matches LIFO - last registered wins). |
-| Active kernel registration | `/proc/sys/fs/binfmt_misc/craft64-aarch64` | Inspect via `craft64-binfmt status`. |
+| Active kernel registration | `/proc/sys/fs/binfmt_misc/craft64-aarch64` | Inspect via `craft64 binfmt status`. |
 
 ## One-Command Setup (Build, Deploy & Register)
 
@@ -78,8 +78,8 @@ RV64_HOST=<user@rv64-host> ./tools/container/verify-containers.sh --engine podma
 ## Container Tuning & Operational Pitfalls
 
 1. **Never leak host `CRAFT64_ROOTFS` into containers**: Do not pass `-e CRAFT64_ROOTFS="$HOME/Applications/desktop-rootfs"` into a container; leave `CRAFT64_ROOTFS` unset so `craft64-static` binds to the container's own `/`.
-2. **Upgrading `craft64-static` requires re-registering `binfmt_misc` (`F` flag pins the inode)**: Because `F` (`fix-binary`) keeps an open kernel file descriptor to the inode registered at `register` time, simply replacing `/usr/local/bin/craft64-static` leaves new containers running the old unlinked inode (`craft64-static (deleted)` in `ps`). Always upgrade via `./tools/container/setup-binfmt.sh` (or `craft64-binfmt register --static ...`), restart long-lived containers, and confirm `ps -eo args | grep craft64-static` shows no `(deleted)`.
-3. **Competing `qemu-aarch64` handler & `zz-` reboot priority**: If `qemu-user-static` or `qemu-user-binfmt` is installed, `/usr/lib/binfmt.d/qemu-aarch64.conf` is present. `craft64-binfmt register --systemd` writes `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 *after* `qemu-aarch64` across reboots (Linux `binfmt_misc` is LIFO), and `./tools/container/setup-binfmt.sh --disable-competing` disables `qemu-aarch64` immediately without uninstalling it (reversible via `echo 1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-aarch64`).
+2. **Upgrading `craft64-static` requires re-registering `binfmt_misc` (`F` flag pins the inode)**: Because `F` (`fix-binary`) keeps an open kernel file descriptor to the inode registered at `register` time, simply replacing `/usr/local/bin/craft64-static` leaves new containers running the old unlinked inode (`craft64-static (deleted)` in `ps`). Always upgrade via `./tools/container/setup-binfmt.sh` (or `craft64 binfmt register --static ...`), restart long-lived containers, and confirm `ps -eo args | grep craft64-static` shows no `(deleted)`.
+3. **Competing `qemu-aarch64` handler & `zz-` reboot priority**: If `qemu-user-static` or `qemu-user-binfmt` is installed, `/usr/lib/binfmt.d/qemu-aarch64.conf` is present. `craft64 binfmt register --systemd` writes `/etc/binfmt.d/zz-craft64-aarch64.conf` so `systemd-binfmt` registers CRaft64 *after* `qemu-aarch64` across reboots (Linux `binfmt_misc` is LIFO), and `./tools/container/setup-binfmt.sh --disable-competing` disables `qemu-aarch64` immediately without uninstalling it (reversible via `echo 1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-aarch64`).
 4. **Two verified `/dev/shm` JIT cache strategies (huge impact on RAM & startup)**:
    - Default container `/dev/shm` is an **ephemeral 64 MiB `tmpfs`**. When `craft64-static` runs as container PID 1 with an ephemeral `<= 64 MiB` `/dev/shm`, no pre-existing `memo-*.shm`, and no explicit `CRAFT64_SHARED_CACHE*` override, it automatically skips creating an ephemeral SHM file (saving **~64 MiB RSS / Private Dirty** on single-service containers such as Node.js 20 while keeping `0.0%` idle CPU).
    - **Strategy A - Single long-lived service / minimum memory**: default behavior for PID 1 in a standard 64 MiB `/dev/shm` container; for child processes under an entrypoint wrapper or larger `/dev/shm`, you can still opt out explicitly with `-e CRAFT64_SHARED_CACHE=off`.
@@ -96,6 +96,6 @@ RV64_HOST=<user@rv64-host> ./tools/container/verify-containers.sh --engine podma
 # Unregister craft64-aarch64 and remove /etc/binfmt.d/zz-craft64-aarch64.conf:
 ./tools/container/setup-binfmt.sh --uninstall
 
-# Also remove /usr/local/bin/craft64-static and /usr/local/bin/craft64-binfmt:
+# Also remove /usr/local/bin/craft64-static:
 ./tools/container/setup-binfmt.sh --uninstall --purge
 ```

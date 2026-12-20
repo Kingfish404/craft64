@@ -15,7 +15,7 @@ CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO 
 - [Build and Packaging](https://github.com/Kingfish404/craft64/blob/main/docs/build.md): Toolchains, Debian `.deb` packages (`rv64gc`, `rva22`, `rva23`), offline kits, and verification gates.
 - [CLI and Environment](https://github.com/Kingfish404/craft64/blob/main/docs/cli.md): Launcher flags, `--desktop` vs `--sandbox` modes, AOT artifact caching, and `CRAFT64_*` environment variables.
 - [Desktop Mode and GPU Acceleration](https://github.com/Kingfish404/craft64/blob/main/docs/desktop-gpu.md): Dual-route GPU support — Route 1 direct host EGL/GLES3/Vulkan thunks and Route 2 Mesa `virpipe` passthrough.
-- [Linux binfmt_misc](https://github.com/Kingfish404/craft64/blob/main/docs/binfmt.md): Transparent execution of AArch64 binaries and foreign-architecture containers via `craft64-binfmt` and `craft64-static` (`POCF`).
+- [Linux binfmt_misc](https://github.com/Kingfish404/craft64/blob/main/docs/binfmt.md): Transparent execution of AArch64 binaries and foreign-architecture containers via built-in `craft64 binfmt` and `craft64-static` (`POCF`).
 - [Architecture and C API](https://github.com/Kingfish404/craft64/blob/main/docs/architecture.md): Module ownership, W^X code slabs, 32 GiB Direct-VA fault recovery, Probation-CLOCK GC, and embedding `libcraft64.a`.
 - [Ecosystem Compatibility](https://github.com/Kingfish404/craft64/blob/main/docs/ecosystem.md): Verified dynamic glibc CLI workloads, games, and ABI boundaries.
 

@@ -231,6 +231,7 @@ Because UnixBench multi-copy scaling is process-based rather than shared-memory 
 
 Notes:
 - `mt` atomic executes contended `fetch_add` + CAS; `mt` mutex + condvar runs 5k ping-pong rounds; `mt_futex_pingpong` runs 2T raw `SYS_futex` for 10k rounds; `mt_futex_sig_contend` runs a 4T barrier under `SIGUSR1`; `fork_shm_epoll_ipc` uses `memfd` `MAP_SHARED` + `epoll`; `clock_gettime_libc` executes 200k glibc calls via the vDSO thunk.
+- On K3, IPC `pipe2`+`fork` reaches **341.9 MiB/s** (**79.1%** native, **1.01x** `box64`) and `fork`+`exec` reaches **51.9 op/s** (**1.05x** `box64`, **3.22x** `felix86`); summing all 15 `sysperf` workloads totals **1,051.98 ms** (**100.3%** native, **34.9x** QEMU, **1.61x** `felix86`, **0.99x** `box64`).
 - `*` Across all six `sysperf` shared-library workloads (`libz` CRC32/compress, `libzstd`, `libcrypto` SHA-256/AES-256, `libpixman` 1080p fill+blt), `craft64` bridges guest calls directly into native RV64 libraries at near-native throughput (`92.8%-99.3%` native on K3; `93.9%` overall `sysperf` parity on K1).
 
 ### Desktop ARM64 applications
@@ -251,7 +252,7 @@ Notes: All four apps run ARM64 binaries on K3 X11 (`1920x1080`). Steam idle zygo
 Evaluated on SpacemiT K3 (PowerVR B-Series BXM-4-64 over X11) and SiFive Premier P550 (PowerVR A-Series AXM-8-256 over surfaceless EGL 1.5 / OpenGL ES 3.2), rendering `800x600 x 200` shaded triangles per frame with pixel-verified readback:
 
 - **Route 1 (Host EGL 1.5 + GLES 3.2 Thunk)**: [graphics_thunk.c](../../src/bridge/graphics/graphics_thunk.c) bridges **59 EGL 1.5** and **312 GL/GLES 3.0-3.2** symbols via `dlopen`, with X11 `Display*` bridging, automatic virtual-X11 Pbuffer-to-`XPutImage` presentation, high-VA (`>1 TiB`) bounce buffers, and zero-copy `glMapBufferRange` mapping.
-- **Route 2 (Mesa `virpipe` / `virgl_test_server` Unix-Socket Passthrough)**: [craft64-virgl-server](../../tools/desktop/craft64-virgl-server) serves native RV64 `virgl_test_server` over `/tmp/.virgl_test` backed by surfaceless PowerVR EGL/GLES 3.2, allowing both ARM64 desktop guests and x86-64 `fex-mesa` (Mesa `25.2.8` `virpipe`) to stream OpenGL 3.3 and GLES 3.2 commands directly to the host GPU.
+- **Route 2 (Mesa `virpipe` / `virgl_test_server` Unix-Socket Passthrough)**: Auto-started by [craft64_app_pkg.py](../../tools/app/craft64_app_pkg.py), native RV64 `virgl_test_server` over `/tmp/.virgl_test` backed by surfaceless PowerVR EGL/GLES 3.2 allows both ARM64 desktop guests and x86-64 `fex-mesa` (Mesa `25.2.8` `virpipe`) to stream OpenGL 3.3 and GLES 3.2 commands directly to the host GPU.
 
 | Graphics path | API / Renderer | Throughput | Frame time | Speedup vs `llvmpipe` / Native |
 | --- | --- | ---: | ---: | ---: |

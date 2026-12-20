@@ -28,6 +28,7 @@ build_deb() {
 	install -d \
 		"$root/DEBIAN" \
 		"$root/usr/bin" \
+		"$root/usr/libexec/craft64" \
 		"$root/usr/lib/riscv64-linux-gnu/pkgconfig" \
 		"$root/usr/include/craft64" \
 		"$root/usr/lib/binfmt.d" \
@@ -41,11 +42,7 @@ build_deb() {
 	install -m755 "$obj/craft64" "$root/usr/bin/craft64"
 	install -m755 "$obj/craft64-static" "$root/usr/bin/craft64-static"
 	install -m755 "$obj/craft64-compiler-worker" "$root/usr/bin/craft64-compiler-worker"
-	install -m755 tools/app/craft64-app "$root/usr/bin/craft64-app"
-	install -m755 tools/shell/craft64-shell "$root/usr/bin/craft64-shell"
-	install -m755 tools/binfmt/craft64-binfmt "$root/usr/bin/craft64-binfmt"
-	install -m755 tools/desktop/craft64-desktop-register "$root/usr/bin/craft64-desktop-register"
-	install -m755 tools/desktop/craft64-appctl "$root/usr/bin/craft64-appctl"
+	install -m755 tools/app/craft64-app "$root/usr/libexec/craft64/craft64-app"
 	install -m644 app/schema.json "$root/usr/share/craft64/app-schema.json"
 	install -m644 tools/app/craft64_app_pkg.py "$root/usr/share/craft64/craft64_app_pkg.py"
 	install -m644 tools/completions/craft64.bash "$root/usr/share/bash-completion/completions/craft64"

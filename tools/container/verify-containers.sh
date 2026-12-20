@@ -111,16 +111,16 @@ if [[ "$(uname -m)" != "riscv64" ]]; then
 fi
 
 log "checking binfmt_misc registration ($entry_name)"
-binfmt_tool=""
-for cand in /usr/local/bin/craft64-binfmt /usr/bin/craft64-binfmt "$HOME/.local/bin/craft64-binfmt"; do
-	[[ -x "$cand" ]] && { binfmt_tool="$cand"; break; }
+c64_cli=""
+for cand in /usr/local/bin/craft64 /usr/bin/craft64 "$HOME/.local/bin/craft64"; do
+	[[ -x "$cand" ]] && { c64_cli="$cand"; break; }
 done
-if [[ -n "$binfmt_tool" ]]; then
+if [[ -n "$c64_cli" ]]; then
 	bf_err=$(mktemp)
-	if "$binfmt_tool" status --container --name "$entry_name" >/dev/null 2>"$bf_err"; then
+	if "$c64_cli" binfmt status --container --name "$entry_name" >/dev/null 2>"$bf_err"; then
 		ok "binfmt_misc entry $entry_name passed strict container check (20-byte AArch64, F flag, static)"
 	else
-		bad "craft64-binfmt status --container failed: $(tr '\n' '; ' <"$bf_err")"
+		bad "craft64 binfmt status --container failed: $(tr '\n' '; ' <"$bf_err")"
 	fi
 	if grep -q 'warning: competing AArch64 handler active:' "$bf_err"; then
 		bad "$(grep 'warning: competing AArch64 handler active:' "$bf_err" | head -n 1)"
@@ -132,7 +132,7 @@ else
 		echo "[FAIL] $entry_file is missing or disabled; run ./tools/container/setup-binfmt.sh first" >&2
 		exit 1
 	fi
-	ok "binfmt_misc entry $entry_name enabled (craft64-binfmt not on PATH; skipped deep check)"
+	ok "binfmt_misc entry $entry_name enabled (craft64 not on PATH; skipped deep check)"
 fi
 
 want_engine() {

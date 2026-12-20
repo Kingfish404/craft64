@@ -17,7 +17,7 @@
 #   --disable-competing    Disable competing active AArch64 handlers (e.g. qemu-aarch64)
 #   --no-systemd           Skip writing /etc/binfmt.d/<name>.conf
 #   --uninstall            Unregister craft64-aarch64 and remove systemd drop-in
-#   --purge                With --uninstall, also remove craft64-static and craft64-binfmt
+#   --purge                With --uninstall, also remove craft64-static
 #   -h, --help             Show this help
 set -euo pipefail
 
@@ -67,21 +67,21 @@ if [[ "$(id -u)" -ne 0 ]]; then
 	command -v sudo >/dev/null 2>&1 || { echo "root or sudo required" >&2; exit 1; }
 	sudo_cmd="sudo"
 fi
-binfmt_tool=""
-for cand in "$bin_dir/craft64-binfmt" /usr/local/bin/craft64-binfmt /usr/bin/craft64-binfmt; do
-	[[ -x "$cand" ]] && { binfmt_tool="$cand"; break; }
+c64_cli=""
+for cand in "$bin_dir/craft64" /usr/local/bin/craft64 /usr/bin/craft64 "$HOME/.local/bin/craft64"; do
+	[[ -x "$cand" ]] && { c64_cli="$cand"; break; }
 done
-if [[ -n "$binfmt_tool" ]]; then
-	args=(unregister --name "$entry_name")
+if [[ -n "$c64_cli" ]]; then
+	args=(binfmt unregister --name "$entry_name")
 	[[ "$use_systemd" -eq 1 ]] && args+=(--systemd)
-	$sudo_cmd "$binfmt_tool" "${args[@]}"
+	$sudo_cmd "$c64_cli" "${args[@]}"
 else
 	[[ -f "/proc/sys/fs/binfmt_misc/$entry_name" ]] && printf -- '-1\n' | $sudo_cmd tee "/proc/sys/fs/binfmt_misc/$entry_name" >/dev/null
 	[[ "$use_systemd" -eq 1 ]] && $sudo_cmd rm -f "/etc/binfmt.d/zz-$entry_name.conf" "/etc/binfmt.d/$entry_name.conf"
 fi
 if [[ "$purge" -eq 1 ]]; then
-	$sudo_cmd rm -f "$bin_dir/craft64-static" "$bin_dir/craft64-binfmt"
-	echo "setup-binfmt: removed $bin_dir/craft64-static and $bin_dir/craft64-binfmt"
+	$sudo_cmd rm -f "$bin_dir/craft64-static"
+	echo "setup-binfmt: removed $bin_dir/craft64-static"
 fi
 REMOTE
 	exit 0
@@ -119,17 +119,15 @@ fi
 
 remote_tmp=""
 stage_bin="$BINARY"
-stage_tool="$ROOT/tools/binfmt/craft64-binfmt"
 if [[ -n "$RV64_HOST" ]]; then
 	remote_tmp=$(ssh -- "$RV64_HOST" mktemp -d /tmp/craft64-binfmt-setup.XXXXXXXX)
-	scp -q "$BINARY" "$stage_tool" "$RV64_HOST:$remote_tmp/"
+	scp -q "$BINARY" "$RV64_HOST:$remote_tmp/"
 	stage_bin="$remote_tmp/$(basename "$BINARY")"
-	stage_tool="$remote_tmp/craft64-binfmt"
 fi
 
-c64_run_target "$stage_bin" "$stage_tool" "$BIN_DIR" "$ENTRY_NAME" "$FLAGS" "$USE_SYSTEMD" "$DISABLE_COMPETING" "$remote_tmp" <<'REMOTE'
+c64_run_target "$stage_bin" "$BIN_DIR" "$ENTRY_NAME" "$FLAGS" "$USE_SYSTEMD" "$DISABLE_COMPETING" "$remote_tmp" <<'REMOTE'
 set -euo pipefail
-stage_bin=$1 stage_tool=$2 bin_dir=$3 entry_name=$4 flags=$5 use_systemd=$6 disable_competing=$7 cleanup_dir=$8
+stage_bin=$1 bin_dir=$2 entry_name=$3 flags=$4 use_systemd=$5 disable_competing=$6 cleanup_dir=$7
 trap '[[ -n "$cleanup_dir" ]] && rm -rf -- "$cleanup_dir"' EXIT
 [[ "$(uname -m)" == "riscv64" ]] || { echo "setup-binfmt: target host is $(uname -m), expected riscv64" >&2; exit 1; }
 sudo_cmd=""
@@ -139,25 +137,52 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 $sudo_cmd mkdir -p -- "$bin_dir"
 $sudo_cmd install -m 755 "$stage_bin" "$bin_dir/craft64-static.new"
-$sudo_cmd install -m 755 "$stage_tool" "$bin_dir/craft64-binfmt.new"
 $sudo_cmd mv -f "$bin_dir/craft64-static.new" "$bin_dir/craft64-static"
-$sudo_cmd mv -f "$bin_dir/craft64-binfmt.new" "$bin_dir/craft64-binfmt"
 
-reg_args=(register --static --interpreter "$bin_dir/craft64-static" --flags "$flags" --name "$entry_name")
-[[ "$use_systemd" -eq 1 ]] && reg_args+=(--systemd)
-$sudo_cmd "$bin_dir/craft64-binfmt" "${reg_args[@]}"
-
-if [[ "$disable_competing" -eq 1 && -d /proc/sys/fs/binfmt_misc ]]; then
-	for entry in /proc/sys/fs/binfmt_misc/*; do
-		base=$(basename "$entry")
-		case "$base" in register|status|"$entry_name"|"*") continue ;; esac
-		if [[ -f "$entry" ]] && grep -q '^enabled$' "$entry" && grep -qiE '^magic 7f454c46020101[0-9a-f]{22}b700$' "$entry"; then
-			printf 'setup-binfmt: disabling competing AArch64 handler %s\n' "$base"
-			printf '0\n' | $sudo_cmd tee "$entry" >/dev/null
-		fi
-	done
+c64_cli=""
+for cand in "$bin_dir/craft64" /usr/local/bin/craft64 /usr/bin/craft64 "$HOME/.local/bin/craft64"; do
+	[[ -x "$cand" ]] && { c64_cli="$cand"; break; }
+done
+if [[ -n "$c64_cli" ]]; then
+	reg_args=(binfmt register --static --interpreter "$bin_dir/craft64-static" --flags "$flags" --name "$entry_name")
+	[[ "$use_systemd" -eq 1 ]] && reg_args+=(--systemd)
+	[[ "$disable_competing" -eq 1 ]] && reg_args+=(--disable-competing)
+	$sudo_cmd "$c64_cli" "${reg_args[@]}"
+	"$c64_cli" binfmt status --name "$entry_name"
+else
+	magic='\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00'
+	mask='\xff\xff\xff\xff\xff\xff\xff\xfc\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
+	reg_line=":$entry_name:M:0:$magic:$mask:$bin_dir/craft64-static:$flags"
+	if [[ ! -e /proc/sys/fs/binfmt_misc/register ]]; then
+		$sudo_cmd mkdir -p /proc/sys/fs/binfmt_misc
+		$sudo_cmd mount -t binfmt_misc none /proc/sys/fs/binfmt_misc
+	fi
+	[[ -f "/proc/sys/fs/binfmt_misc/$entry_name" ]] && printf -- '-1\n' | $sudo_cmd tee "/proc/sys/fs/binfmt_misc/$entry_name" >/dev/null
+	printf '%s\n' "$reg_line" | $sudo_cmd tee /proc/sys/fs/binfmt_misc/register >/dev/null
+	entry="/proc/sys/fs/binfmt_misc/$entry_name"
+	off=$(awk '/^offset / {print $2; exit}' "$entry" 2>/dev/null || true)
+	got_m=$(awk '/^magic / {print tolower($2); exit}' "$entry" 2>/dev/null || true)
+	got_k=$(awk '/^mask / {print tolower($2); exit}' "$entry" 2>/dev/null || true)
+	if [[ "$off" != "0" || "$got_m" != "7f454c460201010000000000000000000200b700" || "$got_k" != "fffffffffffffffcfffffffffffffffffeffffff" ]]; then
+		printf -- '-1\n' | $sudo_cmd tee "$entry" >/dev/null || true
+		echo "setup-binfmt: rolled back invalid kernel binfmt_misc entry $entry_name" >&2
+		exit 1
+	fi
+	if [[ "$use_systemd" -eq 1 ]]; then
+		$sudo_cmd mkdir -p /etc/binfmt.d
+		printf '%s\n' "$reg_line" | $sudo_cmd tee "/etc/binfmt.d/zz-$entry_name.conf" >/dev/null
+	fi
+	if [[ "$disable_competing" -eq 1 && -d /proc/sys/fs/binfmt_misc ]]; then
+		for e in /proc/sys/fs/binfmt_misc/*; do
+			base=$(basename "$e")
+			case "$base" in register|status|"$entry_name"|"*") continue ;; esac
+			if [[ -f "$e" ]] && grep -q '^enabled$' "$e" && grep -qiE '^magic 7f454c46020101[0-9a-f]{22}b700$' "$e"; then
+				printf 'setup-binfmt: disabling competing AArch64 handler %s\n' "$base"
+				printf '0\n' | $sudo_cmd tee "$e" >/dev/null
+			fi
+		done
+	fi
+	cat "$entry"
 fi
-
-"$bin_dir/craft64-binfmt" status --name "$entry_name"
 "$bin_dir/craft64-static" --version
 REMOTE

@@ -242,6 +242,46 @@ static char *filter_ld_library_path(const char *value, const char *rootfs_path) 
 	return out;
 }
 
+static char *filter_vk_layers(const char *value) {
+	size_t vlen = strlen(value);
+	char *out = malloc(vlen + 1u);
+	if (!out)
+		return nullptr;
+	size_t pos = 0;
+	const char *cur = value;
+	while (true) {
+		const char *sep = strchr(cur, ':');
+		size_t slen = sep ? (size_t)(sep - cur) : strlen(cur);
+		if (slen && !(slen >= 15u && memcmp(cur, "VK_LAYER_VALVE_", 15u) == 0)) {
+			if (pos)
+				out[pos++] = ':';
+			memcpy(out + pos, cur, slen);
+			pos += slen;
+		}
+		if (!sep)
+			break;
+		cur = sep + 1;
+	}
+	out[pos] = '\0';
+	return out;
+}
+
+static bool match_vk_path_env(const char *entry, const char **out_key, const char **out_val) {
+	static const char *const keys[] = {
+		"VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES",
+		"VK_LAYER_PATH", "VK_ADD_LAYER_PATH"
+	};
+	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+		size_t klen = strlen(keys[i]);
+		if (strncmp(entry, keys[i], klen) == 0 && entry[klen] == '=') {
+			*out_key = keys[i];
+			*out_val = entry + klen + 1u;
+			return true;
+		}
+	}
+	return false;
+}
+
 static int env_push(c64_x86_env *env, size_t *cap, char *entry) {
 	if (!entry)
 		return -ENOMEM;
@@ -309,6 +349,10 @@ int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *co
 	bool has_felix_rootfs = false;
 	bool has_felix_no_cfg = false;
 	bool has_felix_no_rootfs = false;
+	bool has_dbus_fatal = false;
+	bool has_fna3d_driver = false;
+	bool has_sdl_gpu_driver = false;
+	bool is_virpipe = false;
 	const char *ld_lib_val = nullptr;
 	const char *preload_val = nullptr;
 	const char *fex_rootfs_val = nullptr;
@@ -335,13 +379,22 @@ int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *co
 			has_felix_no_cfg = true;
 		else if (strncmp(e, "FELIX86_NO_ROOTFS=", 18) == 0)
 			has_felix_no_rootfs = true;
+		else if (strncmp(e, "DBUS_FATAL_WARNINGS=", 20) == 0)
+			has_dbus_fatal = true;
+		else if (strncmp(e, "FNA3D_FORCE_DRIVER=", 19) == 0)
+			has_fna3d_driver = true;
+		else if (strncmp(e, "SDL_GPU_DRIVER=", 15) == 0)
+			has_sdl_gpu_driver = true;
+		else if (strcmp(e, "GALLIUM_DRIVER=virpipe") == 0)
+			is_virpipe = true;
 	}
 
-	char *filtered_ld = ld_lib_val ? filter_ld_library_path(ld_lib_val, p ? p->rootfs_path : nullptr) : nullptr;
+	const char *rootfs_path = p ? p->rootfs_path : nullptr;
+	char *filtered_ld = ld_lib_val ? filter_ld_library_path(ld_lib_val, rootfs_path) : nullptr;
 	if (ld_lib_val && !filtered_ld)
 		return -ENOMEM;
 
-	size_t cap = envc + 8u;
+	size_t cap = envc + 12u;
 	out->v = calloc(cap, sizeof(*out->v));
 	if (!out->v) {
 		free(filtered_ld);
@@ -351,6 +404,7 @@ int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *co
 	int err = 0;
 	for (size_t i = 0; !err && i < envc && envp[i]; ++i) {
 		const char *e = envp[i];
+		const char *vk_key = nullptr, *vk_val = nullptr;
 		if (strncmp(e, "LD_LIBRARY_PATH=", 16) == 0) {
 			if (!is_box && filtered_ld && *filtered_ld)
 				err = env_push(out, &cap, join_kv("LD_LIBRARY_PATH", filtered_ld, nullptr));
@@ -358,13 +412,35 @@ int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *co
 		}
 		if (is_box && strncmp(e, "BOX64_LD_LIBRARY_PATH=", 22) == 0) {
 			if (filtered_ld && *filtered_ld)
-				err = env_push(out, &cap, join_kv("BOX64_LD_LIBRARY_PATH", e + 22, filtered_ld));
+				err = env_push(out, &cap, join_kv("BOX64_LD_LIBRARY_PATH", filtered_ld, e + 22));
 			else
 				err = env_push(out, &cap, strdup(e));
 			continue;
 		}
 		if (!keep_preload && strncmp(e, "LD_PRELOAD=", 11) == 0)
 			continue;
+		if (match_vk_path_env(e, &vk_key, &vk_val)) {
+			char *cleaned = filter_ld_library_path(vk_val, rootfs_path);
+			if (!cleaned) {
+				err = -ENOMEM;
+			} else {
+				if (*cleaned)
+					err = env_push(out, &cap, join_kv(vk_key, cleaned, nullptr));
+				free(cleaned);
+			}
+			continue;
+		}
+		if (strncmp(e, "VK_INSTANCE_LAYERS=", 19) == 0) {
+			char *cleaned = filter_vk_layers(e + 19);
+			if (!cleaned) {
+				err = -ENOMEM;
+			} else {
+				if (*cleaned)
+					err = env_push(out, &cap, join_kv("VK_INSTANCE_LAYERS", cleaned, nullptr));
+				free(cleaned);
+			}
+			continue;
+		}
 		err = env_push(out, &cap, strdup(e));
 	}
 
@@ -378,6 +454,12 @@ int c64_x86_sanitize_env(const c64_process *p, const char *runner_path, char *co
 	}
 	if (!err && !keep_preload && !has_orig_preload && preload_val && *preload_val)
 		err = env_push(out, &cap, join_kv("CRAFT64_ORIG_LD_PRELOAD", preload_val, nullptr));
+	if (!err && !has_dbus_fatal)
+		err = env_push(out, &cap, strdup("DBUS_FATAL_WARNINGS=0"));
+	if (!err && is_virpipe && !has_fna3d_driver)
+		err = env_push(out, &cap, strdup("FNA3D_FORCE_DRIVER=OpenGL"));
+	if (!err && is_virpipe && !has_sdl_gpu_driver)
+		err = env_push(out, &cap, strdup("SDL_GPU_DRIVER=opengl"));
 	if (!err && is_felix && !has_felix_no_cfg && access("/etc/opt/felix86/config.toml", R_OK) != 0)
 		err = env_push(out, &cap, strdup("FELIX86_NO_CONFIG_FILE=1"));
 	if (!err && from_fex && is_felix && !has_felix_rootfs) {

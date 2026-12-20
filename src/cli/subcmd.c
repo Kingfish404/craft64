@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cli/subcmd.h"
+#include "cli/binfmt_cmd.h"
+#include "cli/shell_cmd.h"
 #include "core/base/checked.h"
 #include "core/base/format.h"
 
@@ -57,6 +59,9 @@ static bool find_subcmd_helper(const char *self_dir, const char *subcmd, char *o
 	if (self_dir != nullptr && self_dir[0] != '\0') {
 		if (c64_format(out, cap, "%s/%s", self_dir, leaf) && access(out, X_OK) == 0)
 			return true;
+		if (c64_format(out, cap, "%s/../libexec/craft64/%s", self_dir, leaf) &&
+			access(out, X_OK) == 0)
+			return true;
 	}
 
 	const char *path_env = getenv("PATH");
@@ -78,11 +83,6 @@ static bool find_subcmd_helper(const char *self_dir, const char *subcmd, char *o
 		}
 	}
 
-	if (self_dir != nullptr && self_dir[0] != '\0') {
-		if (c64_format(out, cap, "%s/../libexec/craft64/%s", self_dir, leaf) &&
-			access(out, X_OK) == 0)
-			return true;
-	}
 	return false;
 }
 
@@ -102,6 +102,7 @@ bool c64_cli_try_subcmd(int argc, char **argv, const c64_binfmt_context *binfmt,
 
 	char self_exe[4096];
 	char self_dir[4096];
+	self_exe[0] = '\0';
 	self_dir[0] = '\0';
 	if (resolve_self_exe(argv[0], self_exe, sizeof(self_exe))) {
 		const char *slash = strrchr(self_exe, '/');
@@ -112,6 +113,19 @@ bool c64_cli_try_subcmd(int argc, char **argv, const c64_binfmt_context *binfmt,
 				self_dir[dlen] = '\0';
 			}
 		}
+	}
+
+	if (strcmp(subcmd, "binfmt") == 0) {
+		int rc = c64_cli_cmd_binfmt(argc - 1, argv + 1, self_exe);
+		if (out_status != nullptr)
+			*out_status = rc;
+		return true;
+	}
+	if (strcmp(subcmd, "shell") == 0) {
+		int rc = c64_cli_cmd_shell(argc - 1, argv + 1, self_exe);
+		if (out_status != nullptr)
+			*out_status = rc;
+		return true;
 	}
 
 	char helper[4096];

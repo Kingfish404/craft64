@@ -33,7 +33,7 @@ OS_LOADER_SRC := $(filter src/os/loader/%.c,$(SRC_ALL))
 OS_SRC := $(OS_FORMAT_SRC) $(OS_LINUX_SRC) $(OS_DARWIN_SRC) $(OS_LOADER_SRC)
 
 CLI_ALL := $(filter src/cli/%.c,$(SRC_ALL))
-CLI_OPTIONS := $(filter-out src/cli/main.c src/cli/worker_main.c src/cli/subcmd.c src/cli/subcmd_static.c src/cli/profile_ini.c src/cli/profile_ini_static.c,$(CLI_ALL))
+CLI_OPTIONS := $(filter-out src/cli/main.c src/cli/worker_main.c src/cli/subcmd.c src/cli/subcmd_static.c src/cli/binfmt_cmd.c src/cli/shell_cmd.c src/cli/profile_ini.c src/cli/profile_ini_static.c,$(CLI_ALL))
 
 LIBSRC := $(CORE_SRC) $(ISA_SRC) $(COMPILE_SRC) $(RUNTIME_SRC) $(BRIDGE_SRC) $(OS_SRC)
 

@@ -4,13 +4,13 @@ The invocation is `craft64 [OPTIONS] [--] PROGRAM [ARG ...]` (or a top-level sub
 
 ## Subcommands
 
-The dynamic `craft64` launcher exposes three fixed Git-style subcommands that forward directly to sibling/PATH helpers (`craft64-<subcmd>`) without scanning `PATH` for arbitrary names or reading guest files (`craft64-static` keeps subcommand dispatch disabled for container/binfmt use). Pass `./<name>`, `-- <name>`, or `CRAFT64_NO_SUBCMD=1` to execute a guest binary named `app`, `shell`, or `binfmt`. [Subcommand table](../src/cli/subcmd.def)
+The dynamic `craft64` launcher exposes three fixed subcommands (`binfmt` and `shell` are built directly into `craft64`; `app` dispatches to `libexec/craft64/craft64-app` or `craft64-app` on `PATH`; `craft64-static` keeps subcommand dispatch disabled for container/binfmt use). Pass `./<name>`, `-- <name>`, or `CRAFT64_NO_SUBCMD=1` to execute a guest binary named `app`, `shell`, or `binfmt`. [Subcommand table](../src/cli/subcmd.def)
 
-| Subcommand | Helper | Purpose |
+| Subcommand | Implementation | Purpose |
 | --- | --- | --- |
-| `app` | `craft64-app` | Validate, register, locally install/uninstall, launch (with dry-run JSON plan), inspect status, and stop registered applications. |
-| `shell` | `craft64-shell` | Enter an interactive ARM64 shell (`linux`, `android`, `darwin`, or `container` via `podman`, `docker`, `nerdctl`, or `distrobox`). |
-| `binfmt` | `craft64-binfmt` | Print, inspect container readiness, register, reload, or remove Linux `binfmt_misc` entries (AArch64 ELF and optional ARM64 Mach-O; see [binfmt.md](binfmt.md)). |
+| `app` | `libexec/craft64/craft64-app` | Validate, register (with built-in XDG desktop/icon registration and `virgl_test_server` auto-start), locally install/uninstall, launch (with dry-run JSON plan), inspect status, and stop registered applications. |
+| `shell` | Built-in (`src/cli/shell_cmd.c`) | Enter an interactive ARM64 shell (`linux`, `android`, `darwin`, or `container` via `podman`, `docker`, `nerdctl`, or `distrobox`). |
+| `binfmt` | Built-in (`src/cli/binfmt_cmd.c`) | Print, inspect container readiness, register, reload, or remove Linux `binfmt_misc` entries (AArch64 ELF and optional ARM64 Mach-O; see [binfmt.md](binfmt.md)). |
 
 ## Launcher options
 

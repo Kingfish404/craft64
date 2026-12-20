@@ -78,7 +78,7 @@ for tier in rv64gc rva22 rva23; do
 		env -i PATH=/usr/bin:/bin HOME="$dest/home" TMPDIR="$dest/tmp" LC_ALL=C \
 			make --no-print-directory install DESTDIR="$dest/stage" PREFIX=/usr
 		test -x "$dest/stage/usr/bin/craft64-static"
-		test -x "$dest/stage/usr/bin/craft64-binfmt"
+		test -x "$dest/stage/usr/libexec/craft64/craft64-app"
 		test -f "$dest/stage/usr/lib/binfmt.d/craft64-aarch64.conf"
 		test -f "$dest/stage/usr/share/craft64/rootfs/lib/ld-linux-aarch64.so.1"
 		env -i PATH=/usr/bin:/bin HOME="$dest/home" TMPDIR="$dest/tmp" LC_ALL=C \
@@ -103,7 +103,7 @@ if [[ $kind == release ]] && command -v dpkg-deb >/dev/null 2>&1; then
 		test -x "$debroot/usr/bin/craft64"
 		test -x "$debroot/usr/bin/craft64-static"
 		test -x "$debroot/usr/bin/craft64-compiler-worker"
-		test -x "$debroot/usr/bin/craft64-binfmt"
+		test -x "$debroot/usr/libexec/craft64/craft64-app"
 		test -f "$debroot/usr/lib/binfmt.d/craft64-aarch64.conf"
 		test -f "$debroot/usr/share/binfmts/craft64-aarch64"
 		test -f "$debroot/usr/lib/riscv64-linux-gnu/libcraft64.a"

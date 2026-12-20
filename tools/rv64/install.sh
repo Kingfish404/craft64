@@ -25,7 +25,7 @@ RV64_PROFILE=${RV64_PROFILE:-auto}
 RV64_CFLAGS=${RV64_CFLAGS:-${K3_CFLAGS:-}}
 RV64_LTO=${RV64_LTO:-${K3_LTO:-1}}
 # Default to runtime-only install (no tests synced/run). Pass RV64_VERIFY=1 for developer verification.
-# Pass RV64_STATIC=1 to also build and deploy craft64-static and craft64-binfmt (for OCI containers).
+# Pass RV64_STATIC=1 to also build and deploy craft64-static (for OCI containers).
 RV64_VERIFY=${RV64_VERIFY:-${K3_VERIFY:-0}}
 RV64_STATIC=${RV64_STATIC:-0}
 RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
@@ -63,8 +63,7 @@ if [[ $RV64_CROSS == 1 ]] && command -v "$RV64_CROSS_CC" >/dev/null; then
 	make -j"$(nproc)" "${flags[@]}" "${targets[@]}"
 	bins=(
 		"$out/craft64" "$out/craft64-compiler-worker"
-		"tools/app/craft64-app" "tools/shell/craft64-shell" "tools/binfmt/craft64-binfmt"
-		"tools/desktop/craft64-desktop-register" "tools/desktop/craft64-appctl"
+		"tools/app/craft64-app"
 		"app/schema.json" "tools/app/craft64_app_pkg.py"
 		"tools/completions/craft64.bash" "tools/completions/_craft64" "tools/completions/craft64.fish"
 	)
@@ -92,14 +91,16 @@ if [[ \$RV64_VERIFY == 1 ]]; then
 		(cd -- "\$dir" && "$remote_tmp/unit-tests")
 	fi
 fi
-mkdir -p -- "\$prefix/bin" "\$prefix/share/craft64" \
+mkdir -p -- "\$prefix/bin" "\$prefix/libexec/craft64" "\$prefix/share/craft64" \
 	"\$prefix/share/bash-completion/completions" \
 	"\$prefix/share/zsh/site-functions" \
 	"\$prefix/share/fish/completions"
-for b in craft64 craft64-compiler-worker craft64-app craft64-shell craft64-binfmt craft64-desktop-register craft64-appctl; do
+for b in craft64 craft64-compiler-worker; do
 	install -m 755 "$remote_tmp/\$b" "\$prefix/bin/\$b.new"
 	mv -f "\$prefix/bin/\$b.new" "\$prefix/bin/\$b"
 done
+install -m 755 "$remote_tmp/craft64-app" "\$prefix/libexec/craft64/craft64-app.new"
+mv -f "\$prefix/libexec/craft64/craft64-app.new" "\$prefix/libexec/craft64/craft64-app"
 if [[ \$RV64_STATIC == 1 ]]; then
 	install -m 755 "$remote_tmp/craft64-static" "\$prefix/bin/craft64-static.new"
 	mv -f "\$prefix/bin/craft64-static.new" "\$prefix/bin/craft64-static"
@@ -118,7 +119,7 @@ export PATH="\$prefix/bin:\$PATH"
 craft64 --version
 installed=\$(which craft64)
 printf '%s\n' "\$installed"
-[[ \$installed == "\$prefix/bin/craft64" && -x "\$prefix/bin/craft64-compiler-worker" && -x "\$prefix/bin/craft64-app" ]]
+[[ \$installed == "\$prefix/bin/craft64" && -x "\$prefix/bin/craft64-compiler-worker" && -x "\$prefix/libexec/craft64/craft64-app" ]]
 REMOTE
 	exit 0
 fi

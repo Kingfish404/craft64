@@ -17,7 +17,7 @@
 
 ```sh
 ./tools/container/setup-binfmt.sh --disable-competing
-craft64-binfmt status
+craft64 binfmt status
 ```
 
 Verify the status output reports `flags: POCF` and `linkage: static (container-ready)` with no competing active AArch64 handler warning.
@@ -214,7 +214,7 @@ systemctl --user enable --now <app>.service
 - **PID 1 ignores unhandled `SIGTERM`**: Just like native Linux containers, running `/bin/sleep` or a bare shell script as PID 1 causes `podman stop` to wait 10 s before `SIGKILL`. Pass `--init` to forward signals cleanly.
 - **Image architecture cache mismatch**: If you previously pulled `alpine:latest` for native `riscv64`, Podman may reuse the cached manifest tag unless `--arch arm64` (or `podman pull --arch arm64 alpine:latest`) is specified explicitly.
 - **Rootless `crun` vs `runc` seccomp on older RV64 distros**: If `podman run` fails immediately with `EPERM` or `SIGSYS` inside the JIT, verify with `--security-opt seccomp=unconfined` whether the host seccomp JSON lacks `riscv_flush_icache` or `memfd_create`.
-- **Upgrading `craft64-static` while containers exist**: Because `binfmt_misc` flag `F` pins the interpreter inode at registration time, always replace the binary atomically (stage `.new` + `mv -f`) and run `sudo craft64-binfmt reload` (or `./tools/container/setup-binfmt.sh --disable-competing`) so the kernel refreshes the pinned inode. Then run `craft64-binfmt status` and restart any container still listed under `stale (deleted) interpreter processes`.
+- **Upgrading `craft64-static` while containers exist**: Because `binfmt_misc` flag `F` pins the interpreter inode at registration time, always replace the binary atomically (stage `.new` + `mv -f`) and run `sudo craft64 binfmt reload` (or `./tools/container/setup-binfmt.sh --disable-competing`) so the kernel refreshes the pinned inode. Then run `craft64 binfmt status` and restart any container still listed under `stale (deleted) interpreter processes`.
 - **Release ISA packages (`release-rva23` vs `release-rva22`)**: `release-rva23` compiles static scalar code with `rv64gc_zba_zbb_zbs_zicond` only and probes vector/crypto extensions (`RVV`, `Zvbb`, `Zvbc`, `Zkn`) at runtime, so the same `craft64-static` binary runs safely on both SpacemiT K1 (`X60`) and K3 (`X100`). `--desktop` (`CRAFT64_DESKTOP=1`) is enabled by default.
 
 ## Cleanup

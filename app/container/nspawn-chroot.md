@@ -15,7 +15,7 @@ Register `craft64-static` with `POCF` once on the RV64 host (see [README.md](REA
 
 ```sh
 ./tools/container/setup-binfmt.sh --disable-competing
-craft64-binfmt status
+craft64 binfmt status
 ```
 
 ---

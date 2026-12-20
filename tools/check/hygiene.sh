@@ -145,6 +145,7 @@ DEFINITION = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))", re.M)
 REFERENCE = re.compile(r"\[([^\]\n]+)\]\[([^\]\n]*)\]")
 CODE = re.compile(r"(`+)([^\n]*?)\1")
 SHELL = {"sh", "bash", "shell", "console"}
+NO_RUN = re.compile(r"<!-- no-run -->\s*$")
 
 def prose(data: str) -> str:
 	return FENCE.sub("", data)
@@ -180,7 +181,7 @@ for source in [*manual, *community]:
 	if in_manual:
 		for block in FENCE.finditer(data):
 			lang = block["lang"].strip()
-			if lang not in SHELL and re.search(r"^\s*(?:\$\s*)?(?:make\s|(?:\S*/)?craft64\s)", block["body"], re.M):
+			if lang not in SHELL and not NO_RUN.search(data[:block.start()]) and re.search(r"^\s*(?:\$\s*)?(?:make\s|(?:\S*/)?craft64\s)", block["body"], re.M):
 				raise SystemExit(f"{source.relative_to(ROOT)}: put command examples in a shell fence")
 	body = prose(data)
 	if in_manual:

@@ -25,8 +25,8 @@ CRaft64 supports two complementary hardware GPU acceleration routes on RV64 Linu
 
 ### Route 2: Mesa `virpipe` / `virgl_test_server` Unix-socket passthrough
 
-- **Implementation**: [tools/desktop/craft64-virgl-server](../tools/desktop/craft64-virgl-server) runs the native RV64 `virgl_test_server` daemon on `/tmp/.virgl_test` backed by surfaceless host EGL/GLES 3.2 (and optional `--venus` Vulkan).
+- **Implementation**: [tools/app/craft64_app_pkg.py](../tools/app/craft64_app_pkg.py) (`ensure_virgl_server()`) automatically starts the native RV64 `virgl_test_server` daemon on `/tmp/.virgl_test` backed by surfaceless host EGL/GLES 3.2 whenever an app manifest requests `"virgl"`.
 - **Cross-architecture reach**: Both ARM64 `desktop-rootfs` and x86-64 `fex-mesa` (Ubuntu 24.04 `noble-updates` Mesa `25.2.8` with vtest protocol v3) stream OpenGL 3.3 and GLES 3.2 commands over `/tmp/.virgl_test` directly to the host GPU - accelerating Chromium/Electron WebGL and double-translated FEX games without cross-architecture pointer marshaling.
-- **Control**: Start `craft64-virgl-server`, export `GALLIUM_DRIVER=virpipe`, `LIBGL_ALWAYS_SOFTWARE=1`, `MESA_GL_VERSION_OVERRIDE=3.3`, `MESA_GLSL_VERSION_OVERRIDE=330`, and `MESA_GLES_VERSION_OVERRIDE=3.2` (automated via `CRAFT64_GPU_MODE=virgl|thunk|sw` in the `app/` launchers).
+- **Control**: Launch via the `app run` subcommand (which auto-starts `virgl_test_server` and exports `GALLIUM_DRIVER=virpipe`, `LIBGL_ALWAYS_SOFTWARE=1`, `MESA_GL_VERSION_OVERRIDE=3.3`, `MESA_GLSL_VERSION_OVERRIDE=330`, and `MESA_GLES_VERSION_OVERRIDE=3.2`; overridable via `CRAFT64_GPU_MODE=virgl|thunk|sw`).
 
 Full GPU throughput and desktop application measurements are recorded in [Release benchmarks](testing/benchmarks.md#hardware-gpu-acceleration).

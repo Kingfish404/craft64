@@ -113,10 +113,10 @@ UNIT := $(filter-out $(UNIT_EXCLUDE),$(shell find tests/unit -type f -name '*.c'
 objects = $(addprefix $(BUILD_DIR)/,$(1:.c=.o))
 LIBOBJ := $(call objects,$(LIBSRC))
 CLIOBJ := $(call objects,$(CLI_OPTIONS) src/cli/main.c)
-CLI_SUBCMD_OBJ := $(call objects,src/cli/subcmd.c src/cli/profile_ini.c)
+CLI_SUBCMD_OBJ := $(call objects,src/cli/subcmd.c src/cli/binfmt_cmd.c src/cli/shell_cmd.c src/cli/profile_ini.c)
 CLI_STATIC_SUBCMD_OBJ := $(call objects,src/cli/subcmd_static.c src/cli/profile_ini_static.c)
 WORKEROBJ := $(call objects,$(WORKER_SRC))
-TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS) src/cli/subcmd.c src/cli/profile_ini.c)
+TESTOBJ := $(call objects,$(UNIT) $(CLI_OPTIONS) src/cli/subcmd.c src/cli/binfmt_cmd.c src/cli/shell_cmd.c src/cli/profile_ini.c)
 LIB := $(BUILD_DIR)/libcraft64.a
 CLI := $(BUILD_DIR)/craft64
 TEST := $(BUILD_DIR)/unit-tests
@@ -156,7 +156,7 @@ run-tests: $(TEST) $(CLI) $(WORKER)
 	@$(RUNNER) $(TEST)
 	@sh tests/cli.sh $(CLI) $(RUNNER)
 	@sh tests/integration/binfmt.sh $(CLI) $(RUNNER)
-	@bash tests/integration/app_shell.sh
+	@bash tests/integration/app_shell.sh $(CLI)
 	@sh tests/integration/worker.sh $(abspath $(TEST)) $(abspath $(WORKER)) $(RUNNER)
 	@sh tests/integration/cache.sh --unit $(abspath $(TEST)) $(RUNNER)
 
@@ -248,6 +248,7 @@ doc-check: all unit cross-build package ## Check local links and execute documen
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
+LIBEXECDIR ?= $(PREFIX)/libexec/craft64
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 DATADIR ?= $(PREFIX)/share/craft64
@@ -265,14 +266,13 @@ install: ## Build release and install binaries, headers, pkg-config and binfmt.d
 	@$(MAKE) --no-print-directory BUILD_DIR="$(INSTALL_BUILD_DIR)" CFLAGS="$(INSTALL_CFLAGS)" LTO="$(RELEASE_LTO)" install-files
 
 install-files: all
-	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(INCLUDEDIR)/craft64" \
-		"$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(BINFMTDIR)" \
-		"$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(FISHCOMPDIR)"
-	@install -m755 "$(CLI)" "$(WORKER)" \
-		tools/app/craft64-app tools/shell/craft64-shell tools/binfmt/craft64-binfmt \
-		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl \
-		"$(DESTDIR)$(BINDIR)/"
+	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBEXECDIR)" "$(DESTDIR)$(LIBDIR)" \
+		"$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(PKGCONFIGDIR)" \
+		"$(DESTDIR)$(BINFMTDIR)" "$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" \
+		"$(DESTDIR)$(FISHCOMPDIR)"
+	@install -m755 "$(CLI)" "$(WORKER)" "$(DESTDIR)$(BINDIR)/"
 	@if [ -x "$(BUILD_DIR)/craft64-static" ]; then install -m755 "$(BUILD_DIR)/craft64-static" "$(DESTDIR)$(BINDIR)/"; fi
+	@install -m755 tools/app/craft64-app "$(DESTDIR)$(LIBEXECDIR)/craft64-app"
 	@install -m644 "$(LIB)" "$(DESTDIR)$(LIBDIR)/"
 	@install -m644 include/craft64/*.h "$(DESTDIR)$(INCLUDEDIR)/craft64/"
 	@install -m644 app/schema.json "$(DESTDIR)$(DATADIR)/app-schema.json"
@@ -284,16 +284,15 @@ install-files: all
 		-e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' -e 's|@VERSION@|$(CRAFT64_VERSION)|g' \
 		packaging/craft64.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
 	@chmod 644 "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
-	@interp="$(BINDIR)/craft64"; \
-		tools/binfmt/craft64-binfmt systemd-conf --interpreter "$$interp" --flags POCF > "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
+	@sed 's|/usr/bin/craft64|$(BINDIR)/craft64|g' packaging/binfmt/craft64-aarch64.conf \
+		> "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@echo "Installed craft64 $(CRAFT64_VERSION) to $(DESTDIR)$(PREFIX)"
 
 uninstall: ## Remove installed binaries, headers, pkg-config and binfmt.d
 	@rm -f "$(DESTDIR)$(BINDIR)/craft64" "$(DESTDIR)$(BINDIR)/craft64-static" \
-		"$(DESTDIR)$(BINDIR)/craft64-compiler-worker" "$(DESTDIR)$(BINDIR)/craft64-binfmt" \
-		"$(DESTDIR)$(BINDIR)/craft64-app" "$(DESTDIR)$(BINDIR)/craft64-shell" \
-		"$(DESTDIR)$(BINDIR)/craft64-desktop-register" "$(DESTDIR)$(BINDIR)/craft64-appctl" \
+		"$(DESTDIR)$(BINDIR)/craft64-compiler-worker" \
+		"$(DESTDIR)$(LIBEXECDIR)/craft64-app" \
 		"$(DESTDIR)$(DATADIR)/app-schema.json" "$(DESTDIR)$(DATADIR)/craft64_app_pkg.py" \
 		"$(DESTDIR)$(BASHCOMPDIR)/craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64" \
 		"$(DESTDIR)$(FISHCOMPDIR)/craft64.fish" \
@@ -302,11 +301,13 @@ uninstall: ## Remove installed binaries, headers, pkg-config and binfmt.d
 	@rm -rf "$(DESTDIR)$(INCLUDEDIR)/craft64"
 
 install-binfmt: ## Register craft64 with Linux binfmt_misc (root)
-	@interp="$(BINDIR)/craft64"; if [ ! -x "$$interp" ] && [ -x "$(BINDIR)/craft64-static" ]; then interp="$(BINDIR)/craft64-static"; fi; \
-		tools/binfmt/craft64-binfmt register --interpreter "$$interp" --flags POCF --systemd
+	@cli="$(BINDIR)/craft64"; if [ ! -x "$$cli" ]; then cli="$(CLI)"; fi; \
+		interp="$(BINDIR)/craft64"; if [ ! -x "$$interp" ] && [ -x "$(BINDIR)/craft64-static" ]; then interp="$(BINDIR)/craft64-static"; fi; \
+		"$$cli" binfmt register --interpreter "$$interp" --flags POCF --systemd
 
 uninstall-binfmt: ## Unregister craft64 from Linux binfmt_misc (root)
-	@tools/binfmt/craft64-binfmt unregister --systemd
+	@cli="$(BINDIR)/craft64"; if [ ! -x "$$cli" ]; then cli="$(CLI)"; fi; \
+		"$$cli" binfmt unregister --systemd
 
 rv64-install: ## Build, verify and deploy to an RV64 Linux host (RV64_HOST)
 	@tools/rv64/install.sh

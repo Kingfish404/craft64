@@ -310,9 +310,9 @@ EOF
 		if [[ "$run_test" -eq 1 ]]; then
 			local c64="${CRAFT64_BIN:-$ROOT/build/host/craft64}"
 			printf '{"runtime":"CRaft64","guest":"Android-Termux","nums":[1,2,3,4]}\n' | \
-				CRAFT64_BIN="$c64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$rootfs" -- jq -c '{runtime, guest, sum: (.nums | add)}'
-			CRAFT64_BIN="$c64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$rootfs" -- lua -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
-			CRAFT64_BIN="$c64" "$ROOT/tools/shell/craft64-shell" android --rootfs "$rootfs" -- sqlite3 :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
+				"$c64" shell android --rootfs "$rootfs" -- jq -c '{runtime, guest, sum: (.nums | add)}'
+			"$c64" shell android --rootfs "$rootfs" -- lua -e 'print("Termux Lua " .. _VERSION .. " sum=" .. (10+20+12))'
+			"$c64" shell android --rootfs "$rootfs" -- sqlite3 :memory: "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('craft64',42),('rv64',256); SELECT k, v FROM t ORDER BY v;"
 		fi
 	fi
 	echo "[android-termux] done"

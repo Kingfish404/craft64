@@ -1,15 +1,25 @@
 #!/bin/sh
-# Verify Linux binfmt_misc configuration, helper CLI, --argv0 and CRAFT64_* environment overrides.
+# Verify Linux binfmt_misc configuration, built-in `craft64 binfmt`, --argv0 and CRAFT64_* environment overrides.
 set -eu
 cli=$1
 shift
-tool=$(CDPATH='' cd -- "$(dirname -- "$0")/../../tools/binfmt" && pwd)/craft64-binfmt
 pkgdir=$(CDPATH='' cd -- "$(dirname -- "$0")/../../packaging/binfmt" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-# 1. Registration line and systemd drop-in must match the packaged config byte-for-byte,
-#    use a NUL-free 20-byte fail-closed mask (\xfc at byte 7), and stay identical across shells.
+run_prefix=""
+for a in "$@"; do
+	run_prefix="$run_prefix '$a'"
+done
+cat > "$scratch/binfmt-cli" <<EOF
+#!/bin/sh
+exec $run_prefix "$cli" binfmt "\$@"
+EOF
+chmod +x "$scratch/binfmt-cli"
+tool="$scratch/binfmt-cli"
+
+# 1. Registration line and systemd drop-in must match the packaged config byte-for-byte
+#    and use a NUL-free 20-byte fail-closed mask (\xfc at byte 7).
 expect_elf_line=':craft64-aarch64:M:0:\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\xfc\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/craft64:POCF'
 line=$("$tool" print --interpreter /usr/bin/craft64 --flags POCF)
 [ "$line" = "$expect_elf_line" ]
@@ -23,12 +33,6 @@ grep -q '^fix_binary yes$' "$pkgdir/craft64-aarch64.binfmt"
 static_line=$("$tool" print --static --interpreter /usr/bin/craft64-static --flags POCF)
 "$tool" systemd-conf --static --interpreter /usr/bin/craft64-static --flags POCF | grep -qxF "$static_line"
 printf '%s\n' "$static_line" | grep -q ':/usr/bin/craft64-static:POCF$'
-for shbin in sh dash bash; do
-	if command -v "$shbin" >/dev/null 2>&1; then
-		sh_line=$("$shbin" "$tool" print --interpreter /usr/bin/craft64 --flags POCF)
-		[ "$sh_line" = "$expect_elf_line" ]
-	fi
-done
 
 # 1b. Simulate Linux fs/binfmt_misc.c string_unescape_inplace:
 #     - Normal registration line decodes to 20==20 bytes, matches AArch64 (SYSV/GNU) and rejects RV64.
@@ -285,9 +289,10 @@ CRAFT64_ENGINE=interp CRAFT64_JIT_PRETRANSLATE=off CRAFT64_ROOTFS=off \
 	"$@" "$cli" --argv0 custom-applet -- "$scratch/exit42" || rc=$?
 [ "$rc" -eq 42 ]
 
-# Subcommand dispatch: craft64 app -> craft64-app on PATH, CRAFT64_NO_SUBCMD=1 and '-- app' bypass.
+# Subcommand dispatch: built-in shell/binfmt, craft64 app -> craft64-app on PATH, CRAFT64_NO_SUBCMD=1 and '-- app' bypass.
 subbin="$scratch/subbin"
-mkdir -p "$subbin"
+emptybin="$scratch/emptybin"
+mkdir -p "$subbin" "$emptybin"
 cat > "$subbin/craft64-app" <<'EOF'
 #!/bin/sh
 printf 'helper:%s:%s\n' "${CRAFT64_BIN:-}" "$*"
@@ -296,10 +301,11 @@ chmod +x "$subbin/craft64-app"
 if [ $# -eq 0 ]; then
 	sub_out=$(PATH="$subbin:$PATH" "$cli" app list --json)
 	printf '%s\n' "$sub_out" | grep -q "^helper:.*:list --json$"
+	"$cli" shell --help | grep -q "Usage: craft64 shell"
 	rc=0
-	PATH="$subbin" "$cli" shell >/dev/null 2>"$scratch/miss.err" || rc=$?
+	PATH="$emptybin" "$cli" app >/dev/null 2>"$scratch/miss.err" || rc=$?
 	[ "$rc" -eq 125 ]
-	grep -q "craft64-shell" "$scratch/miss.err"
+	grep -q "craft64-app" "$scratch/miss.err"
 	rc=0
 	PATH="$subbin:$PATH" CRAFT64_NO_SUBCMD=1 "$cli" app >/dev/null 2>&1 || rc=$?
 	[ "$rc" -eq 126 ]

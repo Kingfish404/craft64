@@ -10,7 +10,7 @@ Security reports that are **in scope** include:
 
 - **W^X enforcement bypasses** in JIT executable arena allocation or code publication (`src/core/host/linux/rx_mem.c`, `src/runtime/jit/install.c`).
 - **Untrusted artifact / IPC validation flaws** allowing memory corruption, out-of-bounds execution, or host code execution when loading cached artifacts or communicating with `craft64-compiler-worker` (`src/compile/artifact/`, `src/compile/ipc/`, `src/compile/pool/`).
-- **Privilege escalation or path-traversal flaws** in `craft64-binfmt`, Debian packaging scripts, or `install` / `uninstall` helpers (`tools/binfmt/`, `packaging/`, `tools/cross/`).
+- **Privilege escalation or path-traversal flaws** in `craft64 binfmt`, Debian packaging scripts, or `install` / `uninstall` helpers (`src/cli/binfmt_cmd.c`, `packaging/`, `tools/cross/`).
 - **Supply-chain or integrity verification bypasses** in release checksums, provenance attestations, or pinned workload downloads (`SHA256SUMS`, `tests/apps/sources.tsv`).
 
 Bugs that simply allow an already-authorized guest program to access host resources permitted by `--desktop` or host OS permissions are outside the threat model unless they violate a documented runtime boundary.

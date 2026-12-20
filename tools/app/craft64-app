@@ -4,7 +4,7 @@ import argparse, hashlib, json, os, re, secrets, shlex, shutil, signal, subproce
 from pathlib import Path
 
 _SELF_DIR = Path(__file__).resolve().parent
-for _mod_dir in (_SELF_DIR, _SELF_DIR.parent / "share/craft64"):
+for _mod_dir in (_SELF_DIR, _SELF_DIR.parent / "share/craft64", _SELF_DIR.parent.parent / "share/craft64"):
 	if (_mod_dir / "craft64_app_pkg.py").is_file() and str(_mod_dir) not in sys.path:
 		sys.path.insert(0, str(_mod_dir))
 import craft64_app_pkg as pkg_v2
@@ -50,20 +50,17 @@ def runtime_apps_root():
 def resolve_craft64_bin():
 	if os.environ.get("CRAFT64_BIN"):
 		return os.environ["CRAFT64_BIN"]
-	for cand in (Path(__file__).resolve().parent / "craft64", Path.home() / ".local/bin/craft64"):
+	for cand in (_SELF_DIR / "craft64", _SELF_DIR.parent.parent / "bin/craft64", Path.home() / ".local/bin/craft64"):
 		if cand.is_file() and os.access(cand, os.X_OK):
 			return str(cand)
 	return shutil.which("craft64") or ""
 
-def resolve_desktop_register_bin():
-	env_bin = os.environ.get("CRAFT64_DESKTOP_REGISTER_BIN")
-	if env_bin and Path(env_bin).is_file():
-		return env_bin
-	self_dir = Path(__file__).resolve().parent
-	for cand in (self_dir / "craft64-desktop-register", self_dir.parent / "desktop/craft64-desktop-register"):
-		if cand.is_file() and os.access(cand, os.X_OK):
-			return str(cand)
-	return shutil.which("craft64-desktop-register") or ""
+def desktop_exec_prefix():
+	if _SELF_DIR.name == "craft64" and _SELF_DIR.parent.name == "libexec":
+		cli = _SELF_DIR.parent.parent / "bin/craft64"
+		if cli.is_file() and os.access(cli, os.X_OK):
+			return [str(cli), "app"]
+	return [str(Path(__file__).resolve())]
 
 def risk_digest(risk):
 	if not isinstance(risk, dict) or not risk.get("confirm_required"):
@@ -863,23 +860,17 @@ def register_app_dir(app_dir, ownership_default="external", accept_risk=False, n
 			f"high-risk app '{app_id}' requires confirmation (re-run interactively or pass --accept-risk after user consent)"
 		]
 
-	reg_helper = resolve_desktop_register_bin()
 	old_managed = list(existing.get("managed_files", [])) if existing else []
 	new_managed = []
-	if reg_helper and manifest.get("ui", "gui") != "cli":
+	if manifest.get("ui", "gui") != "cli":
 		if old_managed:
-			subprocess.run([reg_helper, "--unregister", *old_managed], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-		cmd = [reg_helper, "--manifest", str(mpath), "--app-dir", canon_dir, "--app-bin", str(Path(__file__).resolve()), "--json"]
-		if no_shortcut:
-			cmd.append("--no-shortcut")
-		res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-		if res.returncode == 0 and res.stdout.strip():
-			try:
-				new_managed = json.loads(res.stdout).get("managed_files", [])
-			except json.JSONDecodeError:
-				warnings.append("desktop registration returned non-JSON output")
-		else:
-			warnings.append(f"desktop registration skipped or failed: {res.stderr.strip()}")
+			pkg_v2.unregister_files(old_managed, xdg_data_home())
+		try:
+			new_managed = pkg_v2.register_desktop(
+				manifest, canon_dir, desktop_exec_prefix(), xdg_data_home(), create_shortcut=not no_shortcut,
+			)
+		except OSError as exc:
+			warnings.append(f"desktop registration skipped or failed: {exc}")
 
 	rec = {
 		"id": app_id, "app_dir": canon_dir,
@@ -923,10 +914,9 @@ def unregister_or_uninstall(app_id, remove_managed_dir):
 			f"app '{app_id}' still has running processes ({live_pids}); run 'craft64 app quit {app_id}' first"
 		]
 
-	reg_helper = resolve_desktop_register_bin()
 	managed_files = list(reg.get("managed_files", []))
-	if reg_helper and managed_files:
-		subprocess.run([reg_helper, "--unregister", *managed_files], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+	if managed_files:
+		pkg_v2.unregister_files(managed_files, xdg_data_home())
 
 	removed_dir = None
 	if remove_managed_dir and app_dir.is_dir():
@@ -998,11 +988,8 @@ def cmd_install(args):
 		return respond(args.json, "install", EXIT_RUNTIME, "RUNTIME_ERROR", errors=[str(exc)])
 
 	rc, code, data, w, e = register_app_dir(dest, "managed", args.accept_risk, args.no_shortcut)
-	if rc == EXIT_OK and fmt == "apk" and resolve_desktop_register_bin():
-		subprocess.run(
-			[resolve_desktop_register_bin(), "--register-apk-mime", "--app-bin", str(Path(__file__).resolve())],
-			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-		)
+	if rc == EXIT_OK and fmt == "apk":
+		pkg_v2.register_apk_mime_handler(desktop_exec_prefix(), xdg_data_home())
 	if rc == EXIT_OK:
 		data["format"] = fmt
 		data["slot"] = "slot-a"
@@ -1300,6 +1287,7 @@ def prepare_run(app_id, component=None, user_args=None, accept_risk=False, dry_r
 	errors, _ = validate_manifest_dict(manifest, app_dir=app_dir, check_files=True)
 	if errors:
 		return EXIT_VALIDATION, "VALIDATION_ERROR", None, None, None, errors
+	if not dry_run and "virgl" in (manifest.get("gpu") or []): pkg_v2.ensure_virgl_server()
 	try:
 		plan = resolve_launch_plan(app_id, reg, manifest, component=component, user_args=user_args)
 	except KeyError as exc:
@@ -1402,34 +1390,27 @@ def cmd_kill_active(_args):
 def cmd_reindex(args):
 	warnings, refreshed = [], []
 	if args.refresh_desktop:
-		reg_helper = resolve_desktop_register_bin()
-		if not reg_helper:
-			warnings.append("craft64-desktop-register not found; skipped desktop refresh")
-		else:
-			for app_id, rec in sorted(load_registry_all().items()):
-				app_dir = Path(rec["app_dir"]).resolve()
-				mpath = app_dir / "app.json"
-				if not mpath.is_file():
-					warnings.append(f"{app_id}: missing app.json, skipped desktop refresh")
-					continue
-				try:
-					manifest = json.loads(mpath.read_text(encoding="utf-8"))
-				except (OSError, json.JSONDecodeError) as exc:
-					warnings.append(f"{app_id}: invalid app.json ({exc}), skipped desktop refresh")
-					continue
-				if manifest.get("ui", "gui") == "cli":
-					continue
-				res = subprocess.run(
-					[reg_helper, "--manifest", str(mpath), "--app-dir", str(app_dir), "--app-bin", str(Path(__file__).resolve()), "--json"],
-					capture_output=True, text=True, check=False,
+		for app_id, rec in sorted(load_registry_all().items()):
+			app_dir = Path(rec["app_dir"]).resolve()
+			mpath = app_dir / "app.json"
+			if not mpath.is_file():
+				warnings.append(f"{app_id}: missing app.json, skipped desktop refresh")
+				continue
+			try:
+				manifest = json.loads(mpath.read_text(encoding="utf-8"))
+			except (OSError, json.JSONDecodeError) as exc:
+				warnings.append(f"{app_id}: invalid app.json ({exc}), skipped desktop refresh")
+				continue
+			if manifest.get("ui", "gui") == "cli":
+				continue
+			try:
+				rec["managed_files"] = pkg_v2.register_desktop(
+					manifest, str(app_dir), desktop_exec_prefix(), xdg_data_home(),
 				)
-				if res.returncode == 0 and res.stdout.strip():
-					try:
-						rec["managed_files"] = json.loads(res.stdout).get("managed_files", [])
-						save_registry(rec)
-						refreshed.append(app_id)
-					except json.JSONDecodeError:
-						warnings.append(f"{app_id}: desktop refresh returned invalid JSON")
+				save_registry(rec)
+				refreshed.append(app_id)
+			except OSError as exc:
+				warnings.append(f"{app_id}: desktop refresh failed ({exc})")
 	count, idx_w = rebuild_apps_tsv()
 	warnings.extend(idx_w)
 	data = {

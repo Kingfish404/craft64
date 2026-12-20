@@ -1,4 +1,4 @@
-/* Public top-level subcommands forwarded to craft64-<name>. */
+/* Public top-level subcommands (binfmt/shell built-in; app via craft64-app helper). */
 C64_SUBCMD("app", "Validate, register, install, launch and manage applications")
 C64_SUBCMD("shell", "Enter an interactive ARM64 shell (linux|android|darwin|container)")
 C64_SUBCMD("binfmt", "Inspect or manage Linux binfmt_misc registrations")

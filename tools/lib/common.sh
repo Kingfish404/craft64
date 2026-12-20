@@ -202,7 +202,13 @@ EOF
 	chmod 755 "$xdg_apps/$id.desktop"
 	if [[ -n "$desktop_name" && -d "$HOME/Desktop" ]]; then
 		install -m 755 "$xdg_apps/$id.desktop" "$HOME/Desktop/$desktop_name"
-		command -v craft64-trust-desktop >/dev/null 2>&1 && craft64-trust-desktop "$HOME/Desktop/$desktop_name" || true
+		if command -v gio >/dev/null 2>&1; then
+			local bus="${DBUS_SESSION_BUS_ADDRESS:-}"
+			[[ -z "$bus" && -S "/run/user/$(id -u)/bus" ]] && bus="unix:path=/run/user/$(id -u)/bus"
+			DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/$desktop_name" metadata::trust true 2>/dev/null || true
+			DBUS_SESSION_BUS_ADDRESS="$bus" gio set -t string "$HOME/Desktop/$desktop_name" metadata::trusted true 2>/dev/null || true
+		fi
+		touch -c "$HOME/Desktop/$desktop_name" 2>/dev/null || true
 	fi
 	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$xdg_apps" >/dev/null 2>&1 || true
 	command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true

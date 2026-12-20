@@ -360,25 +360,40 @@ static void x86_runner_dispatch_unit(void) {
 		"DISPLAY=:0",
 		"LD_LIBRARY_PATH=/opt/arm64-sysroot/usr/lib:/usr/lib/aarch64-linux-gnu:/home/u/.local/share/Steam/steamrtarm64:/opt/game/lib64",
 		"LD_PRELOAD=/home/u/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so",
+		"VK_ICD_FILENAMES=/home/u/.local/share/Steam/steamrtarm64/vk_swiftshader_icd.json",
+		"VK_INSTANCE_LAYERS=VK_LAYER_VALVE_rpo:VK_LAYER_VALVE_fdm_injection",
+		"GALLIUM_DRIVER=virpipe",
 		fex_rootfs_kv,
 		nullptr
 	};
 
 	c64_x86_env box_env = {0};
-	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/box64", dirty_env, 4, false, &box_env) == 0);
+	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/box64", dirty_env, 7, false, &box_env) == 0);
 	C64_CHECK(find_env_val(box_env.v, "LD_LIBRARY_PATH") == nullptr);
 	C64_CHECK(find_env_val(box_env.v, "LD_PRELOAD") == nullptr);
+	C64_CHECK(find_env_val(box_env.v, "VK_ICD_FILENAMES") == nullptr);
+	C64_CHECK(find_env_val(box_env.v, "VK_INSTANCE_LAYERS") == nullptr);
 	C64_CHECK(find_env_val(box_env.v, "CRAFT64_ORIG_LD_PRELOAD") != nullptr);
 	const char *box_ld = find_env_val(box_env.v, "BOX64_LD_LIBRARY_PATH");
 	C64_CHECK(box_ld != nullptr && strcmp(box_ld, "/opt/game/lib64") == 0);
 	C64_CHECK(find_env_val(box_env.v, "DISPLAY") && strcmp(find_env_val(box_env.v, "DISPLAY"), ":0") == 0);
+	C64_CHECK(find_env_val(box_env.v, "DBUS_FATAL_WARNINGS") &&
+				strcmp(find_env_val(box_env.v, "DBUS_FATAL_WARNINGS"), "0") == 0);
+	C64_CHECK(find_env_val(box_env.v, "FNA3D_FORCE_DRIVER") &&
+				strcmp(find_env_val(box_env.v, "FNA3D_FORCE_DRIVER"), "OpenGL") == 0);
+	C64_CHECK(find_env_val(box_env.v, "SDL_GPU_DRIVER") &&
+				strcmp(find_env_val(box_env.v, "SDL_GPU_DRIVER"), "opengl") == 0);
 	c64_x86_env_destroy(&box_env);
 
 	c64_x86_env felix_env = {0};
-	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/felix86", dirty_env, 4, true, &felix_env) == 0);
+	C64_REQUIRE(c64_x86_sanitize_env(&proc, "/usr/bin/felix86", dirty_env, 7, true, &felix_env) == 0);
 	const char *felix_ld = find_env_val(felix_env.v, "LD_LIBRARY_PATH");
 	C64_CHECK(felix_ld != nullptr && strcmp(felix_ld, "/opt/game/lib64") == 0);
 	C64_CHECK(find_env_val(felix_env.v, "LD_PRELOAD") == nullptr);
+	C64_CHECK(find_env_val(felix_env.v, "VK_ICD_FILENAMES") == nullptr);
+	C64_CHECK(find_env_val(felix_env.v, "VK_INSTANCE_LAYERS") == nullptr);
+	C64_CHECK(find_env_val(felix_env.v, "DBUS_FATAL_WARNINGS") &&
+				strcmp(find_env_val(felix_env.v, "DBUS_FATAL_WARNINGS"), "0") == 0);
 	const char *fr = find_env_val(felix_env.v, "FELIX86_ROOTFS");
 	C64_CHECK(fr != nullptr && strcmp(fr, rootfs_dir) == 0);
 	c64_x86_env_destroy(&felix_env);

@@ -1,4 +1,4 @@
-#compdef craft64 craft64-app craft64-shell craft64-binfmt
+#compdef craft64 craft64-app
 # Zsh completion for craft64 and its subcommand helpers (reads apps.tsv directly).
 
 _craft64_tsv_file() {
@@ -197,12 +197,6 @@ _craft64_binfmt_cmd() {
 case "$service" in
 	craft64-app)
 		_craft64_app_cmd
-		;;
-	craft64-shell)
-		_craft64_shell_cmd
-		;;
-	craft64-binfmt)
-		_craft64_binfmt_cmd
 		;;
 	*)
 		if (( CURRENT == 2 )); then

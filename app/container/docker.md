@@ -16,7 +16,7 @@
 
 ```sh
 ./tools/container/setup-binfmt.sh --disable-competing
-craft64-binfmt status
+craft64 binfmt status
 ```
 
 2. **Verify Docker Engine & Buildx**:
@@ -123,7 +123,7 @@ Rootless Docker (`dockerd-rootless.sh`) runs inside an unprivileged user namespa
 
 ## Known Pitfalls
 
-- **Competing `qemu-aarch64` installed by Docker packages or Buildx helpers**: Always check `craft64-binfmt status` after upgrading Docker or QEMU packages; disable competing handlers with `./tools/container/setup-binfmt.sh --disable-competing`.
+- **Competing `qemu-aarch64` installed by Docker packages or Buildx helpers**: Always check `craft64 binfmt status` after upgrading Docker or QEMU packages; disable competing handlers with `./tools/container/setup-binfmt.sh --disable-competing`.
 - **Docker daemon seccomp profile**: Default Docker seccomp profiles on older RV64 distributions may lack `riscv_flush_icache` or `memfd_create`. Test with `--security-opt seccomp=unconfined` if a container exits with `EPERM`/`SIGSYS`, then add the missing syscall to a custom `--security-opt seccomp=/path/to/profile.json`.
 - **`DOCKER_DEFAULT_PLATFORM`**: Avoid exporting `DOCKER_DEFAULT_PLATFORM=linux/arm64` globally in your login shell if you also run native RV64 containers; pass `--platform linux/arm64` per command instead.
 - **Large `/dev/shm`**: Pass `--shm-size=512m` for heavy multi-process builds so `craft64-static`'s shared translation cache is not constrained by Docker's 64 MiB default.

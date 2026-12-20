@@ -153,11 +153,10 @@ for tier in rv64gc rva22 rva23; do
 	fi
 	pkg="$stage/$name"
 	cp -a "$common" "$pkg"
-	mkdir "$pkg/bin"
+	mkdir -p "$pkg/bin" "$pkg/libexec/craft64"
 	install "$obj"/{craft64,craft64-static,craft64-compiler-worker} "$pkg/bin/"
-	install -m755 tools/app/craft64-app tools/shell/craft64-shell tools/binfmt/craft64-binfmt \
-		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl "$pkg/bin/"
-	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd,profile_ini}.o "$pkg/lib/"
+	install -m755 tools/app/craft64-app "$pkg/libexec/craft64/craft64-app"
+	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd,binfmt_cmd,shell_cmd,profile_ini}.o "$pkg/lib/"
 	{
 		printf 'version=%s\ncalver=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$calver" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
 		if [[ $kind == devkit ]]; then

@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end integration test for craft64-app, craft64-desktop-register,
-# craft64-shell, craft64-appctl, and pure-shell Bash Tab completions.
+# End-to-end integration test for craft64-app (with built-in desktop registration),
+# built-in `craft64 shell` / `craft64 binfmt`, and pure-shell Bash Tab completions.
 set -euo pipefail
 
 BASE="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
+CLI_BIN="${1:-$BASE/build/host/craft64}"
 APP_TOOL="$BASE/tools/app/craft64-app"
-SHELL_TOOL="$BASE/tools/shell/craft64-shell"
-BINFMT_TOOL="$BASE/tools/binfmt/craft64-binfmt"
-APPCTL_TOOL="$BASE/tools/desktop/craft64-appctl"
 BASH_COMP="$BASE/tools/completions/craft64.bash"
 
 # Serialize concurrent invocations (e.g. `make -j sanitize tsan`) so /proc CRAFT64_APP scans do not cross-talk.
@@ -477,8 +475,8 @@ PY
 "$APP_TOOL" quit vector-pinball >/dev/null
 wait "$pin_bg" 2>/dev/null || true
 
-# Verify craft64-appctl compatibility wrapper delegates cleanly.
-"$APPCTL_TOOL" status >/dev/null
+# Verify craft64-app status exits cleanly after APK stop.
+"$APP_TOOL" status >/dev/null
 
 # --- unregister + reindex (never resurrects unregistered apps; warns on corrupt manifest) ---
 "$APP_TOOL" unregister easyeda-pro >/dev/null
@@ -606,13 +604,13 @@ sleep 0.3
 wait "$wx_gui" 2>/dev/null || true
 rm -f "$WORK/bin/zenity" "$WORK/bin/xprop"
 
-# --- craft64-shell (linux, android /system/bin/sh, darwin, container) ---
+# --- built-in `craft64 shell` (linux, android /system/bin/sh, darwin, container) ---
 mkdir -p "$WORK/linux-root/lib" "$WORK/linux-root/usr/bin"
 touch "$WORK/linux-root/lib/ld-linux-aarch64.so.1"
 ln -s "$(command -v bash)" "$WORK/linux-root/usr/bin/bash"
-out_linux="$("$SHELL_TOOL" linux --rootfs "$WORK/linux-root" -- sh -c 'printf "%s:%s\n" "$CRAFT64_SHELL" "$(echo ok | tr a-z A-Z)"')"
+out_linux="$("$CLI_BIN" shell linux --rootfs "$WORK/linux-root" -- sh -c 'printf "%s:%s\n" "$CRAFT64_SHELL" "$(echo ok | tr a-z A-Z)"')"
 [ "$out_linux" = "linux:OK" ]
-out_linux_c="$("$SHELL_TOOL" linux --rootfs "$WORK/linux-root" -c 'printf "%s:c\n" "$CRAFT64_SHELL"')"
+out_linux_c="$("$CLI_BIN" shell linux --rootfs "$WORK/linux-root" -c 'printf "%s:c\n" "$CRAFT64_SHELL"')"
 [ "$out_linux_c" = "linux:c" ]
 
 # Android shell: MUST pick /system/bin/sh (never toybox sh), handle sequential cmds, pipes, non-zero exit & SIGINT.
@@ -620,18 +618,18 @@ mkdir -p "$WORK/android-root/system/bin"
 ln -s "$(command -v sh)" "$WORK/android-root/system/bin/sh"
 printf '#!/usr/bin/env bash\necho BROKEN_TOYBOX >&2; exit 99\n' >"$WORK/android-root/system/bin/toybox"
 chmod +x "$WORK/android-root/system/bin/toybox"
-out_android="$("$SHELL_TOOL" android --rootfs "$WORK/android-root" -- /bin/sh -c 'a=$(echo one); b=$(echo two | /usr/bin/tr a-z A-Z); printf "%s:%s:%s:%s\n" "$CRAFT64_SHELL" "$CRAFT64_HOST_THUNKS" "$a" "$b"')"
+out_android="$("$CLI_BIN" shell android --rootfs "$WORK/android-root" -- /bin/sh -c 'a=$(echo one); b=$(echo two | /usr/bin/tr a-z A-Z); printf "%s:%s:%s:%s\n" "$CRAFT64_SHELL" "$CRAFT64_HOST_THUNKS" "$a" "$b"')"
 [ "$out_android" = "android:0:one:TWO" ]
-out_android_c="$("$SHELL_TOOL" android --rootfs "$WORK/android-root" -c 'printf "%s:c\n" "$CRAFT64_SHELL"')"
+out_android_c="$("$CLI_BIN" shell android --rootfs "$WORK/android-root" -c 'printf "%s:c\n" "$CRAFT64_SHELL"')"
 [ "$out_android_c" = "android:c" ]
 rc=0
-"$SHELL_TOOL" android --rootfs "$WORK/android-root" -- /bin/sh -c 'echo step1 >/dev/null; exit 7' || rc=$?
+"$CLI_BIN" shell android --rootfs "$WORK/android-root" -- /bin/sh -c 'echo step1 >/dev/null; exit 7' || rc=$?
 [ "$rc" -eq 7 ]
 # Verify SIGINT to the foreground process group terminates Android command cleanly (simulating Ctrl-C).
-python3 - "$SHELL_TOOL" "$WORK/android-root" <<'PY'
+python3 - "$CLI_BIN" "$WORK/android-root" <<'PY'
 import os, signal, subprocess, sys, time
 p = subprocess.Popen(
-	[sys.argv[1], "android", "--rootfs", sys.argv[2], "--", "/bin/sh", "-c", 'trap "exit 130" INT; /bin/sleep 10'],
+	[sys.argv[1], "shell", "android", "--rootfs", sys.argv[2], "--", "/bin/sh", "-c", 'trap "exit 130" INT; /bin/sleep 10'],
 	start_new_session=True,
 )
 time.sleep(0.2)
@@ -641,7 +639,7 @@ assert rc != 0, f"expected non-zero exit after SIGINT, got {rc}"
 PY
 
 # Darwin shell.
-out_darwin="$("$SHELL_TOOL" darwin --prefix "$WORK/darwin-brew" -- sh -c 'printf "%s:%s\n" "$CRAFT64_SHELL" "$CRAFT64_DARWIN_PREFIX"')"
+out_darwin="$("$CLI_BIN" shell darwin --prefix "$WORK/darwin-brew" -- sh -c 'printf "%s:%s\n" "$CRAFT64_SHELL" "$CRAFT64_DARWIN_PREFIX"')"
 [ "$out_darwin" = "darwin:$WORK/darwin-brew" ]
 
 # Container shell: fails when binfmt --container fails, succeeds and unsets CRAFT64_ROOTFS when ready.
@@ -649,7 +647,7 @@ mock_bf="$WORK/mock-binfmt"
 mkdir -p "$mock_bf"
 printf 'disabled\n' >"$mock_bf/status"
 rc=0
-CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" "$SHELL_TOOL" container -- true >/dev/null 2>&1 || rc=$?
+CRAFT64_BINFMT_PROC="$mock_bf" "$CLI_BIN" shell container -- true >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 12 ]
 
 # Prepare passing container binfmt + mock podman.
@@ -678,8 +676,8 @@ fi
 printf 'podman:rootfs=%s:args=%s\n' "${CRAFT64_ROOTFS:-UNSET}" "$*"
 EOF
 chmod +x "$WORK/bin/podman"
-out_ctr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --backend podman --image alpine:latest -- uname -m)"
+out_ctr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --backend podman --image alpine:latest -- uname -m)"
 printf '%s\n' "$out_ctr" | grep -q '^podman:rootfs=UNSET:args=run --rm .*--arch arm64 alpine:latest uname -m$'
 
 # Mock docker backend: ephemeral run, running-container attach, stopped-container start+exec, --ephemeral, and auto-detection.
@@ -700,29 +698,29 @@ fi
 printf 'docker:rootfs=%s:args=%s\n' "${CRAFT64_ROOTFS:-UNSET}" "$*"
 EOF
 chmod +x "$WORK/bin/docker"
-out_dkr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --backend docker --image alpine:latest -- uname -m)"
+out_dkr="$(CRAFT64_ROOTFS=/host/should/not/leak CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --backend docker --image alpine:latest -- uname -m)"
 printf '%s\n' "$out_dkr" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
-out_dkr_run="$(CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --backend docker --name running-box -- id)"
+out_dkr_run="$(CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --backend docker --name running-box -- id)"
 printf '%s\n' "$out_dkr_run" | grep -q '^docker:rootfs=UNSET:args=exec .*running-box id$'
-out_dkr_eph="$(CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --backend docker --name running-box --ephemeral --image ubuntu:24.04 -- id)"
+out_dkr_eph="$(CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --backend docker --name running-box --ephemeral --image ubuntu:24.04 -- id)"
 printf '%s\n' "$out_dkr_eph" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 ubuntu:24.04 id$'
 : >"$WORK/docker-start.log"
-out_dkr_stop="$(MOCK_DOCKER_LOG="$WORK/docker-start.log" CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --backend docker --name stopped-box -- id)"
+out_dkr_stop="$(MOCK_DOCKER_LOG="$WORK/docker-start.log" CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --backend docker --name stopped-box -- id)"
 grep -qx 'started:stopped-box' "$WORK/docker-start.log"
 printf '%s\n' "$out_dkr_stop" | grep -q '^docker:rootfs=UNSET:args=exec .*stopped-box id$'
 # Environment override CRAFT64_CONTAINER_BACKEND=docker and auto-detection fallback.
-out_dkr_env="$(CRAFT64_CONTAINER_BACKEND=docker CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-	"$SHELL_TOOL" container --image alpine:latest -- uname -m)"
+out_dkr_env="$(CRAFT64_CONTAINER_BACKEND=docker CRAFT64_BINFMT_PROC="$mock_bf" \
+	"$CLI_BIN" shell container --image alpine:latest -- uname -m)"
 printf '%s\n' "$out_dkr_env" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
 if [ ! -x /usr/bin/podman ] && [ ! -x /bin/podman ]; then
 	mkdir -p "$WORK/bin-docker-only"
 	ln -sf "$WORK/bin/docker" "$WORK/bin-docker-only/docker"
-	out_dkr_auto="$(PATH="$WORK/bin-docker-only:/usr/bin:/bin" CRAFT64_BINFMT_PROC="$mock_bf" CRAFT64_BINFMT_BIN="$BINFMT_TOOL" \
-		"$SHELL_TOOL" container --image alpine:latest -- uname -m)"
+	out_dkr_auto="$(PATH="$WORK/bin-docker-only:/usr/bin:/bin" CRAFT64_BINFMT_PROC="$mock_bf" \
+		"$CLI_BIN" shell container --image alpine:latest -- uname -m)"
 	printf '%s\n' "$out_dkr_auto" | grep -q '^docker:rootfs=UNSET:args=run --rm .*--platform linux/arm64 alpine:latest uname -m$'
 fi
 

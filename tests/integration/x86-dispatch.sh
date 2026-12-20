@@ -157,6 +157,26 @@ printf '%s\n' "$out" | grep -Fx "LD_LIBRARY_PATH=/opt/game/lib64" >/dev/null
 printf '%s\n' "$out" | grep -Fx "LD_PRELOAD=" >/dev/null
 printf '%s\n' "$out" | grep -Fx "FELIX86_ROOTFS=$work/fex-mesa" >/dev/null
 
+# 3b. Transparent FEXInterpreter redirection to mock-box64 targeting a #! script wraps via BOX64_BASH.
+mkdir -p "$work/fex-mesa/usr/bin"
+printf '#!/bin/sh\nexit 0\n' >"$work/fex-mesa/usr/bin/bash"
+chmod +x "$work/fex-mesa/usr/bin/bash"
+printf '#!/bin/sh\nexec ./game "$@"\n' >"$work/slr_entry"
+chmod +x "$work/slr_entry"
+set +e
+out=$(FEX_ROOTFS="$work/fex-mesa" \
+	timeout 60 "$@" "$cli" --desktop --artifact-cache off \
+	--rootfs "$work/arm64-rootfs" \
+	--x86-64-runner "$work/mock-box64" \
+	--replace-fex \
+	-- "$work/guest_exec" "$work/FEXInterpreter" "$work/slr_entry" --verb=run)
+rc=$?
+set -e
+test "$rc" -eq 42
+printf '%s\n' "$out" | grep -Fx "RUNNER=box64" >/dev/null
+printf '%s\n' "$out" | grep -Fx "ARG1=$work/fex-mesa/usr/bin/bash" >/dev/null
+printf '%s\n' "$out" | grep -Fx "ARG2=$work/slr_entry" >/dev/null
+
 # 4. Steam custom compatibility tool (tools/desktop/craft64-steam-compat) end-to-end.
 compat="$base/tools/desktop/craft64-steam-compat"
 "$compat" install --runner "$work/mock-felix86" --rootfs "$work/fex-mesa" --gpu sw \
@@ -202,11 +222,38 @@ printf '%s\n' "$out" | grep -F "/opt/game/lib64" >/dev/null
 printf '%s\n' "$out" | grep -Fx "LD_PRELOAD=" >/dev/null
 printf '%s\n' "$out" | grep -Fx "SteamAppId=413150" >/dev/null
 
-# Also test dry-run mode and config.vdf bind on craft64-steam-compat directly.
-dry=$("$compat" run --dry-run --runner "$work/mock-felix86" --rootfs "$work/fex-mesa" --gpu virgl -- "$work/game_x64" --dry)
+# Also test dry-run mode (Vulkan/D-Bus/FNA3D sanitization + box64 shebang script) and config.vdf bind.
+dry=$(VK_ICD_FILENAMES="/home/u/.local/share/Steam/steamrtarm64/vk_swiftshader_icd.json" \
+	VK_INSTANCE_LAYERS="VK_LAYER_VALVE_rpo:VK_LAYER_VALVE_fdm_injection" \
+	"$compat" run --dry-run --runner "$work/mock-felix86" --rootfs "$work/fex-mesa" --gpu virgl -- "$work/game_x64" --dry)
 printf '%s\n' "$dry" | grep -Fx "gpu_mode=virgl" >/dev/null
 printf '%s\n' "$dry" | grep -Fx "GALLIUM_DRIVER=virpipe" >/dev/null
 printf '%s\n' "$dry" | grep -Fx "FELIX86_ROOTFS=$work/fex-mesa" >/dev/null
+printf '%s\n' "$dry" | grep -Fx "VK_ICD_FILENAMES=" >/dev/null
+printf '%s\n' "$dry" | grep -Fx "VK_INSTANCE_LAYERS=" >/dev/null
+printf '%s\n' "$dry" | grep -Fx "DBUS_FATAL_WARNINGS=0" >/dev/null
+printf '%s\n' "$dry" | grep -Fx "FNA3D_FORCE_DRIVER=OpenGL" >/dev/null
+printf '%s\n' "$dry" | grep -Fx "SDL_GPU_DRIVER=opengl" >/dev/null
+
+mkdir -p "$work/fex-mesa/usr/bin"
+printf '#!/bin/sh\nexit 0\n' >"$work/fex-mesa/usr/bin/bash"
+chmod +x "$work/fex-mesa/usr/bin/bash"
+printf '#!/bin/bash\nexec ./Terraria.bin.x86_64 "$@"\n' >"$work/game_script.sh"
+chmod +x "$work/game_script.sh"
+dry_box=$("$compat" run --dry-run --runner "$work/mock-box64" --rootfs "$work/fex-mesa" --gpu virgl -- "$work/game_script.sh" --arg)
+printf '%s\n' "$dry_box" | grep -F "$work/mock-box64 $work/fex-mesa/usr/bin/bash $work/game_script.sh --arg" >/dev/null
+
+# Verify generated launch.sh is 100% self-contained (works without craft64-steam-compat in PATH).
+"$compat" install --runner "$work/mock-box64" --rootfs "$work/fex-mesa" --gpu virgl --steam-home "$work/steam-home" >/dev/null
+dry_self=$(PATH="/usr/bin:/bin" VK_ICD_FILENAMES="/home/u/.local/share/Steam/steamrtarm64/vk_swiftshader_icd.json" \
+	VK_INSTANCE_LAYERS="VK_LAYER_VALVE_rpo" CRAFT64_COMPAT_DRY_RUN=1 \
+	"$bdir/launch.sh" waitforexitandrun "$work/game_script.sh" --self)
+printf '%s\n' "$dry_self" | grep -Fx "VK_ICD_FILENAMES=" >/dev/null
+printf '%s\n' "$dry_self" | grep -Fx "VK_INSTANCE_LAYERS=" >/dev/null
+printf '%s\n' "$dry_self" | grep -Fx "DBUS_FATAL_WARNINGS=0" >/dev/null
+printf '%s\n' "$dry_self" | grep -Fx "FNA3D_FORCE_DRIVER=OpenGL" >/dev/null
+printf '%s\n' "$dry_self" | grep -Fx "SDL_GPU_DRIVER=opengl" >/dev/null
+printf '%s\n' "$dry_self" | grep -F "$work/mock-box64 $work/fex-mesa/usr/bin/bash $work/game_script.sh --self" >/dev/null
 
 mkdir -p "$work/steam-home/config"
 cat >"$work/steam-home/config/config.vdf" <<'EOF'

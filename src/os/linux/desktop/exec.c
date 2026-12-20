@@ -382,6 +382,37 @@ fail:
 	return err == 1 ? c64_exec_fallback(p, "stack") : err;
 }
 
+static bool path_is_shebang(const char *path) {
+	if (!path || !*path)
+		return false;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return false;
+	unsigned char b[2] = {0};
+	ssize_t n = pread(fd, b, sizeof(b), 0);
+	close(fd);
+	return n == 2 && b[0] == '#' && b[1] == '!';
+}
+
+static bool runner_is_box(const char *runner_path) {
+	if (!runner_path)
+		return false;
+	const char *slash = strrchr(runner_path, '/');
+	const char *base = slash ? slash + 1 : runner_path;
+	return strstr(base, "box64") != nullptr || strstr(base, "box32") != nullptr ||
+		strstr(base, "Box64") != nullptr || strstr(base, "Box32") != nullptr;
+}
+
+static const char *x86_env_find(const c64_x86_env *env, const char *key) {
+	size_t klen = strlen(key);
+	for (size_t i = 0; i < env->count; ++i) {
+		const char *e = env->v[i];
+		if (e && strncmp(e, key, klen) == 0 && e[klen] == '=')
+			return e + klen + 1;
+	}
+	return nullptr;
+}
+
 static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char *target_path,
 								const char *interp_arg, const char *script_path,
 								const c64_exec_strings *args, size_t arg_start, const c64_exec_strings *env,
@@ -406,8 +437,15 @@ static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char
 	int err = c64_x86_sanitize_env(p, runner_path, env->v, env->count, from_fex, &senv);
 	if (err)
 		return err;
+	const char *box_bash = nullptr;
+	if (from_fex && image_fd < 0 && (!script_path || !*script_path) && runner_is_box(runner_path) &&
+		path_is_shebang(target_path)) {
+		const char *cand = x86_env_find(&senv, "BOX64_BASH");
+		if (cand && *cand && access(cand, X_OK) == 0)
+			box_bash = cand;
+	}
 	size_t tail = args->count > arg_start ? args->count - arg_start : 0;
-	char **v = calloc(tail + 6u, sizeof(*v));
+	char **v = calloc(tail + 7u, sizeof(*v));
 	if (!v) {
 		c64_x86_env_destroy(&senv);
 		return -ENOMEM;
@@ -417,6 +455,8 @@ static int exec_via_x86_runner(c64_process *p, c64_elf_arch x86_arch, const char
 	/* Preserve full runner path in argv[0]: box64 resolves itself from argv[0]
 		when invoked from outside PATH. */
 	v[k++] = (char *)(runner_path ? runner_path : "x86-runner");
+	if (box_bash)
+		v[k++] = (char *)box_bash;
 	v[k++] = image_fd >= 0 ? fd_target : (char *)target_path;
 	if (interp_arg && *interp_arg)
 		v[k++] = (char *)interp_arg;
