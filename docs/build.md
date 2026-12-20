@@ -8,6 +8,60 @@ make all
 build/host/craft64 --version
 ```
 
+## Install
+
+### Prebuilt Debian packages (RV64 Linux)
+
+Download the matching `riscv64` `.deb` package from GitHub Releases (`craft64` for baseline RV64GC, `craft64-rva22` for RVA22, or `craft64-rva23` for RVA23), verify `SHA256SUMS`, and install:
+
+<!-- no-run -->
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./craft64_<version>_riscv64.deb
+craft64 binfmt status
+```
+
+For offline `.tar.gz` runtime archives without `apt`, see [Release layout and smoke tests](testing/rv64-kit.md).
+
+### Build and install from source
+
+Build an optimized release directly on an RV64 Linux host (or a development host) and install binaries (`craft64`, `craft64-compiler-worker`), `libcraft64.a`, public headers, `craft64.pc`, shell completions, and the `binfmt.d` drop-in (`PREFIX` defaults to `/usr/local`, and `DESTDIR` is supported for staging):
+
+<!-- no-run -->
+```sh
+git clone https://github.com/Kingfish404/craft64.git
+cd craft64
+
+# System-wide release build and install (/usr/local)
+make -j"$(nproc)" release
+sudo make install
+
+# Optional: register Linux binfmt_misc for transparent AArch64 execution
+sudo make install-binfmt
+craft64 binfmt status
+```
+
+To install into a user-local prefix without root privileges (or remove an existing source installation):
+
+<!-- no-run -->
+```sh
+make -j"$(nproc)" install PREFIX="$HOME/.local"
+
+# Uninstall from the same prefix
+make uninstall PREFIX="$HOME/.local"
+```
+
+Pass `LTO=0` if the host toolchain does not support link-time optimization, or set `CFLAGS` explicitly to override the default `-O3 -DNDEBUG` release flags.
+
+### Cross-build and deploy to an RV64 host
+
+From an x86-64 workstation with the RV64 cross-toolchain installed, build and deploy over SSH (auto-detecting `rv64gc`, `rva22`, or `rva23` on the target board):
+
+<!-- no-run -->
+```sh
+RV64_HOST=<user@rv64-host> ./tools/rv64/install.sh
+```
+
 ## Targets
 
 Run these GNU Make targets in the repository root.

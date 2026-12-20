@@ -59,7 +59,7 @@ static void emit_aes(rv_emitter *e, const c64_helper *h, unsigned i) {
 	if (h->id == C64_H_AES_MC) {
 		/* Fuse consecutive AESE+AESMC / AESD+AESIMC by converting vaesef/df -> vaesem/dm. */
 		if (e->last_aes_valid && e->last_aes_origin + 1u == i &&
-			rv_offset(e) == e->last_aes_word_off + 1u &&
+			e->status == C64_OK && e->art->word_count == e->last_aes_word_off + 1u &&
 			!e->diamond_join[i] && !e->art->key.exact &&
 			d == e->last_aes_rd && n == e->last_aes_rd && dec == e->last_aes_dec) {
 			e->art->words[e->last_aes_word_off] &= ~(UINT32_C(1) << 15);
@@ -86,14 +86,14 @@ static void emit_aes(rv_emitter *e, const c64_helper *h, unsigned i) {
 	unsigned vzero = rv_v_scratch(e, &reserved);
 	rv_v_op(e, 23, VI, vzero, 0, 0);
 	rv_v_op(e, 11, VV, d, d, n); /* vxor.vv d, d, n */
-	uint32_t off = rv_offset(e);
+	uint32_t word_off = e->art->word_count;
 	rv_put(e, rv_vcrypto_op(0x29u, d, vzero, dec ? 1u : 3u)); /* vaesdf.vs / vaesef.vs */
 	crypto_mark_written(e, d);
 	e->last_aes_origin = i;
-	e->last_aes_word_off = off;
+	e->last_aes_word_off = word_off;
 	e->last_aes_rd = (uint8_t)d;
 	e->last_aes_dec = dec;
-	e->last_aes_valid = true;
+	e->last_aes_valid = (e->status == C64_OK && e->art->word_count == word_off + 1u);
 }
 
 static void crypto_ror32_gpr(rv_emitter *e, unsigned dst, unsigned src, unsigned ror, unsigned tmp) {

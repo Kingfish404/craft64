@@ -210,27 +210,24 @@ static bool reg_live_at(const rv_emitter *e, uint32_t op_idx, unsigned reg) {
 static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bool save_a4) {
 	const c64_ir_op *p = &e->unit->ops[c->op];
 	if (!e->chain || e->art->key.exact || !rv_has(e, C64_HI_VA) || e->stride_proven ||
-		p->alignment != 1 || e->cold_count > 32 || e->art->word_count >= C64_CODE_WORDS - 256 ||
-		e->art->reloc_count >= C64_RELOCS - 32)
+		p->alignment != 1 || e->art->word_count >= C64_CODE_WORDS - 160 ||
+		e->art->reloc_count >= C64_RELOCS - 24)
 		return false;
 	bool store = p->tag == C64_IR_STORE;
 	unsigned width = p->size == 8 ? 3u : p->size == 4 ? 2u : p->size == 2 ? 1u : 0u;
-	bool save_a3 = reg_live_at(e, c->op, R_A3);
 	c64_value base = e->address_base[c->op];
 	c64_value addr_val = base ? base : p->a;
 	int aloc = e->locations[addr_val - 1];
 	int disp = e->displacement[c->op];
 	unsigned addr_reg = R_A0;
-	if (aloc > 0 && !disp && aloc != (int)R_A0 && aloc != (int)R_A3 && aloc != (int)R_A4 &&
-		aloc != (int)R_T0) {
+	if (aloc > 0 && !disp && aloc != (int)R_A0 && aloc != (int)R_A4 && aloc != (int)R_T0 &&
+		aloc != (int)R_T1) {
 		addr_reg = (unsigned)aloc;
 	} else {
 		unsigned a = rv_input(e, addr_val, R_A0);
 		if (a != R_A0 || disp)
 			rv_addi(e, R_A0, a, disp);
 	}
-	if (save_a3)
-		store64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 	uint32_t miss[8];
 	unsigned nm = 0;
 	if (p->size > 1 && !e->aligned[c->op]) {
@@ -245,16 +242,16 @@ static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bo
 	}
 	load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, hi_tlb));
 	miss[nm++] = rv_edge(e, rv_b(0, R_A4, 0, 0));
-	rv_shift_i(e, R_A3, addr_reg, 12, C64_SHIFT_LSR);
-	rv_shift_i(e, R_T0, R_A3, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T1, addr_reg, 12, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T0, R_T1, 64 - C64_HI_TLB_BITS, C64_SHIFT_LSL);
 	rv_shift_i(e, R_T0, R_T0, 64 - C64_HI_TLB_BITS - 4, C64_SHIFT_LSR);
 	rv_alu(e, R_A4, 0, R_A4, R_T0, 0);
 	load64(e, R_T0, R_A4, offsetof(c64_hi_tlb_entry, tag));
-	rv_shift_i(e, R_A3, R_A3, C64_HI_TAG_SHIFT, C64_SHIFT_LSL);
-	rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
+	rv_shift_i(e, R_T1, R_T1, C64_HI_TAG_SHIFT, C64_SHIFT_LSL);
+	rv_put(e, rv_i(RV_IMM, R_T1, 6, R_T1, store ? C64_HI_FAST_WRITE : C64_HI_READ));
+	rv_alu(e, R_T0, 4, R_T0, R_T1, 0);
 	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, ~(store ? C64_HI_READ : C64_HI_FAST_WRITE)));
-	rv_addi(e, R_A3, 0, store ? C64_HI_FAST_WRITE : C64_HI_READ);
-	miss[nm++] = rv_edge(e, rv_b(1, R_T0, R_A3, 0));
+	miss[nm++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	if (store) {
 		load64(e, R_T0, R_FRAME, offsetof(c64_native_frame, reservation));
 		uint32_t no_res = rv_edge(e, rv_b(0, R_T0, 0, 0));
@@ -272,24 +269,17 @@ static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bo
 		if (save_a4 && bloc == (int)R_A4) {
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 			val_reg = R_A4;
-		} else if (save_a3 && bloc == (int)R_A3) {
-			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
-			val_reg = R_A3;
 		} else if (bloc <= 0) {
 			val_reg = rv_input(e, p->b, R_A4);
 		} else {
 			val_reg = (unsigned)bloc;
 		}
 		rv_put(e, rv_s(RV_STORE, width, R_T0, val_reg, 0));
-		if (save_a3 && val_reg != R_A3)
-			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 		if (save_a4 && val_reg != R_A4)
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 	} else {
 		unsigned rd = e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;
 		rv_put(e, rv_i(RV_LOAD, rd, width == 3 || e->signed_load[c->op] ? width : width + 4, R_T0, 0));
-		if (save_a3 && rd != R_A3)
-			load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 		if (save_a4 && rd != R_A4)
 			load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 	}
@@ -297,8 +287,6 @@ static bool emit_inline_hi_tlb(rv_emitter *e, const struct rv_cold_access *c, bo
 	uint32_t slow = rv_offset(e);
 	for (unsigned k = 0; k < nm; ++k)
 		rv_bind(e, miss[k], slow);
-	if (save_a3)
-		load64(e, R_A3, R_FRAME, offsetof(c64_native_frame, thunk_ret));
 	if (save_a4)
 		load64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 	return true;

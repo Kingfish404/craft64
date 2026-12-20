@@ -378,7 +378,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	} else
 		padding = 0;
 	bool split = st == C64_OK && ar && a->cold_offset && a->cold_offset < raw_n &&
-				!(a->cold_offset & 3);
+				!(a->cold_offset & 3) && !(a->key.flags & C64_HI_VA);
 	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
 	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;

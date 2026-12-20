@@ -527,7 +527,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				wv[i].uaddr =
 					(uint64_t)(uintptr_t)(c64_page_data(p->vm, pg) + (wv[i].uaddr % C64_PAGE_SIZE));
 				if (had_direct && !reg_addr && c64_vm_in_aperture(p->vm, pg->number) &&
-					!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE))
+					(!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE) ||
+					__atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE)))
 					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
 			if (!err && reg_addr)
@@ -588,7 +589,8 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 				u = c64_page_data(p->vm, pg) + (a[0] % C64_PAGE_SIZE);
 				if (nr == 455 && had_direct && c64_vm_in_aperture(p->vm, pg->number) &&
-					!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
+					(!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE) ||
+					__atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE))) {
 					reg_addr = (uintptr_t)u;
 					c64_desktop_futex_wait_register(p, t, reg_addr);
 				}

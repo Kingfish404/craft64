@@ -3,6 +3,7 @@
 #include "os/linux/desktop_memory.h"
 #include "runtime/executor/executor.h"
 #include "core/vm/vm.h"
+#include "core/host/linux/fault.h"
 #include <errno.h>
 #include <string.h>
 #ifdef __linux__
@@ -102,8 +103,23 @@ int64_t c64_vma_madvise_reload_private_file(c64_process *p, uint64_t start, uint
 		uint8_t page_buf[C64_PAGE_SIZE];
 		for (uint64_t va = lo; va < hi; va += C64_PAGE_SIZE) {
 			c64_page *pg = c64_translate_page(p->vm, va / C64_PAGE_SIZE);
-			if (!pg || pg->private_file)
-				continue; /* Unmodified private_file page still reads directly from file. */
+			if (!pg)
+				continue;
+			if (pg->private_file) {
+				uint64_t run_end = va + C64_PAGE_SIZE;
+				while (run_end < hi) {
+					c64_page *nx = c64_translate_page(p->vm, run_end / C64_PAGE_SIZE);
+					if (!nx || !nx->private_file)
+						break;
+					run_end += C64_PAGE_SIZE;
+				}
+				c64_status zst = c64_vm_zero_anonymous(
+					p->vm, (c64_guest_range){{va}, {run_end - va}});
+				if (zst != C64_OK)
+					return zst == C64_ERR_NOT_FOUND ? -C64_ENOMEM : -C64_EINVAL;
+				va = run_end - C64_PAGE_SIZE;
+				continue;
+			}
 			uint64_t off = v->file_offset + (va - v->start);
 			memset(page_buf, 0, sizeof(page_buf));
 			size_t got = 0;
@@ -257,11 +273,19 @@ int64_t c64_vma_mremap_special(c64_process *p, const uint64_t a[6], uint64_t old
 			stage->pages[i]->zero_clean = false;
 			if (pg_off < old_size) {
 				c64_page *old_pg = c64_translate_page(p->vm, (addr + pg_off) / C64_PAGE_SIZE);
-				if (old_pg && !p->vm->remote)
-					memcpy(stage->pages[i]->data, c64_page_data(p->vm, old_pg), C64_PAGE_SIZE);
-				else
+				if (old_pg && !p->vm->remote) {
+					const void *src = c64_page_data(p->vm, old_pg);
+					if (old_pg->may_bus || old_pg->private_file) {
+						if (!c64_host_bus_copy(stage->pages[i]->data, src, C64_PAGE_SIZE, src,
+												C64_PAGE_SIZE, p->vm->threaded, false))
+							memset(stage->pages[i]->data, 0, C64_PAGE_SIZE);
+					} else {
+						memcpy(stage->pages[i]->data, src, C64_PAGE_SIZE);
+					}
+				} else {
 					st = c64_exec_read(p->vm, addr + pg_off, stage->pages[i]->data, C64_PAGE_SIZE,
 										nullptr);
+				}
 			} else if (backing->fd >= 0) {
 				ssize_t n = pread(backing->fd, stage->pages[i]->data, C64_PAGE_SIZE,
 									(off_t)(file_off + pg_off));

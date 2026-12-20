@@ -429,7 +429,27 @@ static void large_images(void) {
 	C64_REQUIRE(c64_elf_parse((c64_byte_span){img, img_size}, 0, &elf) == C64_OK);
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
 	C64_REQUIRE(c64_elf_map_fd(vm, &elf, fileno(fp), nullptr, -1, &info) == C64_OK);
-	C64_CHECK(vm->ro_file_count == SEG_COUNT);
+	unsigned priv_segs = 0;
+	for (unsigned i = 0; i < SEG_COUNT; ++i) {
+		uint64_t off = (uint64_t)i * C64_PAGE_SIZE;
+		uint64_t va = UINT64_C(0x200000) + (uint64_t)i * 0x10000u + off;
+		c64_page *pg = c64_translate_page(vm, va / C64_PAGE_SIZE);
+		if (pg && pg->private_file && pg->shared_host)
+			++priv_segs;
+	}
+	C64_CHECK(priv_segs == SEG_COUNT);
+	c64_direct_open(vm, C64_VA_AUTO);
+	if (vm->direct.mapping) {
+		unsigned borrowed_segs = 0;
+		for (unsigned i = 0; i < SEG_COUNT; ++i) {
+			uint64_t off = (uint64_t)i * C64_PAGE_SIZE;
+			uint64_t va = UINT64_C(0x200000) + (uint64_t)i * 0x10000u + off;
+			c64_page *pg = c64_translate_page(vm, va / C64_PAGE_SIZE);
+			if (pg && pg->private_file && pg->direct_borrowed)
+				++borrowed_segs;
+		}
+		C64_CHECK(borrowed_segs == SEG_COUNT);
+	}
 	c64_vm_destroy(vm);
 	c64_elf_destroy(&elf);
 	fclose(fp);

@@ -1,4 +1,5 @@
 #include "core/vm/vm.h"
+#include "core/host/linux/fault.h"
 #include <stdlib.h>
 
 thread_local bool c64_vm_gate_held;
@@ -116,7 +117,7 @@ void c64_pages_free(c64_page *const *pages, size_t count) {
 		if (p->heap_data)
 			free(p->shared_host);
 #ifdef __linux__
-		else if (p->shared_host && !p->external_host) {
+		else if (p->shared_host && !p->external_host && !p->direct_borrowed) {
 			if (bytes && (uintptr_t)p->shared_host == (uintptr_t)base + bytes) {
 				bytes += C64_PAGE_SIZE;
 			} else {
@@ -197,24 +198,12 @@ c64_status c64_vm_create(uint8_t va_bits, c64_vm **out) {
 	return C64_OK;
 }
 
-void c64_vm_close_ro_files(c64_vm *vm) {
-	if (!vm)
-		return;
-#ifdef __linux__
-	for (unsigned i = 0; i < vm->ro_file_count; ++i)
-		if (vm->ro_files[i].fd >= 0)
-			close(vm->ro_files[i].fd);
-#endif
-	vm->ro_file_count = 0;
-}
-
 void c64_vm_destroy(c64_vm *vm) {
 	if (!vm)
 		return;
 	const c64_thunk_hooks *th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
 	if (th && th->on_vm_destroy)
 		th->on_vm_destroy(vm);
-	c64_vm_close_ro_files(vm);
 	c64_direct_close(vm, false);
 	c64_pages_free(vm->pages, vm->count);
 	free(vm->pages);
@@ -263,14 +252,24 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 		p->shared_host = nullptr;
 		p->alias_next = nullptr;
 		p->direct_only = slim;
+		p->direct_borrowed = false;
+		p->smc_tainted = src->smc_tainted;
 		p->heap_data = false;
 		p->anon_mmap = false;
 		p->private_file = false;
 		p->zero_clean = zero;
 		p->shm_base = 0;
 		p->generation = c64_page_version(source, src);
-		if (!zero)
-			memcpy(p->data, c64_page_data(source, src), C64_PAGE_SIZE);
+		if (!zero) {
+			const uint8_t *src_data = c64_page_data(source, src);
+			if (src->may_bus || src->private_file) {
+				if (!c64_host_bus_copy(p->data, src_data, C64_PAGE_SIZE, src_data, C64_PAGE_SIZE,
+										false, false))
+					memset(p->data, 0, C64_PAGE_SIZE);
+			} else {
+				memcpy(p->data, src_data, C64_PAGE_SIZE);
+			}
+		}
 		copy->pages[copy->count++] = p;
 	}
 	*out = copy;

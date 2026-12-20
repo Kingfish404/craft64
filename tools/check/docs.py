@@ -97,6 +97,8 @@ def main():
 		for block in FENCE.finditer(data):
 			lang = block["lang"].strip()
 			if lang in SHELL:
+				if NO_RUN.search(data[:block.start()]):
+					continue
 				marker = BLOCK.search(data[:block.start()])
 				mode = marker[1] if marker else "host"
 				blocks.append((source.relative_to(ROOT), data.count("\n", 0, block.start()) + 1, mode, block["body"]))

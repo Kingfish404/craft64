@@ -272,6 +272,19 @@ void c64_test_vm(void) {
 		C64_REQUIRE(c64_vm_unmap(vm, file) == C64_OK);
 		C64_CHECK(held->refs == 1 && !memcmp(held->shared_host, bytes, 8));
 		c64_page_free(held);
+		/* PE-style RW->RX private_file admits static_code; RX->RW->RX taints it. */
+		c64_guest_range pe_code = {{0x320000}, {C64_PAGE_SIZE}};
+		C64_REQUIRE(c64_vm_map_private_file(vm, pe_code, C64_PERM_READ | C64_PERM_WRITE, fd, 0,
+											true) == C64_OK);
+		c64_page *pp = c64_translate_page(vm, pe_code.start.value >> 12);
+		C64_REQUIRE(pp && pp->private_file && !pp->static_code && !pp->smc_tainted);
+		C64_REQUIRE(c64_vm_protect(vm, pe_code, C64_PERM_READ | C64_PERM_EXEC) == C64_OK);
+		C64_CHECK(pp->static_code && !pp->smc_tainted);
+		C64_REQUIRE(c64_vm_protect(vm, pe_code, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_CHECK(!pp->static_code && pp->smc_tainted);
+		C64_REQUIRE(c64_vm_protect(vm, pe_code, C64_PERM_READ | C64_PERM_EXEC) == C64_OK);
+		C64_CHECK(!pp->static_code && pp->smc_tainted);
+		C64_REQUIRE(c64_vm_unmap(vm, pe_code) == C64_OK);
 		close(fd);
 	}
 #endif

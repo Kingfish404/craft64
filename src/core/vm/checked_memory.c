@@ -293,7 +293,7 @@ c64_status c64_vm_write(c64_vm *vm, uint64_t address, const void *data, size_t s
 		c64_page *p = span.pages[i];
 		size_t n = chunk(address, size);
 		uint8_t *dst = c64_page_data(vm, p) + address % C64_PAGE_SIZE;
-		if (p->may_bus) {
+		if (p->may_bus || p->private_file) {
 			if (!c64_host_bus_copy(dst, src, n, dst, n, threaded, true)) {
 				if (fault)
 					*fault = (c64_fault){{address}, C64_ACCESS_WRITE, C64_FAULT_BUS, {orig_size}};

@@ -718,7 +718,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	} else
 		padding = 0;
 
-	bool split = a->cold_offset && a->cold_offset < raw_n && !(a->cold_offset & 3u);
+	bool split = a->cold_offset && a->cold_offset < raw_n && !(a->cold_offset & 3u) &&
+				!(a->key.flags & C64_HI_VA);
 	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
 	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;

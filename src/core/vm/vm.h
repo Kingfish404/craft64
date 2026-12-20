@@ -17,19 +17,12 @@ typedef struct {
 	uint64_t last;
 } c64_code_inval;
 
-typedef struct {
-	uint64_t start_page;
-	uint64_t end_page;
-	uint64_t file_off;
-	int fd;
-} c64_vm_ro_file;
-
 typedef struct c64_mem_ops {
 	c64_status (*read)(c64_vm *vm, uint64_t address, void *data, size_t size, c64_fault *fault);
 	c64_status (*write)(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault);
 } c64_mem_ops;
 
-enum { C64_CODE_INVAL_SLOTS = 2048, C64_STATIC_INVAL_SLOTS = 64, C64_VM_RO_FILES = 32 };
+enum { C64_CODE_INVAL_SLOTS = 2048, C64_STATIC_INVAL_SLOTS = 64 };
 
 struct c64_vm {
 	c64_page **pages; /* Sorted by guest page number. */
@@ -61,8 +54,6 @@ struct c64_vm {
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
 	void *before_direct_unmap_ctx;
-	c64_vm_ro_file ro_files[C64_VM_RO_FILES];
-	unsigned ro_file_count;
 	unsigned code_inval_lock;
 	c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
 	uint64_t static_code_epoch;
@@ -82,8 +73,6 @@ static_assert(offsetof(c64_vm, mapping_epoch) == offsetof(c64_vm_hot, mapping_ep
 static inline uint64_t c64_vm_untag(uint64_t address) {
 	return (address & (UINT64_C(1) << 55)) ? address : (address & UINT64_C(0x00ffffffffffffff));
 }
-
-void c64_vm_close_ro_files(c64_vm *vm);
 
 bool c64_vm_strict_fp(const c64_vm *vm);
 

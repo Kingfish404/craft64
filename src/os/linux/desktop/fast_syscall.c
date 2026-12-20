@@ -256,6 +256,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 		int64_t rc = 0;
 		for (;;) {
 			bool had_direct = vm->direct.alias != nullptr;
+			bool was_borrowed = __atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
 			bool pin_page = !had_direct || pg->shared_host != nullptr ||
 							!c64_vm_in_aperture(vm, pg->number);
 			if (pin_page)
@@ -268,11 +269,14 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				syscall(SYS_futex, u, a[1], a[2], a[3] ? (uintptr_t)&ts : 0, (uintptr_t)0, a[5]));
 			if (had_direct)
 				c64_desktop_futex_wait_unregister(p, t);
+			bool evacuated = was_borrowed &&
+							!__atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
 			if (pin_page)
 				c64_page_free(pg);
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-			if (!(had_direct && !vm->direct.alias && (rc == 0 || rc == -EINTR || rc == -EFAULT)))
+			if (!(had_direct && (!vm->direct.alias || evacuated) &&
+				(rc == 0 || rc == -EINTR || rc == -EFAULT)))
 				break;
 			pg = fast_futex_page(t, vm, a[0]);
 			if (!pg) {
@@ -694,6 +698,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			c64_page *held[128];
 			size_t pinned = 0;
 			uintptr_t reg_addr = 0;
+			bool any_borrowed = false;
 			/* Alias waiters participate in the aperture drain. Keep every
 				other backing alive while the execution gate is dropped. */
 			for (size_t i = 0; i < cnt; ++i) {
@@ -709,11 +714,16 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 					return false; /* Let slow path materialize sparse pages if present. */
 				}
 				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
+				bool borrowed = __atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
 				if (!vm->direct.alias || !c64_vm_in_aperture(vm, pg->number) ||
 					__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
 					__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 					held[pinned++] = pg;
-				} else if (!reg_addr)
+				}
+				if (borrowed)
+					any_borrowed = true;
+				if (!reg_addr && vm->direct.alias && c64_vm_in_aperture(vm, pg->number) &&
+					(!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE) || borrowed))
 					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
 			if (reg_addr)
@@ -725,10 +735,16 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 						(clockid_t)a[4]));
 			if (reg_addr)
 				c64_desktop_futex_wait_unregister(p, t);
+			bool evacuated = false;
+			for (size_t i = 0; any_borrowed && i < pinned; ++i)
+				if (held[i]->private_file &&
+					!__atomic_load_n(&held[i]->direct_borrowed, __ATOMIC_ACQUIRE))
+					evacuated = true;
 			c64_pages_free(held, pinned);
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-			if (!(reg_addr && !vm->direct.alias && (rc >= 0 || rc == -EINTR || rc == -EFAULT)))
+			if (!(reg_addr && (!vm->direct.alias || evacuated) &&
+				(rc >= 0 || rc == -EINTR || rc == -EFAULT)))
 				break;
 			if (c64_interrupt_requested(p)) {
 				rc = -EINTR;

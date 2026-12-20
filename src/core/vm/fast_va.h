@@ -11,8 +11,9 @@ void c64_direct_map(c64_vm *vm, c64_guest_range range, unsigned permissions);
 void c64_direct_map_nozero(c64_vm *vm, c64_guest_range range, unsigned permissions);
 void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 							uint64_t offset);
-void c64_direct_map_private(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
-							uint64_t offset);
+bool c64_direct_map_private_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+								uint64_t offset);
+bool c64_direct_evacuate_borrowed(c64_vm *vm, size_t first, size_t end, bool only_pinned);
 void c64_direct_zero(c64_vm *vm, c64_guest_range range);
 
 static inline uint8_t c64_direct_perm_bits(unsigned perm, bool aliased, bool may_bus) {

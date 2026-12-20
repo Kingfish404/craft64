@@ -763,6 +763,122 @@ static void unaligned_segment_load_store(void) {
 	}
 }
 
+static unsigned count_vaes_words(const c64_artifact *a, unsigned *last_vs1) {
+	unsigned n = 0;
+	for (unsigned i = 0; i < a->word_count; ++i) {
+		uint32_t w = a->words[i];
+		if ((w & 127u) == 0x77u && (w >> 26) == 0x29u) {
+			if (last_vs1)
+				*last_vs1 = (w >> 15) & 31u;
+			++n;
+		}
+	}
+	return n;
+}
+
+static void aes_zvkned_fusion(void) {
+	c64_test_begin("RVV Zvkned AESE+AESMC / AESD+AESIMC fusion and guardrails");
+	c64_guest_profile prof = c64_profile_default();
+	prof.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	const struct {
+		uint32_t insns[4];
+		unsigned count;
+		bool exact;
+		unsigned want_vaes;
+		unsigned want_vs1;
+	} cases[] = {
+		/* Fused AESE+AESMC -> single vaesem.vs (vs1=2) */
+		{{0x4e284820u, 0x4e286800u}, 2, false, 1u, 2u},
+		/* Fused AESD+AESIMC -> single vaesdm.vs (vs1=0) */
+		{{0x4e285820u, 0x4e287800u}, 2, false, 1u, 0u},
+		/* Exact mode must not fuse */
+		{{0x4e284820u, 0x4e286800u}, 2, true, 3u, 2u},
+		/* Different destination register (v2 != v0) must not fuse */
+		{{0x4e284820u, 0x4e286802u}, 2, false, 3u, 2u},
+		/* Mismatched encrypt/decrypt (AESE + AESIMC) must not fuse */
+		{{0x4e284820u, 0x4e287800u}, 2, false, 3u, 0u},
+	};
+	for (size_t c = 0; c < C64_COUNT(cases); ++c) {
+		c64_frozen req = {
+			.profile = prof,
+			.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
+					.abi = C64_NATIVE_ABI,
+					.flags = C64_SCALAR_ISA | C64_CHAIN | C64_OPEN_BUDGET | C64_RVV | C64_ZVCRYPTO,
+					.exact = cases[c].exact, .count = cases[c].count},
+		};
+		for (unsigned i = 0; i < cases[c].count; ++i)
+			req.key.source[i] = cases[c].insns[i];
+		C64_REQUIRE(c64_profile_identity(&req.profile, &req.key.profile) == C64_OK);
+		c64_artifact a;
+		c64_guest_pc edges[C64_LINKS];
+		unsigned ecount = 0;
+		C64_REQUIRE(c64_jit_compile(&req, &a, edges, &ecount) == C64_OK);
+		C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+		unsigned last_vs1 = 99u;
+		unsigned vaes_n = count_vaes_words(&a, &last_vs1);
+		C64_CHECK(vaes_n == cases[c].want_vaes);
+		C64_CHECK(last_vs1 == cases[c].want_vs1);
+	}
+	/* Differential execution of fused AESE+AESMC and AESD+AESIMC (non-exact). */
+	const uint32_t prog[] = {
+		0x4e284820u, /* aese v0.16b, v1.16b */
+		0x4e286800u, /* aesmc v0.16b, v0.16b */
+		0x4e284840u, /* aese v0.16b, v2.16b */
+		0x4e286800u, /* aesmc v0.16b, v0.16b */
+		0x4e285843u, /* aesd v3.16b, v2.16b */
+		0x4e287863u, /* aesimc v3.16b, v3.16b */
+		0x4e285823u, /* aesd v3.16b, v1.16b */
+		0x4e287863u, /* aesimc v3.16b, v3.16b */
+		0xd4200000u, /* brk #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	ref->context.v[0] = (c64_vector128){UINT64_C(0x3243f6a8885a308d), UINT64_C(0x313198a2e0370734)};
+	ref->context.v[1] = (c64_vector128){UINT64_C(0x2b7e151628aed2a6), UINT64_C(0xabf7158809cf4f3c)};
+	ref->context.v[2] = (c64_vector128){UINT64_C(0xa0fafe1788542cb1), UINT64_C(0x23a339392a6c7605)};
+	ref->context.v[3] = (c64_vector128){UINT64_C(0x3925841d02dc09fb), UINT64_C(0xdc118597196a0b32)};
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.va_mode = C64_VA_AUTO;
+	cfg.engine = C64_ENGINE_JIT;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	c64_report_view r0 = c64_engine_run(ref, (c64_budget){true, 32});
+	c64_report_view j0 = c64_engine_run(jit, (c64_budget){false, 0});
+	C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+	C64_CHECK(!memcmp(&ref->context.v[0], &jit->context.v[0], sizeof(c64_vector128)));
+	C64_CHECK(!memcmp(&ref->context.v[3], &jit->context.v[3], sizeof(c64_vector128)));
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+	/* Branch-join differential test: cbz skips AESE into AESMC vs fallthrough AESE+AESMC. */
+	const uint32_t join_prog[] = {
+		0xb4000040u, /* cbz x0, +8 (to aesmc) */
+		0x4e284820u, /* aese v0.16b, v1.16b */
+		0x4e286800u, /* aesmc v0.16b, v0.16b */
+		0xf1000421u, /* subs x1, x1, #1 */
+		0x54ffff81u, /* b.ne -16 */
+		0xd4200000u, /* brk #0 */
+	};
+	for (unsigned skip = 0; skip < 2; ++skip) {
+		ref = c64_test_chain_program(0x40000, join_prog, C64_COUNT(join_prog));
+		C64_REQUIRE(ref);
+		ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		ref->context.x[0] = skip ? 0u : 1u;
+		ref->context.x[1] = 4u;
+		ref->context.v[0] = (c64_vector128){UINT64_C(0x3243f6a8885a308d), UINT64_C(0x313198a2e0370734)};
+		ref->context.v[1] = (c64_vector128){UINT64_C(0x2b7e151628aed2a6), UINT64_C(0xabf7158809cf4f3c)};
+		C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		r0 = c64_engine_run(ref, (c64_budget){true, 64});
+		j0 = c64_engine_run(jit, (c64_budget){false, 0});
+		C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+		C64_CHECK(!memcmp(&ref->context.v[0], &jit->context.v[0], sizeof(c64_vector128)));
+		c64_engine_destroy(ref);
+		c64_engine_destroy(jit);
+	}
+}
+
 void c64_test_rvv_lowerings(void) {
 	indexed_forms();
 	c64_test_begin("Indexed pot3d vector loop shapes");
@@ -784,4 +900,5 @@ void c64_test_rvv_lowerings(void) {
 	high_va_cas_and_host_thunk_bounds();
 	atomic_cold_exit_preserves_deferred_flags();
 	unaligned_segment_load_store();
+	aes_zvkned_fusion();
 }

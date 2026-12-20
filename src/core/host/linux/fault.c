@@ -225,7 +225,7 @@ bool c64_host_bus_memcmp(const void *a, const void *b, size_t size, int *out) {
 
 bool c64_host_bus_probe(const void *hazard) {
 	uint8_t tmp = 0;
-	return c64_host_bus_copy(&tmp, hazard, 1, hazard, 1, false, false);
+	return c64_host_bus_copy(&tmp, hazard, 1, hazard, 1, true, false);
 }
 
 #else

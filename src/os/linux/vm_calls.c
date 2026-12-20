@@ -8,6 +8,7 @@
 #include "core/host/linux/host.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -293,6 +294,24 @@ static int fill(c64_vm *staged, c64_guest_range range, int fd, uint64_t offset) 
 	return 0;
 }
 
+static uint64_t mmap_va_limit(const c64_process *p) {
+	if (!p->desktop)
+		return p->vm->limit;
+	static int cached = -1;
+	int mode = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	if (mode < 0) {
+		const char *env = getenv("CRAFT64_APERTURE_LIMIT");
+		mode = (env && env[0] == '1' && !env[1]) ? 1 : 0;
+		__atomic_store_n(&cached, mode, __ATOMIC_RELAXED);
+	}
+	if (mode) {
+		uint64_t ap = c64_vm_aperture(p->vm);
+		if (ap && ap < p->vm->limit)
+			return ap;
+	}
+	return p->vm->limit;
+}
+
 int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_file) {
 	uint64_t flags = a[3], size, addr = a[0];
 	uint64_t map_type = flags & MAP_TYPE_MASK_GUEST;
@@ -343,7 +362,8 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 	if ((!is_private && !shared_ro && !shared_anon && !(is_shared && anon && !p->desktop)) ||
 		(fixed && addr % C64_PAGE_SIZE) || (!anon && a[5] % C64_PAGE_SIZE))
 		return -C64_EINVAL;
-	if (!round_page(a[1], &size) || size > p->vm->limit)
+	const uint64_t va_lim = mmap_va_limit(p);
+	if (!round_page(a[1], &size) || size > va_lim)
 		return -C64_ENOMEM;
 	if (__atomic_load_n(&p->rlimit_as_set, __ATOMIC_ACQUIRE)) {
 		uint64_t rlim_as = __atomic_load_n(&p->rlimit_as_cur, __ATOMIC_ACQUIRE);
@@ -351,7 +371,7 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 			return -C64_ENOMEM;
 	}
 	if (fixed_noreplace) {
-		if (!addr || addr > p->vm->limit || size > p->vm->limit - addr)
+		if (!addr || addr > va_lim || size > va_lim - addr)
 			return -C64_ENOMEM;
 		if (c64_page_position(p->vm, (addr + size) / C64_PAGE_SIZE) >
 			c64_page_position(p->vm, addr / C64_PAGE_SIZE))
@@ -432,7 +452,7 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 			}
 		}
 	}
-	if (addr > p->vm->limit || size > p->vm->limit - addr)
+	if (addr > va_lim || size > va_lim - addr)
 		return -C64_ENOMEM;
 	if (fixed && c64_vma_range_sealed(p, addr, addr + size))
 		return -C64_EPERM;
@@ -455,12 +475,11 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 		reserve = true;
 	if ((reserve || sparse_shared || (fixed && p->sparse_count)) && !c64_sparse_room(p))
 		return -C64_ENOMEM;
-	bool private_ro_file = !p->vm->remote && !anon && is_private &&
-							!((unsigned)a[2] & C64_PERM_WRITE) && ((unsigned)a[2] & C64_PERM_READ);
-	if (!reserve && !sparse_shared && !private_ro_file && !shared_ro && !shared_anon &&
+	bool private_file = !p->vm->remote && !anon && is_private && !is_droppable;
+	if (!reserve && !sparse_shared && !private_file && !shared_ro && !shared_anon &&
 		!c64_backing_fits(p->vm, size, replaced))
 		return -C64_ENOMEM;
-	if ((private_ro_file || ((shared_ro || shared_anon) && !sparse_shared)) &&
+	if ((private_file || ((shared_ro || shared_anon) && !sparse_shared)) &&
 		(size / C64_PAGE_SIZE > C64_VM_LIMIT_PAGES ||
 		p->vm->count - replaced > C64_VM_LIMIT_PAGES - size / C64_PAGE_SIZE))
 		return -C64_ENOMEM;
@@ -549,7 +568,7 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 		if (c64_exec_map(p->vm, range, perm) != C64_OK)
 			return -C64_ENOMEM;
 	} else {
-		c64_status pf_st = private_ro_file
+		c64_status pf_st = private_file
 								? c64_vm_map_private_file(p->vm, range, perm, file->host, a[5], fixed)
 								: C64_ERR_UNSUPPORTED;
 		if (pf_st == C64_ERR_UNSUPPORTED) {

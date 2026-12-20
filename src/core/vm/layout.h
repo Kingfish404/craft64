@@ -9,6 +9,8 @@
 typedef struct c64_page {
 	uint64_t number, generation;
 	unsigned permissions;
+	bool direct_borrowed; /* shared_host aliases d->bias + guest_va; owned by Direct-VA aperture. */
+	bool smc_tainted;     /* private_file page became writable after exec (blocks static_code). */
 	uint8_t *shared_host; /* Out-of-line mapping, borrowed host buffer or lazy heap payload. */
 	uint64_t device, inode, file_page;
 	struct c64_page *alias_next;
@@ -17,7 +19,7 @@ typedef struct c64_page {
 	bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */
 	bool heap_data;     /* Lazy heap-allocated 4 KiB payload in shared_host; free() on release. */
 	bool anon_mmap;     /* Contiguous host MAP_PRIVATE|MAP_ANONYMOUS backing in shared_host. */
-	bool private_file;  /* Read-only demand-paged host MAP_PRIVATE file page. */
+	bool private_file;  /* Demand-paged host MAP_PRIVATE file page (single-authority COW). */
 	bool direct_only;   /* No trailing data[]. Backed by a Direct-VA alias or lazy storage. */
 	bool zero_clean;    /* Anonymous page known to be zero (skip Direct-VA copy). */
 	bool translated;    /* At least one JIT block was frozen from this page since last code write. */

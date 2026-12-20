@@ -2,7 +2,7 @@
 
 | Task | Guide |
 | --- | --- |
-| Build a host tool, cross executable or release archive | [Build and distribution](build.md) |
+| Install packages, build from source, or create release archives | [Build and distribution](build.md) |
 | Register transparent Linux `binfmt_misc` execution | [Linux binfmt integration](binfmt.md) |
 | Choose an engine, limit a run or reuse an AOT bundle | [CLI and environment](cli.md) |
 | Determine which guest binaries can run | [Guest profile](guest-profile.md) |

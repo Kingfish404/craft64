@@ -6,16 +6,24 @@ Unlike `x86-64 -> RV64` translators such as Box64 or felix86, CRaft64 translates
 
 ![CRaft64 running ARM64 Steam on RV64 Linux](docs/assets/desktop-steam.png)
 
-## Capabilities
+## Usage
 
-| Area | Highlights |
-| --- | --- |
-| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, and ARMv8.2-9.0 extensions: `LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, PAC, SVE/SVE2 |
-| Host targets | Little-endian RV64 **Linux 6.6+** across RV64GC, RVA22, and RVA23 with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 `VLEN=128..16384`; portable interpreter on x86-64 Linux |
-| JIT & memory | Superblock chaining, dynamic code cache with arena GC, shared `/dev/shm` and AOT caching, Direct-VA with precise fault recovery, W^X code publication |
-| Linux & GPU | Full Linux compatibility by default: threads, `fork`/`exec`, IPC, host `libc`/`libm`/`vDSO`/compression/crypto/`libpixman` thunks, Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
-| Verified apps | ARM64 Steam with `FEX-Emu` games, Obsidian, EasyEDA Pro, DOOM, Vice, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, Herdr CLI, Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench |
-| Distribution | `binfmt_misc`, Debian `.deb` packages, offline `.tar.gz` kits |
+<!-- no-run -->
+```sh
+# Run a Linux AArch64 program (full Linux compatibility is enabled by default)
+craft64 ./program [args]
+
+# Enter an interactive ARM64 shell (linux | android | darwin | container)
+craft64 shell
+
+# Stop all running managed CRaft64 applications
+craft64 app quit all
+
+# Inspect Linux binfmt_misc registration for transparent execution
+craft64 binfmt status
+```
+
+Want to install or build from source? See [Install & build](docs/build.md#install). Want to use Wine (Windows on ARM64)? See [Wine Documentation](app/wine.md).
 
 ## Performance
 
@@ -32,36 +40,16 @@ Notes:
 - Higher is better for `vs QEMU` (speedup over `qemu-aarch64` on K3; P550 CoreMark is **4.51x** QEMU) and `% Native` (K3 / P550 / UR-CP100 against native RV64 on each board). `UnixBench 1C` reports `Common Binary Index / Binary Index` with `vs QEMU` and `% Native` on Common9.
 - Full 5-engine cross-translator tables, K1 data, NEON/RVV, multi-thread compute, IPC, syscalls and host thunks, hardware GPU, desktop apps, and PMU profiles: [Release benchmarks](docs/testing/benchmarks.md).
 
-## Quick Start
+## Capabilities
 
-On RV64 Linux, install the `.deb` package matching your ISA tier (`craft64` for RV64GC, `craft64-rva22` for K1/P550, or `craft64-rva23` for K3; see [binfmt guide](docs/binfmt.md) / [offline kits](docs/testing/rv64-kit.md)):
-
-<!-- no-run -->
-```text
-sha256sum --strict -c SHA256SUMS --ignore-missing
-sudo apt install ./craft64_<version>_riscv64.deb
-craft64 binfmt status
-```
-
-From source on Linux, build the host tools and run a dynamic AArch64 fixture ([build prerequisites](docs/build.md)):
-
-```sh
-make all fixtures
-build/host/craft64 --version
-build/host/craft64 --engine interp --rootfs build/cross/aarch64-rootfs -- build/cross/aarch64-linux/hello-stdio
-```
-
-On RV64 Linux, run a cold AOT build followed by a cached hit:
-
-<!-- run: rv64 -->
-```sh
-cache=$(mktemp -d)
-trap 'rm -rf "$cache"' EXIT
-craft64 --engine jit --jit-pretranslate aot --artifact-cache "$cache" --loader-timing -- build/cross/aarch64-linux/hello
-craft64 --engine jit --jit-pretranslate aot --artifact-cache "$cache" --loader-repeat 3 --loader-timing -- build/cross/aarch64-linux/hello
-```
-
-CLI syntax: `craft64 [OPTIONS] [--] PROGRAM [ARG ...]`. Full Linux compatibility is enabled by default; pass `--sandbox` for isolated single-task runs. See [CLI and environment](docs/cli.md) for all flags and `CRAFT64_*` variables.
+| Area | Highlights |
+| --- | --- |
+| Guest ISA | AArch64 scalar, FP, NEON, barriers, LSE atomics, and ARMv8.2-9.0 extensions: `LRCPC`, `JSCVT`, `DotProd`, `FlagM`/`FlagM2`, `CRC32`, `SB`, Crypto, PAC, SVE/SVE2 |
+| Host targets | Little-endian RV64 **Linux 6.6+** across RV64GC, RVA22, and RVA23 with runtime Zba/Zbb/Zbs/Zicond and RVV 1.0 `VLEN=128..16384`; portable interpreter on x86-64 Linux |
+| JIT & memory | Superblock chaining, dynamic code cache with arena GC, shared `/dev/shm` and AOT caching, Direct-VA with precise fault recovery, W^X code publication |
+| Linux & GPU | Full Linux compatibility by default: threads, `fork`/`exec`, IPC, host `libc`/`libm`/`vDSO`/compression/crypto/`libpixman` thunks, Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
+| Verified apps | ARM64 Steam with `FEX-Emu` games, Windows on ARM64 via Wine, Obsidian, EasyEDA Pro, DOOM, Vice, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, Herdr CLI, Lua, LZ4, xxHash, SQLite, C++17, CoreMark, Embench |
+| Distribution | `binfmt_misc`, Debian `.deb` packages, offline `.tar.gz` kits |
 
 ## Architecture
 
@@ -78,23 +66,18 @@ AArch64 ELF + guest rootfs
                                                   crypto, pixman, EGL/GLES3/Vulkan
 ```
 
-See [Architecture](docs/architecture.md) for module boundaries, JIT/memory internals, and embedding `libcraft64.a`, and [Desktop mode and GPU acceleration](docs/desktop-gpu.md) for GPU acceleration routes.
-
 ## Documentation
 
 | Guide | Scope |
 | --- | --- |
-| [Build, test targets & packaging](docs/build.md) | Toolchains, Make verification targets, and `.deb` / `.tar.gz` packaging |
-| [CLI and environment](docs/cli.md) | Launcher options, `CRAFT64_*` variables, exit codes |
-| [Desktop mode and GPU acceleration](docs/desktop-gpu.md) | Linux desktop compatibility, Host EGL/GLES3/Vulkan thunks, Mesa `virpipe` passthrough |
-| [Desktop application runbooks](app/README.md) | Setup guides for Steam, Obsidian, EasyEDA Pro, WPS Office, Feishu, DingTalk, Linux QQ, WeChat, and Herdr CLI |
-| [Architecture](docs/architecture.md) / [Documentation index](docs/README.md) | Internal pipeline, C library API, ABI/IPC/fault specs, capability ledgers |
-| [Linux `binfmt_misc`](docs/binfmt.md) / [Benchmarks](docs/testing/benchmarks.md) | Transparent `POCF` execution, 5-engine benchmarks, hardware PMU profiles |
-| [Contributing](CONTRIBUTING.md) / [Security policy](SECURITY.md) | Coding conventions, commit/PR workflow, CI gates, vulnerability disclosure |
+| [CLI and environment](docs/cli.md) | Launcher options, subcommands, `CRAFT64_*` variables, and `binfmt_misc` |
+| [Application runbooks](app/README.md) | Setup guides for Linux desktop apps, Wine (WoA), Steam, Android, Darwin, and containers |
+| [Architecture & docs index](docs/README.md) | JIT/memory internals, GPU acceleration, C library API, ABI/fault specs, and capability ledgers |
+| [Contributing](CONTRIBUTING.md) | Coding conventions, verification gates, and release workflow |
 
 ## Security and License
 
-CRaft64 is a compatibility runtime, not a security sandbox - untrusted guests must run inside an OS isolation boundary ([Memory and faults](docs/specs/memory-faults.md) / [Security policy](SECURITY.md)). Licensed under the [MIT License](LICENSE).
+CRaft64 is a compatibility runtime, not a security sandbox - untrusted guests must run inside an OS isolation boundary ([Security policy](SECURITY.md)). Licensed under the [MIT License](LICENSE).
 
 ## Citation
 

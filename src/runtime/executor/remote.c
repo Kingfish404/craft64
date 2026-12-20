@@ -52,9 +52,6 @@ c64_status c64_executor_start(c64_remote *r, c64_engine *e, const c64_run_config
 	r->pid = fork();
 	if (r->pid == 0) {
 		close(pair[0]);
-		/* c64_child_channel closes all fds >= 4; clear pre-open RO file fds
-			first so c64_direct_open copies from shared_host instead of EBADF. */
-		c64_vm_close_ro_files(e->vm);
 		if (!c64_child_channel(pair[1]))
 			_exit(125);
 		pair[1] = 3;

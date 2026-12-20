@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -41,6 +43,21 @@ enum {
 };
 
 static int enqueue(c64_thread *t, unsigned sig, const siginfo_t *info);
+
+static void raise_fatal_child_signal(int sig) {
+	/* Disable host core dumps before terminating a forked child with a
+		default-fatal signal so the kernel/apport never dumps multi-GiB/TiB
+		Direct-VA mappings (especially under qemu-user). */
+	struct rlimit rl = {0, 0};
+	(void)setrlimit(RLIMIT_CORE, &rl);
+	(void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+	struct sigaction dfl = {.sa_handler = SIG_DFL};
+	sigemptyset(&dfl.sa_mask);
+	(void)sigaction(sig, &dfl, nullptr);
+	uint64_t unmask = 0;
+	(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &unmask, nullptr, sizeof(unmask));
+	(void)raise(sig);
+}
 
 void c64_desktop_drain_unblocked_rt(c64_thread *t, uint64_t unblocked) {
 	uint64_t rt = unblocked & ~((UINT64_C(1) << 33) - 1u);
@@ -375,14 +392,8 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 				(int)getpid(), t->tid, sig, (int)sync, si_code, fault_addr,
 				t->engine->context.pc.value, insn, t->engine->context.x[30], t->engine->context.sp);
 		}
-		if (p->fork_child) {
-			struct sigaction dfl = {.sa_handler = SIG_DFL};
-			sigemptyset(&dfl.sa_mask);
-			(void)sigaction((int)sig, &dfl, nullptr);
-			uint64_t unmask = 0;
-			(void)syscall(SYS_rt_sigprocmask, SIG_SETMASK, &unmask, nullptr, sizeof(unmask));
-			(void)raise((int)sig);
-		}
+		if (p->fork_child)
+			raise_fatal_child_signal((int)sig);
 		c64_desktop_exit_group(p, (uint8_t)(128 + sig));
 		return true;
 	}
@@ -434,9 +445,23 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	memcpy(frame + fp_at + 16, ctx->v, sizeof(ctx->v));
 	size_t rec_off = esr_at;
 	if (sync && (index + 1 == SIGSEGV || index + 1 == SIGBUS)) {
-		uint64_t ec = (fault_access == C64_ACCESS_FETCH) ? UINT64_C(0x20) : UINT64_C(0x24);
-		uint64_t esr = (ec << 26) | ((fault_access == C64_ACCESS_WRITE) ? (UINT64_C(1) << 6) : 0u) |
-						(si_code == SEGV_ACCERR ? UINT64_C(0x0f) : UINT64_C(0x07));
+		uint64_t ec, fsc, wnr = 0;
+		if (index + 1 == SIGBUS && si_code == BUS_ADRALN) {
+			if (fault_access == C64_ACCESS_FETCH) {
+				ec = UINT64_C(0x22); /* PC alignment fault */
+				fsc = UINT64_C(0x00);
+			} else {
+				ec = UINT64_C(0x24); /* Data abort, lower EL */
+				fsc = UINT64_C(0x21); /* Alignment fault */
+				wnr = (fault_access == C64_ACCESS_WRITE) ? (UINT64_C(1) << 6) : 0u;
+			}
+		} else {
+			ec = (fault_access == C64_ACCESS_FETCH) ? UINT64_C(0x20) : UINT64_C(0x24);
+			fsc = (index + 1 == SIGSEGV && si_code == SEGV_ACCERR) ? UINT64_C(0x0f) : UINT64_C(0x07);
+			wnr = (ec == UINT64_C(0x24) && fault_access == C64_ACCESS_WRITE) ? (UINT64_C(1) << 6)
+																			: 0u;
+		}
+		uint64_t esr = (ec << 26) | wnr | fsc;
 		c64_store_le32(frame + rec_off, 0x45535201u); /* ESR_MAGIC */
 		c64_store_le32(frame + rec_off + 4, 16u);
 		c64_store_le64(frame + rec_off + 8, esr);
@@ -666,43 +691,91 @@ bool c64_desktop_should_restart(c64_thread *t, uint64_t nr, const uint64_t a[6])
 	return handler > 1 && (sflags & (unsigned)SA_RESTART) != 0;
 }
 
+static void force_badframe_segv(c64_thread *t) {
+	c64_process *p = t->process;
+	if (p->fork_child)
+		raise_fatal_child_signal(SIGSEGV);
+	c64_desktop_exit_group(p, (uint8_t)(128 + SIGSEGV));
+}
+
 static int64_t restore(c64_thread *t) {
-	uint8_t frame[used_frame_bytes];
+	uint8_t frame[frame_bytes];
 	c64_guest_context *ctx = &t->engine->context;
-	if (!c64_desktop_read(t->process, ctx->sp, frame, sizeof(frame)))
+	size_t read_bytes = sizeof(frame);
+	if (!c64_desktop_read(t->process, ctx->sp, frame, read_bytes)) {
+		read_bytes = used_frame_bytes;
+		if (!c64_desktop_read(t->process, ctx->sp, frame, read_bytes)) {
+			force_badframe_segv(t);
+			return -EFAULT;
+		}
+	}
+	/* Validate all AArch64 _aarch64_ctx records before committing any state.
+		Per Linux arm64 SVE ABI, Z0..Z31 low 128 bits ALWAYS come from FPSIMD_MAGIC;
+		SVE_MAGIC restores only predicate/FFR state at VL=16 (or clears them on 16B header). */
+	uint32_t tmp_fpsr = 0, tmp_fpcr = 0;
+	uint8_t tmp_v[sizeof(ctx->v)];
+	uint16_t tmp_sve_p[16] = {0};
+	uint16_t tmp_sve_ffr = 0;
+	bool found_fp = false, found_sve = false, bad_frame = false;
+	size_t off = fp_at;
+	while (off + 8u <= read_bytes) {
+		uint32_t magic = c64_load_le32(frame + off);
+		uint32_t rec_sz = c64_load_le32(frame + off + 4);
+		if (!magic && !rec_sz)
+			break;
+		if (!magic || rec_sz < 8u || (rec_sz & 15u) || rec_sz > read_bytes - off) {
+			bad_frame = true;
+			break;
+		}
+		if (magic == 0x46508001u) { /* FPSIMD_MAGIC */
+			if (found_fp || rec_sz != 528u) {
+				bad_frame = true;
+				break;
+			}
+			tmp_fpsr = c64_load_le32(frame + off + 8);
+			tmp_fpcr = c64_load_le32(frame + off + 12);
+			memcpy(tmp_v, frame + off + 16, sizeof(tmp_v));
+			found_fp = true;
+		} else if (magic == 0x53564501u) { /* SVE_MAGIC */
+			if (found_sve || rec_sz < 16u) {
+				bad_frame = true;
+				break;
+			}
+			uint16_t vl = c64_load_le16(frame + off + 8);
+			if (vl != 16u) {
+				bad_frame = true;
+				break;
+			}
+			if (rec_sz == 16u) {
+				memset(tmp_sve_p, 0, sizeof(tmp_sve_p));
+				tmp_sve_ffr = 0;
+			} else if (rec_sz >= sve_record_bytes) {
+				for (unsigned i = 0; i < 16; ++i)
+					tmp_sve_p[i] = c64_load_le16(frame + off + 528u + i * 2u);
+				tmp_sve_ffr = c64_load_le16(frame + off + 560u);
+			} else {
+				bad_frame = true;
+				break;
+			}
+			found_sve = true;
+		}
+		off += rec_sz;
+	}
+	if (bad_frame || !found_fp) {
+		force_badframe_segv(t);
 		return -EFAULT;
+	}
 	memcpy(ctx->x, frame + regs_at, sizeof(ctx->x));
 	ctx->sp = c64_load_le64(frame + machine + 256);
 	ctx->pc.value = c64_load_le64(frame + machine + 264);
 	ctx->nzcv = c64_load_le32(frame + machine + 272) & 0xf0000000u;
-	/* Walk all AArch64 _aarch64_ctx records for FPSIMD_MAGIC and SVE_MAGIC. */
-	size_t off = fp_at;
-	bool found_fp = false;
-	while (off + 8 <= sizeof(frame)) {
-		uint32_t magic = c64_load_le32(frame + off);
-		uint32_t rec_sz = c64_load_le32(frame + off + 4);
-		if (!magic || !rec_sz)
-			break;
-		if (rec_sz < 8u || (rec_sz & 15u) || rec_sz > sizeof(frame) - off)
-			break;
-		if (magic == 0x46508001u && rec_sz >= 528u) {
-			ctx->fpsr = c64_load_le32(frame + off + 8);
-			ctx->fpcr = c64_load_le32(frame + off + 12);
-			memcpy(ctx->v, frame + off + 16, sizeof(ctx->v));
-			found_fp = true;
-		} else if (magic == 0x53564501u && rec_sz >= sve_record_bytes &&
-					c64_load_le16(frame + off + 8) == 16u) {
-			memcpy(ctx->v, frame + off + 16, sizeof(ctx->v));
-			for (unsigned i = 0; i < 16; ++i)
-				t->engine->sve_p[i] = c64_load_le16(frame + off + 528u + i * 2u);
-			t->engine->sve_ffr = c64_load_le16(frame + off + 560u);
-		}
-		off += rec_sz;
-	}
-	if (!found_fp) {
-		ctx->fpsr = c64_load_le32(frame + fp_at + 8);
-		ctx->fpcr = c64_load_le32(frame + fp_at + 12);
-		memcpy(ctx->v, frame + fp_at + 16, sizeof(ctx->v));
+	ctx->fpsr = tmp_fpsr;
+	ctx->fpcr = tmp_fpcr;
+	memcpy(ctx->v, tmp_v, sizeof(ctx->v));
+	if (found_sve) {
+		for (unsigned i = 0; i < 16; ++i)
+			t->engine->sve_p[i] = tmp_sve_p[i];
+		t->engine->sve_ffr = tmp_sve_ffr;
 	}
 	/* Restore uc_stack (supports SS_AUTODISARM re-arming on rt_sigreturn). */
 	uint32_t uc_flags = c64_load_le32(frame + uc + 24);
