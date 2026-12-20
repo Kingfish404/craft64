@@ -699,8 +699,11 @@ static void loop_entry_replay(void) {
 	s->context.x[7] = 4;
 	s->context.v[0] = (c64_vector128){0, UINT64_MAX};
 	s->context.v[1] = (c64_vector128){0x1111, UINT64_MAX};
-	native_boundary(s, 5, 3, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
-	C64_CHECK(s->context.v[0].hi == UINT64_MAX && s->context.v[1].hi == UINT64_MAX);
+	/* cbz x3, +12 merges into a diamond inside the self-loop; skipped iterations
+		run natively without pinning v0/v1 or replaying on dirty upper lanes. */
+	native_boundary(s, 5, 5, C64_EXIT_BLOCK | (UINT64_C(5) << 8));
+	C64_CHECK(!s->context.x[7] && s->context.v[0].hi == UINT64_MAX &&
+			s->context.v[1].hi == UINT64_MAX);
 	c64_report_view sr = c64_engine_run(s, (c64_budget){0});
 	C64_CHECK(sr.kind == C64_EXIT_SYSCALL && !s->context.x[7] &&
 			s->context.v[0].hi == UINT64_MAX && s->context.v[1].hi == UINT64_MAX);

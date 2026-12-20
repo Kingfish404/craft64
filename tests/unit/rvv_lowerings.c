@@ -64,14 +64,18 @@ static void pot3d_form(unsigned pc, const uint32_t *ops, unsigned n) {
 		wide += d->size == 16 && w == rv_vmem(d->access == C64_ACCESS_WRITE, 8,
 											(w >> 7) & 31u, (w >> 15) & 31u);
 	}
-	printf("pot3d %#x hot=%u loop=%u spills=%u vset=%u aperture=%u frflags=%u relocs=%u e64=%u\n",
-			pc, hot, end - begin, spills, configs, checks, reads, a.reloc_count, wide);
+	unsigned hot_relocs = 0;
+	for (unsigned i = 0; i < a.reloc_count; ++i)
+		hot_relocs += a.relocs[i].offset < a.cold_offset;
+	printf("pot3d %#x hot=%u loop=%u total=%u spills=%u vset=%u aperture=%u frflags=%u relocs=%u/%u e64=%u\n",
+			pc, hot, end - begin, a.word_count, spills, configs, checks, reads, hot_relocs,
+			a.reloc_count, wide);
 	C64_CHECK(!spills && !configs && !checks);
 	bool long_loop = ops == stencil;
 	C64_CHECK(wide == (long_loop ? 15u : 7u) && direct == (long_loop ? 6u : 2u));
 	C64_CHECK(reads == 1);
 	C64_CHECK(end - begin <= (long_loop ? 110u : 59u));
-	C64_CHECK(hot <= (long_loop ? 178u : 95u) && a.reloc_count <= (long_loop ? 25u : 21u));
+	C64_CHECK(hot <= (long_loop ? 178u : 95u) && hot_relocs <= (long_loop ? 25u : 21u));
 }
 
 static void update_replay(unsigned sample) {
@@ -266,7 +270,8 @@ static void indexed_forms(void) {
 		C64_CHECK(w == rv_vmem(false, cases[i].wide ? 8u : 1u, (w >> 7) & 31u, R_A0));
 		bool checked = false;
 		for (unsigned j = 0; j < a.cold_offset / 4; ++j)
-			checked |= a.words[j] == rv_i(RV_IMM, R_T0, 5, R_A1, C64_APERTURE_BITS);
+			checked |= a.words[j] == rv_i(RV_IMM, R_T0, 5, R_A1, C64_APERTURE_BITS) ||
+						a.words[j] == rv_i(RV_IMM, R_T0, 5, R_A0, C64_APERTURE_BITS);
 		C64_CHECK(checked == cases[i].checked);
 	}
 

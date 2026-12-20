@@ -66,6 +66,7 @@ typedef struct {
 	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, nx_in_a0_at, nx_in_a3_at;
 	bool has_fp_flags;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
+	uint32_t cold_ret_off, cold_guard_off;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
 	int loop_flag_delta, const_mem_disp;
@@ -111,6 +112,7 @@ typedef struct {
 	uint32_t diamond_checked[C64_BLOCK_INSNS];
 	uint16_t diamond_dst[RV_VALUES];
 	bool diamond_join[C64_BLOCK_INSNS];
+	bool diamond_fpcr[C64_BLOCK_INSNS];
 	struct rv_vec_cold {
 		uint32_t origin, deopt[8], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t fp_branch, fp_resume;
@@ -144,6 +146,7 @@ typedef struct {
 	bool aligned[RV_VALUES], signed_load[RV_VALUES], dead_flags[RV_VALUES], guarded[RV_VALUES],
 		omit[RV_VALUES], checked_val[RV_VALUES];
 	int32_t side_flag[RV_VALUES], ccmp_flag[RV_VALUES];
+	int32_t simd_flag[C64_BLOCK_INSNS];
 	uint16_t fault_zext_end[RV_VALUES];
 	uint16_t dead_const_end[RV_VALUES];
 	uint8_t flag_mode[RV_VALUES];
@@ -213,6 +216,7 @@ void rv_bind_diamonds(rv_emitter *e);
 void rv_side_stubs(rv_emitter *e);
 void rv_chain_tail(rv_emitter *e, const c64_ir *u);
 void rv_chain_return(rv_emitter *e);
+void rv_cold_return(rv_emitter *e, uint64_t pc, bool is_guard);
 void rv_call_preserve(rv_emitter *e, bool restore);
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat);

@@ -3,6 +3,7 @@
 #include "runtime/jit/jit.h"
 #include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
+#include "compile/target/rv64/target.h"
 #include "bridge/thunk/host_thunk.h"
 #include "core/base/endian.h"
 #include "core/host/linux/host.h"
@@ -1149,10 +1150,167 @@ static void fenv_save_restore_preserves_fast_fp(void) {
 	c64_engine_destroy(e);
 }
 
+static bool has_czero_eqz(const c64_artifact *a) {
+	for (uint32_t j = 0; j < a->word_count; ++j) {
+		rv_decoded d = {0};
+		if (rv_decode_isa(a->words[j], C64_SCALAR_ISA, &d) && d.opcode == RV_OP &&
+			a->words[j] == rv_scalar(RV_CZERO_EQZ, d.rd, d.rs1, d.rs2))
+			return true;
+	}
+	return false;
+}
+
+static void zicond_zext32_mask_not_peeled(void) {
+	c64_test_begin("Zicond czero.eqz does not peel 32-bit zero-extend on 64-bit AND");
+	const uint32_t and64_zext32[] = {
+		0x937becc2u, /* sbfx x2, x6, #59, #1 */
+		0x1382033au, /* extr w26, w25, w2, #0 (zext32) */
+		0x8a1a0020u, /* and x0, x1, x26 (must zero upper 32 bits of x1) */
+		0xd4200000u, /* brk #0 */
+	};
+	const uint32_t tbz_zext32[] = {
+		0x937becc2u, /* sbfx x2, x6, #59, #1 */
+		0x1382033au, /* extr w26, w25, w2, #0 (zext32 -> bit 39 is 0) */
+		0xb638005au, /* tbz x26, #39, #8 */
+		0xd280003du, /* movz x29, #1 (must be skipped) */
+		0xd4200000u, /* brk #0 */
+	};
+	const uint32_t and32_zext32[] = {
+		0x937becc2u, /* sbfx x2, x6, #59, #1 */
+		0x1382033au, /* extr w26, w25, w2, #0 */
+		0x0a1a0020u, /* and w0, w1, w26 (32-bit AND may still fold) */
+		0xd4200000u, /* brk #0 */
+	};
+	const uint32_t and64_direct[] = {
+		0x937becc2u, /* sbfx x2, x6, #59, #1 */
+		0x8a020020u, /* and x0, x1, x2 (64-bit mask may still fold) */
+		0xd4200000u, /* brk #0 */
+	};
+	const struct {
+		const uint32_t *words;
+		unsigned count;
+		bool expect_czero;
+	} cases[] = {
+		{and64_zext32, 3, false},
+		{tbz_zext32, 3, false},
+		{and32_zext32, 3, true},
+		{and64_direct, 2, true},
+	};
+	for (unsigned i = 0; i < C64_COUNT(cases); ++i) {
+		c64_frozen r = {.profile = c64_profile_default(),
+						.key = {.abi = C64_NATIVE_ABI,
+								.pc = {0x40000},
+								.mapping_epoch = 1,
+								.generation = 1,
+								.count = cases[i].count,
+								.flags = C64_CHAIN | C64_ZBA | C64_ZBB | C64_ZBS | C64_ZICOND}};
+		memcpy(r.key.source, cases[i].words, cases[i].count * sizeof(uint32_t));
+		c64_artifact a = {0};
+		c64_guest_pc next[2];
+		unsigned n = 0;
+		C64_REQUIRE(c64_jit_compile(&r, &a, next, &n) == C64_OK &&
+					c64_artifact_validate(&a) == C64_OK);
+		C64_CHECK(has_czero_eqz(&a) == cases[i].expect_czero);
+	}
+	if (!c64_native_available())
+		return;
+	const struct {
+		const uint32_t *words;
+		unsigned count;
+	} exec_cases[] = {
+		{and64_zext32, C64_COUNT(and64_zext32)},
+		{tbz_zext32, C64_COUNT(tbz_zext32)},
+		{and32_zext32, C64_COUNT(and32_zext32)},
+		{and64_direct, C64_COUNT(and64_direct)},
+	};
+	for (unsigned i = 0; i < C64_COUNT(exec_cases); ++i) {
+		c64_engine *ref = c64_test_chain_program(0x40000, exec_cases[i].words, exec_cases[i].count);
+		c64_engine *jit = c64_test_chain_program(0x40000, exec_cases[i].words, exec_cases[i].count);
+		C64_REQUIRE(ref && jit && native(jit, false, C64_VA_PORTABLE));
+		ref->context.x[1] = jit->context.x[1] = UINT64_C(0xdeadbeef12345678);
+		ref->context.x[6] = jit->context.x[6] = UINT64_C(1) << 59;
+		ref->context.x[29] = jit->context.x[29] = 0;
+		C64_CHECK(same_run(ref, jit, (c64_budget){true, 32}));
+		dispose_pair(ref, jit);
+	}
+}
+
+static void rvv_unaligned_vseg_portable_safe(void) {
+	c64_test_begin("RVV segmented ld2/st2 guards element alignment even without C64_STRICT_ALIGN");
+	const uint32_t ld2_prog[] = {
+		0x0c408804u, /* ld2 {v4.2s, v5.2s}, [x0] */
+		0xd4200000u, /* brk #0 */
+	};
+	const uint32_t st2_prog[] = {
+		0x0c008804u, /* st2 {v4.2s, v5.2s}, [x0] */
+		0xd4200000u, /* brk #0 */
+	};
+	const uint32_t *progs[2] = {ld2_prog, st2_prog};
+	for (unsigned p = 0; p < 2; ++p) {
+		c64_frozen r = {.profile = c64_profile_default(),
+						.key = {.abi = C64_NATIVE_ABI,
+								.pc = {0x40000},
+								.mapping_epoch = 1,
+								.generation = 1,
+								.count = 1,
+								.flags = C64_CHAIN | C64_RVV}};
+		r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		memcpy(r.key.source, progs[p], sizeof(uint32_t));
+		c64_artifact a = {0};
+		c64_guest_pc next[2];
+		unsigned n = 0;
+		C64_REQUIRE(c64_jit_compile(&r, &a, next, &n) == C64_OK &&
+					c64_artifact_validate(&a) == C64_OK);
+		uint32_t guard_a0 = rv_i(RV_IMM, R_T0, 7, R_A0, 3);
+		uint32_t guard_a1 = rv_i(RV_IMM, R_T0, 7, R_A1, 3);
+		bool saw_guard = false, saw_vseg = false;
+		for (uint32_t j = 0; j < a.word_count; ++j) {
+			if (a.words[j] == guard_a0 || a.words[j] == guard_a1)
+				saw_guard = true;
+			if (a.words[j] == rv_vseg(p != 0, 2, 4, 4, R_A0)) {
+				C64_CHECK(saw_guard);
+				saw_vseg = true;
+			}
+		}
+		C64_CHECK(saw_guard && saw_vseg);
+	}
+	if (!c64_native_available())
+		return;
+	const c64_va_mode modes[2] = {C64_VA_PORTABLE, C64_VA_BIASED};
+	for (unsigned p = 0; p < 2; ++p) {
+		for (unsigned m = 0; m < 2; ++m) {
+			c64_engine *ref = c64_test_chain_program(0x40000, progs[p], 2);
+			c64_engine *jit = c64_test_chain_program(0x40000, progs[p], 2);
+			C64_REQUIRE(ref && jit && data_page(ref) && data_page(jit));
+			ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+			jit->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+			C64_REQUIRE(native(jit, false, modes[m]));
+			uint8_t buf[32];
+			for (unsigned b = 0; b < sizeof(buf); ++b)
+				buf[b] = (uint8_t)(0x10u + b);
+			C64_REQUIRE(c64_vm_write(ref->vm, 0x20000, buf, sizeof(buf), nullptr) == C64_OK);
+			C64_REQUIRE(c64_vm_write(jit->vm, 0x20000, buf, sizeof(buf), nullptr) == C64_OK);
+			ref->context.x[0] = jit->context.x[0] = 0x20001;
+			ref->context.v[4] = jit->context.v[4] =
+				(c64_vector128){UINT64_C(0x1122334455667788), UINT64_C(0x99aabbccddeeff00)};
+			ref->context.v[5] = jit->context.v[5] =
+				(c64_vector128){UINT64_C(0xfedcba9876543210), UINT64_C(0x0123456789abcdef)};
+			C64_CHECK(same_run(ref, jit, (c64_budget){true, 16}));
+			uint8_t rmem[32] = {0}, jmem[32] = {0};
+			C64_REQUIRE(c64_vm_read(ref->vm, 0x20000, rmem, sizeof(rmem), nullptr) == C64_OK);
+			C64_REQUIRE(c64_vm_read(jit->vm, 0x20000, jmem, sizeof(jmem), nullptr) == C64_OK);
+			C64_CHECK(memcmp(rmem, jmem, sizeof(rmem)) == 0);
+			dispose_pair(ref, jit);
+		}
+	}
+}
+
 void c64_test_chain(void) {
 	layout();
 	compact_jit_metadata_and_chain_meta();
 	fenv_save_restore_preserves_fast_fp();
+	zicond_zext32_mask_not_peeled();
+	rvv_unaligned_vseg_portable_safe();
 	if (!c64_native_available())
 		return;
 	crypto_calls();

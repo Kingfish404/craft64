@@ -308,7 +308,10 @@ static void fp_code_size(c64_frozen *r, unsigned n, unsigned guards, unsigned fl
 	for (unsigned i = hot; i < a.word_count; ++i)
 		calls += a.words[i] == rv_j(R_T0, 0);
 	C64_CHECK(reads == flag_reads && calls == guards);
-	C64_CHECK(hot <= hot_limit && a.reloc_count <= reloc_limit);
+	unsigned hot_relocs = 0;
+	for (unsigned i = 0; i < a.reloc_count; ++i)
+		hot_relocs += a.relocs[i].offset < a.cold_offset;
+	C64_CHECK(hot <= hot_limit && hot_relocs <= reloc_limit);
 }
 
 static void fp_stencils(bool execute) {

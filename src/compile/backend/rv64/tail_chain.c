@@ -146,8 +146,17 @@ void rv_side_stubs(rv_emitter *e) {
 			} else {
 				rv_defer_flags(e, &u->ops[se->flag_op]);
 			}
-		} else if (e->loop_flag_sreg && se->op < e->flag_op)
-			rv_loop_flag_reconstruct(e, se->op);
+		} else if (e->loop_flag_sreg && se->op < e->flag_op) {
+			bool prior_flag = false;
+			for (uint32_t k = 0; k < se->op; ++k)
+				if (u->ops[k].tag == C64_IR_FLAGS || u->ops[k].tag == C64_IR_LOGIC_FLAGS ||
+					u->ops[k].tag == C64_IR_COND_FLAGS) {
+					prior_flag = true;
+					break;
+				}
+			if (!prior_flag)
+				rv_loop_flag_reconstruct(e, se->op);
+		}
 		uint64_t zext_iter = zext;
 		while (zext_iter) {
 			unsigned g = (unsigned)__builtin_ctzll(zext_iter);
@@ -664,6 +673,49 @@ void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
 			emit_fault_const_write(e, w);
 }
 
+void rv_cold_return(rv_emitter *e, uint64_t pc, bool is_guard) {
+	int64_t delta = (int64_t)(pc - e->unit->entry.value);
+	bool can_share = e->chain && !e->art->key.exact && e->art->cold_offset &&
+					delta >= -2048 && delta <= 2047 &&
+					e->art->reloc_count + 96u < C64_RELOCS;
+	if (can_share) {
+		if (is_guard && e->cold_guard_off) {
+			rv_addi(e, R_A1, 0, (int)delta);
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), e->cold_guard_off);
+			return;
+		}
+		if (!is_guard && e->cold_ret_off) {
+			rv_addi(e, R_A1, 0, (int)delta);
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), e->cold_ret_off);
+			return;
+		}
+		if (is_guard && e->cold_ret_off) {
+			rv_addi(e, R_A1, 0, (int)delta);
+			e->cold_guard_off = rv_offset(e);
+			rv_li(e, R_A0, C64_GUARD_EXIT);
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), e->cold_ret_off);
+			return;
+		}
+		rv_addi(e, R_A1, 0, (int)delta);
+		if (is_guard) {
+			e->cold_guard_off = rv_offset(e);
+			rv_li(e, R_A0, C64_GUARD_EXIT);
+		}
+		e->cold_ret_off = rv_offset(e);
+		rv_li(e, R_A2, e->unit->entry.value);
+		rv_alu(e, R_A1, 0, R_A1, R_A2, 0);
+		rv_capsule_transfer(e, false);
+		rv_chain_return(e);
+		return;
+	}
+	rv_capsule_transfer(e, false);
+	rv_li(e, R_A1, pc);
+	rv_li(e, R_A2, e->unit->entry.value);
+	if (is_guard)
+		rv_li(e, R_A0, C64_GUARD_EXIT);
+	rv_chain_return(e);
+}
+
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat) {
 	if (!rv_no_budget_count(e))
@@ -676,10 +728,7 @@ void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 	rv_fault_zext(e, fop);
 	rv_fault_defer_flags(e, fop);
 	rv_fault_const_writes(e, fop);
-	rv_capsule_transfer(e, false);
-	rv_li(e, R_A1, e->unit->origins[p->origin].pc.value);
-	rv_li(e, R_A2, e->unit->entry.value);
-	rv_chain_return(e);
+	rv_cold_return(e, e->unit->origins[p->origin].pc.value, false);
 }
 
 /* Cross-slab targets use bounded mutable cells. Within an immutable slab a

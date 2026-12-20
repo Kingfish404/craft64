@@ -93,10 +93,22 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 		return;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_tag tag = u->ops[i].tag;
-		if ((tag == C64_IR_SIDE_EXIT && (u->vector_prefix || !u->ops[i].mode)) ||
-			tag == C64_IR_SELECT || tag == C64_IR_COND_FLAGS ||
-			((tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS) && i != e->flag_op))
+		if (tag == C64_IR_SELECT || tag == C64_IR_COND_FLAGS)
 			return;
+		if (tag == C64_IR_SIDE_EXIT) {
+			if (u->vector_prefix)
+				return;
+			if (!u->ops[i].mode) {
+				if (e->side_flag[i] <= 0)
+					return;
+				uint32_t sf = (uint32_t)(e->side_flag[i] - 1);
+				if (sf >= e->flag_op || e->flag_mode[sf] != 2)
+					return;
+			}
+		} else if ((tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS) && i != e->flag_op) {
+			if (u->vector_prefix || i > e->flag_op || e->flag_mode[i] != 2)
+				return;
+		}
 	}
 	bool wide = fp->type == C64_I64;
 	for (unsigned swap = 0; swap < 2; ++swap) {
@@ -337,12 +349,10 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			first_side_exit = u->ops[j].origin;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0, indexed_loads = 0;
 	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_loads = 0, sfp_f32 = 0, sfp_f64 = 0,
-			sfp_bad = 0, sfp_no_pin = 0, sfp_uncond_written = 0, sfp_uncond_read = 0;
+			sfp_bad = 0, sfp_no_pin = 0, sfp_uncond_written = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
-		if (i == first_side_exit) {
+		if (i == first_side_exit)
 			sfp_uncond_written = sfp_written;
-			sfp_uncond_read = sfp_read;
-		}
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
@@ -442,7 +452,8 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 					sfp_f32 |= bit;
 			}
 		} else if (!h.count && rv_v_scalar_fp_form(&h) && h.id != C64_H_INS_GPR &&
-					h.id != C64_H_INS_ELEMENT && h.id != C64_H_FCSEL && h.id != C64_H_FCCMP &&
+					h.id != C64_H_INS_ELEMENT &&
+					(h.id != C64_H_FCSEL || h.size == 4 || h.size == 8) && h.id != C64_H_FCCMP &&
 					h.id != C64_H_HIGH_TO_X && h.id != C64_H_X_TO_HIGH &&
 					h.id != C64_H_FADDP_SCALAR && h.id != C64_H_VFMUL_ELEM &&
 					h.id != C64_H_VFMLA_ELEM && h.id != C64_H_VFMLS_ELEM) {
@@ -525,10 +536,8 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	for (unsigned q = 0; q < 32; ++q)
 		if (e->f_reg[q])
 			mapped |= UINT32_C(1) << q;
-	if (first_side_exit == u->instructions) {
+	if (first_side_exit == u->instructions)
 		sfp_uncond_written = sfp_written;
-		sfp_uncond_read = sfp_read;
-	}
 	/* In counted or fast-FP loops keep unconditionally written scalar loads
 		across the back edge. Registers only written after a C64_IR_SIDE_EXIT
 		must not enter loop_f_pin: a taken side exit skips the write and leaves
@@ -536,7 +545,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	if (counted || rv_has(e, C64_FAST_FP))
 		sfp_live_in |= sfp_loads & sfp_read;
 	uint32_t f_pin = sfp_uncond_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
-	uint32_t f_ro = sfp_uncond_read & mapped & ~sfp_written & ~sfp_bad;
+	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
 	if (f_pin || f_ro)
 		rv_vector_f_pin(e, f_pin, f_ro, sfp_f64 & (f_pin | f_ro));
 }

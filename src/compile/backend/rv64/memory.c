@@ -465,13 +465,10 @@ void rv_memory_cold(rv_emitter *e) {
 			rv_fault_defer_flags(e, c->op);
 			rv_fault_const_writes(e, next_op);
 			rv_vector_cold_state(e, 0, c->f_dirty, c->f_double, c->flush_fflags, c->flush_vxsat);
-			rv_capsule_transfer(e, false);
 			if (!rv_no_budget_count(e))
 				rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin - 1));
-			rv_li(e, R_A1, e->unit->origins[p->origin].pc.value + 4);
-			rv_li(e, R_A2, e->unit->entry.value);
 			rv_li(e, R_A0, C64_EXIT_BLOCK | (uint64_t)(p->origin + 1) << 8);
-			rv_chain_return(e);
+			rv_cold_return(e, e->unit->origins[p->origin].pc.value + 4, false);
 			rv_bind(e, clean, rv_offset(e));
 		}
 		rv_vector_cold_reload(e, c->q_loaded, c->q_size, c->vset_word, c->vxrm_mode, false);

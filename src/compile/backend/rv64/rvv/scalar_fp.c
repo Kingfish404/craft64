@@ -367,21 +367,34 @@ static bool scalar_fp_emit_move_sel(rv_emitter *e, const c64_helper *h, unsigned
 	}
 	case C64_H_FCSEL: {
 		enum { FS0 = 29, FS1 = 30, FS2 = 31 };
-		if (e->incoming_compare)
-			rv_vector_flush(e);
-		rv_predicate(e, (c64_condition)((h->word >> 12) & 15));
+		c64_condition cond = (c64_condition)((h->word >> 12) & 15);
+		if (e->simd_flag[i] > 0) {
+			rv_compare_predicate(e, &e->unit->ops[e->simd_flag[i] - 1], cond);
+		} else {
+			if (e->incoming_compare)
+				rv_vector_flush(e);
+			rv_predicate(e, cond);
+		}
 		unsigned fmt = h->size == 8 ? 1u : 0u;
 		unsigned fn = get_scalar_fp(e, h->rn, h->size, FS0);
 		unsigned fm = get_scalar_fp(e, h->rm, h->size, FS1);
 		unsigned dst = e->f_reg[h->rd] ? e->f_reg[h->rd] : FS2;
-		uint32_t take_m = rv_edge(e, rv_b(0, rv_bool(e), 0, 0));
-		if (dst != fn)
+		if (dst == fn) {
+			if (dst != fm) {
+				uint32_t keep = rv_edge(e, rv_b(1, rv_bool(e), 0, 0));
+				rv_put(e, rv_float(RV_FSGNJ, fmt, 0, dst, fm, fm));
+				rv_bind(e, keep, rv_offset(e));
+			}
+		} else if (dst == fm) {
+			uint32_t keep = rv_edge(e, rv_b(0, rv_bool(e), 0, 0));
 			rv_put(e, rv_float(RV_FSGNJ, fmt, 0, dst, fn, fn));
-		uint32_t done = rv_edge(e, rv_j(0, 0));
-		rv_bind(e, take_m, rv_offset(e));
-		if (dst != fm)
+			rv_bind(e, keep, rv_offset(e));
+		} else {
+			rv_put(e, rv_float(RV_FSGNJ, fmt, 0, dst, fn, fn));
+			uint32_t done = rv_edge(e, rv_b(1, rv_bool(e), 0, 0));
 			rv_put(e, rv_float(RV_FSGNJ, fmt, 0, dst, fm, fm));
-		rv_bind(e, done, rv_offset(e));
+			rv_bind(e, done, rv_offset(e));
+		}
 		store_scalar_fp(e, h->rd, h->size, dst);
 		return true;
 	}

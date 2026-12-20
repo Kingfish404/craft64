@@ -423,6 +423,28 @@ static bool emit_scalar_neon_bitwise(rv_emitter *e, const c64_helper *h) {
 		invalidate_v_out(e, d);
 		return true;
 
+	case C64_H_ORR_IMM:
+	case C64_H_BIC_IMM:
+	case C64_H_BIC_WORD: {
+		bool set = h->id == C64_H_ORR_IMM;
+		uint64_t pat = c64_modified_immediate(h->word, h->size);
+		if (h->size == 2)
+			pat |= pat << 16;
+		pat |= pat << 32;
+		flush_v_in(e, d);
+		rv_li(e, R_T1, set ? pat : ~pat);
+		for (unsigned c = 0; c < chunks; ++c) {
+			int off = (int)(c * 8u);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), voff_d + off));
+			rv_alu(e, R_T0, set ? 6u : 7u, R_T0, R_T1, 0);
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+		}
+		if (chunks == 1)
+			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
+		invalidate_v_out(e, d);
+		return true;
+	}
+
 	case C64_H_BIT:
 	case C64_H_BIF:
 	case C64_H_BSL:

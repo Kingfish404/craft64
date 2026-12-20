@@ -605,8 +605,7 @@ static void rebind(c64_engine *e, c64_jit *j) {
 		j->open_budget = !j->async_irq;
 	}
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
-	bool hi_va = !j->exact && ((j->desktop && threaded) ||
-								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
+	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 	bool fp_fz = false, fast_fp = false;
 	c64_jit_fp_modes(j, e->vm, e->context.fpcr, j->exact, &fast_fp, &fp_fz);
 	if (j->desktop)

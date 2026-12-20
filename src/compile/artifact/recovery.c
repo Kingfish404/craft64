@@ -137,8 +137,9 @@ bool c64_deopts_valid(const c64_artifact *a) {
 				bool has_vec_deopt = (a->key.flags & C64_DIRECT_VA) &&
 									((a->key.flags & C64_GUARD) || !a->key.exact);
 				if (h.count && has_vec_deopt) {
-					if (!(a->key.flags & C64_RVV) && h.size == 16) {
-						if (h.load && h.count <= 2) {
+					bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
+					if (!(a->key.flags & C64_RVV) && (is_ldst || h.size == 16)) {
+						if (!is_ldst && h.load && h.count <= 2) {
 							unsigned n = (unsigned)h.count * 2u;
 							for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
 								if (cursor >= a->deopt_count)
@@ -158,7 +159,6 @@ bool c64_deopts_valid(const c64_artifact *a) {
 							}
 						}
 					} else {
-						bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
 						unsigned n = is_ldst ? 1u : (unsigned)h.count;
 						unsigned expect_size = is_ldst ? (unsigned)h.size * h.count : (unsigned)h.size;
 						for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {

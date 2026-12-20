@@ -46,10 +46,19 @@ static void build_scratch_info(const rv_emitter *e, const c64_ir *u, rv_scratch_
 					n4 = (uint16_t)i;
 				}
 			}
-			bool deferred = (e->fused && i == e->flag_op) || e->flag_mode[i] == 2;
+			bool emit_nothing =
+				e->flag_mode[i] == 2 ||
+				(e->fused && i == e->flag_op &&
+				(e->edge_flags || u->term.tag == C64_CONDITIONAL));
+			bool lazy_flag =
+				!emit_nothing &&
+				((p->tag == C64_IR_FLAGS || p->tag == C64_IR_LOGIC_FLAGS) &&
+				(e->flag_mode[i] == 1 || (e->fused && i == e->flag_op)));
+			bool packed_flag =
+				!emit_nothing && !lazy_flag &&
+				p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS;
 			bool side_clobber = p->tag == C64_IR_SIDE_EXIT && !p->mode && !e->side_flag[i];
-			bool flag_clobber = p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS && !deferred;
-			if (flag_clobber || side_clobber) {
+			if (packed_flag || side_clobber) {
 				n1 = (uint16_t)i;
 				n2 = (uint16_t)i;
 			} else if (p->tag == C64_IR_SELECT) {
@@ -57,8 +66,14 @@ static void build_scratch_info(const rv_emitter *e, const c64_ir *u, rv_scratch_
 				if (e->side_flag[i] <= 0)
 					n2 = (uint16_t)i;
 			}
-			if (p->tag == C64_IR_SELECT || p->tag == C64_IR_SIDE_EXIT ||
-				(p->tag >= C64_IR_FLAGS && p->tag <= C64_IR_COND_FLAGS) ||
+			if (lazy_flag) {
+				n4 = (uint16_t)i;
+				if (p->type == C64_I32 && p->mode && p->tag == C64_IR_FLAGS)
+					n3 = (uint16_t)i;
+			}
+			if (p->tag == C64_IR_SELECT ||
+				(p->tag == C64_IR_SIDE_EXIT && !p->mode) ||
+				packed_flag ||
 				p->tag == C64_IR_UNARY ||
 				(p->tag == C64_IR_BITFIELD && p->mode == C64_FIELD_INSERT) ||
 				(no_zbb &&
@@ -129,6 +144,18 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 	(void)guest;
 	if (u->term.value)
 		++e->uses[u->term.value - 1];
+	for (uint32_t o = 0; u->vector_prefix && o < u->instructions; ++o) {
+		if (e->simd_flag[o] <= 0)
+			continue;
+		const c64_ir_op *fp = &u->ops[e->simd_flag[o] - 1];
+		c64_condition cond = (c64_condition)((u->origins[o].word >> 12) & 15);
+		++e->uses[fp->a - 1];
+		if (fp->b)
+			++e->uses[fp->b - 1];
+		if (fp->c && ((!fp->mode && (cond <= C64_NE || cond == C64_CS || cond == C64_CC)) ||
+					cond == C64_MI || cond == C64_PL))
+			++e->uses[fp->c - 1];
+	}
 	for (uint32_t found = 0; e->chain && found < u->count; ++found) {
 		if (e->flag_mode[found] != 2)
 			continue;
@@ -330,6 +357,27 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			bool deferred_sub = e->flag_mode[i] == 1 && p->tag == C64_IR_FLAGS && p->mode;
 			if (p->c && !(e->fused && i == e->flag_op && e->lazy_result) && !deferred_sub)
 				e->last[p->c - 1] = i;
+		}
+		for (uint32_t o = 0; u->vector_prefix && o < u->instructions; ++o) {
+			if (e->simd_flag[o] <= 0)
+				continue;
+			const c64_ir_op *fp = &u->ops[e->simd_flag[o] - 1];
+			c64_condition cond = (c64_condition)((u->origins[o].word >> 12) & 15);
+			uint32_t end_op = u->count;
+			for (uint32_t j = 0; j < u->count; ++j)
+				if (u->ops[j].origin >= o) {
+					end_op = j;
+					break;
+				}
+			if (end_op > e->last[fp->a - 1])
+				e->last[fp->a - 1] = end_op;
+			if (fp->b && end_op > e->last[fp->b - 1])
+				e->last[fp->b - 1] = end_op;
+			if (fp->c &&
+				((!fp->mode && (cond <= C64_NE || cond == C64_CS || cond == C64_CC)) ||
+				cond == C64_MI || cond == C64_PL) &&
+				end_op > e->last[fp->c - 1])
+				e->last[fp->c - 1] = end_op;
 		}
 		if (u->term.value) {
 			if (u->term.tag == C64_COMPARE_ZERO && e->omit[u->term.value - 1]) {

@@ -436,8 +436,14 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->last_simd = last_simd;
 		uint32_t op = 0;
 		for (uint32_t i = 0; i < u->instructions; ++i) {
-			e->origin_pc[i] = rv_offset(e);
 			if (e->diamond_join[i]) {
+				if (u->vector_prefix) {
+					rv_vector_loop_sync(e);
+					e->fpcr_checked &= e->diamond_fpcr[i];
+					e->nx_in_a0_at = 0;
+					e->nx_in_a3_at = 0;
+				}
+				e->origin_pc[i] = rv_offset(e);
 				e->checked_gpr &= e->diamond_checked[i];
 				e->pred_flag_op = 0;
 				e->fcmp_fused = false;
@@ -454,6 +460,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 						!(e->checked_gpr & (UINT32_C(1) << dv->reg)))
 						e->checked_val[v] = false;
 				}
+			} else {
+				e->origin_pc[i] = rv_offset(e);
 			}
 			if (u->origins[i].opcode == C64_OP_SIMD) {
 				e->pred_flag_op = 0;

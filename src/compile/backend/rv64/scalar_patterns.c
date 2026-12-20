@@ -190,7 +190,7 @@ static struct rv_pattern match(rv_emitter *e, const c64_ir *u, const c64_ir_op *
 		}
 		if (rv_has(e, C64_ZICOND) && p->tag == C64_IR_AND) {
 			const c64_ir_op *bf = v;
-			if (bf->tag == C64_IR_EXTEND && !bf->mode && bf->bits == 32)
+			if (p->type == C64_I32 && bf->tag == C64_IR_EXTEND && !bf->mode && bf->bits == 32)
 				bf = definition(u, bf->a);
 			if (bf && bf->tag == C64_IR_BITFIELD && bf->mode == C64_FIELD_SIGNED &&
 				bf->imm == bf->bits && (bf->type == p->type || p->type == C64_I32) &&

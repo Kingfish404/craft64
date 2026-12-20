@@ -555,12 +555,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				rv_alu(e, R_T1, 0, 0, R_T0, 32); /* -x */
 				if (is_abs)
 					emit_lane_minmax(e, R_T1, R_T0, R_T1, true, false);
-				rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T1, (int)RV_NEON_SCRATCH_OFF + loff));
-			}
-			for (unsigned c = 0; c < chunks; ++c) {
-				int off = (int)(c * 8u);
-				rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+				rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T1, voff_d + loff));
 			}
 		}
 		if (chunks == 1)
@@ -592,12 +587,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				rv_put(e, rv_i(RV_LOAD, R_T1, lf3, rv_ctx(e), voff_d + loff));
 				rv_alu(e, R_T0, 0, R_T1, R_T0, sub ? 32u : 0u);
 			}
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-		}
-		for (unsigned c = 0; c < chunks; ++c) {
-			int off = (int)(c * 8u);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
@@ -682,12 +672,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 			rv_put(e, rv_i(RV_LOAD, R_T0, lf3, rv_ctx(e), voff_n + loff));
 			rv_put(e, rv_i(RV_LOAD, R_T1, lf3, rv_ctx(e), voff_m + loff));
 			emit_lane_minmax(e, R_T0, R_T0, R_T1, is_max, unsign);
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-		}
-		for (unsigned c = 0; c < chunks; ++c) {
-			int off = (int)(c * 8u);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
@@ -783,12 +768,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				int loff = (int)(k * h->size);
 				rv_put(e, rv_i(RV_LOAD, R_T0, lf3, rv_ctx(e), voff_n + loff));
 				rv_shift_i(e, R_T0, R_T0, s, C64_SHIFT_ASR);
-				rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-			}
-			for (unsigned c = 0; c < chunks; ++c) {
-				int off = (int)(c * 8u);
-				rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+				rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 			}
 		}
 		if (chunks == 1)
@@ -808,16 +788,15 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 		unsigned shift = h->id == C64_H_SHLL ? width * 8u : h->shift;
 		unsigned lf3 = load_f3(width, sign);
 		unsigned sf3 = store_f3(width * 2u);
-		for (unsigned k = 0; k < count; ++k) {
+		/* Forward for upper-half widening (2*k*w < 8+k*w), reverse for lower-half
+			(2*k*w >= k*w) so d==n never clobbers an unread narrow lane. */
+		for (unsigned idx = 0; idx < count; ++idx) {
+			unsigned k = h->length == 16 ? idx : (count - 1u - idx);
 			rv_put(e, rv_i(RV_LOAD, R_T0, lf3, rv_ctx(e), src_base + (int)(k * width)));
 			if (shift)
 				rv_shift_i(e, R_T0, R_T0, shift, C64_SHIFT_LSL);
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + (int)(k * width * 2u)));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + (int)(k * width * 2u)));
 		}
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + 8));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
 		invalidate_v_out(e, d);
 		return true;
 	}
@@ -841,7 +820,8 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 		unsigned narrow_lf3 = load_f3(width, !unsign);
 		unsigned wide_lf3 = load_f3(width * 2u, false);
 		unsigned wide_sf3 = store_f3(width * 2u);
-		for (unsigned k = 0; k < count; ++k) {
+		for (unsigned idx = 0; idx < count; ++idx) {
+			unsigned k = h->length == 16 ? idx : (count - 1u - idx);
 			int noff = half_off + (int)(k * width);
 			int woff = (int)(k * width * 2u);
 			if (h->id == C64_H_UADDW) {
@@ -861,12 +841,8 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 					rv_alu(e, R_T0, 0, R_T1, R_T0, sub ? 32u : 0u);
 				}
 			}
-			rv_put(e, rv_s(RV_STORE, wide_sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + woff));
+			rv_put(e, rv_s(RV_STORE, wide_sf3, rv_ctx(e), R_T0, voff_d + woff));
 		}
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + 8));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
-		rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T1, voff_d + 8));
 		invalidate_v_out(e, d);
 		return true;
 	}
@@ -884,7 +860,9 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 		uint64_t half = rounding ? (UINT64_C(1) << (h->shift - 1u)) : 0;
 		if (rounding && size == 4)
 			rv_li(e, R_A2, half);
-		for (unsigned k = 0; k < count; ++k) {
+		int dst_base = voff_d + (h->length == 16 ? 8 : 0);
+		for (unsigned idx = 0; idx < count; ++idx) {
+			unsigned k = h->length == 16 ? (count - 1u - idx) : idx;
 			rv_put(e, rv_i(RV_LOAD, R_T0, wide_lf3, rv_ctx(e), voff_n + (int)(k * size * 2u)));
 			if (h->id == C64_H_SHRN) {
 				if (rounding) {
@@ -904,15 +882,10 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 					rv_shift_i(e, R_T0, R_T0, h->shift, C64_SHIFT_LSR);
 				}
 			}
-			rv_put(e, rv_s(RV_STORE, narrow_sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + (int)(k * size)));
+			rv_put(e, rv_s(RV_STORE, narrow_sf3, rv_ctx(e), R_T0, dst_base + (int)(k * size)));
 		}
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF));
-		if (h->length == 16) {
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + 8));
-		} else {
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d));
+		if (h->length != 16)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
-		}
 		invalidate_v_out(e, d);
 		return true;
 	}
@@ -987,12 +960,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				break;
 			}
 			rv_alu(e, R_T0, 0, 0, R_T0, 32); /* 0 -> 0, 1 -> -1 */
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-		}
-		for (unsigned c = 0; c < chunks; ++c) {
-			int off = (int)(c * 8u);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
@@ -1217,12 +1185,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				}
 			}
 			rv_alu(e, R_T0, 0, R_T1, R_T0, 0);
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-		}
-		for (unsigned c = 0; c < chunks; ++c) {
-			int off = (int)(c * 8u);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));
@@ -1248,7 +1211,8 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 			unsigned dsf3 = store_f3(h->size * 2u);
 			rv_put(e, rv_i(RV_LOAD, R_A0, wlf3, rv_ctx(e),
 							voff_m + (int)(h->lane_index * h->size)));
-			for (unsigned k = 0; k < count; ++k) {
+			for (unsigned idx = 0; idx < count; ++idx) {
+				unsigned k = h->length == 16 ? idx : (count - 1u - idx);
 				int sloff = (int)((start + k) * h->size);
 				int dloff = (int)(k * h->size * 2u);
 				rv_put(e, rv_i(RV_LOAD, R_T0, wlf3, rv_ctx(e), voff_n + sloff));
@@ -1257,12 +1221,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 					rv_put(e, rv_i(RV_LOAD, R_T1, dlf3, rv_ctx(e), voff_d + dloff));
 					rv_alu(e, R_T0, 0, R_T1, R_T0, sub ? 32u : 0u);
 				}
-				rv_put(e, rv_s(RV_STORE, dsf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + dloff));
-			}
-			for (unsigned c = 0; c < 2u; ++c) {
-				int off = (int)(c * 8u);
-				rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+				rv_put(e, rv_s(RV_STORE, dsf3, rv_ctx(e), R_T0, voff_d + dloff));
 			}
 			invalidate_v_out(e, d);
 			return true;
@@ -1279,12 +1238,7 @@ static bool emit_scalar_neon_int_ext(rv_emitter *e, const c64_helper *h) {
 				rv_put(e, rv_i(RV_LOAD, R_T1, lf3, rv_ctx(e), voff_d + loff));
 				rv_alu(e, R_T0, 0, R_T1, R_T0, sub ? 32u : 0u);
 			}
-			rv_put(e, rv_s(RV_STORE, sf3, R_FRAME, R_T0, (int)RV_NEON_SCRATCH_OFF + loff));
-		}
-		for (unsigned c = 0; c < chunks; ++c) {
-			int off = (int)(c * 8u);
-			rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, (int)RV_NEON_SCRATCH_OFF + off));
-			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, voff_d + off));
+			rv_put(e, rv_s(RV_STORE, sf3, rv_ctx(e), R_T0, voff_d + loff));
 		}
 		if (chunks == 1)
 			rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, voff_d + 8));

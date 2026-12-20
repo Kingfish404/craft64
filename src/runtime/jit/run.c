@@ -593,8 +593,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		c64_jit_block *b = nullptr;
 		void *entry = nullptr;
 		bool fast_stores = !exact && (open_budget || threaded);
-		bool hi_va = !exact && ((j->desktop && threaded) ||
-								__atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE));
+		bool hi_va = !exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 		uint32_t sfp = __atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_RELAXED);
 		if (sfp)
 			__atomic_compare_exchange_n(&e->vm->strict_fp_budget, &sfp, sfp - 1u, true,

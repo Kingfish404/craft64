@@ -485,10 +485,50 @@ static unsigned vector_q_range_guards(rv_emitter *e, const c64_ir *u, bool self,
 	return emitted;
 }
 
+static bool vec_index_small_add(const rv_emitter *e, const c64_ir *u, unsigned reg) {
+	unsigned writes = 0;
+	for (uint32_t j = 0; j < u->count; ++j) {
+		const c64_ir_op *q = &u->ops[j];
+		if (q->tag != C64_IR_WRITE || q->reg != reg || e->dead_write[j])
+			continue;
+		if (++writes > 1 || q->type != C64_I64 || e->word_store[j] || e->fault_zext_end[j])
+			return false;
+		const c64_ir_op *step = &u->ops[u->definitions[q->a - 1]];
+		if (step->tag != C64_IR_ADD || step->type != C64_I64 || !step->a || !step->b)
+			return false;
+		const c64_ir_op *a = &u->ops[u->definitions[step->a - 1]];
+		const c64_ir_op *b = &u->ops[u->definitions[step->b - 1]];
+		if (a->tag != C64_IR_IMPORT || a->type != C64_I64 || a->reg != reg ||
+			b->tag != C64_IR_CONST || b->imm == 0 || b->imm > 4096)
+			return false;
+	}
+	return writes == 1;
+}
+
+static bool vec_index_is_u32(const rv_emitter *e, const c64_ir *u, uint32_t orig, unsigned reg) {
+	uint32_t bit = rv_v_bit(reg);
+	if (e->deferred_zext & bit)
+		return false;
+	for (uint32_t j = u->count; j--;) {
+		const c64_ir_op *q = &u->ops[j];
+		if (q->origin >= orig)
+			continue;
+		if (q->tag == C64_IR_SIDE_EXIT || e->diamond_join[q->origin])
+			return false;
+		if (q->tag == C64_IR_WRITE && q->reg == reg) {
+			return !e->dead_write[j] && q->type == C64_I32 && !e->word_store[j] &&
+					!e->fault_zext_end[j] && !e->low_only[q->a - 1] &&
+					e->upper[q->a - 1] == C64_UPPER_ZERO;
+		}
+	}
+	return false;
+}
+
 /* A single cold exit handles every failed entry proof before any guest
 	instruction retires. Self edges bypass guards for invariant registers. */
 unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 33]) {
-	uint32_t written = 0, pointers = 0, scaled_idx = 0, sxtw_idx = 0, small_idx = 0, vec_writes = 0;
+	uint32_t written = 0, pointers = 0, scaled_idx = 0, sxtw_idx = 0, small_idx = 0,
+			vec_writes = 0;
 	bool indexed = false, fp64 = false;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
@@ -532,6 +572,16 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	bool self = false;
 	for (size_t s = 0; s < nsucc; ++s)
 		self |= targets[s].value == u->entry.value;
+	bool has_side_exit = false;
+	for (uint32_t i = 0; i < u->count; ++i)
+		if (u->ops[i].tag == C64_IR_SIDE_EXIT) {
+			has_side_exit = true;
+			break;
+		}
+	bool vec_idx_loop = self && rv_has(e, C64_INDEX_GUARD) && !e->art->key.exact &&
+						!has_side_exit &&
+						(u->term.tag == C64_CONDITIONAL || u->term.tag == C64_COMPARE_ZERO);
+	bool idx_ok = rv_has(e, C64_INDEX_GUARD);
 	if (rv_has(e, C64_GUARD)) {
 		for (uint32_t i = 0; i < u->count; ++i) {
 			const c64_ir_op *p = &u->ops[i];
@@ -542,7 +592,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			if (!u->vector_prefix && !e->guarded[i])
 				continue;
 			c64_pointer_proof proof;
-			if (!c64_ir_pointer_proof(u, p, rv_has(e, C64_INDEX_GUARD), rv_aperture(e), &proof))
+			if (!c64_ir_pointer_proof(u, p, idx_ok, rv_aperture(e), &proof))
 				continue;
 			if (!proof.constant &&
 				(vec_writes & (UINT32_C(1) << u->ops[u->definitions[proof.base - 1]].reg)))
@@ -565,13 +615,55 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 		for (uint32_t i = 0; u->vector_prefix && i < u->instructions; ++i) {
 			c64_helper h;
-			if (u->origins[i].opcode == C64_OP_SIMD &&
-				c64_helper_classify(u->origins[i].word, &h) && h.count &&
-				!h.register_post && h.address_mode != C64_ADDR_REGISTER &&
-				((!rv_has(e, C64_BIASED) && (int64_t)h.offset >= -2048 && (int64_t)h.offset <= 2047) ||
-				h.offset <= 2047) &&
-				!((written | vec_writes) & (UINT32_C(1) << h.rn)))
-				pointers |= UINT32_C(1) << h.rn;
+			if (u->origins[i].opcode != C64_OP_SIMD ||
+				!c64_helper_classify(u->origins[i].word, &h) || !h.count)
+				continue;
+			if (!h.register_post && h.address_mode != C64_ADDR_REGISTER) {
+				if (((!rv_has(e, C64_BIASED) && (int64_t)h.offset >= -2048 &&
+						(int64_t)h.offset <= 2047) ||
+						h.offset <= 2047) &&
+					!((written | vec_writes) & (UINT32_C(1) << h.rn)))
+					pointers |= UINT32_C(1) << h.rn;
+			} else if (!vec_idx_loop && idx_ok && !e->art->key.exact && h.id == C64_H_V_INDEXED &&
+						h.size >= 4 && h.rm < 31 &&
+						!((written | vec_writes) & rv_v_bit(h.rn)) &&
+						!(vec_writes & rv_v_bit(h.rm))) {
+				unsigned ext = (h.word >> 13) & 7u;
+				bool word_ext = ext == C64_UXTW || ext == C64_SXTW;
+				if ((!word_ext && ext != C64_UXTX && ext != C64_SXTX) ||
+					(word_ext && h.shift > 3) || h.shift > 4)
+					continue;
+				uint32_t ibit = rv_v_bit(h.rm);
+				bool idx_unmod = !(written & ibit);
+				if (idx_unmod) {
+					if (ext == C64_UXTW) {
+						/* UXTW always produces < 2^32, so (idx << shift) < 2^35. */
+					} else if (ext == C64_SXTW || h.shift == 4) {
+						pointers |= ibit;
+						sxtw_idx |= ibit;
+					} else if (h.shift > 0) {
+						pointers |= ibit;
+						scaled_idx |= ibit;
+					} else {
+						pointers |= ibit;
+					}
+				} else if (ext == C64_UXTW) {
+					if (self && e->loop_flag_indexed &&
+						u->ops[e->loop_flag_write_op].reg == h.rm)
+						continue; /* Let vector_index_guards handle counted word loops. */
+					/* UXTW is bounded < 2^32 even when written in-block. */
+				} else if (!word_ext && h.shift <= 3 && vec_index_is_u32(e, u, i, h.rm)) {
+					/* Dominating canonical 32-bit IR write guarantees rm < 2^32. */
+				} else if (!word_ext && h.shift <= 3 && vec_index_small_add(e, u, h.rm)) {
+					/* Single +1..+4096 step: guarding rm < 2^31 keeps (rm+step)<<3 < 16 GiB+32 KiB. */
+					pointers |= ibit;
+					sxtw_idx |= ibit;
+				} else {
+					continue;
+				}
+				pointers |= rv_v_bit(h.rn);
+				e->vec_indexed[i] = 1;
+			}
 		}
 	}
 	e->aligned_bases &= pointers & ~vec_writes;

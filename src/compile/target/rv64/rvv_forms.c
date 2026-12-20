@@ -144,6 +144,8 @@ bool rv_v_scalar_mem_form(const c64_helper *h) {
 				(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8);
 	if (h->id >= C64_H_LD1_ONE && h->id <= C64_H_LD1_FOUR)
 		return h->size == 8 || (h->size == 16 && h->count <= 4);
+	if (h->id == C64_H_LDST2 || h->id == C64_H_LDST3 || h->id == C64_H_LDST4)
+		return h->rd + h->count <= 32 && (h->size == 8 || h->size == 16);
 	return (h->id >= C64_H_V_SCALED && h->id <= C64_H_V_PAIR) &&
 			(h->size == 1 || h->size == 2 || h->size == 4 || h->size == 8 || h->size == 16);
 }
@@ -163,6 +165,9 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 	case C64_H_MOVI_H:
 	case C64_H_MOVI_WORD:
 	case C64_H_MOVI_D:
+	case C64_H_ORR_IMM:
+	case C64_H_BIC_IMM:
+	case C64_H_BIC_WORD:
 	case C64_H_EXT:
 	case C64_H_TBL:
 	case C64_H_TBX:
@@ -307,6 +312,7 @@ bool rv_v_scalar_neon_form(const c64_helper *h) {
 				(h->length == 8 && h->size == 4));
 	case C64_H_VFCVTZS:
 	case C64_H_VFCVTZU:
+	case C64_H_VFRINTM:
 	case C64_H_VFCMEQ:
 	case C64_H_VFCMEQ_ZERO:
 	case C64_H_VFCMP_REG:

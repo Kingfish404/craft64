@@ -240,7 +240,7 @@ static void wide_vlen_small_mem(unsigned vlenb) {
 	};
 	const uint16_t kinds[] = {C64_LIBC_MEMCPY, C64_LIBC_MEMMOVE, C64_LIBC_MEMSET,
 								C64_LIBC_BZERO, C64_LIBC_MEMCMP};
-	const size_t sizes[] = {32, 63, 64, 65, 127, 128, 129, 192, 255, 256};
+	const size_t sizes[] = {0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 192, 255, 256};
 	const uint64_t base = 0x60000;
 	for (unsigned ki = 0; ki < C64_COUNT(kinds); ++ki) {
 		uint16_t kind = kinds[ki];
@@ -332,9 +332,140 @@ static void wide_vlen_small_mem(unsigned vlenb) {
 	printf("RVV VLEN=%u wide-VLEN poison & e8/m4 small-mem probe passed\n", vlenb * 8u);
 }
 
+static void wide_vlen_inline_str(unsigned vlenb) {
+	c64_test_begin("wide-VLEN inline RVV e8/m4 string ops (strncmp/strchr/memchr)");
+	const uint32_t prog[] = {
+		0x94000002u, /* 0x40000: bl 0x40008 (thunk target) */
+		0xd4000001u, /* 0x40004: svc #0 */
+		0xd65f03c0u, /* 0x40008: ret */
+	};
+	const uint64_t base = 0x60000;
+	const uint16_t kinds[] = {C64_LIBC_STRNCMP, C64_LIBC_STRCHR, C64_LIBC_MEMCHR};
+	const size_t lens[] = {0, 1, 7, 15, 16, 31, 32, 63, 64, 129, 256};
+	for (unsigned ki = 0; ki < C64_COUNT(kinds); ++ki) {
+		uint16_t kind = kinds[ki];
+		c64_engine *jit = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+		C64_REQUIRE(jit);
+		jit->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		C64_REQUIRE(c64_vm_map(jit->vm, (c64_guest_range){{base}, {4096}}, 3) == C64_OK);
+		c64_vm_register_thunk_pc(jit->vm, 0x40008, kind, false);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.va_mode = C64_VA_AUTO;
+		cfg.cache_mode = C64_CACHE_OFF;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.jit_stats = false;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		uint8_t page[1024];
+		for (unsigned li = 0; li < C64_COUNT(lens); ++li) {
+			size_t n = lens[li];
+			memset(page, 'a', sizeof(page));
+			if (kind == C64_LIBC_STRNCMP) {
+				page[64 + n] = '\0';
+				page[512 + n] = '\0';
+				/* Case 1: equal up to n (with diff at n+1 when n>0). */
+				page[64 + n + 1] = 'x';
+				page[512 + n + 1] = 'y';
+				C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) == C64_OK);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = base + 512u;
+				jit->context.x[2] = n;
+				poison_rvv_upper_lanes(li & 1u ? 0xffu : 0xa5u);
+				c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && (int)(int64_t)jit->context.x[0] == 0);
+				if (n > 0) {
+					/* Case 2: differ at last byte n-1. */
+					page[64 + n - 1] = 'b';
+					page[512 + n - 1] = 'e';
+					C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) == C64_OK);
+					jit->context = (c64_guest_context){.pc = {0x40000}};
+					jit->context.x[0] = base + 64u;
+					jit->context.x[1] = base + 512u;
+					jit->context.x[2] = n;
+					poison_rvv_upper_lanes(0x5au);
+					rv = c64_engine_run(jit, (c64_budget){false, 0});
+					C64_CHECK(rv.kind == C64_EXIT_SYSCALL && (int)(int64_t)jit->context.x[0] < 0);
+					/* Case 3: NUL stops before diff at n-1. */
+					if (n >= 2) {
+						page[64 + n / 2u] = '\0';
+						page[512 + n / 2u] = '\0';
+						C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) ==
+									C64_OK);
+						jit->context = (c64_guest_context){.pc = {0x40000}};
+						jit->context.x[0] = base + 64u;
+						jit->context.x[1] = base + 512u;
+						jit->context.x[2] = n;
+						poison_rvv_upper_lanes(0xffu);
+						rv = c64_engine_run(jit, (c64_budget){false, 0});
+						C64_CHECK(rv.kind == C64_EXIT_SYSCALL &&
+									(int)(int64_t)jit->context.x[0] == 0);
+					}
+				}
+			} else if (kind == C64_LIBC_STRCHR) {
+				page[64 + n] = '\0';
+				page[64 + n + 1] = 'Z';
+				if (n > 0)
+					page[64 + n - 1] = 'Z';
+				C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) == C64_OK);
+				/* Search for 'Z' with upper garbage bits (0x15a -> 'Z'). */
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = 0x100u | (uint64_t)'Z';
+				poison_rvv_upper_lanes(0xffu);
+				c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+				uint64_t want = n > 0 ? base + 64u + n - 1u : 0u;
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == want);
+				/* Search for '\0' (must return pointer to NUL terminator). */
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = 0u;
+				poison_rvv_upper_lanes(0xa5u);
+				rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == base + 64u + n);
+				/* Search for absent char 'Q' (must return NULL, ignoring post-NUL). */
+				page[64 + n + 2] = 'Q';
+				C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) == C64_OK);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = (uint64_t)'Q';
+				poison_rvv_upper_lanes(0x5au);
+				rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == 0u);
+			} else {
+				/* MEMCHR: embedded NUL before target, target at n-1, absent target after n. */
+				if (n > 1)
+					page[64 + n / 2u] = '\0';
+				if (n > 0)
+					page[64 + n - 1] = 'Z';
+				page[64 + n] = 'Q';
+				C64_REQUIRE(c64_vm_write(jit->vm, base, page, sizeof(page), nullptr) == C64_OK);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = 0x200u | (uint64_t)'Z';
+				jit->context.x[2] = n;
+				poison_rvv_upper_lanes(0xffu);
+				c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+				uint64_t want = n > 0 ? base + 64u + n - 1u : 0u;
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == want);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + 64u;
+				jit->context.x[1] = (uint64_t)'Q';
+				jit->context.x[2] = n;
+				poison_rvv_upper_lanes(0xa5u);
+				rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == 0u);
+			}
+		}
+		c64_engine_destroy(jit);
+	}
+	printf("RVV VLEN=%u wide-VLEN inline string probe passed\n", vlenb * 8u);
+}
+
 void c64_test_rvv_wide(unsigned vlenb) {
 	wide_vlen_poison_int_crypto(vlenb);
 	wide_vlen_poison_fp();
 	wide_vlen_fault_vstart();
 	wide_vlen_small_mem(vlenb);
+	wide_vlen_inline_str(vlenb);
 }

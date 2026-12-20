@@ -111,6 +111,31 @@ static bool side_cond_fuses(const c64_ir *u, const c64_ir_op *fp, c64_condition 
 	return cond <= C64_NE || sign || (sub && order) || add_carry || cmn_const_signed(u, fp, cond);
 }
 
+static bool addr_updates_same_gpr(const c64_ir *u, uint32_t load_idx, const c64_ir_op *addr) {
+	if (!addr->a || !addr->dst)
+		return false;
+	uint32_t def_idx = u->definitions[addr->dst - 1];
+	uint32_t base_idx = u->definitions[addr->a - 1];
+	const c64_ir_op *base = &u->ops[base_idx];
+	unsigned g = 32;
+	if (base->tag == C64_IR_IMPORT) {
+		g = base->reg;
+	} else {
+		for (uint32_t k = base_idx + 1; k < def_idx; ++k)
+			if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].a == addr->a) {
+				g = u->ops[k].reg;
+				break;
+			}
+	}
+	if (g >= 32)
+		return false;
+	bool live_in_g = false;
+	for (uint32_t k = def_idx + 1; k < load_idx; ++k)
+		if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].reg == g)
+			live_in_g = u->ops[k].a == addr->dst;
+	return live_in_g;
+}
+
 static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
 	c64_ir_last_uses(u, e->last);
 	rv_patterns(e, u);
@@ -130,10 +155,14 @@ static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
 				addr = &u->ops[u->definitions[addr->a - 1]];
 			} else if (addr->tag == C64_IR_ADD && addr->type == C64_I64 && addr->b &&
 						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
+				if (off == c64_sign_extend(off, 12) && addr_updates_same_gpr(u, i, addr))
+					break;
 				off += u->ops[u->definitions[addr->b - 1]].imm;
 				addr = &u->ops[u->definitions[addr->a - 1]];
 			} else if (addr->tag == C64_IR_SUB && addr->type == C64_I64 && addr->b &&
 						u->ops[u->definitions[addr->b - 1]].tag == C64_IR_CONST) {
+				if (off == c64_sign_extend(off, 12) && addr_updates_same_gpr(u, i, addr))
+					break;
 				off -= u->ops[u->definitions[addr->b - 1]].imm;
 				addr = &u->ops[u->definitions[addr->a - 1]];
 			} else {
@@ -291,7 +320,8 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			e->dead_flags[found] || (e->fused && found == e->flag_op))
 			continue;
 		uint32_t consumers[RV_VALUES];
-		uint32_t count = 0;
+		uint32_t simd_consumers[C64_BLOCK_INSNS];
+		uint32_t count = 0, scount = 0;
 		bool read = false, killed = false, saw_effect = false;
 		uint32_t scanned = fp->origin + 1;
 		for (uint32_t j = found + 1; j < u->count && !read && !killed; ++j) {
@@ -300,10 +330,18 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				while (scanned < q->origin) {
 					if (u->origins[scanned].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!rv_classify_helper(u->origins[scanned].word, &h) ||
-							(h.effects.read_state & C64_H_NZCV)) {
+						if (!rv_classify_helper(u->origins[scanned].word, &h)) {
 							read = true;
 							break;
+						}
+						if (h.effects.read_state & C64_H_NZCV) {
+							if (h.id == C64_H_FCSEL && (h.size == 4 || h.size == 8) &&
+								side_cond_fuses(u, fp, (c64_condition)((h.word >> 12) & 15))) {
+								simd_consumers[scount++] = scanned;
+							} else {
+								read = true;
+								break;
+							}
 						}
 						if (h.id == C64_H_ISB || rv_atomic_form(&h, e->art->key.flags) ||
 							(!rv_has(e, C64_DIRECT_VA) &&
@@ -351,10 +389,18 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			while (!read && !killed && scanned < u->instructions) {
 				if (u->origins[scanned].opcode == C64_OP_SIMD) {
 					c64_helper h;
-					if (!rv_classify_helper(u->origins[scanned].word, &h) ||
-						(h.effects.read_state & C64_H_NZCV))
+					if (!rv_classify_helper(u->origins[scanned].word, &h))
 						read = true;
 					else {
+						if (h.effects.read_state & C64_H_NZCV) {
+							if (h.id == C64_H_FCSEL && (h.size == 4 || h.size == 8) &&
+								side_cond_fuses(u, fp, (c64_condition)((h.word >> 12) & 15))) {
+								simd_consumers[scount++] = scanned;
+							} else {
+								read = true;
+								break;
+							}
+						}
 						if (h.id == C64_H_ISB || rv_atomic_form(&h, e->art->key.flags) ||
 							(!rv_has(e, C64_DIRECT_VA) &&
 							(h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
@@ -369,9 +415,11 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 		}
 		if (!killed && u->term.tag == C64_CONDITIONAL)
 			read = true;
-		if (!read && count) {
+		if (!read && (count || scount)) {
 			for (uint32_t c = 0; c < count; ++c)
 				e->side_flag[consumers[c]] = (int32_t)(found + 1);
+			for (uint32_t c = 0; c < scount; ++c)
+				e->simd_flag[simd_consumers[c]] = (int32_t)(found + 1);
 			bool any_side_dead = false;
 			if (!killed && !saw_effect && !e->fused && rv_has(e, C64_DEAD_SIDE_MASK)) {
 				unsigned ext_idx = 0;

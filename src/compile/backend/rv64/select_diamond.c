@@ -71,10 +71,11 @@ static bool diamond_load_proven(const rv_emitter *e, const c64_ir *u, uint32_t o
 void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 	memset(e->diamond_dst, 0, u->count * sizeof(e->diamond_dst[0]));
 	memset(e->diamond_join, 0, u->instructions * sizeof(e->diamond_join[0]));
-	for (uint32_t i = 0; i < u->instructions; ++i)
+	for (uint32_t i = 0; i < u->instructions; ++i) {
 		e->diamond_checked[i] = ~UINT32_C(0);
-	if (!e->chain || e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) ||
-		u->vector_prefix)
+		e->diamond_fpcr[i] = true;
+	}
+	if (!e->chain || e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ))
 		return;
 	for (uint32_t op = 0; op < u->count; ++op) {
 		const c64_ir_op *p = &u->ops[op];
@@ -201,6 +202,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		if (bad)
 			continue;
 		uint32_t written_in_skip = 0, ctx_w_in_skip = 0;
+		bool skipped_flag = false;
 		for (uint32_t m = op + 1; m < first_dst; ++m)
 			if (u->ops[m].tag == C64_IR_WRITE) {
 				uint32_t bit = UINT32_C(1) << u->ops[m].reg;
@@ -208,6 +210,37 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 				if (!e->art->host[u->ops[m].reg] && u->ops[m].type == C64_I32)
 					ctx_w_in_skip |= bit;
 			}
+		if (u->vector_prefix) {
+			for (uint32_t o = p->origin + 1; !bad && o < o_dst; ++o) {
+				if (u->origins[o].opcode != C64_OP_SIMD)
+					continue;
+				c64_helper h;
+				if (!c64_helper_classify(u->origins[o].word, &h) || h.id == C64_H_ISB ||
+					rv_atomic_form(&h, e->art->key.flags) ||
+					(h.effects.write_state & C64_H_FPCR)) {
+					bad = true;
+					break;
+				}
+				if (h.effects.write_state & C64_H_NZCV)
+					skipped_flag = true;
+				written_in_skip |= h.effects.write_gpr;
+			}
+			for (uint32_t o = o_dst; !bad && o < u->instructions; ++o) {
+				if (u->origins[o].opcode != C64_OP_SIMD)
+					continue;
+				if (e->simd_flag[o] > 0) {
+					uint32_t fi = (uint32_t)(e->simd_flag[o] - 1);
+					const c64_ir_op *fp = &u->ops[fi];
+					if ((fi > op && fi < first_dst) ||
+						diamond_val_bad(u, fp->a, op, first_dst) ||
+						diamond_val_bad(u, fp->b, op, first_dst) ||
+						diamond_val_bad(u, fp->c, op, first_dst)) {
+						bad = true;
+						break;
+					}
+				}
+			}
+		}
 		for (uint32_t k = first_dst; !bad && ctx_w_in_skip && k < u->count; ++k) {
 			const c64_ir_op *q = &u->ops[k];
 			if (q->tag != C64_IR_WRITE || e->dead_write[k] || e->art->host[q->reg])
@@ -221,6 +254,15 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 		for (uint32_t o = o_dst; !bad && written_in_skip && o < u->instructions; ++o) {
+			if (u->origins[o].opcode == C64_OP_SIMD) {
+				c64_helper h;
+				if (!c64_helper_classify(u->origins[o].word, &h) ||
+					(h.effects.read_gpr & written_in_skip)) {
+					bad = true;
+					break;
+				}
+				continue;
+			}
 			c64_decoded d;
 			if (c64_trace_decode(u->origins[o].pc, u->origins[o].word, &u->profile, &d) != C64_DECODED) {
 				bad = true;
@@ -258,8 +300,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		}
 		if (bad)
 			continue;
-		bool skipped_flag = false;
-		for (uint32_t m = op + 1; m < first_dst; ++m) {
+		for (uint32_t m = op + 1; !skipped_flag && m < first_dst; ++m) {
 			c64_ir_tag tg = u->ops[m].tag;
 			if (tg == C64_IR_FLAGS || tg == C64_IR_LOGIC_FLAGS || tg == C64_IR_COND_FLAGS) {
 				skipped_flag = true;
@@ -273,8 +314,29 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		}
 		if (skipped_flag || op_deferred) {
 			bool killed = false, saw_unproven_mem = false;
+			uint32_t simd_o = o_dst;
 			for (uint32_t k = first_dst; k < u->count; ++k) {
 				const c64_ir_op *q = &u->ops[k];
+				while (u->vector_prefix && simd_o < q->origin) {
+					if (u->origins[simd_o].opcode == C64_OP_SIMD) {
+						c64_helper h;
+						if (!c64_helper_classify(u->origins[simd_o].word, &h) ||
+							(h.effects.read_state & C64_H_NZCV)) {
+							saw_unproven_mem = true;
+							break;
+						}
+						if (h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+							(h.effects.write_state & C64_H_MEM))
+							saw_unproven_mem = true;
+						if (h.effects.write_state & C64_H_NZCV) {
+							killed = true;
+							break;
+						}
+					}
+					++simd_o;
+				}
+				if (killed || saw_unproven_mem)
+					break;
 				if (q->tag == C64_IR_FLAGS || q->tag == C64_IR_LOGIC_FLAGS) {
 					killed = true;
 					break;

@@ -458,6 +458,13 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 		return;
 	}
 	uint32_t op = (uint32_t)(p - e->unit->ops);
+	if (e->diamond_dst[op] && e->unit->vector_prefix) {
+		rv_vector_loop_sync(e);
+		e->a0_val = 0;
+		e->nx_in_a0_at = 0;
+		e->nx_in_a3_at = 0;
+		e->diamond_fpcr[e->diamond_dst[op]] &= e->fpcr_checked;
+	}
 	unsigned value, right = 0, f;
 	uint32_t flag_op = UINT32_MAX;
 	bool defer_in_stub = false, fcmp_mat = false, fcmp_zero = false;
