@@ -331,10 +331,18 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	for (uint32_t j = 0; defer_fma && j < u->count; ++j)
 		if (u->ops[j].tag == C64_IR_LOAD || u->ops[j].tag == C64_IR_STORE)
 			defer_fma = false;
+	uint32_t first_side_exit = u->instructions;
+	for (uint32_t j = 0; j < u->count; ++j)
+		if (u->ops[j].tag == C64_IR_SIDE_EXIT && u->ops[j].origin < first_side_exit)
+			first_side_exit = u->ops[j].origin;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0, indexed_loads = 0;
 	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_loads = 0, sfp_f32 = 0, sfp_f64 = 0,
-			sfp_bad = 0, sfp_no_pin = 0;
+			sfp_bad = 0, sfp_no_pin = 0, sfp_uncond_written = 0, sfp_uncond_read = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
+		if (i == first_side_exit) {
+			sfp_uncond_written = sfp_written;
+			sfp_uncond_read = sfp_read;
+		}
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
@@ -517,13 +525,18 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	for (unsigned q = 0; q < 32; ++q)
 		if (e->f_reg[q])
 			mapped |= UINT32_C(1) << q;
-	/* In counted loops keep consumed scalar loads across the back edge.
-		The entry load and upper-lane guard preserve the old destination
-		on a first-iteration fault, then cold snapshots see the last load. */
+	if (first_side_exit == u->instructions) {
+		sfp_uncond_written = sfp_written;
+		sfp_uncond_read = sfp_read;
+	}
+	/* In counted or fast-FP loops keep unconditionally written scalar loads
+		across the back edge. Registers only written after a C64_IR_SIDE_EXIT
+		must not enter loop_f_pin: a taken side exit skips the write and leaves
+		any non-zero upper lane intact, which would replay forever at entry. */
 	if (counted || rv_has(e, C64_FAST_FP))
 		sfp_live_in |= sfp_loads & sfp_read;
-	uint32_t f_pin = sfp_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
-	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
+	uint32_t f_pin = sfp_uncond_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
+	uint32_t f_ro = sfp_uncond_read & mapped & ~sfp_written & ~sfp_bad;
 	if (f_pin || f_ro)
 		rv_vector_f_pin(e, f_pin, f_ro, sfp_f64 & (f_pin | f_ro));
 }

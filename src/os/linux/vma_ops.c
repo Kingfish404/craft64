@@ -63,7 +63,7 @@ int64_t c64_vma_madvise_remove(c64_process *p, uint64_t start, uint64_t end) {
 				return -C64_EOPNOTSUPP;
 			return -c64_guest_errno(err);
 		}
-		bool exec_changed = false;
+		bool exec_changed = false, static_changed = false;
 		uint64_t exec_first = UINT64_MAX, exec_last = 0;
 		c64_vm_rdlock(p->vm);
 		for (uint64_t va = lo; va < hi; va += C64_PAGE_SIZE) {
@@ -71,6 +71,8 @@ int64_t c64_vma_madvise_remove(c64_process *p, uint64_t start, uint64_t end) {
 			if (pg && (pg->permissions & C64_PERM_EXEC) &&
 				__atomic_exchange_n(&pg->translated, false, __ATOMIC_SEQ_CST)) {
 				exec_changed = true;
+				if (pg->static_code)
+					static_changed = true;
 				if (pg->number < exec_first)
 					exec_first = pg->number;
 				if (pg->number > exec_last)
@@ -79,7 +81,7 @@ int64_t c64_vma_madvise_remove(c64_process *p, uint64_t start, uint64_t end) {
 		}
 		c64_vm_rdunlock(p->vm);
 		if (exec_changed)
-			c64_vm_bump_code_epoch(p->vm, exec_first, exec_last);
+			c64_vm_bump_code_epoch_kind(p->vm, exec_first, exec_last, static_changed);
 	}
 	c64_vm_mutated(p->vm);
 	return 0;

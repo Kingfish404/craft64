@@ -154,7 +154,7 @@ typedef struct c64_jit {
 	struct c64_backend *backend;
 	bool batching, open_budget, async_irq, keep_async_irq, desktop, icache_dirty,
 		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed,
-		is_worker, fork_cold_filter;
+		is_worker, fork_cold_filter, fast_syscall_declined;
 	unsigned batch_cap, negative_count;
 	uint8_t fork_repeats;
 	uint16_t fork_cold_steps;

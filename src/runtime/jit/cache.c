@@ -266,7 +266,17 @@ c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh) {
 	}
 	if (victim->negative && e->jit->negative_count)
 		--e->jit->negative_count;
-	c64_chain_discard_slab(e->jit, victim);
+	if (victim->shared && victim->published &&
+		victim->key.pc.value != fresh->key.pc.value &&
+		victim->key.mapping_epoch >= e->jit->rebind_epoch &&
+		victim->incoming_epoch == (uint32_t)e->jit->shared_inval_epoch) {
+		/* Shared RX owns the executable code independently; evicting a local
+			handle for capacity keeps its entry in the 131K native chain table
+			and preserves incoming private links until shared_inval_epoch bumps. */
+		c64_jit_clear_slot(e->jit, victim);
+	} else {
+		c64_chain_discard_slab(e->jit, victim);
+	}
 	*victim = *fresh;
 	c64_jit_set_tag(e->jit, victim);
 	if (victim->negative) {

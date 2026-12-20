@@ -913,7 +913,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	unsigned pn = __atomic_load_n(&srx->pending_count, __ATOMIC_RELAXED);
 	if (pn < C64_SHARED_PENDING_FLUSH) {
 		srx->pending[pn] = sb;
-		__atomic_store_n(&srx->pending_polls, 0u, __ATOMIC_RELAXED);
+		if (pn == 0)
+			__atomic_store_n(&srx->pending_polls, 0u, __ATOMIC_RELAXED);
 		__atomic_store_n(&srx->pending_count, pn + 1u, __ATOMIC_RELEASE);
 		++pn;
 	}
@@ -995,12 +996,13 @@ static bool shared_sync_verify_locked(c64_shared_rx *srx, c64_vm *vm, size_t na,
 			uint64_t bpg = sb->key.pc.value / C64_PAGE_SIZE;
 			const c64_page *p = c64_translate_page(vm, bpg);
 			bool valid = p && p->static_code && !(p->permissions & C64_PERM_WRITE) &&
+						__atomic_load_n(&p->translated, __ATOMIC_ACQUIRE) &&
 						__atomic_load_n(&p->generation, __ATOMIC_ACQUIRE) == sb->key.generation;
 			if (valid && sb->page2_delta) {
 				uint64_t bpg2 = (uint64_t)((int64_t)bpg + sb->page2_delta);
 				const c64_page *p2 = c64_translate_page(vm, bpg2);
 				valid = p2 && p2->static_code && !(p2->permissions & C64_PERM_WRITE) &&
-						sb->page2_gen &&
+						__atomic_load_n(&p2->translated, __ATOMIC_ACQUIRE) && sb->page2_gen &&
 						__atomic_load_n(&p2->generation, __ATOMIC_ACQUIRE) == sb->page2_gen;
 			}
 			if (!valid) {
@@ -1019,11 +1021,11 @@ void c64_shared_rx_sync(c64_shared_rx *srx, c64_vm *vm) {
 #if C64_NATIVE
 	if (!srx || !vm)
 		return;
-	uint64_t vm_code = __atomic_load_n(&vm->code_epoch, __ATOMIC_ACQUIRE);
+	uint64_t vm_code = __atomic_load_n(&vm->static_code_epoch, __ATOMIC_ACQUIRE);
 	if (__atomic_load_n(&srx->code_epoch, __ATOMIC_ACQUIRE) >= vm_code)
 		return;
 	c64_mutex_lock(&srx->lock);
-	vm_code = __atomic_load_n(&vm->code_epoch, __ATOMIC_ACQUIRE);
+	vm_code = __atomic_load_n(&vm->static_code_epoch, __ATOMIC_ACQUIRE);
 	if (srx->code_epoch >= vm_code) {
 		c64_mutex_unlock(&srx->lock);
 		return;
@@ -1034,15 +1036,15 @@ void c64_shared_rx_sync(c64_shared_rx *srx, c64_vm *vm) {
 		c64_mutex_unlock(&srx->lock);
 		return;
 	}
-	bool surgical = vm_code > srx->code_epoch && vm_code - srx->code_epoch <= C64_CODE_INVAL_SLOTS;
-	uint64_t firsts[C64_CODE_INVAL_SLOTS];
-	uint64_t lasts[C64_CODE_INVAL_SLOTS];
+	bool surgical = vm_code > srx->code_epoch && vm_code - srx->code_epoch <= C64_STATIC_INVAL_SLOTS;
+	uint64_t firsts[C64_STATIC_INVAL_SLOTS];
+	uint64_t lasts[C64_STATIC_INVAL_SLOTS];
 	unsigned nrange = 0;
 	if (surgical) {
 		uint64_t delta = vm_code - srx->code_epoch;
 		for (uint64_t i = 0; i < delta; ++i) {
 			uint64_t ep = srx->code_epoch + i + 1u;
-			const c64_code_inval *s = &vm->code_inval[ep & (C64_CODE_INVAL_SLOTS - 1u)];
+			const c64_code_inval *s = &vm->static_code_inval[ep & (C64_STATIC_INVAL_SLOTS - 1u)];
 			uint64_t before = __atomic_load_n(&s->epoch, __ATOMIC_ACQUIRE);
 			uint64_t f = __atomic_load_n(&s->first, __ATOMIC_RELAXED);
 			uint64_t l = __atomic_load_n(&s->last, __ATOMIC_RELAXED);

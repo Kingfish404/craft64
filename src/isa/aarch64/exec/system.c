@@ -312,7 +312,7 @@ c64_exit_kind c64_system(c64_exec_state *e, const c64_helper *h, c64_fault *faul
 		uint64_t pg = uval / C64_PAGE_SIZE;
 		c64_page *p = c64_translate_page(e->vm, pg);
 		if (p && __atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST))
-			c64_vm_bump_code_epoch(e->vm, pg, pg);
+			c64_vm_bump_code_epoch_kind(e->vm, pg, pg, p->static_code);
 		break;
 	}
 	case C64_H_CVAU:

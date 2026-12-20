@@ -25,6 +25,8 @@ typedef struct {
 	unsigned rgba_nomsaa_idx;
 	unsigned rgba_msaa_idx;
 	bool x11_kept_default_rgba;
+	bool ext_ready;
+	char ext_buf[4096];
 } egl_dpy_entry;
 
 static egl_dpy_entry egl_dpys[C64_EGL_DPY_MAX];
@@ -495,6 +497,24 @@ static uint64_t thunk_egl_query_string(c64_native_frame *f, void *host_sym) {
 		}
 		pthread_mutex_unlock(&c64_gfx_lock);
 		s = egl_client_ext_buf;
+	} else if (edpy && name == C64_EGL_EXTENSIONS && s) {
+		pthread_mutex_lock(&c64_gfx_lock);
+		egl_dpy_entry *d = find_egl_dpy_locked(edpy);
+		if (d) {
+			if (!d->ext_ready) {
+				static const char *const pb_extras[] = {
+					"EGL_EXT_buffer_age",
+					"EGL_KHR_partial_update",
+					"EGL_KHR_swap_buffers_with_damage",
+					"EGL_EXT_swap_buffers_with_damage",
+				};
+				append_ext_list(d->ext_buf, sizeof(d->ext_buf), s, pb_extras,
+								sizeof(pb_extras) / sizeof(*pb_extras));
+				d->ext_ready = true;
+			}
+			s = d->ext_buf;
+		}
+		pthread_mutex_unlock(&c64_gfx_lock);
 	}
 	f->ctx->x[0] = s ? c64_thunk_mirror_cstr(f->vm, s) : 0;
 	return 1;
@@ -1031,8 +1051,14 @@ uint64_t c64_thunk_egl_get_proc_addr(c64_native_frame *f, void *host_sym) {
 	memcpy(&fn, &host_sym, sizeof(fn));
 	void *resolved = fn(name);
 	if (!resolved) {
-		f->ctx->x[0] = 0;
-		return 1;
+		if (!strcmp(name, "eglSwapBuffersWithDamageKHR") ||
+			!strcmp(name, "eglSwapBuffersWithDamageEXT") ||
+			!strcmp(name, "eglSetDamageRegionKHR"))
+			resolved = (void *)(uintptr_t)1;
+		else {
+			f->ctx->x[0] = 0;
+			return 1;
+		}
 	}
 	const c64_host_sym_desc *desc = c64_graphics_find_gl_sym(name);
 	if (!desc)

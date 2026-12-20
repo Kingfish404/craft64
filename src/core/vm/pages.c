@@ -27,7 +27,21 @@ void c64_page_unlink(c64_vm *vm, c64_page *p) {
 	p->alias_next = nullptr;
 }
 
-void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page) {
+void c64_vm_bump_code_epoch_kind(c64_vm *vm, uint64_t first_page, uint64_t last_page,
+								bool affects_static) {
+	if (affects_static) {
+		while (__atomic_exchange_n(&vm->static_code_inval_lock, 1u, __ATOMIC_ACQUIRE))
+			;
+		uint64_t snext = __atomic_load_n(&vm->static_code_epoch, __ATOMIC_RELAXED) + 1u;
+		c64_code_inval *ss = &vm->static_code_inval[snext & (C64_STATIC_INVAL_SLOTS - 1u)];
+		__atomic_store_n(&ss->epoch, 0, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		__atomic_store_n(&ss->first, first_page, __ATOMIC_RELAXED);
+		__atomic_store_n(&ss->last, last_page, __ATOMIC_RELAXED);
+		__atomic_store_n(&ss->epoch, snext, __ATOMIC_RELEASE);
+		__atomic_store_n(&vm->static_code_epoch, snext, __ATOMIC_RELEASE);
+		__atomic_store_n(&vm->static_code_inval_lock, 0u, __ATOMIC_RELEASE);
+	}
 	while (__atomic_exchange_n(&vm->code_inval_lock, 1u, __ATOMIC_ACQUIRE))
 		;
 	uint64_t next = __atomic_load_n(&vm->code_epoch, __ATOMIC_RELAXED) + 1u;
@@ -41,9 +55,13 @@ void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page)
 	__atomic_store_n(&vm->code_inval_lock, 0u, __ATOMIC_RELEASE);
 }
 
+void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page) {
+	c64_vm_bump_code_epoch_kind(vm, first_page, last_page, true);
+}
+
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 	c64_page *p = page;
-	bool code = false;
+	bool code = false, static_changed = false;
 	uint64_t first = UINT64_MAX, last = 0;
 	do {
 		__atomic_store_n(&p->generation, version, __ATOMIC_SEQ_CST);
@@ -52,6 +70,8 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 		if ((p->permissions & C64_PERM_EXEC) &&
 			__atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST)) {
 			code = true;
+			if (p->static_code)
+				static_changed = true;
 			if (p->number < first)
 				first = p->number;
 			if (p->number > last)
@@ -60,7 +80,7 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 		p = p->alias_next;
 	} while (p && p != page);
 	if (code)
-		c64_vm_bump_code_epoch(vm, first, last);
+		c64_vm_bump_code_epoch_kind(vm, first, last, static_changed);
 }
 
 alignas(64) const uint8_t c64_zero_page[C64_PAGE_SIZE];

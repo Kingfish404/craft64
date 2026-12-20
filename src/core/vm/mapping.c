@@ -247,12 +247,14 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 		added[i] = p;
 	}
 	c64_direct_map_shared(vm, range, perm, fd, offset);
-	bool exec_changed = false;
+	bool exec_changed = false, static_changed = false;
 	uint64_t exec_first = UINT64_MAX, exec_last = 0;
 	for (size_t i = r.first; i < r.end; ++i) {
 		if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
 			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST)) {
 			exec_changed = true;
+			if (vm->pages[i]->static_code)
+				static_changed = true;
 			if (vm->pages[i]->number < exec_first)
 				exec_first = vm->pages[i]->number;
 			if (vm->pages[i]->number > exec_last)
@@ -327,7 +329,7 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 				perm, c64_page_aliased(vm->pages[r.first + i]), vm->pages[r.first + i]->may_bus);
 	}
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, exec_first, exec_last);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	c64_vm_unlock(vm);
 	return C64_OK;
 #else
@@ -443,12 +445,14 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 			}
 		}
 	}
-	bool exec_changed = false;
+	bool exec_changed = false, static_changed = false;
 	uint64_t exec_first = UINT64_MAX, exec_last = 0;
 	for (size_t i = r.first; i < r.end; ++i) {
 		if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
 			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST)) {
 			exec_changed = true;
+			if (vm->pages[i]->static_code)
+				static_changed = true;
 			if (vm->pages[i]->number < exec_first)
 				exec_first = vm->pages[i]->number;
 			if (vm->pages[i]->number > exec_last)
@@ -478,7 +482,7 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 			vm->direct.permissions[n] = c64_direct_perm_bits(perm, false, false);
 	}
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, exec_first, exec_last);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	c64_vm_unlock(vm);
 	return C64_OK;
 #else
@@ -527,6 +531,8 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 			np->file_page = old->file_page;
 			np->dont_fork = old->dont_fork;
 			np->wipe_on_fork = old->wipe_on_fork;
+			np->translated = __atomic_load_n(&old->translated, __ATOMIC_ACQUIRE);
+			np->static_code = old->static_code;
 			np->direct_only = direct_only;
 			uint8_t staged_pg[C64_PAGE_SIZE];
 			if (!c64_host_bus_copy(staged_pg, old->shared_host, C64_PAGE_SIZE, old->shared_host,
@@ -598,11 +604,22 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 			if (c64_page_aliased(vm->pages[i]))
 				c64_direct_protect(vm, (c64_guest_range){{vm->pages[i]->number * C64_PAGE_SIZE},
 														{C64_PAGE_SIZE}}, perm & ~(unsigned)C64_PERM_WRITE);
-	bool exec_changed = false;
-	for (size_t i = r.first; i < r.end; ++i)
-		if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
-			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST))
+	bool exec_changed = false, static_changed = false;
+	uint64_t exec_first = UINT64_MAX, exec_last = 0;
+	for (size_t i = r.first; i < r.end; ++i) {
+		c64_page *p = vm->pages[i];
+		bool may_stale = !(perm & C64_PERM_EXEC) || ((perm | p->permissions) & C64_PERM_WRITE);
+		if (may_stale && (p->permissions & C64_PERM_EXEC) &&
+			__atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST)) {
 			exec_changed = true;
+			if (p->static_code)
+				static_changed = true;
+			if (p->number < exec_first)
+				exec_first = p->number;
+			if (p->number > exec_last)
+				exec_last = p->number;
+		}
+	}
 	++vm->mapping_epoch;
 	if (perm & C64_PERM_EXEC)
 		++vm->exec_map_epoch;
@@ -624,7 +641,7 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 		}
 	}
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	c64_vm_unlock(vm);
 	return C64_OK;
 }
@@ -667,11 +684,19 @@ c64_status c64_vm_unmap(c64_vm *vm, c64_guest_range range) {
 		return st;
 	}
 	c64_direct_unmap(vm, range);
-	bool exec_changed = false;
+	bool exec_changed = false, static_changed = false;
+	uint64_t exec_first = UINT64_MAX, exec_last = 0;
 	for (size_t i = r.first; i < r.end; ++i)
 		if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
-			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST))
+			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST)) {
 			exec_changed = true;
+			if (vm->pages[i]->static_code)
+				static_changed = true;
+			if (vm->pages[i]->number < exec_first)
+				exec_first = vm->pages[i]->number;
+			if (vm->pages[i]->number > exec_last)
+				exec_last = vm->pages[i]->number;
+		}
 	++vm->mapping_epoch;
 	c64_vm_mutated(vm);
 	for (size_t i = r.first; i < r.end; ++i) {
@@ -701,7 +726,7 @@ c64_status c64_vm_unmap(c64_vm *vm, c64_guest_range range) {
 	}
 #endif
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	c64_vm_unlock(vm);
 	return C64_OK;
 }
@@ -792,13 +817,15 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 		i = j;
 	}
 	live_direct = live_direct && vm->direct.mapping;
-	bool exec_changed = false;
+	bool exec_changed = false, static_changed = false;
 	uint64_t exec_first = UINT64_MAX, exec_last = 0;
 	if (contiguous) {
 		for (size_t i = cfirst; i < cend; ++i) {
 			if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
 				__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST)) {
 				exec_changed = true;
+				if (vm->pages[i]->static_code)
+					static_changed = true;
 				if (vm->pages[i]->number < exec_first)
 					exec_first = vm->pages[i]->number;
 				if (vm->pages[i]->number > exec_last)
@@ -828,6 +855,8 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 				if ((vm->pages[old]->permissions & C64_PERM_EXEC) &&
 					__atomic_exchange_n(&vm->pages[old]->translated, false, __ATOMIC_SEQ_CST)) {
 					exec_changed = true;
+					if (vm->pages[old]->static_code)
+						static_changed = true;
 					if (vm->pages[old]->number < exec_first)
 						exec_first = vm->pages[old]->number;
 					if (vm->pages[old]->number > exec_last)
@@ -859,7 +888,7 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 	if (any_exec)
 		++vm->exec_map_epoch;
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, exec_first, exec_last);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	size_t shrunk = 0;
 	for (size_t i = 0; live_direct && i < staged->count; ++i) {
 		c64_page *p = staged->pages[i];
@@ -950,11 +979,19 @@ c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range) {
 			c64_vm_unlock(vm);
 			return C64_ERR_ARGUMENT;
 		}
-	bool exec_changed = false;
+	bool exec_changed = false, static_changed = false;
+	uint64_t exec_first = UINT64_MAX, exec_last = 0;
 	for (size_t i = r.first; i < r.end; ++i)
 		if ((vm->pages[i]->permissions & C64_PERM_EXEC) &&
-			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST))
+			__atomic_exchange_n(&vm->pages[i]->translated, false, __ATOMIC_SEQ_CST)) {
 			exec_changed = true;
+			if (vm->pages[i]->static_code)
+				static_changed = true;
+			if (vm->pages[i]->number < exec_first)
+				exec_first = vm->pages[i]->number;
+			if (vm->pages[i]->number > exec_last)
+				exec_last = vm->pages[i]->number;
+		}
 	uint64_t ap = c64_vm_aperture(vm);
 	if (vm->direct.mapping && range.start.value < ap) {
 		uint64_t ap_end = range.start.value + range.size.value;
@@ -992,7 +1029,7 @@ c64_status c64_vm_zero_anonymous(c64_vm *vm, c64_guest_range range) {
 			vm->direct.generations[p->number] = vm->mutation;
 	}
 	if (exec_changed)
-		c64_vm_bump_code_epoch(vm, r.number, r.number + r.pages - 1);
+		c64_vm_bump_code_epoch_kind(vm, exec_first, exec_last, static_changed);
 	c64_vm_unlock(vm);
 	return C64_OK;
 }

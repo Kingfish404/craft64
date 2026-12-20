@@ -16,8 +16,11 @@ typedef struct {
 	unsigned long xid;
 	bool owned_xid;
 	bool pbuffer_bridge;
+	bool pbuffer_valid;
+	bool has_damage;
+	unsigned int dmg_x, dmg_y, dmg_w, dmg_h;
 	bool presenting, events, repaint, destroyed, check_size;
-	unsigned int pending, slot, swaps;
+	unsigned int pending, slot, swaps, expose_seq;
 	int completion;
 	void *pbuffer;
 	unsigned int width, height;
@@ -97,8 +100,10 @@ static void bridge_poll(egl_surf_entry *s) {
 			s->check_size = true;
 		else if (event.type == 17) /* DestroyNotify */
 			s->destroyed = true;
-		else if (event.type == 12 || event.type == 19) /* Expose, MapNotify */
+		else if (event.type == 12 || event.type == 19) { /* Expose, MapNotify */
 			s->repaint = true;
+			++s->expose_seq;
+		}
 		else if (event.type == s->completion && s->pending)
 			--s->pending;
 	}
@@ -334,6 +339,8 @@ static bool promote_surf_to_pbuffer_locked(egl_surf_entry *s, unsigned w, unsign
 	if (s->pbuffer && s->pbuffer != s->guest_surf && c64_gfx_api.egl_destroy_surface)
 		c64_gfx_api.egl_destroy_surface(s->egl_dpy, s->pbuffer);
 	s->repaint = true;
+	s->pbuffer_valid = false;
+	s->has_damage = false;
 	s->pbuffer = pb;
 	s->width = w;
 	s->height = h;
@@ -667,12 +674,23 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 	c64_gfx_api_init_locked();
 	egl_surf_entry *s = idle_surf_locked(surf);
 	if (!s || !s->pbuffer_bridge) {
+		bool tracked_native = s && s->egl_dpy == edpy;
 		unsigned long xid = s && c64_gfx_trace_enabled() && s->swaps++ < 4 ? s->xid : 0;
+		uint32_t (*fallback_swap)(void *, void *) = c64_gfx_api.egl_swap_buffers;
+		int32_t (*get_err)(void) = c64_gfx_api.egl_get_error;
 		pthread_mutex_unlock(&c64_gfx_lock);
-		if (with_damage) {
+		if (with_damage && host_sym != (void *)(uintptr_t)1) {
 			uint32_t (*fn)(void *, void *, const int32_t *, int32_t);
 			memcpy(&fn, &host_sym, sizeof(fn));
-			f->ctx->x[0] = fn(edpy, surf, rects, nrects);
+			uint32_t ok = fn(edpy, surf, rects, nrects);
+			if (!ok && tracked_native && fallback_swap) {
+				if (get_err)
+					(void)get_err();
+				ok = fallback_swap(edpy, surf);
+			}
+			f->ctx->x[0] = ok;
+		} else if (host_sym == (void *)(uintptr_t)1) {
+			f->ctx->x[0] = fallback_swap ? fallback_swap(edpy, surf) : 0;
 		} else {
 			uint32_t (*fn)(void *, void *);
 			memcpy(&fn, &host_sym, sizeof(fn));
@@ -687,17 +705,8 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 	unsigned int w = s->width, h = s->height;
 	bool trace = c64_gfx_trace_enabled();
 	uint64_t wait_ns = 0, read_ns = 0, flip_ns = 0, put_ns = 0;
-	if (s->events) {
-		uint64_t t_wait = trace ? c64_monotonic_ns() : 0;
+	if (s->events)
 		bridge_poll(s);
-		if (s->shm_attached && (s->completion <= 0 || s->pending >= 2)) {
-			c64_gfx_api.x_sync(s->host_x11, 0);
-			bridge_poll(s);
-			s->pending = 0;
-		}
-		if (trace)
-			wait_ns = c64_monotonic_ns() - t_wait;
-	}
 	bool check = !s->events || s->check_size || !s->swaps;
 	unsigned int nw = w, nh = h;
 	bool geom_ok = check && !s->destroyed &&
@@ -713,8 +722,18 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 		f->ctx->x[0] = 0;
 		return 1;
 	}
-	present_rect area = damage_bounds(s->events && !s->repaint && !resize ? rects : nullptr,
-									nrects, w, h);
+	present_rect area = {0, 0, w, h};
+	if (s->events && !s->repaint && !resize) {
+		if (with_damage && rects && nrects > 0)
+			area = damage_bounds(rects, nrects, w, h);
+		else if (!with_damage && s->has_damage && s->dmg_w && s->dmg_h &&
+				s->dmg_x < w && s->dmg_y < h &&
+				s->dmg_w <= w - s->dmg_x && s->dmg_h <= h - s->dmg_y)
+			area = (present_rect){s->dmg_x, s->dmg_y, s->dmg_w, s->dmg_h};
+	}
+	bool full_frame = area.x == 0 && area.y == 0 && area.w == w && area.h == h;
+	unsigned int pre_expose = s->expose_seq;
+	s->has_damage = false;
 	unsigned y = h - area.y - area.h;
 	if (c64_gfx_api.gl_read_pixels && s->host_x11 && s->xid && s->win_visual) {
 		if (!s->gc && c64_gfx_api.x_create_gc)
@@ -740,8 +759,11 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 
 			int32_t prev_pbo = 0, prev_fbo = 0, prev_align = 4, prev_row = 0, prev_skip_r = 0,
 					prev_skip_p = 0;
-			if (c64_gfx_api.gl_get_integerv) {
+			if (c64_gfx_api.gl_get_integerv)
 				c64_gfx_api.gl_get_integerv(C64_GL_READ_FRAMEBUFFER_BINDING, &prev_fbo);
+			if (!c64_gl_shadow_pack_state(cur_ctx, &prev_pbo, &prev_align, &prev_row, &prev_skip_r,
+										&prev_skip_p) &&
+				c64_gfx_api.gl_get_integerv) {
 				c64_gfx_api.gl_get_integerv(C64_GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
 				c64_gfx_api.gl_get_integerv(C64_GL_PACK_ALIGNMENT, &prev_align);
 				c64_gfx_api.gl_get_integerv(C64_GL_PACK_ROW_LENGTH, &prev_row);
@@ -772,9 +794,8 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 										s->read_buf);
 			if (trace)
 				read_ns = c64_monotonic_ns() - t_read;
-			uint32_t gl_err = (trace && c64_gfx_api.gl_get_error)
-								? c64_gfx_api.gl_get_error()
-								: 0u;
+			bool need_gl_err = (trace || !s->pbuffer_valid) && c64_gfx_api.gl_get_error;
+			uint32_t gl_err = need_gl_err ? c64_gfx_api.gl_get_error() : 0u;
 
 			if (c64_gfx_api.gl_pixel_storei) {
 				if (prev_align != 4)
@@ -793,43 +814,69 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			if (rebind_pb)
 				(void)c64_gfx_api.egl_make_current(edpy, cur_draw, cur_read, cur_ctx);
 
+			/* Wait for an available XShm slot only after glReadPixels has
+				finished, overlapping X server blit completion with GPU readback. */
+			bool destroyed_mid = false;
+			if (use_shm && s->events) {
+				uint64_t t_wait = trace ? c64_monotonic_ns() : 0;
+				pthread_mutex_lock(&c64_gfx_lock);
+				bridge_poll(s);
+				destroyed_mid = s->destroyed;
+				if (!destroyed_mid && (s->completion <= 0 || s->pending >= 2)) {
+					c64_gfx_api.x_sync(s->host_x11, 0);
+					bridge_poll(s);
+					destroyed_mid = s->destroyed;
+					s->pending = 0;
+				}
+				pthread_mutex_unlock(&c64_gfx_lock);
+				if (trace)
+					wait_ns = c64_monotonic_ns() - t_wait;
+			}
+
 			size_t stride = use_shm ? (size_t)s->shm_ximg->bytes_per_line : (size_t)w * 4u;
 			uint8_t *dst = use_shm ? (uint8_t *)s->shm_info.shmaddr + s->slot * stride * h
 									: s->ximg_buf;
 			uint64_t t_flip = trace ? c64_monotonic_ns() : 0;
-			copy_flip_rect(s->read_buf, dst, stride, area.x, y, area.w, area.h, bgra);
+			if (!destroyed_mid)
+				copy_flip_rect(s->read_buf, dst, stride, area.x, y, area.w, area.h, bgra);
 			if (trace)
 				flip_ns = c64_monotonic_ns() - t_flip;
 			pthread_mutex_lock(&c64_gfx_lock);
 			++s->swaps;
-			s->repaint = true;
+			bool presented = false;
 			uint64_t t_put = trace ? c64_monotonic_ns() : 0;
-			if (use_shm) {
-				s->shm_ximg->data = (char *)dst;
-				bool async = s->completion > 0;
-				if (c64_gfx_api.xshm_put_image(s->host_x11, s->xid, s->gc, s->shm_ximg,
-							(int)area.x, (int)y, (int)area.x, (int)y, area.w, area.h, async)) {
-					if (async) {
-						s->slot ^= 1u;
-						++s->pending;
+			if (!destroyed_mid && !s->destroyed) {
+				if (use_shm) {
+					s->shm_ximg->data = (char *)dst;
+					bool async = s->completion > 0;
+					if (c64_gfx_api.xshm_put_image(s->host_x11, s->xid, s->gc, s->shm_ximg,
+								(int)area.x, (int)y, (int)area.x, (int)y, area.w, area.h, async)) {
+						if (async) {
+							s->slot ^= 1u;
+							++s->pending;
+						}
+						presented = true;
 					}
-					s->repaint = false;
+				} else if (c64_gfx_api.x_create_image && c64_gfx_api.x_put_image) {
+					c64_host_ximage *ximg = c64_gfx_api.x_create_image(
+						s->host_x11, s->win_visual, s->win_depth, 2 /* ZPixmap */, 0,
+						(char *)dst, w, h, 32, (int)stride);
+					if (ximg) {
+						c64_gfx_api.x_put_image(s->host_x11, s->xid, s->gc, ximg, (int)area.x,
+											(int)y, (int)area.x, (int)y, area.w, area.h);
+						ximg->data = nullptr;
+						if (ximg->f.destroy_image)
+							ximg->f.destroy_image(ximg);
+						presented = true;
+					}
 				}
-			} else if (c64_gfx_api.x_create_image && c64_gfx_api.x_put_image) {
-				c64_host_ximage *ximg = c64_gfx_api.x_create_image(
-					s->host_x11, s->win_visual, s->win_depth, 2 /* ZPixmap */, 0,
-					(char *)dst, w, h, 32, (int)stride);
-				if (ximg) {
-					c64_gfx_api.x_put_image(s->host_x11, s->xid, s->gc, ximg, (int)area.x,
-										(int)y, (int)area.x, (int)y, area.w, area.h);
-					ximg->data = nullptr;
-					if (ximg->f.destroy_image)
-						ximg->f.destroy_image(ximg);
-					s->repaint = false;
-				}
+				if (presented && c64_gfx_api.x_flush)
+					c64_gfx_api.x_flush(s->host_x11);
 			}
-			if (c64_gfx_api.x_flush)
-				c64_gfx_api.x_flush(s->host_x11);
+			if (!presented)
+				s->repaint = true;
+			else if (full_frame && s->expose_seq == pre_expose)
+				s->repaint = false;
 			if (trace)
 				put_ns = c64_monotonic_ns() - t_put;
 			uint64_t total_px = (uint64_t)w * (uint64_t)h;
@@ -857,6 +904,8 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 				}
 			}
 			s->presenting = false;
+			if (presented && !gl_err)
+				s->pbuffer_valid = true;
 			pthread_cond_broadcast(&present_done);
 		}
 	}
@@ -889,21 +938,48 @@ uint64_t c64_thunk_egl_set_damage_region(c64_native_frame *f, void *host_sym) {
 	uint64_t rects_g = f->ctx->x[2];
 	int32_t nrects = (int32_t)f->ctx->x[3];
 
-	pthread_mutex_lock(&c64_gfx_lock);
-	egl_surf_entry *s = find_surf_locked(surf);
-	bool is_pb = s && s->pbuffer_bridge;
-	pthread_mutex_unlock(&c64_gfx_lock);
-	if (is_pb) {
-		f->ctx->x[0] = 1;
-		return 1;
-	}
 	void *owned = nullptr;
 	const int32_t *rects = nullptr;
 	if (rects_g && nrects > 0 && nrects <= 256)
 		rects = c64_gfx_read_buf(f, rects_g, (size_t)nrects * 4u * sizeof(int32_t), &owned);
+
+	pthread_mutex_lock(&c64_gfx_lock);
+	egl_surf_entry *s = find_surf_locked(surf);
+	bool tracked = s && s->egl_dpy == edpy;
+	bool is_pb = tracked && s->pbuffer_bridge;
+	int32_t (*get_err)(void) = c64_gfx_api.egl_get_error;
+	if (is_pb) {
+		if (rects && nrects > 0 && s->width && s->height) {
+			present_rect r = damage_bounds(rects, nrects, s->width, s->height);
+			s->dmg_x = r.x;
+			s->dmg_y = r.y;
+			s->dmg_w = r.w;
+			s->dmg_h = r.h;
+			s->has_damage = true;
+		} else {
+			s->has_damage = false;
+		}
+	}
+	pthread_mutex_unlock(&c64_gfx_lock);
+	if (is_pb) {
+		free(owned);
+		f->ctx->x[0] = 1;
+		return 1;
+	}
+	if (host_sym == (void *)(uintptr_t)1) {
+		free(owned);
+		f->ctx->x[0] = 1;
+		return 1;
+	}
 	uint32_t (*fn)(void *, void *, const int32_t *, int32_t);
 	memcpy(&fn, &host_sym, sizeof(fn));
-	f->ctx->x[0] = fn(edpy, surf, rects, nrects);
+	uint32_t ok = fn(edpy, surf, rects, nrects);
+	if (!ok && tracked) {
+		if (get_err)
+			(void)get_err();
+		ok = 1;
+	}
+	f->ctx->x[0] = ok;
 	free(owned);
 	return 1;
 }
@@ -994,13 +1070,15 @@ uint64_t c64_thunk_egl_query_surface(c64_native_frame *f, void *host_sym) {
 
 	pthread_mutex_lock(&c64_gfx_lock);
 	egl_surf_entry *s = find_surf_locked(surf);
-	bool is_pb = s && s->pbuffer_bridge && s->pbuffer;
+	bool tracked = s && s->egl_dpy == edpy;
+	bool is_pb = tracked && s->pbuffer_bridge && s->pbuffer;
+	bool pb_valid = is_pb && s->pbuffer_valid;
 	if (is_pb)
 		surf = s->pbuffer;
 	pthread_mutex_unlock(&c64_gfx_lock);
 
 	if (is_pb && attr == C64_EGL_BUFFER_AGE_KHR) {
-		int32_t age = 0;
+		int32_t age = pb_valid ? 1 : 0;
 		if (val_g)
 			(void)c64_vm_write(f->vm, val_g, &age, sizeof(age), nullptr);
 		f->ctx->x[0] = 1;
@@ -1011,6 +1089,12 @@ uint64_t c64_thunk_egl_query_surface(c64_native_frame *f, void *host_sym) {
 	uint32_t (*fn)(void *, void *, int32_t, int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	uint32_t ok = fn(edpy, surf, attr, &val);
+	if (!ok && tracked && attr == C64_EGL_BUFFER_AGE_KHR && c64_gfx_api.egl_get_error) {
+		if (c64_gfx_api.egl_get_error() == C64_EGL_BAD_ATTRIBUTE) {
+			val = 0;
+			ok = 1;
+		}
+	}
 	if (ok && val_g)
 		(void)c64_vm_write(f->vm, val_g, &val, sizeof(val), nullptr);
 	f->ctx->x[0] = ok;

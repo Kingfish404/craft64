@@ -452,7 +452,7 @@ static void c64_native_ivau(c64_native_frame *f, uint64_t addr) {
 	uint64_t pg = addr / C64_PAGE_SIZE;
 	c64_page *p = c64_translate_page(f->vm, pg);
 	if (p && __atomic_exchange_n(&p->translated, false, __ATOMIC_SEQ_CST))
-		c64_vm_bump_code_epoch(f->vm, pg, pg);
+		c64_vm_bump_code_epoch_kind(f->vm, pg, pg, p->static_code);
 	if (f->jit)
 		f->jit->last_ivau_page = pg;
 }
@@ -493,13 +493,16 @@ static uint64_t c64_native_cntvct(c64_native_frame *f) {
 static uint64_t c64_native_fast_syscall(c64_native_frame *f) {
 	c64_jit *j = f->jit;
 	c64_engine *e = j->engine;
+	j->fast_syscall_declined = false;
 	if (!e->fast_syscall || c64_interrupt_pending())
 		return 0;
 	if ((f->exact & 4u) && f->saved[1] == 0)
 		return 0;
 	e->fast_syscall_yield = false;
-	if (!e->fast_syscall(e->fast_syscall_opaque, e, 0))
+	if (!e->fast_syscall(e->fast_syscall_opaque, e, 0)) {
+		j->fast_syscall_declined = true;
 		return 0;
+	}
 	if (e->fast_syscall_yield || c64_interrupt_pending() ||
 		((f->exact & 4u) && f->saved[1] == 0))
 		return 2;
@@ -871,6 +874,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.entry = entry;
 		f.bias = e->vm->direct.bias;
 		j->last_ivau_page = UINT64_MAX;
+		j->fast_syscall_declined = false;
 		f.mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
@@ -982,6 +986,13 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			}
 			if (!exact && !f.source_pc)
 				return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+		}
+		if (kind == C64_EXIT_SYSCALL && !exact && j->fast_syscall_declined) {
+			j->fast_syscall_declined = false;
+			c64_report_view v = c64_boundary(e, kind, total_retired);
+			v.svc_immediate = 0;
+			return c64_instruction_exit(v, (c64_guest_pc){e->context.pc.value - 4},
+										UINT32_C(0xd4000001));
 		}
 		if (kind == C64_EXIT_SYSCALL && !exact && e->fast_syscall && !c64_interrupt_pending() &&
 			!(async_irq && f.remaining == 0)) {

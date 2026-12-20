@@ -683,6 +683,37 @@ static void loop_entry_replay(void) {
 	e->context.x[1] = UINT64_MAX;
 	native_boundary(e, 4, 0, C64_GUARD_EXIT);
 	c64_engine_destroy(e);
+	/* Scalar FP ops after a side exit must not enter loop_f_pin, so dirty upper
+		lanes on skipped iterations never trigger infinite C64_REPLAY_EXIT loops. */
+	const uint32_t side_ops[] = {0xb4000063, 0xfd400021, 0x1f410020, 0xf10004e7, 0x54ffff81, 0xd4000001};
+	c64_engine *s = native_program(side_ops, C64_COUNT(side_ops));
+	C64_REQUIRE(s);
+	const uint64_t two = UINT64_C(0x4000000000000000); /* 2.0 */
+	C64_REQUIRE(c64_vm_map(s->vm, (c64_guest_range){{0x41000}, {4096}}, 3) == C64_OK);
+	C64_REQUIRE(c64_vm_write(s->vm, 0x41000, &two, sizeof(two), nullptr) == C64_OK);
+	s->jit->desktop = true;
+	s->jit->open_budget = true;
+	c64_chain_sync(s);
+	s->context.x[1] = 0x41000;
+	s->context.x[3] = 0;
+	s->context.x[7] = 4;
+	s->context.v[0] = (c64_vector128){0, UINT64_MAX};
+	s->context.v[1] = (c64_vector128){0x1111, UINT64_MAX};
+	native_boundary(s, 5, 3, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	C64_CHECK(s->context.v[0].hi == UINT64_MAX && s->context.v[1].hi == UINT64_MAX);
+	c64_report_view sr = c64_engine_run(s, (c64_budget){0});
+	C64_CHECK(sr.kind == C64_EXIT_SYSCALL && !s->context.x[7] &&
+			s->context.v[0].hi == UINT64_MAX && s->context.v[1].hi == UINT64_MAX);
+	s->context.pc.value = 0x40000;
+	s->context.x[3] = 1;
+	s->context.x[7] = 3;
+	s->context.v[0] = (c64_vector128){0, 0};
+	s->context.v[1] = (c64_vector128){0x1111, UINT64_MAX};
+	sr = c64_engine_run(s, (c64_budget){0});
+	C64_CHECK(sr.kind == C64_EXIT_SYSCALL && !s->context.x[7] &&
+			s->context.v[0].lo == UINT64_C(0x4028000000000000) && !s->context.v[0].hi &&
+			s->context.v[1].lo == UINT64_C(0x4000000000000000) && !s->context.v[1].hi);
+	c64_engine_destroy(s);
 }
 
 static void scalar_d_shifts(void) {

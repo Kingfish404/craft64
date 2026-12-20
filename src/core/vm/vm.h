@@ -29,7 +29,7 @@ typedef struct c64_mem_ops {
 	c64_status (*write)(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault);
 } c64_mem_ops;
 
-enum { C64_CODE_INVAL_SLOTS = 1024, C64_VM_RO_FILES = 32 };
+enum { C64_CODE_INVAL_SLOTS = 2048, C64_STATIC_INVAL_SLOTS = 64, C64_VM_RO_FILES = 32 };
 
 struct c64_vm {
 	c64_page **pages; /* Sorted by guest page number. */
@@ -65,6 +65,9 @@ struct c64_vm {
 	unsigned ro_file_count;
 	unsigned code_inval_lock;
 	c64_code_inval code_inval[C64_CODE_INVAL_SLOTS];
+	uint64_t static_code_epoch;
+	unsigned static_code_inval_lock;
+	c64_code_inval static_code_inval[C64_STATIC_INVAL_SLOTS];
 	const c64_thunk_hooks *thunk_hooks;
 	const c64_mem_ops *mem_ops;
 };
@@ -85,6 +88,8 @@ void c64_vm_close_ro_files(c64_vm *vm);
 bool c64_vm_strict_fp(const c64_vm *vm);
 
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);
+void c64_vm_bump_code_epoch_kind(c64_vm *vm, uint64_t first_page, uint64_t last_page,
+								bool affects_static);
 typedef struct {
 	uint64_t bytes, remaps;
 } c64_fork_copy;

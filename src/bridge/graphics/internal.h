@@ -28,6 +28,7 @@ enum {
 	C64_EGL_DRAW = 0x3059,
 	C64_EGL_READ = 0x305A,
 	C64_EGL_BUFFER_AGE_KHR = 0x313D,
+	C64_EGL_BAD_ATTRIBUTE = 0x3004,
 	C64_EGL_BAD_MATCH = 0x3009,
 	C64_EGL_PLATFORM_X11_EXT = 0x31D5,
 	C64_EGL_PLATFORM_WAYLAND_KHR = 0x31D8,
@@ -276,6 +277,8 @@ uint64_t c64_thunk_egl_query_surface(c64_native_frame *f, void *host_sym);
 /* --- GL Shadow State & Query Marshallers (gl.c / gl_query.c) --- */
 
 void c64_gl_shadow_invalidate(void);
+bool c64_gl_shadow_pack_state(void *cur_ctx, int32_t *pack_pbo, int32_t *align, int32_t *row_len,
+							int32_t *skip_rows, int32_t *skip_px);
 uint64_t c64_thunk_gl_gen_objs(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_del_objs(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_del_buffers(c64_native_frame *f, void *host_sym);

@@ -142,6 +142,43 @@ static void clear_pics(c64_jit *j) {
 	}
 	j->pic_log_len = 0;
 }
+
+static inline bool ptr_in_range(const void *p, uintptr_t start, uintptr_t limit) {
+	uintptr_t a = (uintptr_t)p;
+	return a >= start && a < limit;
+}
+
+/* Preserve live PICs targeting unrelated code (e.g. shared_rx static ELF
+	blocks) when a single dynamic slab is discarded. Caller must unlink the
+	discarded slab's own blocks first so their PIC cells carry prev_ref == 0. */
+static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+	uint64_t n = j->pic_log_len;
+	if (!n)
+		return;
+	if (n <= C64_PIC_LOG_CAP && j->pic_log) {
+		uint64_t out = 0;
+		for (uint64_t i = 0; i < n; ++i) {
+			c64_bound_link *l = j->pic_log[i];
+			if (!l->prev_ref)
+				continue;
+			if (ptr_in_range(l->entry, start, limit) ||
+				ptr_in_range(l->fixed_entry, start, limit)) {
+				reset_pic(l);
+				continue;
+			}
+			j->pic_log[out++] = l;
+		}
+		j->pic_log_len = out;
+		return;
+	}
+	for (uint32_t ref = j->pic_head; ref;) {
+		c64_bound_link *l = c64_jit_link_ptr(j, ref);
+		ref = l->next_ref;
+		if (ptr_in_range(l->entry, start, limit) ||
+			ptr_in_range(l->fixed_entry, start, limit))
+			reset_pic(l);
+	}
+}
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
 	return (unsigned)((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) &
 			(j->set_count * C64_INCOMING_SCALE - 1u);
@@ -227,7 +264,6 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		c64_jit_clear_slot(j, b);
 		return 0;
 	}
-	clear_pics(j);
 	uintptr_t start = 0, limit = 0;
 	if (!c64_slab_arena_range(b->rx.slab, &start, &limit)) {
 		start = 0;
@@ -235,7 +271,10 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 	}
 	size_t bi = c64_jit_bucket_lower_bound(j, start);
 	if (bi >= j->bucket_count || j->buckets[bi].start != start) {
+		uintptr_t b_start = (uintptr_t)b->rx.base;
+		uintptr_t b_limit = b_start + b->rx.size;
 		unlink_block(j, b);
+		clear_pics_for_range(j, b_start, b_limit);
 		c64_fault_map_destroy(&b->faults);
 		c64_unpublish(&b->rx);
 		c64_jit_clear_slot(j, b);
@@ -249,12 +288,19 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 			(slab ? c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab
 				: c64_jit_bucket_block(j, bk->block_slots[end]) == b))
 		++end;
-	for (size_t i = first; i < end; ++i) {
-		c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
-		unlink_block(j, member);
-		c64_fault_map_destroy(&member->faults);
-		c64_unpublish(&member->rx);
-		c64_jit_clear_slot(j, member);
+	if (first < end) {
+		uintptr_t s_start = (uintptr_t)c64_jit_bucket_block(j, bk->block_slots[first])->rx.base;
+		c64_jit_block *last_m = c64_jit_bucket_block(j, bk->block_slots[end - 1]);
+		uintptr_t s_limit = (uintptr_t)last_m->rx.base + last_m->rx.size;
+		for (size_t i = first; i < end; ++i)
+			unlink_block(j, c64_jit_bucket_block(j, bk->block_slots[i]));
+		clear_pics_for_range(j, s_start, s_limit);
+		for (size_t i = first; i < end; ++i) {
+			c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
+			c64_fault_map_destroy(&member->faults);
+			c64_unpublish(&member->rx);
+			c64_jit_clear_slot(j, member);
+		}
 	}
 	memmove(bk->block_slots + first, bk->block_slots + end,
 			(bk->count - end) * sizeof(*bk->block_slots));
@@ -404,8 +450,10 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *b) {
 	c64_jit *j = e->jit;
 	uint64_t pc = b->key.pc.value;
 	const c64_chain_entry *existing = c64_jit_table_find(j, pc);
-	if (existing && existing->entry == b->rx.base)
+	if (existing && existing->entry == b->rx.base) {
+		b->published = true;
 		return;
+	}
 	if (b->published && b != &j->prefix) {
 		if (!b->shared)
 			c64_slab_touch(j, b->rx.slab);
@@ -504,7 +552,7 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 		scans cost less than a sort on small working sets. */
 	bool sorted = false;
 	for (size_t bi = 0; bi < j->bucket_count;) {
-		const c64_host_bucket *bk = &j->buckets[bi];
+		c64_host_bucket *bk = &j->buckets[bi];
 		if (count > 1 && !bucket_overlaps(bk, bounds.first, bounds.last)) {
 			++bi;
 			continue;
@@ -516,27 +564,78 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 		unsigned r = 0;
 		while (r < count && !bucket_maybe_has_range(bk, ranges[r].first, ranges[r].last))
 			++r;
-		size_t before = j->bucket_count;
-		if (r < count) {
-			for (size_t i = 0; i < bk->count;) {
+		if (r >= count) {
+			++bi;
+			continue;
+		}
+		size_t out = 0;
+		bool any_removed = false;
+		for (size_t first = 0; first < bk->count;) {
+			c64_jit_block *fb = c64_jit_bucket_block(j, bk->block_slots[first]);
+			c64_rx_slab *slab = fb->rx.slab;
+			size_t end = first + 1;
+			if (slab) {
+				while (end < bk->count &&
+						c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab)
+					++end;
+			}
+			bool hit = false;
+			for (size_t i = first; i < end; ++i) {
 				c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
-				bool hit = page_in_ranges(ranges, count, bpg, sorted) ||
-							(b->page2_delta &&
-							page_in_ranges(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta),
-											sorted));
-				if (!hit) {
-					++i;
-					continue;
-				}
-				++j->stats.invalidations;
-				i = c64_chain_discard_slab(j, b);
-				if (j->bucket_count < before)
+				if (page_in_ranges(ranges, count, bpg, sorted) ||
+					(b->page2_delta &&
+					page_in_ranges(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta),
+									sorted))) {
+					hit = true;
 					break;
+				}
+			}
+			if (!hit) {
+				if (out != first)
+					memmove(bk->block_slots + out, bk->block_slots + first,
+							(end - first) * sizeof(*bk->block_slots));
+				out += end - first;
+				first = end;
+				continue;
+			}
+			any_removed = true;
+			++j->stats.invalidations;
+			uintptr_t s_start = (uintptr_t)fb->rx.base;
+			c64_jit_block *last_m = c64_jit_bucket_block(j, bk->block_slots[end - 1]);
+			uintptr_t s_limit = (uintptr_t)last_m->rx.base + last_m->rx.size;
+			for (size_t i = first; i < end; ++i)
+				unlink_block(j, c64_jit_bucket_block(j, bk->block_slots[i]));
+			clear_pics_for_range(j, s_start, s_limit);
+			for (size_t i = first; i < end; ++i) {
+				c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
+				c64_fault_map_destroy(&member->faults);
+				c64_unpublish(&member->rx);
+				c64_jit_clear_slot(j, member);
+			}
+			first = end;
+		}
+		if (any_removed) {
+			j->host_count -= bk->count - out;
+			bk->count = out;
+			if (!bk->count) {
+				remove_bucket(j, bi);
+				continue;
+			}
+			bk->low_min_page = UINT64_MAX;
+			bk->low_max_page = 0;
+			bk->hi_min_page = UINT64_MAX;
+			bk->hi_max_page = 0;
+			memset(bk->page_bloom, 0, sizeof(bk->page_bloom));
+			for (size_t i = 0; i < bk->count; ++i) {
+				c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[i]);
+				uint64_t pg = mb->key.pc.value / C64_PAGE_SIZE;
+				bucket_track_page(bk, pg);
+				if (mb->page2_delta)
+					bucket_track_page(bk, (uint64_t)((int64_t)pg + mb->page2_delta));
 			}
 		}
-		if (j->bucket_count == before)
-			++bi;
+		++bi;
 	}
 	return true;
 }

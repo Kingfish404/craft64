@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(3072) << 20; /* 3072 MiB automatic cap */
+static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(4096) << 20; /* 4096 MiB automatic cap */
 
 static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
 static shm_region shm = {.fd = -1};
@@ -160,12 +160,12 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 	uint64_t cap = requested;
 	if (!cap) {
 		uint64_t avail = c64_host_memory_available();
-		if (avail >= (UINT64_C(22) << 30))
+		if (avail >= (UINT64_C(16) << 30))
 			cap = SHM_DEFAULT_MAX_CAP;
 		else if (avail >= (UINT64_C(10) << 30))
-			cap = UINT64_C(2048) << 20;
+			cap = UINT64_C(3072) << 20;
 		else if (avail >= (UINT64_C(6) << 30))
-			cap = UINT64_C(1280) << 20;
+			cap = UINT64_C(1536) << 20;
 		else if (avail >= (UINT64_C(4) << 30))
 			cap = UINT64_C(512) << 20;
 		else if (avail >= (UINT64_C(2) << 30))
@@ -178,7 +178,7 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 		uint64_t fs_avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
 		uint64_t fs_cap = fs_avail <= (UINT64_C(256) << 20) ? fs_avail / 2u
 						: fs_avail <= (UINT64_C(512) << 20) ? (UINT64_C(128) << 20)
-															: fs_avail / 4u;
+															: fs_avail / 3u;
 		if (fs_cap < cap)
 			cap = fs_cap;
 	}

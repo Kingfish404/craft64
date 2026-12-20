@@ -28,11 +28,28 @@ void c64_gl_shadow_invalidate(void) {
 	c64_gl_client_va_invalidate();
 }
 
+static void gl_shadow_ensure(void);
+
+bool c64_gl_shadow_pack_state(void *cur_ctx, int32_t *pack_pbo, int32_t *align, int32_t *row_len,
+							int32_t *skip_rows, int32_t *skip_px) {
+	if (!cur_ctx)
+		return false;
+	gl_shadow_ensure();
+	if (!gl_shadow.valid || gl_shadow.ctx != cur_ctx)
+		return false;
+	*pack_pbo = gl_shadow.pack_pbo;
+	*align = gl_shadow.pack_align;
+	*row_len = gl_shadow.pack_row_len;
+	*skip_rows = gl_shadow.pack_skip_rows;
+	*skip_px = gl_shadow.pack_skip_px;
+	return true;
+}
+
 static void gl_shadow_ensure(void) {
 	void *cur = c64_gfx_api.egl_get_current_context ? c64_gfx_api.egl_get_current_context() : nullptr;
 	if (gl_shadow.valid && gl_shadow.ctx == cur)
 		return;
-	if (gl_shadow.ctx != cur)
+	if (gl_shadow.ctx && gl_shadow.ctx != cur)
 		c64_gl_client_va_invalidate();
 	gl_shadow.ctx = cur;
 	gl_shadow.unpack_pbo = c64_gfx_host_gl_get_int(C64_GL_PIXEL_UNPACK_BUFFER_BINDING, 0);
