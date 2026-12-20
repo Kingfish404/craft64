@@ -102,12 +102,13 @@ CRaft64 is a compatibility runtime, not a security sandbox - untrusted guests mu
 
 ## Citation
 
+Exact release versions and citation metadata are maintained in [CITATION.cff](CITATION.cff):
+
 ```bibtex
 @software{jin2026craft64,
   author       = {Jin, Yu},
   title        = {{CRaft64}: An {AArch64} {Linux} Userspace Compatibility Runtime for {RV64} {Linux}},
   year         = {2026},
-  version      = {0.5.1},
   publisher    = {GitHub},
   url          = {https://github.com/Kingfish404/craft64}
 }

@@ -8,7 +8,6 @@
 static_assert(CHAR_BIT == 8);
 
 #define C64_PAGE_SIZE UINT32_C(4096)
-#define C64_VERSION "0.5.1"
 
 typedef struct { uint64_t value; } c64_guest_address;
 typedef struct { uint64_t value; } c64_guest_pc;

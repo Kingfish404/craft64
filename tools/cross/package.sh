@@ -136,7 +136,8 @@ separately from end-user runtime releases.
 GUIDE
 fi
 
-version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
+version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
+calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
 abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/core/abi/versions.h)
 source_id=$(find include src mk Makefile -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
 for tier in rv64gc rva22 rva23; do
@@ -158,7 +159,7 @@ for tier in rv64gc rva22 rva23; do
 		tools/desktop/craft64-desktop-register tools/desktop/craft64-appctl "$pkg/bin/"
 	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd,profile_ini}.o "$pkg/lib/"
 	{
-		printf 'version=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
+		printf 'version=%s\ncalver=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$calver" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
 		if [[ $kind == devkit ]]; then
 			printf 'embench_gsf=%s\n' "$EMBENCH_GSF"
 			printf 'aarch64_cc=%s\n' "$($AARCH64_CC --version | sed -n '1p')"

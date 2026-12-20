@@ -25,8 +25,13 @@ for flag in --rootfs --max-instructions --engine --jit-pretranslate --jit-stats 
 	grep -q -- "$flag" "$scratch/out"
 done
 test ! -s "$scratch/err"
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+version_h="$repo_root/include/craft64/version.h"
+want_ver=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' "$version_h")
+want_calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' "$version_h")
+test -n "$want_ver" && test -n "$want_calver"
 run 0 "$@" "$cli" --version
-printf 'craft64 0.5.1\n' | cmp - "$scratch/out"
+printf 'craft64 %s (%s)\n' "$want_ver" "$want_calver" | cmp - "$scratch/out"
 test ! -s "$scratch/err"
 run 2 "$@" "$cli"
 grep -q 'error=usage' "$scratch/err"

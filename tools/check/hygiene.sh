@@ -87,19 +87,29 @@ for base in (ROOT / "tools", ROOT / "tests"):
 			sh_count += 1
 print(f"Script syntax passed ({sh_count} shell, {py_count} python)")
 
-# 2. Version parity between C64_VERSION and CITATION.cff.
-types_h = (ROOT / "include/craft64/types.h").read_text(encoding="utf-8")
-m_ver = re.search(r'^#define\s+C64_VERSION\s+"([^"]+)"', types_h, re.M)
+# 2. Version and CalVer parity between version.h and CITATION.cff.
+version_h = (ROOT / "include/craft64/version.h").read_text(encoding="utf-8")
+m_ver = re.search(r'^#define\s+C64_VERSION\s+"([^"]+)"', version_h, re.M)
 if not m_ver:
-	raise SystemExit("unable to parse C64_VERSION from include/craft64/types.h")
+	raise SystemExit("unable to parse C64_VERSION from include/craft64/version.h")
 c64_version = m_ver.group(1)
+
+m_calver = re.search(r'^#define\s+C64_CALVER\s+"([0-9]{4}\.[0-9]{2}\.[0-9]{2})"', version_h, re.M)
+if not m_calver:
+	raise SystemExit("unable to parse YYYY.MM.DD C64_CALVER from include/craft64/version.h")
+c64_calver = m_calver.group(1)
 
 citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
 m_cff = re.search(r'^version:\s*"?([^"\n]+)"?\s*$', citation, re.M)
 if not m_cff or m_cff.group(1).strip() != c64_version:
 	got = m_cff.group(1).strip() if m_cff else "<missing>"
 	raise SystemExit(f"CITATION.cff version '{got}' does not match C64_VERSION '{c64_version}'")
-print(f"Metadata version parity passed (C64_VERSION == CITATION.cff == {c64_version})")
+
+m_date = re.search(r'^date-released:\s*"?([0-9]{4}-[0-9]{2}-[0-9]{2})"?\s*$', citation, re.M)
+if not m_date or m_date.group(1).replace("-", ".") != c64_calver:
+	got = m_date.group(1) if m_date else "<missing>"
+	raise SystemExit(f"CITATION.cff date-released '{got}' does not match C64_CALVER '{c64_calver}'")
+print(f"Metadata version parity passed (C64_VERSION == CITATION.cff == {c64_version}, C64_CALVER == {c64_calver})")
 
 # 3. YAML validation for GitHub workflows, issue forms, and CITATION.cff.
 yaml_files = [

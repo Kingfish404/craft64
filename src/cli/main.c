@@ -6,6 +6,7 @@
 #include "cli/subcmd.h"
 #include "core/base/format.h"
 #include "craft64/darwin.h"
+#include "craft64/version.h"
 #include "os/darwin/darwin.h"
 #include "os/linux/personality.h"
 #include "os/loader/warm.h"
@@ -324,7 +325,7 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (options.action == C64_CLI_VERSION) {
-		puts("craft64 " C64_VERSION);
+		puts("craft64 " C64_VERSION " (" C64_CALVER ")");
 		return 0;
 	}
 	if (options.image_fd >= 0)

@@ -62,7 +62,7 @@ When modifying tracked interfaces or tests, update their corresponding ledgers i
 | Tracked unit tests referenced in `contracts.tsv` | Refresh the corresponding `test_source_sha256` column in `docs/testing/contracts.tsv` |
 | CLI options or subcommands (`src/cli/options.c`, `src/cli/subcmd.def`) | `docs/cli.md`, `tools/completions/*` (checked by `tools/check/docs.py` and `tools/check/apps.py`) |
 | Artifact keys / record wire format | `src/compile/artifact/validate.c`, `docs/specs/artifact-wire.md`, `tests/integration/wire.sh` |
-| Version bump (`C64_VERSION` in `include/craft64/types.h`) | `CITATION.cff` (`version` field) |
+| Version bump (`C64_VERSION` / `C64_CALVER` in `include/craft64/version.h`) | `CITATION.cff` (`version` & `date-released` fields) |
 
 ### 5. Documentation & Desktop Runbooks
 

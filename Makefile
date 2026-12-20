@@ -256,7 +256,7 @@ ZSHCOMPDIR ?= $(PREFIX)/share/zsh/site-functions
 FISHCOMPDIR ?= $(PREFIX)/share/fish/completions
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 BINFMTDIR ?= $(if $(filter /usr,$(PREFIX)),/usr/lib/binfmt.d,$(PREFIX)/lib/binfmt.d)
-CRAFT64_VERSION := $(shell sed -n 's/^.define C64_VERSION "\([^"]*\)"/\1/p' include/craft64/types.h)
+CRAFT64_VERSION := $(shell sed -n 's/^.define C64_VERSION "\([^"]*\)"/\1/p' include/craft64/version.h)
 INSTALL_BUILD_DIR := $(if $(filter command line environment,$(origin BUILD_DIR)),$(BUILD_DIR),$(BUILD_ROOT)/release$(if $(filter 1,$(RELEASE_LTO)),-lto)$(if $(PGO),-$(PGO)))
 INSTALL_CFLAGS := $(if $(filter command line environment,$(origin CFLAGS)),$(CFLAGS),-O3 -DNDEBUG)
 

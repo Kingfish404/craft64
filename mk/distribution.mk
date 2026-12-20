@@ -73,7 +73,7 @@ deb: rv64-release-gc rv64-release-rva22 rv64-release-rva23 ## Build reproducible
 		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" tools/cross/deb.sh
 
 release-bundle: package deb ## Build kits, .deb packages, source archive and SHA256SUMS
-	@set -eu; version=$$(awk '/^#define C64_VERSION / {gsub(/"/,"",$$3); print $$3}' include/craft64/types.h); \
+	@set -eu; version=$$(awk '/^#define C64_VERSION / {gsub(/"/,"",$$3); print $$3}' include/craft64/version.h); \
 		src="craft64-$$version-src.tar.gz"; \
 		tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
 			--transform="s|^|craft64-$$version/|" -cf - \

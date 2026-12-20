@@ -7,7 +7,7 @@ build=${BUILD_ROOT:?}
 out=${PACKAGE_DIR:?}
 mkdir -p "$out"
 
-version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
+version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
 epoch=${SOURCE_DATE_EPOCH:-0}
 stage=$(mktemp -d "$out/.debstage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

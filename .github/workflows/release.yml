@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      calver: ${{ steps.meta.outputs.calver }}
       tag: ${{ steps.meta.outputs.tag }}
       source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -44,7 +45,8 @@ jobs:
           ./tools/check/hygiene.sh
       - id: meta
         run: |
-          version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/types.h)
+          version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
+          calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
           if [ "${{ github.event_name }}" = "push" ]; then
             tag="${GITHUB_REF_NAME}"
             dry_run=false
@@ -54,7 +56,7 @@ jobs:
             dry_run="${{ inputs.dry_run }}"
           fi
           if [ "$tag" != "v${version}" ]; then
-            echo "Release tag '$tag' does not match C64_VERSION '${version}' in include/craft64/types.h" >&2
+            echo "Release tag '$tag' does not match C64_VERSION '${version}' in include/craft64/version.h" >&2
             exit 1
           fi
           epoch=$(git log -1 --format=%ct)
@@ -64,6 +66,7 @@ jobs:
           fi
           {
             echo "version=$version"
+            echo "calver=$calver"
             echo "tag=$tag"
             echo "source_date_epoch=$epoch"
             echo "prerelease=$prerelease"
@@ -158,18 +161,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          CALVER: ${{ needs.prepare.outputs.calver }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           python3 -B tools/cross/release-notes.py \
             --tag "$TAG" \
             --version "$VERSION" \
+            --calver "$CALVER" \
             --repo "${GITHUB_REPOSITORY}" \
             --output release-notes.md
           extra_flags=""
           if [ "$PRERELEASE" = "true" ]; then
             extra_flags="--prerelease"
           fi
+          title="craft64 ${VERSION}"
+          if [ -n "$CALVER" ]; then
+            title="craft64 ${VERSION} (${CALVER})"
+          fi
           gh release create "$TAG" release-assets/* \
-            --title "craft64 ${VERSION}" \
+            --title "$title" \
             --notes-file release-notes.md \
             $extra_flags

@@ -64,4 +64,4 @@ The driver auto-detects the board's ISA tier via `tools/rv64/detect-isa.sh`, bui
 
 ## Automated releases and Debian packages
 
-The release workflow validates that a pushed `vX.Y.Z` tag matches `C64_VERSION` in [types.h](../include/craft64/types.h), runs the host and cross verification suites, builds reproducible archives and `.deb` packages with `SOURCE_DATE_EPOCH` pinned to the commit timestamp, records SLSA build provenance attestations and publishes the GitHub Release. [CI workflow](../.github/workflows/ci.yml) / [Release workflow](../.github/workflows/release.yml) / [Linux binfmt guide](binfmt.md)
+The release workflow validates that a pushed `vX.Y.Z` tag matches `C64_VERSION` in [version.h](../include/craft64/version.h), runs the host and cross verification suites, builds reproducible archives and `.deb` packages with `SOURCE_DATE_EPOCH` pinned to the commit timestamp, records SLSA build provenance attestations and publishes the GitHub Release. [CI workflow](../.github/workflows/ci.yml) / [Release workflow](../.github/workflows/release.yml) / [Linux binfmt guide](binfmt.md)

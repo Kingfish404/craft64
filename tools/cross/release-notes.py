@@ -25,11 +25,17 @@ def run_git(*args):
 
 
 def detect_version():
-	types_h = Path("include/craft64/types.h").read_text(encoding="utf-8")
-	m = re.search(r'^#define\s+C64_VERSION\s+"([^"]+)"', types_h, re.M)
+	version_h = Path("include/craft64/version.h").read_text(encoding="utf-8")
+	m = re.search(r'^#define\s+C64_VERSION\s+"([^"]+)"', version_h, re.M)
 	if not m:
-		raise SystemExit("unable to parse C64_VERSION from include/craft64/types.h")
+		raise SystemExit("unable to parse C64_VERSION from include/craft64/version.h")
 	return m.group(1)
+
+
+def detect_calver():
+	version_h = Path("include/craft64/version.h").read_text(encoding="utf-8")
+	m = re.search(r'^#define\s+C64_CALVER\s+"([^"]+)"', version_h, re.M)
+	return m.group(1) if m else ""
 
 
 def detect_repo():
@@ -178,9 +184,10 @@ def author_label(sha, name, email, sha_login, email_login):
 	return name
 
 
-def build_notes(version, tag, prev_tag, repo, commits, sha_login, email_login, sha_pr, prior_names, prior_emails):
+def build_notes(version, calver, tag, prev_tag, repo, commits, sha_login, email_login, sha_pr, prior_names, prior_emails):
+	heading = f"## craft64 {version} ({calver})" if calver else f"## craft64 {version}"
 	lines = [
-		f"## craft64 {version}",
+		heading,
 		"",
 		"RV64 Linux release packages with `binfmt_misc` support.",
 		"",
@@ -263,6 +270,7 @@ def build_notes(version, tag, prev_tag, repo, commits, sha_login, email_login, s
 def main():
 	parser = argparse.ArgumentParser(description="Generate CRaft64 GitHub Release notes")
 	parser.add_argument("--version", default=None)
+	parser.add_argument("--calver", default=None)
 	parser.add_argument("--tag", default=None)
 	parser.add_argument("--prev-tag", default=None)
 	parser.add_argument("--repo", default=None)
@@ -271,6 +279,7 @@ def main():
 	args = parser.parse_args()
 
 	version = args.version or detect_version()
+	calver = args.calver if args.calver is not None else detect_calver()
 	tag = args.tag or f"v{version}"
 	prev_tag = args.prev_tag if args.prev_tag is not None else find_prev_tag(tag)
 	repo = args.repo or detect_repo()
@@ -279,7 +288,7 @@ def main():
 	commits = read_commits(prev_tag, tag)
 	sha_login, email_login, sha_pr = fetch_github_metadata(repo, prev_tag, tag, commits, token)
 	prior_names, prior_emails = prior_author_keys(prev_tag)
-	notes = build_notes(version, tag, prev_tag, repo, commits, sha_login, email_login, sha_pr, prior_names, prior_emails)
+	notes = build_notes(version, calver, tag, prev_tag, repo, commits, sha_login, email_login, sha_pr, prior_names, prior_emails)
 
 	if args.output:
 		Path(args.output).write_text(notes, encoding="utf-8")
