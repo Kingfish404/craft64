@@ -106,15 +106,53 @@ static bool host_supports_wide_va(void) {
 	return wide_va_supported_cached;
 }
 
+enum { C64_AP_STD = 0, C64_AP_MID = 1, C64_AP_WIDE = 2 };
+
 static bool want_wide_aperture(const c64_vm *vm) {
 	const char *env = secure_getenv("CRAFT64_TEST_WIDE_VA");
 	if (env && env[0]) {
-		if (env[0] == '0' || !strcmp(env, "off") || !strcmp(env, "false"))
+		if (env[0] == '0' || !strcmp(env, "off") || !strcmp(env, "false") ||
+			!strcmp(env, "36") || !strcmp(env, "64g"))
 			return false;
 		if (env[0] == '1' || !strcmp(env, "on") || !strcmp(env, "true") || !strcmp(env, "42"))
 			return host_supports_wide_va();
 	}
 	return vm && vm->prefer_wide_aperture && host_supports_wide_va();
+}
+
+static bool want_mid_aperture(const c64_vm *vm) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+	(void)vm;
+	return false;
+#else
+	const char *test_env = secure_getenv("CRAFT64_TEST_WIDE_VA");
+	if (test_env && (!strcmp(test_env, "36") || !strcmp(test_env, "64g")))
+		return true;
+	if (test_env && (test_env[0] == '0' || !strcmp(test_env, "off") || !strcmp(test_env, "false")))
+		return false;
+	const char *env64 = secure_getenv("CRAFT64_APERTURE_64G");
+	if (env64 && env64[0]) {
+		if (env64[0] == '0' || !strcmp(env64, "off") || !strcmp(env64, "false"))
+			return false;
+		if (env64[0] == '1' || !strcmp(env64, "on") || !strcmp(env64, "true"))
+			return true;
+	}
+	return vm && vm->prefer_64g_aperture && !host_supports_wide_va();
+#endif
+}
+
+static unsigned desired_aperture_tier(const c64_vm *vm) {
+	if (want_wide_aperture(vm))
+		return C64_AP_WIDE;
+	if (want_mid_aperture(vm))
+		return C64_AP_MID;
+	return C64_AP_STD;
+}
+
+static unsigned current_aperture_tier(const c64_direct_va *d) {
+	if (!(d->flags & C64_WIDE_APERTURE))
+		return C64_AP_STD;
+	return (d->flags & C64_BIASED) ? C64_AP_MID : C64_AP_WIDE;
 }
 
 static bool reserve(c64_direct_va *d, bool exact, uint64_t aperture, uint64_t tail,
@@ -560,9 +598,26 @@ void c64_direct_unmap(c64_vm *vm, c64_guest_range range) {
 
 static void shrink_direct_pages(c64_vm *vm) {
 	size_t count = 0;
-	for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
+	for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number);) {
 		c64_page *p = vm->pages[i];
 		p->zero_clean = false;
+		if (p->anon_mmap && p->shared_host) {
+			uint8_t *base = p->shared_host;
+			size_t j = i + 1;
+			while (j < vm->count && c64_vm_in_aperture(vm, vm->pages[j]->number) &&
+					vm->pages[j]->anon_mmap &&
+					vm->pages[j]->shared_host == base + (j - i) * C64_PAGE_SIZE)
+				++j;
+			munmap(base, (j - i) * C64_PAGE_SIZE);
+			for (size_t k = i; k < j; ++k) {
+				vm->pages[k]->shared_host = nullptr;
+				vm->pages[k]->anon_mmap = false;
+				vm->pages[k]->direct_only = true;
+				vm->pages[k]->zero_clean = false;
+			}
+			i = j;
+			continue;
+		}
 		if (p->heap_data) {
 			free(p->shared_host);
 			p->shared_host = nullptr;
@@ -570,6 +625,7 @@ static void shrink_direct_pages(c64_vm *vm) {
 		}
 		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next)
 			++count;
+		++i;
 	}
 	if (!count)
 		return;
@@ -671,8 +727,9 @@ static bool direct_strict_align(void) {
 	return host_traps_misaligned();
 }
 
-static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
-	const uint64_t ap = wide ? C64_WIDE_APERTURE_SIZE : C64_APERTURE;
+static bool open_aperture(c64_vm *vm, c64_va_mode mode, unsigned tier) {
+	const uint64_t ap = tier == C64_AP_WIDE ? C64_WIDE_APERTURE_SIZE
+											: (tier == C64_AP_MID ? C64_MID_APERTURE_SIZE : C64_APERTURE);
 	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
 	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages; ++i) {
 		c64_page *p = vm->pages[i];
@@ -681,7 +738,7 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
 	}
 	c64_direct_va *d = &vm->direct;
 	uint64_t saved_epoch = vm->mapping_epoch;
-	if (wide) {
+	if (tier == C64_AP_WIDE) {
 		if (mode == C64_VA_BIASED || mode == C64_VA_NO_GUARD ||
 			(vm->count && vm->pages[0]->number < HEAD / C64_PAGE_SIZE) || !low_hole())
 			return false;
@@ -690,6 +747,16 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
 		const uint64_t wide_tails[] = {HEAD, 0};
 		for (unsigned i = 0; i < 2; ++i)
 			if (reserve(d, true, ap, wide_tails[i], (unsigned)C64_WIDE_APERTURE))
+				break;
+	} else if (tier == C64_AP_MID) {
+		if (mode == C64_VA_EXACT)
+			return false;
+		/* Biased 36-bit (64 GiB) Sv39 aperture omits C64_INDEX_GUARD so 64 GiB
+			mapping + 64 GiB alias fit comfortably in 256 GiB Sv39 user VA while
+			covering Darwin's commpage and main stack below 64 GiB. */
+		const uint64_t mid_tails[] = {HEAD, 0};
+		for (unsigned i = mode == C64_VA_NO_GUARD ? 1u : 0u; i < 2; ++i)
+			if (reserve(d, false, ap, mid_tails[i], (unsigned)C64_WIDE_APERTURE))
 				break;
 	} else {
 		const uint64_t tails[] = {(UINT64_C(1) << 35) + HEAD, HEAD, 0};
@@ -792,6 +859,9 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, bool wide) {
 	}
 	d->fd = fd;
 	shrink_direct_pages(vm);
+	__atomic_store_n(&vm->has_high_va,
+					vm->count > 0 && !c64_vm_in_aperture(vm, vm->pages[vm->count - 1]->number),
+					__ATOMIC_RELEASE);
 	return true;
 fail:
 	evacuate_all_borrowed_for_close(vm);
@@ -802,6 +872,16 @@ fail:
 	return false;
 }
 
+static bool can_upgrade_to_mid(const c64_vm *vm) {
+	const uint64_t ap_pages = C64_MID_APERTURE_SIZE / C64_PAGE_SIZE;
+	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages; ++i) {
+		c64_page *p = vm->pages[i];
+		if (!p->private_file && !c64_page_can_promote(p))
+			return false;
+	}
+	return true;
+}
+
 void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 	if (mode == C64_VA_AUTO) {
 		const char *value = secure_getenv("CRAFT64_TEST_VA");
@@ -810,11 +890,29 @@ void c64_direct_open(c64_vm *vm, c64_va_mode mode) {
 			if (!strcmp(value, names[i]))
 				mode = (c64_va_mode)i;
 	}
-	if (vm->direct.mapping || mode == C64_VA_PORTABLE || sysconf(_SC_PAGESIZE) != C64_PAGE_SIZE)
+	if (mode == C64_VA_PORTABLE || sysconf(_SC_PAGESIZE) != C64_PAGE_SIZE)
 		return;
-	if (want_wide_aperture(vm) && open_aperture(vm, mode, true))
+	if (vm->direct.mapping) {
+		if (current_aperture_tier(&vm->direct) == C64_AP_STD && !vm->mid_aperture_tried &&
+			desired_aperture_tier(vm) == C64_AP_MID) {
+			vm->mid_aperture_tried = true;
+			if (can_upgrade_to_mid(vm)) {
+				c64_direct_close(vm, true);
+				if (!open_aperture(vm, mode, C64_AP_MID))
+					(void)open_aperture(vm, mode, C64_AP_STD);
+			}
+		}
 		return;
-	(void)open_aperture(vm, mode, false);
+	}
+	unsigned tier = desired_aperture_tier(vm);
+	if (tier == C64_AP_WIDE && open_aperture(vm, mode, C64_AP_WIDE))
+		return;
+	if (tier == C64_AP_MID) {
+		vm->mid_aperture_tried = true;
+		if (open_aperture(vm, mode, C64_AP_MID))
+			return;
+	}
+	(void)open_aperture(vm, mode, C64_AP_STD);
 }
 
 /* Reuse old_vm's Direct-VA aperture, memfd, alias, generations and permissions
@@ -833,7 +931,7 @@ bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm) {
 		!old_vm->direct.alias || !old_vm->direct.generations || !old_vm->direct.permissions ||
 		new_vm->direct.mapping)
 		return false;
-	if ((old_vm->direct.flags & C64_WIDE_APERTURE) && !want_wide_aperture(new_vm))
+	if (current_aperture_tier(&old_vm->direct) != desired_aperture_tier(new_vm))
 		return false;
 	if (!(old_vm->direct.flags & C64_BIASED) && new_vm->count &&
 		new_vm->pages[0]->number < HEAD / C64_PAGE_SIZE)

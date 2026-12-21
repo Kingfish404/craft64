@@ -310,6 +310,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	}
 	c64_jit *j = cur->engine->jit;
 	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
+	new_vm->prefer_64g_aperture = p->vm->prefer_64g_aperture;
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;
 	bool try_rebind = j && !j->exact && p->vm->direct.mapping && !p->vfork_share_vm;
@@ -321,7 +322,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		c64_jit_reset_exec(j);
 	c64_vm *old_vm = p->vm;
 	new_vm->monitor = &cur->engine->reservation;
-	p->vm = new_vm;
+	__atomic_store_n(&p->vm, new_vm, __ATOMIC_RELEASE);
 	cur->engine->vm = new_vm;
 	c64_vm_destroy(old_vm);
 	p->vfork_share_vm = false;

@@ -119,6 +119,9 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 	}
 	c64_process_capture_auxv(p, c64_engine_context(engine)->sp);
 	if (p->desktop) {
+#ifdef __linux__
+		c64_peer_vm_publish(p);
+#endif
 		/* Keep one read-only zeroed page above C64_STACK_TOP so aligned 16-byte
 			string scans over argv/envp never fault past the end of the stack. */
 		(void)c64_vm_map(p->vm, (c64_guest_range){{C64_STACK_TOP}, {C64_PAGE_SIZE}}, C64_PERM_READ);
@@ -185,6 +188,9 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 }
 
 void c64_process_destroy(c64_process *p) {
+#ifdef __linux__
+	c64_peer_vm_destroy(p);
+#endif
 	c64_vma_destroy_all(p);
 	for (unsigned i = 0; i < p->jit_pool_count; ++i) {
 		if (p->fork_pool_stale)

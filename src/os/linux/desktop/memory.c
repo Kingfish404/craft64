@@ -10,6 +10,7 @@
 #include <string.h>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
@@ -307,6 +308,67 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 	return true;
 }
 
+static bool grow_stack_down(c64_process *p, uint64_t page, c64_access access, bool *prot_fault) {
+	if (!p->vma_count)
+		return false;
+	size_t vi = c64_vma_find(p, page);
+	if (vi >= p->vma_count)
+		return false;
+	c64_vma *v = &p->vmas[vi];
+	if (!(v->fork_flags & C64_VMA_GROWSDOWN) || page >= v->start)
+		return false;
+	uint64_t max_stack = UINT64_C(8) << 20;
+#ifdef __linux__
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+		uint64_t lim = (uint64_t)rl.rlim_cur & ~UINT64_C(4095);
+		if (lim > UINT64_C(64) << 20)
+			lim = UINT64_C(64) << 20;
+		if (lim >= C64_PAGE_SIZE)
+			max_stack = lim;
+	}
+#endif
+	if (v->end - page > max_stack)
+		return false;
+	uint64_t floor = C64_PAGE_SIZE;
+	if (vi > 0 && p->vmas[vi - 1].end <= UINT64_MAX - C64_PAGE_SIZE) {
+		uint64_t prev_guard = p->vmas[vi - 1].end + C64_PAGE_SIZE;
+		if (prev_guard > floor)
+			floor = prev_guard;
+	}
+	if (page < floor)
+		return false;
+	if (!access_permitted(v->perm, access)) {
+		if (prot_fault)
+			*prot_fault = true;
+		return false;
+	}
+	uint64_t min_start = v->end > max_stack ? v->end - max_stack : floor;
+	if (min_start < floor)
+		min_start = floor;
+	uint64_t grow_start = page & ~(UINT64_C(0x10000) - 1u);
+	if (grow_start < min_start)
+		grow_start = min_start;
+	if (grow_start > page)
+		grow_start = page;
+	uint64_t grow_len = v->start - grow_start;
+	if (!grow_len || !c64_backing_fits(p->vm, grow_len, 0))
+		return false;
+	if (c64_exec_map(p->vm, (c64_guest_range){{grow_start}, {grow_len}}, v->perm) != C64_OK)
+		return false;
+	uint64_t mid = v->mapping_id ? v->mapping_id : p->vm->mapping_epoch;
+	size_t pos = c64_page_position(p->vm, grow_start / C64_PAGE_SIZE);
+	for (size_t k = 0; k < grow_len / C64_PAGE_SIZE; ++k) {
+		c64_page *pg = p->vm->pages[pos + k];
+		pg->anon_id = mid;
+		pg->dont_fork = (v->fork_flags & C64_FORK_DONTFORK) != 0;
+		pg->wipe_on_fork = (v->fork_flags & C64_FORK_WIPEONFORK) != 0;
+	}
+	v->start = grow_start;
+	p->vma_total_bytes += grow_len;
+	return true;
+}
+
 bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, bool *prot_fault,
 							bool *bus_fault) {
 	if (prot_fault)
@@ -368,6 +430,8 @@ bool c64_sparse_demand_fault(c64_process *p, uint64_t addr, c64_access access, b
 			}
 		}
 	}
+	if (!ok && (!prot_fault || !*prot_fault))
+		ok = grow_stack_down(p, page, access, prot_fault);
 	c64_gate_release(p);
 	return ok;
 }

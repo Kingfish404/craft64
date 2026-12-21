@@ -89,7 +89,8 @@ typedef struct {
 
 enum {
 	C64_FORK_DONTFORK = 1u,
-	C64_FORK_WIPEONFORK = 2u
+	C64_FORK_WIPEONFORK = 2u,
+	C64_VMA_GROWSDOWN = 4u
 };
 
 typedef struct {
@@ -146,6 +147,7 @@ struct c64_process {
 	c64_report_view thread_failure;
 	c64_engine *engine;
 	c64_vm *vm;
+	void *vm_meta;
 	int root;        /* Borrowed root directory descriptor or -1. */
 	int exe_fd;      /* Borrowed read-only executable descriptor or -1. */
 	const char *exe_path;

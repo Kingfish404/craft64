@@ -5,6 +5,7 @@
 #include "test.h"
 #include "core/vm/vm.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
@@ -462,4 +463,47 @@ void c64_test_vm(void) {
 		c64_vm_destroy(wv2);
 	}
 	c64_vm_destroy(wv);
+
+	c64_test_begin("36-bit biased 64 GiB Direct-VA aperture and anon_mmap promotion");
+	C64_CHECK(c64_aperture_bits_from_flags(C64_DIRECT_VA) == 35u);
+	C64_CHECK(c64_aperture_bits_from_flags(C64_DIRECT_VA | C64_WIDE_APERTURE) == 42u);
+	C64_CHECK(c64_aperture_bits_from_flags(C64_DIRECT_VA | C64_BIASED | C64_WIDE_APERTURE) == 36u);
+	C64_CHECK(c64_aperture_from_flags(C64_DIRECT_VA | C64_BIASED | C64_WIDE_APERTURE) ==
+				C64_MID_APERTURE_SIZE);
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+	{
+		const char *saved_env = getenv("CRAFT64_TEST_WIDE_VA");
+		char saved_buf[32] = {0};
+		bool had_env = saved_env != nullptr;
+		if (had_env)
+			snprintf(saved_buf, sizeof(saved_buf), "%s", saved_env);
+		setenv("CRAFT64_TEST_WIDE_VA", "36", 1);
+		c64_vm *mv = nullptr;
+		C64_REQUIRE(c64_vm_create(48, &mv) == C64_OK);
+		/* Map a 64 KiB slim anonymous stack right below Darwin commpage (64 GiB - 128 KiB). */
+		c64_guest_range dstack = {{UINT64_C(0x0000000ffffe0000)}, {65536}};
+		C64_REQUIRE(c64_vm_map_zero_slim(mv, dstack, C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_REQUIRE(c64_vm_write(mv, dstack.start.value + 4096, bytes, 8, nullptr) == C64_OK);
+		c64_direct_open(mv, C64_VA_AUTO);
+		if (mv->direct.mapping && (mv->direct.flags & C64_WIDE_APERTURE) &&
+			(mv->direct.flags & C64_BIASED)) {
+			C64_CHECK(c64_vm_aperture_bits(mv) == 36u);
+			C64_CHECK(!(mv->direct.flags & C64_INDEX_GUARD));
+			C64_CHECK(!mv->has_high_va);
+			c64_page *dp = c64_translate_page(mv, (dstack.start.value + 4096) >> 12);
+			C64_REQUIRE(dp && !dp->anon_mmap && !dp->shared_host);
+			uint8_t *direct_ptr = (uint8_t *)(mv->direct.bias + dstack.start.value + 4096);
+			C64_CHECK(!memcmp(direct_ptr, bytes, 8));
+			direct_ptr[0] ^= 0xffu;
+			memset(out, 0, sizeof(out));
+			C64_CHECK(c64_vm_read(mv, dstack.start.value + 4096, out, 8, nullptr) == C64_OK &&
+						out[0] == (uint8_t)(bytes[0] ^ 0xffu));
+		}
+		c64_vm_destroy(mv);
+		if (had_env)
+			setenv("CRAFT64_TEST_WIDE_VA", saved_buf, 1);
+		else
+			unsetenv("CRAFT64_TEST_WIDE_VA");
+	}
+#endif
 }

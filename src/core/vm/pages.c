@@ -227,6 +227,7 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	copy->exec_map_epoch = source->exec_map_epoch;
 	copy->has_high_va = __atomic_load_n(&source->has_high_va, __ATOMIC_ACQUIRE);
 	copy->prefer_wide_aperture = source->prefer_wide_aperture;
+	copy->prefer_64g_aperture = source->prefer_64g_aperture;
 	copy->thunk_hooks = __atomic_load_n(&source->thunk_hooks, __ATOMIC_ACQUIRE);
 	copy->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
 	if (copy->thunk_hooks && copy->thunk_hooks->clone_thunks)

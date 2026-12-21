@@ -330,6 +330,10 @@ static int64_t identity(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 			if (a[1] || a[2] || a[3] || a[4])
 				return -EINVAL;
 			return (int64_t)__atomic_load_n(&p->mdwe_flags, __ATOMIC_ACQUIRE);
+		case 54: /* PR_PAC_RESET_KEYS */
+		case 60: /* PR_PAC_SET_ENABLED_KEYS */
+		case 61: /* PR_PAC_GET_ENABLED_KEYS */
+			return 0;
 		case 56: /* PR_GET_TAGGED_ADDR_CTRL */
 			return 0;
 		case 55: /* PR_SET_TAGGED_ADDR_CTRL */

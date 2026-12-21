@@ -610,7 +610,10 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 				p->vm->pages[pos + i]->wipe_on_fork = true;
 		}
 	}
-	uint8_t vma_ff = is_droppable ? C64_FORK_WIPEONFORK : 0;
+	uint8_t vma_ff = (uint8_t)((is_droppable ? C64_FORK_WIPEONFORK : 0u) |
+								((flags & MAP_GROWSDOWN_GUEST) && anon && !is_shared && !reserve
+									? C64_VMA_GROWSDOWN
+									: 0u));
 	(void)c64_vma_insert(p, addr, addr + size, (uint8_t)perm, 7, vma_ff, mid, vma_back, vma_off,
 						nullptr, false);
 	c64_vma_backing_release(vma_back);
@@ -618,6 +621,8 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 		c64_vm_unregister_libc_range(p->vm, addr, size);
 	if (file && (perm & C64_PERM_EXEC) && !reserve)
 		c64_vm_register_libc_elf(p->vm, file->host, addr, a[5], size);
+	if (p->desktop && !reserve && addr >= C64_APERTURE && addr < C64_MID_APERTURE_SIZE)
+		p->vm->prefer_64g_aperture = true;
 	if (!fixed && (!placed || size <= (UINT64_C(1) << 28)) && (!p->desktop || !a[0]) &&
 		(wrapped || addr + size > p->mmap_cursor) &&
 		(!p->desktop || addr + size <= ap))

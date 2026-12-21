@@ -96,6 +96,8 @@ c64_status c64_darwin_run(c64_engine *engine, const c64_macho_info *info,
 		return C64_ERR_ARGUMENT;
 	c64_darwin_config cfg = config ? *config : (c64_darwin_config){0};
 	c64_vm *vm = c64_engine_memory(engine);
+	vm->prefer_wide_aperture = true;
+	vm->prefer_64g_aperture = true;
 	darwin_stack_info stk = {0};
 	c64_status st = setup_darwin_stack(vm, &cfg, &stk);
 	if (st != C64_OK)

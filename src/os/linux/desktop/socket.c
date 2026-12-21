@@ -5,12 +5,64 @@
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/filter.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+/* Rewrite guest /proc/self/fd/N[...] (or /proc/<pid>/fd/N[...], /dev/fd/N[...])
+	AF_UNIX socket paths to reference the corresponding host descriptor. */
+static int64_t translate_unix_sockaddr(c64_desktop_call *c, struct sockaddr_storage *addr,
+										socklen_t *len) {
+	if (!addr || !len || *len <= (socklen_t)offsetof(struct sockaddr_un, sun_path) ||
+		addr->ss_family != AF_UNIX)
+		return 0;
+	struct sockaddr_un un;
+	memset(&un, 0, sizeof(un));
+	size_t copy = *len < (socklen_t)sizeof(un) ? (size_t)*len : sizeof(un);
+	memcpy(&un, addr, copy);
+	if (un.sun_path[0] == '\0')
+		return 0; /* Abstract namespace socket. */
+	size_t max_path = copy - offsetof(struct sockaddr_un, sun_path);
+	if (max_path > sizeof(un.sun_path))
+		max_path = sizeof(un.sun_path);
+	char path[sizeof(un.sun_path) + 1];
+	memcpy(path, un.sun_path, max_path);
+	path[max_path] = '\0';
+
+	const char *name = nullptr;
+	if (!strncmp(path, "/proc/self/fd/", 14)) {
+		name = path + 14;
+	} else if (!strncmp(path, "/proc/thread-self/fd/", 21)) {
+		name = path + 21;
+	} else if (!strncmp(path, "/dev/fd/", 8)) {
+		name = path + 8;
+	} else if (!strncmp(path, "/proc/", 6)) {
+		char prefix[64];
+		int plen = snprintf(prefix, sizeof(prefix), "/proc/%d/fd/", getpid());
+		if (plen > 0 && !strncmp(path, prefix, (size_t)plen))
+			name = path + plen;
+	}
+	if (!name || *name < '0' || *name > '9')
+		return 0;
+	char *end = nullptr;
+	unsigned long guest = strtoul(name, &end, 10);
+	if ((*end && *end != '/') || (*name == '0' && end - name > 1))
+		return -ENOENT;
+	int hfd = c64_desktop_fd(c, guest);
+	if (hfd < 0)
+		return -ENOENT;
+	int n = snprintf(un.sun_path, sizeof(un.sun_path), "/proc/self/fd/%d%s", hfd, end);
+	if (n < 0 || (size_t)n >= sizeof(un.sun_path))
+		return -ENAMETOOLONG;
+	memcpy(addr, &un, sizeof(un));
+	*len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)n + 1u);
+	return 0;
+}
 
 static int64_t attach_filter(c64_process *p, int fd, int optname, uint64_t ptr, uint64_t len) {
 	struct {
@@ -206,8 +258,13 @@ static int64_t message(c64_desktop_call *c, int fd, const uint64_t a[6], bool se
 	if (g.controllen > C64_IO_LIMIT || (send && g.namelen > sizeof(name)))
 		return -EINVAL;
 	socklen_t namelen = g.namelen < sizeof(name) ? g.namelen : sizeof(name);
-	if (send && g.name && !c64_desktop_read(p, g.name, &name, namelen))
-		return -EFAULT;
+	if (send && g.name) {
+		if (!c64_desktop_read(p, g.name, &name, namelen))
+			return -EFAULT;
+		int64_t tr = translate_unix_sockaddr(c, &name, &namelen);
+		if (tr < 0)
+			return tr;
+	}
 	struct iovec direct_iov[16];
 	size_t direct_cnt = 0;
 	bool use_direct = c64_desktop_direct_iov_prepare(p, g.iov, g.iovlen, !send, direct_iov, &direct_cnt);
@@ -377,8 +434,13 @@ static int64_t socket_io(c64_desktop_call *c, uint64_t nr, int fd, const uint64_
 		if (length > sizeof(addr))
 			return -EINVAL;
 		n = (socklen_t)length;
-		if (address && !c64_desktop_read(p, address, &addr, n))
-			return -EFAULT;
+		if (address) {
+			if (!c64_desktop_read(p, address, &addr, n))
+				return -EFAULT;
+			int64_t tr = translate_unix_sockaddr(c, &addr, &n);
+			if (tr < 0)
+				return tr;
+		}
 	} else if (address && !c64_desktop_read(p, length, &n, sizeof(n)))
 		return -EFAULT;
 	if ((int32_t)n < 0)

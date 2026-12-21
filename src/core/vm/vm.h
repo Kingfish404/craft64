@@ -50,6 +50,8 @@ struct c64_vm {
 	bool has_high_va;
 	bool async_signals;
 	bool prefer_wide_aperture;
+	bool prefer_64g_aperture;
+	bool mid_aperture_tried;
 	uint32_t shared_ino_counts[2048] C64_MEMBER_GUARDED_BY(lock);
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);

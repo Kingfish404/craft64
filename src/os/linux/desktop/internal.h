@@ -142,6 +142,13 @@ int c64_desktop_gather(c64_process *p, c64_ipc_payload *io, uint64_t addr, uint6
 int c64_desktop_scatter(c64_process *p, const c64_ipc_payload *io, size_t size);
 int64_t c64_desktop_fd_pair(c64_process *p, int fds[2], uint64_t addr, bool cloexec);
 
+/* Cross-process guest VM read/write (peer_vm.c). */
+void c64_peer_vm_publish(c64_process *p);
+void c64_peer_vm_destroy(c64_process *p);
+int64_t c64_desktop_peer_vm_rw(c64_process *p, pid_t target_pid, uint64_t liov_va,
+								uint64_t liov_cnt, uint64_t riov_va, uint64_t riov_cnt,
+								bool is_write);
+
 /* Heterogeneous x86 runner delegation helpers (x86_dispatch.c). */
 typedef enum {
 	C64_ELF_OTHER = 0,

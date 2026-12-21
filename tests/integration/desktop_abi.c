@@ -10,6 +10,7 @@
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,15 @@
 #endif
 #ifndef PR_SVE_VL_INHERIT
 #define PR_SVE_VL_INHERIT 0x20000
+#endif
+#ifndef PR_PAC_RESET_KEYS
+#define PR_PAC_RESET_KEYS 54
+#endif
+#ifndef PR_PAC_SET_ENABLED_KEYS
+#define PR_PAC_SET_ENABLED_KEYS 60
+#endif
+#ifndef PR_PAC_GET_ENABLED_KEYS
+#define PR_PAC_GET_ENABLED_KEYS 61
 #endif
 #ifndef SO_PASSPIDFD
 #define SO_PASSPIDFD 76
@@ -1025,6 +1035,150 @@ static int check_baseline_caps(void) {
 	return 0;
 }
 
+static void test_darling_abi_compat(void) {
+	/* 1. AArch64 PAC prctl controls (used by Darling mldr). */
+	assert(prctl(PR_PAC_RESET_KEYS, 0, 0, 0, 0) == 0);
+	assert(prctl(PR_PAC_SET_ENABLED_KEYS, 0, 0, 0, 0) == 0);
+	assert(prctl(PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0) == 0);
+
+	/* 2. MAP_GROWSDOWN downward stack expansion + guard page above lower VMA. */
+	size_t arena_sz = 256u * 1024u;
+	uint8_t *arena =
+		mmap(NULL, arena_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(arena != MAP_FAILED);
+	/* Keep bottom 4 KiB mapped as a floor sentinel, unmap middle, map top 64 KiB GROWSDOWN. */
+	assert(munmap(arena + 4096u, arena_sz - 4096u) == 0);
+	uint8_t *stack_init = mmap(arena + arena_sz - 65536u, 65536u, PROT_READ | PROT_WRITE,
+								MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0);
+	assert(stack_init == arena + arena_sz - 65536u);
+	/* Fault downward 8 KiB and 96 KiB below initial start; verify zero-init & R/W. */
+	volatile uint8_t *p1 = stack_init - 8192u;
+	assert(*p1 == 0u);
+	*p1 = 0x5au;
+	assert(*p1 == 0x5au);
+	volatile uint8_t *p2 = stack_init - 98304u;
+	assert(*p2 == 0u);
+	*p2 = 0xa5u;
+	assert(*p2 == 0xa5u);
+	/* Touching the 4 KiB guard page right above the lower floor VMA must SIGSEGV. */
+	struct sigaction sa_segv = {0}, old_segv = {0};
+	sa_segv.sa_sigaction = bus_handler;
+	sa_segv.sa_flags = SA_SIGINFO;
+	assert(sigaction(SIGSEGV, &sa_segv, &old_segv) == 0);
+	bus_sig = 0;
+	if (sigsetjmp(bus_jmp, 1) == 0) {
+		volatile uint8_t guard = *(volatile uint8_t *)(arena + 4096u);
+		(void)guard;
+		assert(!"guard page below MAP_GROWSDOWN should fault");
+	}
+	assert(bus_sig == SIGSEGV);
+	assert(sigaction(SIGSEGV, &old_segv, NULL) == 0);
+	assert(munmap(arena, arena_sz) == 0);
+
+	/* 3. AF_UNIX bind/connect via /proc/self/fd/<dirfd>/<name> (Darling shellspawn.sock). */
+	char dir_tmpl[] = "/tmp/c64-uxfd-XXXXXX";
+	char *dir = mkdtemp(dir_tmpl);
+	assert(dir != NULL);
+	int raw_dfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	assert(raw_dfd >= 0);
+	int dfd = dup2(raw_dfd, 60);
+	assert(dfd == 60);
+	close(raw_dfd);
+	int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int cli = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	assert(srv >= 0 && cli >= 0);
+	struct sockaddr_un un = {0};
+	un.sun_family = AF_UNIX;
+	int slen = snprintf(un.sun_path, sizeof(un.sun_path), "/proc/self/fd/%d/s.sock", dfd);
+	assert(slen > 0 && (size_t)slen < sizeof(un.sun_path));
+	socklen_t ulen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)slen + 1u);
+	assert(bind(srv, (struct sockaddr *)&un, ulen) == 0);
+	assert(listen(srv, 4) == 0);
+	assert(connect(cli, (struct sockaddr *)&un, ulen) == 0);
+	int acc = accept(srv, NULL, NULL);
+	assert(acc >= 0);
+	assert(write(cli, "DARL", 4) == 4);
+	char ubuf[4] = {0};
+	assert(read(acc, ubuf, 4) == 4 && memcmp(ubuf, "DARL", 4) == 0);
+	close(acc);
+	close(cli);
+	close(srv);
+	close(dfd);
+	char sock_path[128];
+	snprintf(sock_path, sizeof(sock_path), "%s/s.sock", dir);
+	unlink(sock_path);
+	rmdir(dir);
+
+	/* 4. Cross-process process_vm_readv / process_vm_writev (Direct-VA + high-VA). */
+	int c2p[2], p2c[2];
+	assert(pipe(c2p) == 0 && pipe(p2c) == 0);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (child == 0) {
+		close(c2p[0]);
+		close(p2c[1]);
+		char *lo = mmap(NULL, 8192u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		assert(lo != MAP_FAILED);
+		memcpy(lo + 128u, "LOW_INIT_MAGIC!", 15);
+		char *hi = mmap((void *)(uintptr_t)0x0000000ffffd0000ULL, 65536u, PROT_READ | PROT_WRITE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+		uint64_t hi_va = 0;
+		if (hi != MAP_FAILED) {
+			memcpy(hi + 4096u + 64u, "HI_INIT_DARLING", 15);
+			hi_va = (uint64_t)(uintptr_t)(hi + 4096u + 64u);
+		}
+		uint64_t msg[2] = {(uint64_t)(uintptr_t)(lo + 128u), hi_va};
+		assert(write(c2p[1], msg, sizeof(msg)) == (ssize_t)sizeof(msg));
+		char go = 0;
+		assert(read(p2c[0], &go, 1) == 1 && (go == 'W' || go == 'S'));
+		if (go == 'W') {
+			assert(memcmp(lo + 128u, "LOW_PEER_WRITE!", 15) == 0);
+			if (hi_va)
+				assert(memcmp(hi + 4096u + 64u, "HI_PEER_WRITTEN", 15) == 0);
+		}
+		_exit(0);
+	}
+	close(c2p[1]);
+	close(p2c[0]);
+	uint64_t addrs[2] = {0, 0};
+	assert(read(c2p[0], addrs, sizeof(addrs)) == (ssize_t)sizeof(addrs));
+	char rbuf[16] = {0};
+	struct iovec liov = {.iov_base = rbuf, .iov_len = 15};
+	struct iovec riov = {.iov_base = (void *)(uintptr_t)addrs[0], .iov_len = 15};
+	errno = 0;
+	long prc = syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL);
+	if (prc == 15) {
+		assert(memcmp(rbuf, "LOW_INIT_MAGIC!", 15) == 0);
+		/* Second read exercises the thread-local peer VM + page TLB fast path. */
+		memset(rbuf, 0, sizeof(rbuf));
+		assert(syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL) == 15);
+		assert(memcmp(rbuf, "LOW_INIT_MAGIC!", 15) == 0);
+		struct iovec wiov = {.iov_base = (void *)"LOW_PEER_WRITE!", .iov_len = 15};
+		assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+		if (addrs[1]) {
+			memset(rbuf, 0, sizeof(rbuf));
+			riov.iov_base = (void *)(uintptr_t)addrs[1];
+			assert(syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL) == 15);
+			assert(memcmp(rbuf, "HI_INIT_DARLING", 15) == 0);
+			wiov.iov_base = (void *)"HI_PEER_WRITTEN";
+			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+		}
+		assert(write(p2c[1], "W", 1) == 1);
+	} else {
+		/* qemu-riscv64 linux-user returns ENOSYS for host process_vm_readv. */
+		assert(prc == -1 && errno == ENOSYS);
+		assert(write(p2c[1], "S", 1) == 1);
+	}
+	close(c2p[0]);
+	close(p2c[1]);
+	int st = 0;
+	assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	/* Nonexistent PID must fail with ESRCH. */
+	errno = 0;
+	assert(syscall(SYS_process_vm_readv, (pid_t)9999999, &liov, 1UL, &riov, 1UL, 0UL) == -1 &&
+			errno == ESRCH);
+}
+
 int main(int argc, char **argv) {
 	if (argc == 2 && !strcmp(argv[1], "spawn-child")) {
 		const char *execfn = (const char *)getauxval(AT_EXECFN);
@@ -1051,6 +1205,7 @@ int main(int argc, char **argv) {
 	test_signal_esr_brk_badframe();
 	test_posix_spawn(argv[0]);
 	test_ipc_procfs_auxv_xattr_pidfd(argv[0]);
+	test_darling_abi_compat();
 	puts("Desktop Linux ABI regressions passed");
 	return 0;
 }

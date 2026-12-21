@@ -345,7 +345,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			pthread_mutex_unlock(&p->thread_lock);
 		}
 		if (!is_self)
-			return -ENOSYS;
+			return c64_desktop_peer_vm_rw(p, target_pid, a[1], a[2], a[3], a[4], nr == 271);
 		typedef struct {
 			uint64_t base, len;
 		} vm_iov;
