@@ -18,4 +18,7 @@ typedef struct {
 static inline size_t c64_arena_mark(const c64_arena *arena) { return arena->used; }
 static inline void c64_arena_reset(c64_arena *arena) { arena->used = 0; }
 
+void *c64_host_scratch_push(size_t bytes, size_t *mark);
+void c64_host_scratch_pop(void *ptr, size_t mark);
+
 #endif

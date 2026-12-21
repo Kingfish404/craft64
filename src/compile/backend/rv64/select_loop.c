@@ -544,6 +544,29 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		any non-zero upper lane intact, which would replay forever at entry. */
 	if (counted || rv_has(e, C64_FAST_FP))
 		sfp_live_in |= sfp_loads & sfp_read;
+	if (!e->art->key.exact && rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ)) {
+		bool no_hi_guard = true;
+		for (uint32_t i = 0; i < u->count; ++i)
+			if (u->ops[i].tag == C64_IR_LOAD || u->ops[i].tag == C64_IR_STORE ||
+				u->ops[i].tag == C64_IR_SIDE_EXIT) {
+				no_hi_guard = false;
+				break;
+			}
+		for (uint32_t i = 0; no_hi_guard && u->vector_prefix && i < u->instructions; ++i) {
+			if (u->origins[i].opcode != C64_OP_SIMD)
+				continue;
+			c64_helper h;
+			if (!c64_helper_classify(u->origins[i].word, &h) || h.count ||
+				!rv_v_scalar_fp_form(&h) ||
+				((h.effects.read_state | h.effects.write_state) & (C64_H_MEM | C64_H_FPCR)) ||
+				!rv_sfp_batchable(h.id)) {
+				no_hi_guard = false;
+				break;
+			}
+		}
+		if (no_hi_guard)
+			sfp_live_in |= sfp_uncond_written;
+	}
 	uint32_t f_pin = sfp_uncond_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
 	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
 	if (f_pin || f_ro)
@@ -575,7 +598,7 @@ void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 			continue;
 		uint64_t v = p->imm;
 		unsigned cost = rv_li_cost(e, v);
-		if (cost < 2u)
+		if (cost < 1u || (cost == 1u && (v == 0 || e->locations[p->dst - 1] != 0)))
 			continue;
 		if (e->page_base_live && e->page_base_reg) {
 			int64_t diff = (int64_t)(v - e->page_base_hi);

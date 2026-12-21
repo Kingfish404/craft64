@@ -19,20 +19,66 @@ static bool full_double_op(const c64_helper *h) {
 	return h->id >= C64_H_VFADD && h->id <= C64_H_VFMLS && h->size == 8 && h->length == 16;
 }
 
-static void pointer_guard(rv_emitter *e, uint32_t check, unsigned mask, unsigned shift) {
+/* When loading a spilled guest pointer for a non-loop entry guard, load it
+	directly into its first C64_IR_IMPORT destination register if that scratch
+	register is untouched before the import, eliminating a duplicate context load. */
+static unsigned guard_preload_reg(rv_emitter *e, const c64_ir *u, unsigned g, bool allow_preload,
+								uint32_t *used_regs) {
+	if (!allow_preload || !u || e->art->host[g])
+		return 0;
+	for (uint32_t i = 0; i < u->count; ++i) {
+		const c64_ir_op *p = &u->ops[i];
+		if (p->tag == C64_IR_SIDE_EXIT || e->diamond_join[p->origin])
+			return 0;
+		if (p->tag == C64_IR_WRITE && p->reg == g)
+			return 0;
+		if (p->tag == C64_IR_IMPORT && p->reg == g && p->type == C64_I64 && p->dst &&
+			!e->omit[p->dst - 1]) {
+			int loc = e->locations[p->dst - 1];
+			if (loc <= 0)
+				return 0;
+			unsigned r = (unsigned)loc;
+			bool safe_scratch = (r == R_A7 && rv_has(e, C64_ZBA)) ||
+								(r == R_T3 && rv_skip_budget(e));
+			if (!safe_scratch || (*used_regs & (UINT32_C(1) << r)))
+				return 0;
+			if (r == e->generation_reg || r == e->bias_reg || r == e->loop_flag_sreg ||
+				r == e->page_base_reg)
+				return 0;
+			for (unsigned k = 0; k < e->loop_const_count; ++k)
+				if (e->loop_const[k].reg == r)
+					return 0;
+			for (uint32_t j = 0; j < i; ++j)
+				if (u->ops[j].dst && !e->omit[u->ops[j].dst - 1] &&
+					e->locations[u->ops[j].dst - 1] == (int)r)
+					return 0;
+			for (uint32_t o = 0; u->vector_prefix && o < p->origin; ++o)
+				if (u->origins[o].opcode == C64_OP_SIMD)
+					return 0;
+			*used_regs |= UINT32_C(1) << r;
+			e->preloaded_import[p->dst - 1] = true;
+			return r;
+		}
+	}
+	return 0;
+}
+
+static void pointer_guard(rv_emitter *e, const c64_ir *u, uint32_t check, unsigned mask,
+						unsigned shift, bool allow_preload, uint32_t *preloaded_regs) {
 	unsigned combined = 0;
 	for (unsigned g = 0; g < 32; ++g) {
 		if (!(check & (UINT32_C(1) << g)))
 			continue;
 		unsigned r = e->art->host[g];
 		if (!r) {
-			unsigned dst = combined ? R_T1 : R_T0;
+			unsigned pr = guard_preload_reg(e, u, g, allow_preload, preloaded_regs);
+			unsigned dst = pr ? pr : (combined ? R_T1 : R_T0);
 			rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), (int)g * 8));
-			if (!combined) {
+			if (!combined && !pr) {
 				combined = R_T0;
 				continue;
 			}
-			r = R_T1;
+			r = dst;
 		}
 		if (combined) {
 			rv_alu(e, R_T0, 6, combined, r, 0);
@@ -166,20 +212,20 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 	unsigned n = 0;
 	const unsigned bits = rv_aperture_bits(e);
 	if (words) {
-		pointer_guard(e, words, 0, 31);
+		pointer_guard(e, u, words, 0, 31, false, nullptr);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
 	if (aligned) {
 		rv_li(e, R_T2, (UINT64_MAX << bits) | 7u);
-		pointer_guard(e, aligned, R_T2, 0);
+		pointer_guard(e, u, aligned, R_T2, 0, false, nullptr);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
 	if (scaled) {
-		pointer_guard(e, scaled, 0, bits - shift);
+		pointer_guard(e, u, scaled, 0, bits - shift, false, nullptr);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
 	if (check & ~(aligned | scaled)) {
-		pointer_guard(e, check & ~(aligned | scaled), 0, bits);
+		pointer_guard(e, u, check & ~(aligned | scaled), 0, bits, false, nullptr);
 		exits[n++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
 	e->checked_gpr |= ((check | scaled) & ~written) | advancing;
@@ -345,7 +391,7 @@ static unsigned vector_q_align_guards(rv_emitter *e, const c64_ir *u, uint32_t v
 	if (!aligned)
 		return 0;
 	rv_li(e, R_T2, elem - 1u);
-	pointer_guard(e, aligned, R_T2, 0);
+	pointer_guard(e, u, aligned, R_T2, 0, false, nullptr);
 	exits[0] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	return 1;
 }
@@ -435,7 +481,7 @@ static unsigned vector_q_range_guards(rv_emitter *e, const c64_ir *u, bool self,
 	for (unsigned g = 0; g < 31; ++g) {
 		if (!q_ops[g])
 			continue;
-		if (self ? (q_ops[g] < 2u) : (q_ops[g] < 4u && stores[g] < 2u))
+		if (self ? (q_ops[g] < 2u) : (q_ops[g] < 4u))
 			continue;
 		if (min_lo[g] < -2048 || max_hi[g] > 2047 || max_hi[g] - min_lo[g] > 4095)
 			continue;
@@ -814,27 +860,55 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	}
 	for (unsigned pass = 0; pass < (self ? 2u : 1u); ++pass) {
 		if (!pass && self && e->loop_f_pin) {
-			uint64_t m = e->loop_f_pin;
-			bool any = false;
-			while (m) {
-				unsigned q = (unsigned)__builtin_ctzll(m);
-				m &= m - 1u;
-				int off = (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));
-				bool dbl = (e->loop_f_double & (UINT32_C(1) << q)) != 0;
-				unsigned dst = any ? R_T1 : R_T0;
-				rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), off + 8));
-				if (any)
-					rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
-				any = true;
-				if (!dbl) {
-					rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), off + 4));
-					rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+			bool skip_hi_check = false;
+			if (!e->art->key.exact && rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) &&
+				e->fpcr_checked) {
+				skip_hi_check = true;
+				for (uint32_t i = 0; i < u->count; ++i)
+					if (u->ops[i].tag == C64_IR_LOAD || u->ops[i].tag == C64_IR_STORE ||
+						u->ops[i].tag == C64_IR_SIDE_EXIT) {
+						skip_hi_check = false;
+						break;
+					}
+				for (uint32_t i = 0; skip_hi_check && u->vector_prefix && i < u->instructions; ++i) {
+					if (u->origins[i].opcode != C64_OP_SIMD)
+						continue;
+					c64_helper h;
+					if (!c64_helper_classify(u->origins[i].word, &h) || h.count ||
+						!rv_v_scalar_fp_form(&h) ||
+						((h.effects.read_state | h.effects.write_state) & C64_H_MEM) ||
+						!rv_sfp_batchable(h.id)) {
+						skip_hi_check = false;
+						break;
+					}
 				}
 			}
-			if (any)
-				exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			if (!skip_hi_check) {
+				uint64_t m = e->loop_f_pin;
+				bool any = false;
+				while (m) {
+					unsigned q = (unsigned)__builtin_ctzll(m);
+					m &= m - 1u;
+					int off = (int)(offsetof(c64_guest_context, v) + q * sizeof(c64_vector128));
+					bool dbl = (e->loop_f_double & (UINT32_C(1) << q)) != 0;
+					unsigned dst = any ? R_T1 : R_T0;
+					rv_put(e, rv_i(RV_LOAD, dst, 3, rv_ctx(e), off + 8));
+					if (any)
+						rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+					any = true;
+					if (!dbl) {
+						rv_put(e, rv_i(RV_LOAD, R_T1, 6, rv_ctx(e), off + 4));
+						rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+					}
+				}
+				if (any) {
+					exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+					++e->fp_entry_guards;
+				}
+			}
 		}
-		if (!pass && self && u->vector_prefix && rv_has(e, C64_GUARD) && !e->art->key.exact) {
+		if (!pass && self && u->vector_prefix && rv_has(e, C64_GUARD) && !e->art->key.exact &&
+			!e->fpcr_checked) {
 			bool reads_fpcr = false, writes_fpcr = false;
 			for (uint32_t i = 0; i < u->instructions; ++i) {
 				if (u->origins[i].opcode != C64_OP_SIMD)
@@ -850,6 +924,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			}
 			if (reads_fpcr && !writes_fpcr) {
 				exits[count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
+				++e->fp_entry_guards;
 				e->fpcr_checked = true;
 			}
 		}
@@ -868,31 +943,33 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		uint32_t check = !self ? pointers
 								: (pointers & (pass ? (written & ~loop_proven)
 													: (~written | loop_proven)));
+		uint32_t preloaded_regs = 0;
+		bool allow_preload = !self && !e->art->key.exact;
 		uint32_t natural = check & e->aligned_bases;
 		if (natural) {
 			rv_li(e, R_T2, (UINT64_MAX << rv_aperture_bits(e)) | (e->alignment - 1u));
-			pointer_guard(e, natural, R_T2, 0);
+			pointer_guard(e, u, natural, R_T2, 0, allow_preload, &preloaded_regs);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		uint32_t small_c = (!pass ? (check & small_idx) : 0u);
 		if (small_c) {
-			pointer_guard(e, small_c, 0, 12);
+			pointer_guard(e, u, small_c, 0, 12, allow_preload, &preloaded_regs);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		uint32_t sxtw_c = check & sxtw_idx & ~small_c;
 		if (sxtw_c) {
-			pointer_guard(e, sxtw_c, 0, 31);
+			pointer_guard(e, u, sxtw_c, 0, 31, allow_preload, &preloaded_regs);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		check &= ~(natural | small_c | sxtw_c);
 		uint32_t scaled = check & scaled_idx;
 		if (scaled) {
-			pointer_guard(e, scaled, 0, 32);
+			pointer_guard(e, u, scaled, 0, 32, allow_preload, &preloaded_regs);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		check &= ~scaled;
 		if (check) {
-			pointer_guard(e, check, 0, rv_aperture_bits(e));
+			pointer_guard(e, u, check, 0, rv_aperture_bits(e), allow_preload, &preloaded_regs);
 			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		}
 		if ((self && pass) || (!self && !pass))
@@ -911,7 +988,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 }
 
 void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
-	if (!e->chain || u->vector_prefix || !rv_has(e, C64_DIRECT_VA) || rv_has(e, C64_BIASED) ||
+	if (!e->chain || !rv_has(e, C64_DIRECT_VA) || rv_has(e, C64_BIASED) ||
 		!rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || e->art->key.exact)
 		return;
 	uint64_t pages[8] = {0};
@@ -954,9 +1031,9 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 			best = counts[k];
 			best_hi = pages[k];
 		}
-	if (best < (is_self_loop ? 1u : 3u))
+	if (best < (is_self_loop ? 1u : 2u))
 		return;
-	bool clobbers_a2 = is_self_loop && u->term.tag == C64_CONDITIONAL && !e->fused;
+	bool clobbers_a2 = u->vector_prefix || (is_self_loop && u->term.tag == C64_CONDITIONAL && !e->fused);
 	for (uint32_t i = 0; !clobbers_a2 && i < u->count; ++i) {
 		const c64_ir_op *p = &u->ops[i];
 		if ((p->dst && e->omit[p->dst - 1]) || e->dead_flags[i])

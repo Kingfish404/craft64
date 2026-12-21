@@ -239,9 +239,12 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 	if (target) {
 		intptr_t delta = (intptr_t)target - (intptr_t)jump_rx;
 		if (delta >= -1048576 && delta <= 1048574 && !(delta & 1)) {
-			unsigned rd = (l->orig_word >> 7) & 31u;
+			unsigned rd = (l->orig_word & 127u) == RV_JAL ? ((l->orig_word >> 7) & 31u) : 0u;
 			uint32_t w = rv_j(rd, (int)delta);
 			if (w) {
+				if ((l->meta & C64_LINK_PATCHED) &&
+					__atomic_load_n(jump_rw, __ATOMIC_RELAXED) == w)
+					return;
 				__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
 				j->icache_dirty = true;
 				l->meta |= C64_LINK_PATCHED;
@@ -455,11 +458,19 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
 		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
+			bool is_call = (l.address / 4u + 5u < a->word_count) &&
+							a->words[l.address / 4u + 5u] != rv_i(RV_JALR, 0, 0, R_T2, 0);
+			void *empty = j && j->trampoline.base
+							? (uint8_t *)j->trampoline.base + j->ras_offset +
+								(is_call ? RV_PIC_CALL_EMPTY : 0)
+							: nullptr;
 			*cell = (c64_bound_link){.count = ar_id == C64_LINK_NO_ARENA ? 8u : 0u,
+									.entry = empty,
 									.pc = 1,
+									.fixed_entry = empty,
 									.miss = (void *)(uintptr_t)1,
 									.arena_id = ar_id,
-									.meta = C64_LINK_IS_PIC};
+									.meta = C64_LINK_IS_PIC | (is_call ? C64_LINK_IS_CALL : 0u)};
 			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
 			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);

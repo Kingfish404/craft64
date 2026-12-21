@@ -60,6 +60,21 @@ void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page)
 	c64_vm_bump_code_epoch_kind(vm, first_page, last_page, true);
 }
 
+void c64_vm_invalidate_all_code(c64_vm *vm) {
+	while (__atomic_exchange_n(&vm->static_code_inval_lock, 1u, __ATOMIC_ACQUIRE))
+		;
+	uint64_t snext = __atomic_load_n(&vm->static_code_epoch, __ATOMIC_RELAXED) +
+					C64_STATIC_INVAL_SLOTS + 1u;
+	__atomic_store_n(&vm->static_code_epoch, snext, __ATOMIC_RELEASE);
+	__atomic_store_n(&vm->static_code_inval_lock, 0u, __ATOMIC_RELEASE);
+	while (__atomic_exchange_n(&vm->code_inval_lock, 1u, __ATOMIC_ACQUIRE))
+		;
+	uint64_t next = __atomic_load_n(&vm->code_epoch, __ATOMIC_RELAXED) +
+					C64_CODE_INVAL_SLOTS + 1u;
+	__atomic_store_n(&vm->code_epoch, next, __ATOMIC_RELEASE);
+	__atomic_store_n(&vm->code_inval_lock, 0u, __ATOMIC_RELEASE);
+}
+
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 	c64_page *p = page;
 	bool code = false, static_changed = false;
@@ -110,6 +125,8 @@ void c64_pages_free(c64_page *const *pages, size_t count) {
 	uint8_t *base = nullptr;
 	size_t bytes = 0;
 #endif
+	c64_page_slab *cur_slab = nullptr;
+	size_t slab_batch = 0;
 	for (size_t i = 0; i < count; ++i) {
 		c64_page *p = pages[i];
 		if (!p || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) != 0)
@@ -128,8 +145,22 @@ void c64_pages_free(c64_page *const *pages, size_t count) {
 			}
 		}
 #endif
-		free(p);
+		if (p->slab_owned) {
+			c64_page_slab *sl = p->slab;
+			if (sl == cur_slab) {
+				++slab_batch;
+			} else {
+				if (cur_slab && __atomic_sub_fetch(&cur_slab->live, slab_batch, __ATOMIC_ACQ_REL) == 0)
+					free(cur_slab);
+				cur_slab = sl;
+				slab_batch = 1;
+			}
+		} else {
+			free(p);
+		}
 	}
+	if (cur_slab && __atomic_sub_fetch(&cur_slab->live, slab_batch, __ATOMIC_ACQ_REL) == 0)
+		free(cur_slab);
 #ifdef __linux__
 	if (bytes)
 		munmap(base, bytes);
@@ -254,6 +285,9 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 		p->alias_next = nullptr;
 		p->direct_only = slim;
 		p->direct_borrowed = false;
+		p->slab_owned = false;
+		if (src->slab_owned)
+			p->slab = nullptr;
 		p->smc_tainted = src->smc_tainted;
 		p->heap_data = false;
 		p->anon_mmap = false;

@@ -49,6 +49,9 @@ struct c64_vm {
 	bool has_aliased C64_MEMBER_GUARDED_BY(lock);
 	bool has_high_va;
 	bool async_signals;
+	bool no_fault_sig;
+	bool has_fork_advice;
+	bool direct_has_memfd;
 	bool prefer_wide_aperture;
 	bool prefer_64g_aperture;
 	bool mid_aperture_tried;
@@ -81,11 +84,28 @@ bool c64_vm_strict_fp(const c64_vm *vm);
 void c64_vm_bump_code_epoch(c64_vm *vm, uint64_t first_page, uint64_t last_page);
 void c64_vm_bump_code_epoch_kind(c64_vm *vm, uint64_t first_page, uint64_t last_page,
 								bool affects_static);
+void c64_vm_invalidate_all_code(c64_vm *vm);
+typedef struct c64_page_slab {
+	size_t live;
+	alignas(c64_page) uint8_t storage[];
+} c64_page_slab;
 typedef struct {
 	uint64_t bytes, remaps;
 } c64_fork_copy;
+typedef struct {
+	uint64_t first, last;
+} c64_page_span;
+enum { C64_EXEC_PRESERVE_MAX = 32 };
+typedef struct {
+	c64_page_span exec_ranges[C64_EXEC_PRESERVE_MAX];
+	unsigned exec_count;
+	bool overflow;
+} c64_exec_preserve;
 bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy);
+bool c64_direct_vfork_child(c64_vm *vm);
+bool c64_direct_materialize_memfd(c64_vm *vm);
 bool c64_direct_transfer_exec(c64_vm *old_vm, c64_vm *new_vm);
+bool c64_direct_transfer_exec_ex(c64_vm *old_vm, c64_vm *new_vm, c64_exec_preserve *preserved);
 void c64_direct_unmap(c64_vm *vm, c64_guest_range range);
 static inline bool c64_page_shared(const c64_page *p) {
 	return !p->direct_only && !p->private_file && !p->anon_mmap && p->shared_host;

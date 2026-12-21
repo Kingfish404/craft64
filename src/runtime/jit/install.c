@@ -64,7 +64,15 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 		st = c64_block_fault_map_mapped(a, &block->rx, compressed ? off_map : nullptr, &block->faults);
 		if (st == C64_OK) {
 			block->key = c64_block_meta_from_key(&r->key);
-			block->kills_flags = a->kills_entry_flags;
+			bool kills = a->kills_entry_flags;
+			if (!kills && !e->jit->exact && !r->libc_thunk) {
+				bool allow_mem = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
+				c64_cfg_node dn = {0};
+				c64_jit_discover_ex(r, &dn, allow_mem);
+				kills = dn.kills_flags;
+			}
+			block->kills_flags = kills;
+			block->libc_thunk = r->libc_thunk;
 			block->page2_delta = page2_delta;
 		} else
 			c64_unpublish(&block->rx);

@@ -155,6 +155,7 @@ void c64_ir_fold(c64_ir *u) {
 		}
 	}
 	uint16_t cse[256] = {0};
+	uint16_t new_def[C64_IR_OPS];
 	uint32_t cse_floor = 0, last_origin = 0;
 	uint16_t count = 0, values = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
@@ -192,6 +193,18 @@ void c64_ir_fold(c64_ir *u) {
 			op.a = op.b = 0;
 		}
 		uint32_t keep = count;
+		if (op.tag == C64_IR_EXTEND && op.a && u->ops[left].tag == C64_IR_EXTEND &&
+			u->ops[left].a) {
+			if (u->ops[left].bits >= op.bits) {
+				uint32_t grand = new_def[u->ops[left].a - 1u];
+				if (op.bits <= c64_ir_width(u->ops[grand].type)) {
+					op.a = u->ops[left].a;
+					left = grand;
+				}
+			} else if (u->ops[left].mode == op.mode && op.type == u->ops[left].type) {
+				keep = left;
+			}
+		}
 		if (op.tag == C64_IR_OFFSET && op.a && u->ops[left].tag == C64_IR_OFFSET &&
 			op.type == u->ops[left].type) {
 			uint64_t sum = (u->ops[left].imm + op.imm) & c64_low_mask(c64_ir_width(op.type));
@@ -270,6 +283,7 @@ void c64_ir_fold(c64_ir *u) {
 			if (keep != count)
 				continue;
 			op.dst = ++values;
+			new_def[op.dst - 1u] = count;
 		}
 		if (cse_eligible) {
 			if (cse[h1] && h2 != h1)

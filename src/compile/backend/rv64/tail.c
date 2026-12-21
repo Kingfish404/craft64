@@ -219,6 +219,13 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 			return;
 		}
 		unsigned index = e->art->link_count++;
+		if (e->edge_flags) {
+			if (rv_has(e, C64_DEAD_TAKEN)) {
+				e->art->deferred_edges |= 1u << index;
+				e->edge_path[index].flag_op = e->flag_op;
+			} else
+				rv_defer_flags(e, &u->ops[e->flag_op]);
+		}
 		rv_capsule_transfer(e, false);
 		link_budget(e, index);
 		c64_direct_link *l = &e->art->links[index];
@@ -241,19 +248,18 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* c64_bound_link.pc (slot 0) */
 		uint32_t pic_miss0 = rv_edge(e, rv_b(1, R_T0, R_A1, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8)); /* c64_bound_link.entry (slot 0) */
-		uint32_t pic_check = rv_offset(e);
-		reject(e, &miss, 0, R_T2, 0); /* Unaligned guest PC 1 matches an empty tag. */
 		uint32_t pic_hit = rv_offset(e);
 		if (call)
 			emit_call(e, nullptr, false);
 		else
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
-		/* Slot 1 bimorphic check (4 insns, 0 stores on hit). */
+		/* Slot 1 bimorphic check (4 insns, 0 stores on hit). Empty slots hold
+			ras_exit (BR) or RV_PIC_CALL_EMPTY (BLR), so unaligned PC 1 safely misses. */
 		rv_bind(e, pic_miss0, rv_offset(e));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 32)); /* c64_bound_link.miss (slot 1 pc) */
 		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T2, R_A1, 0));
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 24)); /* c64_bound_link.fixed_entry (slot 1 entry) */
-		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_check);
+		rv_bind(e, rv_edge(e, rv_j(0, 0)), pic_hit);
 
 		/* Both slots missed: resolve target in chain table into R_T2. */
 		rv_bind(e, pic_miss1, rv_offset(e));
@@ -287,31 +293,6 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 	bind_misses(e, &miss);
 	rv_count(e, offsetof(c64_native_frame, chain_misses));
 	rv_tail_leave(e, kind, known, pc);
-}
-
-static bool is_nonneg32(const rv_emitter *e, c64_value v) {
-	if (!v)
-		return true;
-	const c64_ir *u = e->unit;
-	const c64_ir_op *d = &u->ops[u->definitions[v - 1]];
-	if (d->tag == C64_IR_IMPORT && d->type == C64_I32 &&
-		(e->nonneg32_guards & (UINT32_C(1) << d->reg)))
-		return true;
-	if (d->tag == C64_IR_CONST)
-		return d->imm <= INT32_MAX;
-	if (d->tag == C64_IR_LOAD)
-		return !d->mode && d->size <= 2;
-	if (d->tag == C64_IR_LSR)
-		return d->type == C64_I32 && d->imm >= 1;
-	if (d->tag == C64_IR_EXTEND)
-		return !d->mode && d->bits <= 31;
-	if (d->tag == C64_IR_AND && d->b) {
-		const c64_ir_op *k = &u->ops[u->definitions[d->b - 1]];
-		return k->tag == C64_IR_CONST && k->imm <= INT32_MAX;
-	}
-	if (d->tag == C64_IR_BITFIELD)
-		return d->mode == C64_FIELD_UNSIGNED && d->imm <= d->bits && (d->bits - d->imm) < 31;
-	return false;
 }
 
 static unsigned compare_input(rv_emitter *e, c64_value v, unsigned scratch, bool load, bool sign32) {
@@ -403,11 +384,11 @@ unsigned rv_tail_compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition c
 	if (sign32) {
 		bool a_const = (load || e->edge_flags) && !e->locations[p->a - 1];
 		bool b_const = b_neg_const || ((load || e->edge_flags) && !e->locations[p->b - 1]);
-		if (a && !a_const && !is_nonneg32(e, p->a) && !a_sign) {
+		if (a && !a_const && !rv_is_nonneg32(e, p->a) && !a_sign) {
 			rv_extend(e, R_T0, a, 32, true);
 			a = R_T0;
 		}
-		if (b && !b_const && !is_nonneg32(e, p->b) && !b_sign) {
+		if (b && !b_const && !rv_is_nonneg32(e, p->b) && !b_sign) {
 			rv_extend(e, R_T1, b, 32, true);
 			b = R_T1;
 		}

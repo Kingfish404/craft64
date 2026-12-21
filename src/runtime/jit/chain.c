@@ -1,3 +1,4 @@
+#include "core/base/arena.h"
 #include "runtime/jit/arena.h"
 #include "runtime/jit/jit.h"
 #include "runtime/jit/shared_rx.h"
@@ -119,11 +120,15 @@ void c64_chain_destroy(c64_jit *j) {
 	j->pic_log_len = 0;
 }
 
-static void reset_pic(c64_bound_link *l) {
+static void reset_pic(const c64_jit *j, c64_bound_link *l) {
+	void *empty = j && j->trampoline.base
+					? (uint8_t *)j->trampoline.base + j->ras_offset +
+						((l->meta & C64_LINK_IS_CALL) ? RV_PIC_CALL_EMPTY : 0)
+					: nullptr;
 	l->count = 0;
 	l->pc = 1;
 	l->miss = (void *)(uintptr_t)1;
-	l->entry = l->fixed_entry = nullptr;
+	l->entry = l->fixed_entry = empty;
 }
 
 static void clear_pics(c64_jit *j) {
@@ -132,12 +137,12 @@ static void clear_pics(c64_jit *j) {
 		return;
 	if (n <= C64_PIC_LOG_CAP && j->pic_log) {
 		for (uint64_t i = 0; i < n; ++i)
-			reset_pic(j->pic_log[i]);
+			reset_pic(j, j->pic_log[i]);
 	} else {
 		for (uint32_t ref = j->pic_head; ref;) {
 			c64_bound_link *l = c64_jit_link_ptr(j, ref);
 			ref = l->next_ref;
-			reset_pic(l);
+			reset_pic(j, l);
 		}
 	}
 	j->pic_log_len = 0;
@@ -163,7 +168,7 @@ static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 				continue;
 			if (ptr_in_range(l->entry, start, limit) ||
 				ptr_in_range(l->fixed_entry, start, limit)) {
-				reset_pic(l);
+				reset_pic(j, l);
 				continue;
 			}
 			j->pic_log[out++] = l;
@@ -176,7 +181,7 @@ static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 		ref = l->next_ref;
 		if (ptr_in_range(l->entry, start, limit) ||
 			ptr_in_range(l->fixed_entry, start, limit))
-			reset_pic(l);
+			reset_pic(j, l);
 	}
 }
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
@@ -394,11 +399,92 @@ void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 	}
 }
 
+static bool page_in_spans(const c64_page_span *ranges, unsigned count, uint64_t pg) {
+	for (unsigned i = 0; i < count; ++i)
+		if (pg >= ranges[i].first && pg <= ranges[i].last)
+			return true;
+	return false;
+}
+
+/* Suspend all live slabs containing any block outside the preserved RO exec
+	page spans, keeping preserved ld.so/main/vDSO blocks live and direct-linked
+	across in-process execve(). */
+void c64_chain_suspend_unpreserved(c64_jit *j, const c64_page_span *ranges, unsigned count) {
+	uint64_t stale_epoch = j->rebind_epoch > 0 ? j->rebind_epoch - 1u : 0;
+	uint32_t stale_inc = (uint32_t)j->incoming_epoch - 1u;
+	size_t cap = j->host_count < 65536u ? j->host_count : 65536u;
+	size_t scratch_mark = 0;
+	uint64_t *suspended_pcs =
+		cap ? (uint64_t *)c64_host_scratch_push(cap * sizeof(*suspended_pcs), &scratch_mark)
+			: nullptr;
+	size_t suspended_count = 0;
+	/* Pass 1: unlink outgoing links of all unpreserved slabs first so internal
+		links among suspended blocks (e.g. libc -> libc across execve) keep their
+		direct-jump words intact for zero-patch reactivation instead of thrashing
+		RW RX code and icache on every execve. */
+	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
+		c64_host_bucket *bk = &j->buckets[bi];
+		for (size_t first = 0; first < bk->count;) {
+			c64_jit_block *fb = c64_jit_bucket_block(j, bk->block_slots[first]);
+			c64_rx_slab *slab = fb->rx.slab;
+			size_t end = first + 1;
+			if (slab) {
+				while (end < bk->count &&
+						c64_jit_bucket_block(j, bk->block_slots[end])->rx.slab == slab)
+					++end;
+			}
+			bool any_live = false, all_preserved = true;
+			for (size_t i = first; i < end; ++i) {
+				c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
+				if (b == &j->prefix || b->key.mapping_epoch < j->rebind_epoch)
+					continue;
+				any_live = true;
+				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
+				if (!page_in_spans(ranges, count, bpg) ||
+					(b->page2_delta &&
+					!page_in_spans(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta)))) {
+					all_preserved = false;
+					break;
+				}
+			}
+			if (any_live && !all_preserved) {
+				for (size_t i = first; i < end; ++i) {
+					c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
+					if (b == &j->prefix || b->key.mapping_epoch < j->rebind_epoch)
+						continue;
+					b->published = false;
+					if (b->incoming_epoch == (uint32_t)j->incoming_epoch) {
+						for (unsigned k = 0; k < b->rx.link_count; ++k)
+							link_unlink(j, &b->rx.links[k]);
+						b->incoming_epoch = stale_inc;
+					}
+					c64_jit_table_remove(j, b);
+					b->key.mapping_epoch = stale_epoch;
+					if (suspended_pcs && suspended_count < cap)
+						suspended_pcs[suspended_count++] = b->key.pc.value;
+					else
+						refresh(j, b->key.pc.value, nullptr);
+				}
+			}
+			first = end;
+		}
+	}
+	/* Pass 2: unpatch only incoming links still owned by preserved blocks. */
+	for (size_t i = 0; i < suspended_count; ++i) {
+		uint64_t pc = suspended_pcs[i];
+		if (j->incoming && j->incoming[bucket(j, pc)])
+			refresh(j, pc, nullptr);
+	}
+	if (suspended_pcs)
+		c64_host_scratch_pop(suspended_pcs, scratch_mark);
+	clear_pics(j);
+}
+
 static void wire_links(c64_jit *j, c64_jit_block *mb) {
 	for (unsigned k = 0; k < mb->rx.link_count; ++k) {
 		c64_bound_link *l = &mb->rx.links[k];
 		if (l->meta & C64_LINK_IS_PIC) {
-			reset_pic(l);
+			reset_pic(j, l);
 			if (l->arena_id == C64_LINK_NO_ARENA) {
 				/* Non-arena PIC cells are not tracked on j->pic_head, so keep
 					them frozen at the megamorphic bypass threshold. */
@@ -647,6 +733,11 @@ void c64_chain_sync(c64_engine *e) {
 	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 	bool fp_fz = false, fast_fp = false;
 	c64_jit_fp_modes(j, e->vm, e->context.fpcr, j->exact, &fast_fp, &fp_fz);
+	bool vm_no_fault_sig = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
+	if (j->no_fault_sig && !vm_no_fault_sig) {
+		c64_jit_reset_exec(j);
+		j->no_fault_sig = false;
+	}
 	bool mode_match =
 		((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
@@ -654,6 +745,7 @@ void c64_chain_sync(c64_engine *e) {
 		((j->flags & C64_HI_VA) != 0) == hi_va &&
 		((j->flags & C64_FP_FZ) != 0) == fp_fz &&
 		((j->flags & C64_FAST_FP) != 0) == fast_fp &&
+		j->no_fault_sig == vm_no_fault_sig &&
 		(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags;
 	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
 	uint64_t srx_inval = c64_shared_rx_inval_epoch(j->shared);
@@ -712,10 +804,8 @@ void c64_chain_sync(c64_engine *e) {
 		}
 	}
 	clear_pics(j);
-	if (j->table) {
-		c64_chain_table_reset(j->table);
-		memset(j->table_pages, 0, sizeof(j->table_pages));
-	}
+	if (j->table)
+		c64_chain_table_clear_dirty(j->table, j->table_pages);
 	/* Opening the aperture is a structural VM change. Once guest threads share
 		the VM, only the exclusive holder of the execution gate may open it. */
 	if (!threaded)
@@ -728,6 +818,7 @@ void c64_chain_sync(c64_engine *e) {
 	j->code_epoch = vm_code;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
 	j->shared_inval_epoch = srx_inval;
+	j->no_fault_sig = vm_no_fault_sig;
 	/* A block contains no host page, TLB or bias pointer. Renew an installed
 		block's lease if its source page and code-generation modes match.
 		Suspended slabs from an earlier loader run re-verify every member's
@@ -824,23 +915,80 @@ static c64_reactivate_status reactivate_verify_block(c64_engine *e, c64_jit *j,
 						: C64_MODE_MASK;
 	if ((mb->key.flags & mask) != (j->flags & mask))
 		return C64_REACT_EPOCH;
-	c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
-	if (!mp || !(mp->permissions & C64_PERM_EXEC)) {
-		*mapped = false;
-		return C64_REACT_OK;
+	const c64_vm *vm = e->vm;
+	const c64_thunk_hooks *th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
+	uint16_t cur_tk = 0;
+	bool cur_ifunc = false;
+	if (th)
+		cur_tk = c64_thunk_lookup(th, vm, mb->key.pc.value, &cur_ifunc);
+	if (cur_ifunc)
+		cur_tk = 0;
+	if (cur_tk != mb->libc_thunk)
+		return C64_REACT_SOURCE;
+	uint64_t ap = c64_vm_aperture(vm);
+	const uint8_t *perms = vm->direct.mapping ? vm->direct.permissions : nullptr;
+	uintptr_t bias = vm->direct.bias;
+	uint64_t pg0 = mb->key.pc.value / C64_PAGE_SIZE;
+	bool fast_pg = false;
+	if (perms && mb->key.pc.value < ap) {
+		uint8_t p0 = perms[pg0];
+		if (!(p0 & C64_PERM_EXEC)) {
+			*mapped = false;
+			return C64_REACT_OK;
+		}
+		fast_pg = (p0 & C64_PERM_MAY_BUS) == 0;
+	} else {
+		c64_page *mp = c64_translate_page(e->vm, pg0);
+		if (!mp || !(mp->permissions & C64_PERM_EXEC)) {
+			*mapped = false;
+			return C64_REACT_OK;
+		}
 	}
 	c64_guest_pc pc = mb->key.pc;
 	uint64_t lr = 0;
 	uint64_t h = UINT64_C(14695981039346656037);
+	uint64_t cached_pg = fast_pg ? pg0 : UINT64_MAX;
 	for (unsigned k = 0; k < mb->key.count; ++k) {
 		uint32_t word;
-		if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK)
+		uint64_t pg = pc.value >> 12;
+		if (pg == cached_pg && (pc.value & 3u) == 0) {
+			memcpy(&word, (const void *)(bias + pc.value), sizeof(word));
+		} else if (perms && pc.value < ap && (pc.value & 3u) == 0 &&
+					(perms[pg] & (C64_PERM_EXEC | C64_PERM_MAY_BUS)) == C64_PERM_EXEC) {
+			cached_pg = pg;
+			memcpy(&word, (const void *)(bias + pc.value), sizeof(word));
+		} else if (c64_vm_fetch(e->vm, pc.value, &word, nullptr) != C64_OK) {
 			return C64_REACT_SOURCE;
+		}
 		h ^= word;
 		h *= UINT64_C(1099511628211);
-		pc = c64_trace_step(pc, word, &lr);
+		if ((word & 0x1c000000u) != 0x14000000u)
+			pc.value += 4u;
+		else
+			pc = c64_trace_step(pc, word, &lr);
 	}
 	return h == mb->key.source_hash ? C64_REACT_OK : C64_REACT_SOURCE;
+}
+
+static c64_jit_block *find_stale_single(c64_jit *j, uint64_t pc, size_t *idx_out,
+										unsigned *way_out) {
+	size_t idx = c64_jit_cache_index(j, pc);
+	size_t base = idx * j->way_count;
+	const uint64_t *tags = &j->set_tags[base];
+	uint64_t want = pc | UINT64_C(1);
+	for (unsigned w = 0; w < j->way_count; ++w) {
+		if (tags[w] != want)
+			continue;
+		c64_jit_block *cand = &j->blocks[base + w];
+		if (!cand->key.count || cand->key.pc.value != pc || cand->negative || cand->shared ||
+			!cand->rx.base || cand == &j->prefix || cand->key.mapping_epoch >= j->rebind_epoch ||
+			!c64_slab_is_single(cand->rx.slab))
+			return nullptr;
+		*idx_out = idx;
+		*way_out = w;
+		return cand;
+	}
+	return nullptr;
 }
 
 c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
@@ -857,13 +1005,56 @@ c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 		if (!mapped)
 			return C64_REACT_EPOCH;
 		c64_page *mp = c64_translate_page(e->vm, b->key.pc.value / C64_PAGE_SIZE);
+		if (!mp)
+			return C64_REACT_EPOCH;
+		uint64_t last_pg = b->key.pc.value / C64_PAGE_SIZE;
+		c64_page *last_mp = mp;
+		enum { REACT_BFS_MAX = 256 };
+		c64_jit_block *batch[REACT_BFS_MAX];
+		c64_page *pages[REACT_BFS_MAX];
 		b->key.generation = mp->generation;
 		b->key.mapping_epoch = j->mapping_epoch;
 		b->incoming_epoch = (uint32_t)j->incoming_epoch;
 		b->published = false;
-		publish_target(j, b, mp);
-		wire_links(j, b);
-		++j->reactivated_blocks;
+		batch[0] = b;
+		pages[0] = mp;
+		unsigned count = 1u;
+		for (unsigned qi = 0; qi < count; ++qi) {
+			c64_jit_block *cur = batch[qi];
+			for (unsigned k = 0; k < cur->rx.link_count && count < REACT_BFS_MAX; ++k) {
+				const c64_bound_link *l = &cur->rx.links[k];
+				if (l->meta & C64_LINK_IS_PIC)
+					continue;
+				size_t cidx = 0;
+				unsigned cway = 0;
+				c64_jit_block *cand = find_stale_single(j, l->pc, &cidx, &cway);
+				if (!cand)
+					continue;
+				bool cmapped = true;
+				if (reactivate_verify_block(e, j, cand, &cmapped) != C64_REACT_OK || !cmapped)
+					continue;
+				uint64_t cpg = cand->key.pc.value / C64_PAGE_SIZE;
+				c64_page *cmp = cpg == last_pg ? last_mp : c64_translate_page(e->vm, cpg);
+				if (!cmp)
+					continue;
+				last_pg = cpg;
+				last_mp = cmp;
+				cand->key.generation = cmp->generation;
+				cand->key.mapping_epoch = j->mapping_epoch;
+				cand->incoming_epoch = (uint32_t)j->incoming_epoch;
+				cand->published = false;
+				j->set_ref[cidx] |= (uint8_t)(1u << cway);
+				c64_slab_touch(j, cand->rx.slab);
+				batch[count] = cand;
+				pages[count] = cmp;
+				++count;
+			}
+		}
+		for (unsigned qi = 0; qi < count; ++qi)
+			publish_target(j, batch[qi], pages[qi]);
+		for (unsigned qi = 0; qi < count; ++qi)
+			wire_links(j, batch[qi]);
+		j->reactivated_blocks += count;
 		return C64_REACT_OK;
 	}
 	uintptr_t start = 0, limit = 0;

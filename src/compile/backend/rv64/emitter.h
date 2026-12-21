@@ -70,20 +70,23 @@ typedef struct {
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
 	int loop_flag_delta, const_mem_disp;
-	uint64_t loop_flag_imm, page_base_hi;
+	uint64_t loop_flag_imm, page_base_hi, t0_hi;
 	struct {
 		uint64_t val;
 		uint8_t reg;
 	} loop_const[4];
+	c64_value gpr_val[32];
 	bool loop_flag_wide, loop_flag_swapped, loop_flag_has_imm, loop_flag_is_fp, loop_flag_save,
-		loop_flag_indexed, loop_flag_pre_step, const_mem_active, page_base_live, loop_const_live;
+		loop_flag_indexed, loop_flag_pre_step, const_mem_active, page_base_live, loop_const_live,
+		t0_hi_live;
 	struct {
 		uint32_t dispatch, admit, ready, kind, local, budget_miss, flag_op;
 		bool has_budget_miss;
 	} edge_path[C64_LINKS];
 	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
 	c64_status status;
-	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, pass1_guards;
+	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, pass1_guards,
+		fp_entry_guards;
 	uint32_t aligned_bases;
 	uint32_t exit_count, faults, pred_flag_op;
 	c64_value a0_val;
@@ -144,7 +147,7 @@ typedef struct {
 	bool canonical_import[RV_VALUES], low_only[RV_VALUES], dead_write[RV_VALUES],
 		word_store[RV_VALUES];
 	bool aligned[RV_VALUES], signed_load[RV_VALUES], dead_flags[RV_VALUES], guarded[RV_VALUES],
-		omit[RV_VALUES], checked_val[RV_VALUES];
+		omit[RV_VALUES], checked_val[RV_VALUES], preloaded_import[RV_VALUES];
 	int32_t side_flag[RV_VALUES], ccmp_flag[RV_VALUES];
 	int32_t simd_flag[C64_BLOCK_INSNS];
 	uint16_t fault_zext_end[RV_VALUES];
@@ -217,6 +220,8 @@ void rv_side_stubs(rv_emitter *e);
 void rv_chain_tail(rv_emitter *e, const c64_ir *u);
 void rv_chain_return(rv_emitter *e);
 void rv_cold_return(rv_emitter *e, uint64_t pc, bool is_guard);
+void rv_cold_return_written(rv_emitter *e, uint64_t pc, bool is_guard, uint32_t op_limit);
+uint32_t rv_op_written_mask(const rv_emitter *e, uint32_t op_limit);
 void rv_call_preserve(rv_emitter *e, bool restore);
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat);
@@ -241,9 +246,39 @@ void rv_shift_i(rv_emitter *e, unsigned rd, unsigned src, unsigned n, unsigned m
 unsigned rv_regalloc_prepare(rv_emitter *e, const c64_ir *u, uint8_t guest[32],
 							unsigned pool[RV_LOCAL_REGS]);
 void rv_allocate(rv_emitter *e, const c64_ir *u);
+static inline bool rv_is_nonneg32(const rv_emitter *e, c64_value v) {
+	if (!v)
+		return true;
+	const c64_ir *u = e->unit;
+	uint32_t def = u->definitions[v - 1];
+	const c64_ir_op *d = &u->ops[def];
+	if (d->tag == C64_IR_IMPORT && (e->nonneg32_guards & (UINT32_C(1) << d->reg)))
+		return true;
+	if (d->tag == C64_IR_CONST)
+		return d->imm <= INT32_MAX;
+	if (d->tag == C64_IR_LOAD)
+		return !e->signed_load[def] && d->size <= 2;
+	if (e->patterns[def].valid)
+		return false;
+	if (d->tag == C64_IR_LSR)
+		return d->type == C64_I32 && d->imm >= 1;
+	if (d->tag == C64_IR_EXTEND)
+		return !d->mode && d->bits <= 31;
+	if (d->tag == C64_IR_AND && d->b) {
+		const c64_ir_op *k = &u->ops[u->definitions[d->b - 1]];
+		return k->tag == C64_IR_CONST && k->imm <= INT32_MAX;
+	}
+	if (d->tag == C64_IR_BITFIELD)
+		return d->mode == C64_FIELD_UNSIGNED && d->imm <= d->bits && (d->bits - d->imm) < 31;
+	if (d->tag == C64_IR_UNARY)
+		return d->mode == C64_CLZ;
+	return false;
+}
 static inline bool rv_is_sign32(const rv_emitter *e, c64_value v) {
 	if (!v)
 		return false;
+	if (rv_is_nonneg32(e, v))
+		return true;
 	uint32_t def = e->unit->definitions[v - 1];
 	if (e->signed_load[def])
 		return true;
@@ -260,6 +295,8 @@ static inline bool rv_is_sign32(const rv_emitter *e, c64_value v) {
 }
 static inline bool rv_is_zero32(const rv_emitter *e, c64_value v) {
 	if (!v)
+		return true;
+	if (rv_is_nonneg32(e, v))
 		return true;
 	if (rv_is_sign32(e, v))
 		return false;

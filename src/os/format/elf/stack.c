@@ -247,44 +247,74 @@ c64_status c64_elf_stack(c64_vm *vm, const c64_image_info *image, const c64_byte
 		c64_store_le64(vec + 8 * (argc + envc + 3 + i), aux[i]);
 	pos = (pos - words * 8) & ~(size_t)15;
 	memcpy(stack + pos, vec, words * 8);
-	st = c64_vm_create(48, &staged);
+	unsigned stack_perm = C64_PERM_READ | C64_PERM_WRITE | (image->stack_exec ? C64_PERM_EXEC : 0u);
+	uint64_t args_page = (args_bottom + pos) & ~UINT64_C(4095);
+	uint64_t stack_bottom = C64_STACK_TOP - (image->sparse_stack ? C64_STACK_INITIAL : C64_STACK_SIZE);
+	if (args_page < stack_bottom)
+		stack_bottom = args_page;
+	bool direct_ok = !vm->direct.mapping && !vm->threaded;
+	if (direct_ok) {
+		uint64_t s_lo = stack_bottom / C64_PAGE_SIZE;
+		uint64_t s_hi = C64_STACK_TOP / C64_PAGE_SIZE;
+		uint64_t v_pg = image->vdso ? image->vdso / C64_PAGE_SIZE : UINT64_MAX;
+		for (size_t i = vm->count; i-- > 0;) {
+			uint64_t n = vm->pages[i]->number;
+			if ((n >= s_lo && n < s_hi) || n == v_pg) {
+				direct_ok = false;
+				break;
+			}
+			if (n < s_lo && n < v_pg)
+				break;
+		}
+	}
+	c64_vm *target_vm = vm;
+	if (!direct_ok) {
+		st = c64_vm_create(48, &staged);
+		target_vm = staged;
+	} else {
+		st = C64_OK;
+	}
 	if (st == C64_OK) {
-		unsigned stack_perm = C64_PERM_READ | C64_PERM_WRITE | (image->stack_exec ? C64_PERM_EXEC : 0u);
-		uint64_t stack_bottom = C64_STACK_TOP - C64_STACK_SIZE;
-		uint64_t args_page = (args_bottom + pos) & ~UINT64_C(4095);
 		if (args_page > stack_bottom)
-			st = c64_vm_map_zero_slim(staged,
+			st = c64_vm_map_zero_slim(target_vm,
 										(c64_guest_range){{stack_bottom}, {args_page - stack_bottom}},
 										stack_perm);
 		if (st == C64_OK)
-			st = c64_vm_map(staged, (c64_guest_range){{args_page}, {C64_STACK_TOP - args_page}},
+			st = c64_vm_map(target_vm, (c64_guest_range){{args_page}, {C64_STACK_TOP - args_page}},
 							stack_perm);
 		if (st == C64_OK) {
 			/* Mark the initial stack as a private anonymous mapping so musl's
 				pthread_getattr_np() mremap() stack-extent probe succeeds. */
-			for (size_t i = 0; i < staged->count; ++i)
-				staged->pages[i]->anon_id = 1;
+			uint64_t s_lo = stack_bottom / C64_PAGE_SIZE;
+			uint64_t s_hi = C64_STACK_TOP / C64_PAGE_SIZE;
+			for (size_t i = target_vm->count; i-- > 0;) {
+				uint64_t n = target_vm->pages[i]->number;
+				if (n < s_lo)
+					break;
+				if (n < s_hi)
+					target_vm->pages[i]->anon_id = 1;
+			}
 		}
 	}
 	if (st == C64_OK)
-		st = c64_vm_write(staged, args_bottom + pos, stack + pos, args_cap - pos, nullptr);
+		st = c64_vm_write(target_vm, args_bottom + pos, stack + pos, args_cap - pos, nullptr);
 	if (st == C64_OK && image->vdso) {
 		uint8_t vdso_page[C64_PAGE_SIZE];
 		build_vdso_page(vdso_page);
-		st = c64_vm_map(staged, (c64_guest_range){{image->vdso}, {C64_PAGE_SIZE}},
+		st = c64_vm_map(target_vm, (c64_guest_range){{image->vdso}, {C64_PAGE_SIZE}},
 						C64_PERM_READ | C64_PERM_WRITE);
 		if (st == C64_OK)
-			st = c64_vm_write(staged, image->vdso, vdso_page, sizeof(vdso_page), nullptr);
+			st = c64_vm_write(target_vm, image->vdso, vdso_page, sizeof(vdso_page), nullptr);
 		if (st == C64_OK) {
-			st = c64_vm_protect(staged, (c64_guest_range){{image->vdso}, {C64_PAGE_SIZE}},
+			st = c64_vm_protect(target_vm, (c64_guest_range){{image->vdso}, {C64_PAGE_SIZE}},
 								C64_PERM_READ | C64_PERM_EXEC);
-			c64_page *vp = st == C64_OK ? c64_translate_page(staged, image->vdso / C64_PAGE_SIZE)
+			c64_page *vp = st == C64_OK ? c64_translate_page(target_vm, image->vdso / C64_PAGE_SIZE)
 										: nullptr;
 			if (vp)
 				vp->static_code = true;
 		}
 	}
-	if (st == C64_OK)
+	if (st == C64_OK && staged)
 		st = c64_vm_install(vm, staged, false);
 	if (st == C64_OK) {
 		*sp = args_bottom + pos;

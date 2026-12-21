@@ -255,7 +255,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 		}
 		int64_t rc = 0;
 		for (;;) {
-			bool had_direct = vm->direct.alias != nullptr;
+			bool had_direct = vm->direct.mapping != nullptr;
 			bool was_borrowed = __atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
 			bool pin_page = !had_direct || pg->shared_host != nullptr ||
 							!c64_vm_in_aperture(vm, pg->number);
@@ -275,7 +275,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				c64_page_free(pg);
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-			if (!(had_direct && (!vm->direct.alias || evacuated) &&
+			if (!(had_direct && (!vm->direct.mapping || evacuated) &&
 				(rc == 0 || rc == -EINTR || rc == -EFAULT)))
 				break;
 			pg = fast_futex_page(t, vm, a[0]);
@@ -743,14 +743,14 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				}
 				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
 				bool borrowed = __atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
-				if (!vm->direct.alias || !c64_vm_in_aperture(vm, pg->number) ||
+				if (!vm->direct.mapping || !c64_vm_in_aperture(vm, pg->number) ||
 					__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
 					__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 					held[pinned++] = pg;
 				}
 				if (borrowed)
 					any_borrowed = true;
-				if (!reg_addr && vm->direct.alias && c64_vm_in_aperture(vm, pg->number) &&
+				if (!reg_addr && vm->direct.mapping && c64_vm_in_aperture(vm, pg->number) &&
 					(!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE) || borrowed))
 					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
@@ -765,13 +765,13 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				c64_desktop_futex_wait_unregister(p, t);
 			bool evacuated = false;
 			for (size_t i = 0; any_borrowed && i < pinned; ++i)
-				if (held[i]->private_file &&
+				if ((held[i]->private_file || held[i]->anon_mmap) &&
 					!__atomic_load_n(&held[i]->direct_borrowed, __ATOMIC_ACQUIRE))
 					evacuated = true;
 			c64_pages_free(held, pinned);
 			c64_gate_enter_shared(p, t);
 			__atomic_store_n(&t->executing, true, __ATOMIC_RELEASE);
-			if (!(reg_addr && (!vm->direct.alias || evacuated) &&
+			if (!(reg_addr && (!vm->direct.mapping || evacuated) &&
 				(rc >= 0 || rc == -EINTR || rc == -EFAULT)))
 				break;
 			if (c64_interrupt_requested(p)) {

@@ -2,6 +2,7 @@
 #include "craft64/thunk.h"
 #include "core/abi/rv64_abi.h"
 #include "bridge/thunk/host_thunk.h"
+#include "bridge/thunk/thunk_libc_internal.h"
 #include "core/vm/vm.h"
 #include <errno.h>
 #include <math.h>
@@ -371,7 +372,7 @@ static const c64_thunk_hooks default_thunk_hooks = {
 	.lookup_libc = c64_vm_lookup_libc_thunk,
 	.resolve_ifunc = c64_vm_resolve_libc_ifunc,
 	.native_libc = c64_native_libc_thunk,
-	.native_libm_table = c64_native_libm_table,
+	.native_libm_table = c64_native_libm_fast_table,
 	.dispatch_host = c64_host_thunk_dispatch,
 	.on_vm_destroy = c64_host_thunk_vm_cleanup,
 	.clone_thunks = c64_vm_clone_libc_thunks,
@@ -760,6 +761,37 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 	free(strbuf);
 }
 
+typedef struct {
+	bool valid;
+	size_t size;
+	uint64_t hash;
+	uint8_t eh[64];
+	unsigned count;
+	struct {
+		uint64_t st_value;
+		uint16_t kind;
+		bool is_ifunc;
+	} syms[256];
+} libc_mem_cache_entry;
+
+static libc_mem_cache_entry libc_mem_cache[4];
+static unsigned libc_mem_cache_next;
+
+static uint64_t elf_mem_fingerprint(const uint8_t *elf, size_t size) {
+	uint64_t h = (uint64_t)size * UINT64_C(0x9e3779b97f4a7c15);
+	size_t offsets[3] = {0, size > 512 ? (size / 2) & ~(size_t)7 : 0, size > 512 ? size - 512 : 0};
+	for (unsigned k = 0; k < 3; ++k) {
+		size_t off = offsets[k];
+		size_t len = size - off < 512 ? size - off : 512;
+		for (size_t i = 0; i + 8 <= len; i += 8) {
+			uint64_t w;
+			memcpy(&w, elf + off + i, sizeof(w));
+			h ^= w + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+		}
+	}
+	return h;
+}
+
 void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, uint64_t load_bias) {
 	if (!vm || !elf || size < 64 || !builtin_libc_thunks_enabled())
 		return;
@@ -767,6 +799,19 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 		return;
 	if (rd16(elf + 16) != 3 || rd16(elf + 18) != 183) /* ET_DYN, EM_AARCH64 */
 		return;
+	uint64_t fp = elf_mem_fingerprint(elf, size);
+	pthread_mutex_lock(&thunk_lock);
+	for (unsigned ci = 0; ci < 4u; ++ci) {
+		const libc_mem_cache_entry *ce = &libc_mem_cache[ci];
+		if (ce->valid && ce->size == size && ce->hash == fp && memcmp(ce->eh, elf, 64) == 0) {
+			for (unsigned si = 0; si < ce->count; ++si)
+				register_slot(vm, load_bias + ce->syms[si].st_value, ce->syms[si].kind,
+							ce->syms[si].is_ifunc);
+			pthread_mutex_unlock(&thunk_lock);
+			return;
+		}
+	}
+	pthread_mutex_unlock(&thunk_lock);
 	uint64_t phoff = rd64(elf + 32), shoff = rd64(elf + 40);
 	unsigned phent = rd16(elf + 54), phnum = rd16(elf + 56);
 	unsigned shent = rd16(elf + 58), shnum = rd16(elf + 60);
@@ -844,10 +889,23 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 			break;
 		}
 	}
-	if (!is_libc && !is_libm)
+	if (!is_libc && !is_libm) {
+		pthread_mutex_lock(&thunk_lock);
+		libc_mem_cache_entry *ce = &libc_mem_cache[libc_mem_cache_next & 3u];
+		++libc_mem_cache_next;
+		ce->valid = true;
+		ce->size = size;
+		ce->hash = fp;
+		memcpy(ce->eh, elf, 64);
+		ce->count = 0;
+		pthread_mutex_unlock(&thunk_lock);
 		return;
+	}
 	pthread_once(&sym_hash_once, init_sym_hashes);
 	const uint8_t *symbuf = elf + sym_off;
+	libc_mem_cache_entry cached = {.valid = true, .size = size, .hash = fp};
+	memcpy(cached.eh, elf, 64);
+	bool cache_ok = true;
 	pthread_mutex_lock(&thunk_lock);
 	for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
 		const uint8_t *s = symbuf + off;
@@ -873,8 +931,23 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 				break;
 			}
 		}
-		if (in_exec)
+		if (in_exec) {
 			register_slot(vm, load_bias + st_value, kind, type == 10u);
+			if (cache_ok) {
+				if (cached.count < 256u) {
+					cached.syms[cached.count].st_value = st_value;
+					cached.syms[cached.count].kind = kind;
+					cached.syms[cached.count].is_ifunc = type == 10u;
+					++cached.count;
+				} else {
+					cache_ok = false;
+				}
+			}
+		}
+	}
+	if (cache_ok) {
+		libc_mem_cache[libc_mem_cache_next & 3u] = cached;
+		++libc_mem_cache_next;
 	}
 	pthread_mutex_unlock(&thunk_lock);
 }
@@ -901,18 +974,23 @@ void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size) {
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc) {
 	if (is_ifunc)
 		*is_ifunc = false;
-	if (!vm || !__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) ||
-		!thunk_bloom_maybe(vm, pc))
+	unsigned count = vm ? __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) : 0;
+	if (!count || !thunk_bloom_maybe(vm, pc))
 		return C64_LIBC_NONE;
-	pthread_mutex_lock(&thunk_lock);
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+	if (threaded) {
+		pthread_mutex_lock(&thunk_lock);
+		count = vm->libc_thunk_count;
+	}
 	uint16_t result = C64_LIBC_NONE;
-	unsigned pos = slot_lower_bound(vm->libc_thunks, vm->libc_thunk_count, pc);
-	if (pos < vm->libc_thunk_count && vm->libc_thunks[pos].pc == pc) {
+	unsigned pos = slot_lower_bound(vm->libc_thunks, count, pc);
+	if (pos < count && vm->libc_thunks[pos].pc == pc) {
 		if (is_ifunc)
 			*is_ifunc = vm->libc_thunks[pos].is_ifunc;
 		result = vm->libc_thunks[pos].kind;
 	}
-	pthread_mutex_unlock(&thunk_lock);
+	if (threaded)
+		pthread_mutex_unlock(&thunk_lock);
 	return result;
 }
 
@@ -931,7 +1009,9 @@ void c64_vm_resolve_libc_ifunc(c64_vm *vm, uint64_t resolver_pc, uint64_t impl_p
 	}
 	if (kind && impl_pc && impl_pc != resolver_pc) {
 		register_slot(vm, impl_pc, kind, false);
-		c64_vm_bump_code_epoch(vm, impl_pc / C64_PAGE_SIZE, impl_pc / C64_PAGE_SIZE);
+		c64_page *ip = c64_translate_page(vm, impl_pc / C64_PAGE_SIZE);
+		if (ip && __atomic_load_n(&ip->translated, __ATOMIC_ACQUIRE))
+			c64_vm_bump_code_epoch(vm, impl_pc / C64_PAGE_SIZE, impl_pc / C64_PAGE_SIZE);
 	}
 	pthread_mutex_unlock(&thunk_lock);
 }

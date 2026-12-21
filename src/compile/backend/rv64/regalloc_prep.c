@@ -449,6 +449,16 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 					}
 				}
 			}
+			bool bl_ok = u->origins[u->instructions - 1].opcode != C64_OP_BL;
+			if (!bl_ok && rv_has(e, C64_DEAD_TAKEN)) {
+				const c64_ir_op *da = &u->ops[u->definitions[fp->a - 1]];
+				const c64_ir_op *db = fp->b ? &u->ops[u->definitions[fp->b - 1]] : nullptr;
+				bool a_cheap = da->tag == C64_IR_CONST ||
+								(da->tag == C64_IR_IMPORT && e->art->host[da->reg] != 0);
+				bool b_cheap = !db || db->tag == C64_IR_CONST ||
+								(db->tag == C64_IR_IMPORT && e->art->host[db->reg] != 0);
+				bl_ok = (u->instructions - 1u - fp->origin <= 3u) || (a_cheap && b_cheap);
+			}
 			if (killed && !saw_effect) {
 				e->flag_mode[found] = 2;
 				e->has_deferred_flags = true;
@@ -462,8 +472,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 						u->term.tag == C64_COMPARE_ZERO ||
 						(u->term.tag == C64_INDIRECT && any_side_dead)) &&
 						u->entry.value != u->term.target.value &&
-						u->entry.value != u->term.next.value &&
-						u->origins[u->instructions - 1].opcode != C64_OP_BL &&
+						u->entry.value != u->term.next.value && bl_ok &&
 						u->origins[u->instructions - 1].opcode != C64_OP_BLR) {
 				e->fused = true;
 				e->flag_op = found;

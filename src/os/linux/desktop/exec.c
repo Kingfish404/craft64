@@ -29,6 +29,42 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static bool page_in_preserve(const c64_exec_preserve *pr, uint64_t pg) {
+	for (unsigned i = 0; i < pr->exec_count; ++i)
+		if (pg >= pr->exec_ranges[i].first && pg <= pr->exec_ranges[i].last)
+			return true;
+	return false;
+}
+
+static bool thunks_match_on_preserved(const c64_vm *old_vm, const c64_vm *new_vm,
+									const c64_exec_preserve *pr) {
+	if (!pr || pr->overflow || !pr->exec_count)
+		return false;
+	if (old_vm->wall_clock != new_vm->wall_clock ||
+		__atomic_load_n(&old_vm->thunk_hooks, __ATOMIC_ACQUIRE) !=
+			__atomic_load_n(&new_vm->thunk_hooks, __ATOMIC_ACQUIRE))
+		return false;
+	for (unsigned i = 0; i < old_vm->libc_thunk_count; ++i) {
+		const c64_libc_slot *s = &old_vm->libc_thunks[i];
+		if (!page_in_preserve(pr, s->pc / C64_PAGE_SIZE))
+			continue;
+		bool nf = false;
+		uint16_t nk = c64_vm_lookup_libc_thunk(new_vm, s->pc, &nf);
+		if (nk != s->kind || nf != s->is_ifunc)
+			return false;
+	}
+	for (unsigned i = 0; i < new_vm->libc_thunk_count; ++i) {
+		const c64_libc_slot *s = &new_vm->libc_thunks[i];
+		if (!page_in_preserve(pr, s->pc / C64_PAGE_SIZE))
+			continue;
+		bool of = false;
+		uint16_t ok = c64_vm_lookup_libc_thunk(old_vm, s->pc, &of);
+		if (ok != s->kind || of != s->is_ifunc)
+			return false;
+	}
+	return true;
+}
+
 /* Fast in-process ARM64 ELF execve: skips host fork/execve of the launcher,
 	ld-linux-riscv64 startup, and JIT recompilation (retaining CoW c64_memo).
 	Returns 0 on success, 1 to fall back to host launcher exec, or <0 errno. */
@@ -181,9 +217,14 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 			c64_vm_register_libc_memory(new_vm, interp_ptr->file.data, interp_ptr->file.size,
 										interp_ptr->bias);
 		img.vdso = C64_VDSO_BASE;
-		const char *ht = getenv("CRAFT64_HOST_THUNKS");
-		bool vdso_thunks = !(ht && (!strcmp(ht, "0") || !strcmp(ht, "off") || !strcmp(ht, "false")));
-		if (vdso_thunks) {
+		static int vdso_thunks_cached = -1;
+		int vt = __atomic_load_n(&vdso_thunks_cached, __ATOMIC_RELAXED);
+		if (vt < 0) {
+			const char *ht = getenv("CRAFT64_HOST_THUNKS");
+			vt = !(ht && (!strcmp(ht, "0") || !strcmp(ht, "off") || !strcmp(ht, "false"))) ? 1 : 0;
+			__atomic_store_n(&vdso_thunks_cached, vt, __ATOMIC_RELAXED);
+		}
+		if (vt) {
 			c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_CLOCK_GETTIME_OFF,
 									C64_LIBC_CLOCK_GETTIME, false);
 			c64_vm_register_thunk_pc(new_vm, C64_VDSO_BASE + C64_VDSO_GETTIMEOFDAY_OFF,
@@ -204,6 +245,7 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		spans[args->count + i] =
 			(c64_byte_span){(const uint8_t *)env->v[i], strnlen(env->v[i], C64_STACK_STR_MAX)};
 	img.desktop_hwcap = true;
+	img.sparse_stack = true;
 	img.use_creds = true;
 	img.uid = (uint32_t)getuid();
 	img.euid = (uint32_t)geteuid();
@@ -311,12 +353,16 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	c64_jit *j = cur->engine->jit;
 	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
 	new_vm->prefer_64g_aperture = p->vm->prefer_64g_aperture;
+	new_vm->wall_clock = p->vm->wall_clock;
+	__atomic_store_n(&new_vm->no_fault_sig, true, __ATOMIC_RELEASE);
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;
 	bool try_rebind = j && !j->exact && p->vm->direct.mapping && !p->vfork_share_vm;
 	uint64_t transfer_start = timing ? c64_monotonic_ns() : 0;
 	bool rebound = false;
-	bool transferred = try_rebind && c64_direct_transfer_exec(p->vm, new_vm);
+	c64_exec_preserve preserved = {0};
+	bool transferred = try_rebind && c64_direct_transfer_exec_ex(p->vm, new_vm, &preserved);
+	bool preserve_ok = transferred && thunks_match_on_preserved(p->vm, new_vm, &preserved);
 	uint64_t transfer_end = timing ? c64_monotonic_ns() : 0;
 	if (j && !try_rebind)
 		c64_jit_reset_exec(j);
@@ -342,7 +388,10 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 				c64_direct_open(new_vm, j->va_mode);
 			if (new_vm->direct.mapping && new_vm->direct.flags == old_va_flags &&
 				new_vm->direct.bias == old_va_bias) {
-				c64_jit_rebind_exec(cur->engine, j);
+				bool cold_exec = p->fork_child;
+				p->fork_child = false;
+				c64_jit_rebind_exec_preserved(cur->engine, j, cold_exec,
+											preserve_ok ? &preserved : nullptr);
 				rebound = true;
 			} else {
 				c64_jit_reset_exec(j);

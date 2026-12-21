@@ -627,6 +627,8 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_shift_i(e, R_T0, direct_base, rv_aperture_bits(e), C64_SHIFT_LSR);
 			vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 			e->checked_gpr |= rv_v_bit(h->rn);
+			if (e->gpr_val[h->rn])
+				e->checked_val[e->gpr_val[h->rn] - 1] = true;
 			gpr_checked = true;
 		}
 		if (e->vec_indexed[i] && (h->load || skip_gen)) {
@@ -743,14 +745,19 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				rv_shift_i(e, R_T0, base, rv_aperture_bits(e), C64_SHIFT_LSR);
 				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 				e->checked_gpr |= rv_v_bit(h->rn);
+				if (e->gpr_val[h->rn])
+					e->checked_val[e->gpr_val[h->rn] - 1] = true;
 				address_to(e, h, addr_r);
 			} else {
 				address_to(e, h, addr_r);
 				if (!gpr_checked && !e->vec_indexed[i]) {
 					rv_shift_i(e, R_T0, addr_r, rv_aperture_bits(e), C64_SHIFT_LSR);
 					vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-					if (simple_off && !writeback(h) && h->offset == 0)
+					if (simple_off && !writeback(h) && h->offset == 0) {
 						e->checked_gpr |= rv_v_bit(h->rn);
+						if (e->gpr_val[h->rn])
+							e->checked_val[e->gpr_val[h->rn] - 1] = true;
+					}
 				} else {
 					vc->replay_fail = true;
 				}

@@ -6,13 +6,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct c64_page_slab;
+
 typedef struct c64_page {
 	uint64_t number, generation;
 	unsigned permissions;
 	bool direct_borrowed; /* shared_host aliases d->bias + guest_va; owned by Direct-VA aperture. */
 	bool smc_tainted;     /* private_file page became writable after exec (blocks static_code). */
+	bool cow_dirty;       /* private_file page was ever mapped/protected writable. */
+	bool slab_owned;      /* Allocated inside a refcounted c64_page_slab (slab in file_page union). */
 	uint8_t *shared_host; /* Out-of-line mapping, borrowed host buffer or lazy heap payload. */
-	uint64_t device, inode, file_page;
+	uint64_t device, inode;
+	union {
+		uint64_t file_page;
+		struct c64_page_slab *slab;
+	};
 	struct c64_page *alias_next;
 	unsigned refs;
 	bool shared_writable;
@@ -27,7 +35,10 @@ typedef struct c64_page {
 	bool wipe_on_fork;  /* MADV_WIPEONFORK: zero anonymous page in fork() child. */
 	bool dont_fork;     /* MADV_DONTFORK: unmap page in fork() child. */
 	bool may_bus;       /* Backing may raise host SIGBUS (e.g. truncated/past-EOF file). */
-	uint64_t shm_base;  /* Guest attachment address for System V shared memory. */
+	union {
+		uint64_t shm_base;   /* Guest attachment address for System V shared memory (!private_file). */
+		uint64_t file_stamp; /* File metadata fingerprint for RO private_file reuse (private_file). */
+	};
 	uint64_t anon_id;   /* Linux private mapping identity, used only at syscall boundaries. */
 	alignas(8) uint8_t data[];
 } c64_page;
@@ -253,5 +264,10 @@ typedef enum {
 	C64_THUNK_HOST_LEAF = 0x8000u
 } c64_libc_kind;
 static_assert(C64_LIBMVEC_LAST < C64_THUNK_HOST_BASE);
+
+enum {
+	C64_LIBM_TABLE_SINCOS = (C64_LIBM_LAST - C64_LIBM_FIRST) + 1,
+	C64_LIBM_TABLE_SINCOSF = C64_LIBM_TABLE_SINCOS + 1,
+};
 
 #endif

@@ -37,6 +37,7 @@ bool c64_shared_rx_has_pending(const c64_shared_rx *srx);
 void c64_shared_rx_flush_pending(c64_shared_rx *srx);
 void c64_shared_rx_prefork(c64_shared_rx *srx);
 void c64_shared_rx_fork_child_keep(c64_shared_rx *srx);
+bool c64_shared_rx_reset_if_empty(c64_shared_rx *srx);
 size_t c64_shared_rx_bytes(const c64_shared_rx *srx);
 
 #endif

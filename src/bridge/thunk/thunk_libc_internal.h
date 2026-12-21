@@ -28,6 +28,7 @@ bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 							uint64_t n, bool write, c64_thunk_range *out);
 bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
 							uint64_t *len_out);
+const c64_libm_fn *c64_native_libm_fast_table(void);
 uint64_t c64_thunk_dispatch_libm(c64_guest_context *c, uint64_t x0, c64_libc_kind kind);
 bool c64_thunk_dispatch_libmvec(c64_guest_context *ctx, c64_libc_kind kind);
 uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,

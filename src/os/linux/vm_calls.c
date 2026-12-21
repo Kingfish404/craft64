@@ -262,7 +262,7 @@ static bool free_range_aligned(const c64_process *p, uint64_t start, uint64_t si
 static int fill(c64_vm *staged, c64_guest_range range, int fd, uint64_t offset) {
 	uint8_t buf[65536];
 	uint64_t pos = 0;
-	bool direct_pages = !staged->remote && !staged->direct.alias &&
+	bool direct_pages = !staged->remote && !staged->direct.mapping &&
 						staged->count == range.size.value / C64_PAGE_SIZE;
 	while (pos < range.size.value) {
 		uint64_t left = range.size.value - pos;
@@ -604,6 +604,8 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 	uint64_t mid = c64_vma_alloc_id(p);
 	if (anon && !reserve && !shared_anon) {
 		size_t pos = c64_page_position(p->vm, addr / C64_PAGE_SIZE);
+		if (is_droppable)
+			p->vm->has_fork_advice = true;
 		for (size_t i = 0; i < size / C64_PAGE_SIZE; ++i) {
 			p->vm->pages[pos + i]->anon_id = mid;
 			if (is_droppable)
@@ -1025,6 +1027,8 @@ static int64_t advise_pages(c64_process *p, uint64_t addr, uint64_t size, uint64
 				if (c64_page_shared(p->vm->pages[pos + i]) || p->vm->pages[pos + i]->private_file)
 					return -C64_EINVAL;
 		}
+		if (advice == 10 || advice == 18)
+			p->vm->has_fork_advice = true;
 		for (size_t i = 0; i < pages; ++i) {
 			c64_page *pg = p->vm->pages[pos + i];
 			if (advice == 10)

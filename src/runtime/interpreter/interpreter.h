@@ -10,6 +10,10 @@ void c64_interp_set_fp_caps(bool rvv, bool zvfh);
 void c64_interp_cache_destroy(struct c64_interp_cache *cache);
 void c64_interp_cache_reset(struct c64_interp_cache *cache);
 c64_report_view c64_interp_step(c64_engine *e);
+c64_report_view c64_interp_run_cold(c64_engine *e, unsigned max_steps);
+c64_report_view c64_interp_run_cold_ex(c64_engine *e, unsigned max_steps,
+									const c64_chain_entry *table);
+c64_report_view c64_interp_run_until(c64_engine *e, uint64_t stop_pc, unsigned max_steps);
 c64_report_view c64_execute_helper(c64_engine *e, const c64_helper *helper);
 c64_exit_kind c64_execute_helper_fast(c64_engine *e, const c64_helper *helper, c64_fault *fault);
 void c64_interp_crypto(c64_engine *e, uint32_t word, c64_helper_id id);

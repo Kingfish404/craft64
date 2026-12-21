@@ -180,6 +180,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	unsigned fp_index = 0;
 	bool open_chain = (k->flags & C64_CHAIN) && (k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES));
 	bool observed = false;
+	bool allow_mem = !e->jit->exact && __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
 	c64_decoded last_d = {0};
 	uint64_t base_page = pc.value / C64_PAGE_SIZE;
 	uint64_t second_page = 0;
@@ -214,21 +215,8 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 		last_d = d;
 		if (d.info->opcode == C64_OP_SIMD && (h.effects.write_state & C64_H_FPSR))
 			fp_index = i;
-		if (n) {
-			unsigned fx = d.info->effects;
-			if (fx & C64_EFFECT_WFLAGS)
-				n->has_wflags = true;
-			if (!observed && (d.info->opcode == C64_OP_SIMD ||
-								((fx & C64_EFFECT_FLOW) && d.info->opcode != C64_OP_B) ||
-								(fx & (C64_EFFECT_RFLAGS | C64_EFFECT_READ | C64_EFFECT_WRITE)))) {
-				n->reads_flags = true;
-				observed = true;
-			}
-			if (!observed && (fx & C64_EFFECT_WFLAGS)) {
-				n->kills_flags = true;
-				observed = true;
-			}
-		}
+		if (n)
+			c64_cfg_observe_flags(&d, &h, allow_mem, n, &observed);
 		if (!(k->flags & C64_CHAIN) && (d.info->effects & C64_EFFECT_WRITE))
 			break;
 		if (d.info->effects & C64_EFFECT_FLOW) {
@@ -246,7 +234,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 							k->count = j;
 							if (n) {
 								*n = (c64_cfg_node){.pc = pc};
-								c64_jit_discover(r, n);
+								c64_jit_discover_ex(r, n, allow_mem);
 							}
 							return C64_OK;
 						}

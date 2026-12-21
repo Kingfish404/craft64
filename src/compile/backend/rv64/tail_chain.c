@@ -288,8 +288,18 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 			if (killed && u->vector_prefix) {
 				for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
 					if (u->origins[o].opcode == C64_OP_SIMD) {
-						killed = false;
-						break;
+						c64_helper h;
+						bool pure_fast_fp =
+							!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
+							!rv_has(e, C64_FP_FZ) &&
+							rv_classify_helper(u->origins[o].word, &h) && !h.count &&
+							rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
+							!((h.effects.read_state | h.effects.write_state) &
+							(C64_H_NZCV | C64_H_MEM));
+						if (!pure_fast_fp) {
+							killed = false;
+							break;
+						}
 					}
 			}
 			if (self && (killed || e->loop_flag_sreg)) {
@@ -347,8 +357,18 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				if (loop_flags_killed && u->vector_prefix)
 					for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
 						if (u->origins[o].opcode == C64_OP_SIMD) {
-							loop_flags_killed = false;
-							break;
+							c64_helper h;
+							bool pure_fast_fp =
+								!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
+								!rv_has(e, C64_FP_FZ) &&
+								rv_classify_helper(u->origins[o].word, &h) && !h.count &&
+								rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
+								!((h.effects.read_state | h.effects.write_state) &
+								(C64_H_NZCV | C64_H_MEM));
+							if (!pure_fast_fp) {
+								loop_flags_killed = false;
+								break;
+							}
 						}
 				if (defer_after_loop && !loop_flags_killed)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
@@ -716,6 +736,29 @@ void rv_cold_return(rv_emitter *e, uint64_t pc, bool is_guard) {
 	rv_chain_return(e);
 }
 
+uint32_t rv_op_written_mask(const rv_emitter *e, uint32_t op_limit) {
+	uint32_t mask = e->local_load_mask;
+	const c64_ir *u = e->unit;
+	for (uint32_t i = 0; i < op_limit && i < u->count; ++i)
+		if (u->ops[i].tag == C64_IR_WRITE && (!e->dead_write[i] || e->dead_const_end[i] > op_limit))
+			mask |= UINT32_C(1) << u->ops[i].reg;
+	return mask;
+}
+
+void rv_cold_return_written(rv_emitter *e, uint64_t pc, bool is_guard, uint32_t op_limit) {
+	uint32_t valid = rv_op_written_mask(e, op_limit);
+	if ((e->dirty & ~valid) == 0) {
+		rv_cold_return(e, pc, is_guard);
+		return;
+	}
+	rv_capsule_exit(e, valid);
+	rv_li(e, R_A1, pc);
+	rv_li(e, R_A2, e->unit->entry.value);
+	if (is_guard)
+		rv_li(e, R_A0, C64_GUARD_EXIT);
+	rv_chain_return(e);
+}
+
 void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 					uint32_t f_dirty, uint32_t f_double, bool flush_fflags, bool flush_vxsat) {
 	if (!rv_no_budget_count(e))
@@ -728,7 +771,7 @@ void rv_chain_fault(rv_emitter *e, const c64_ir_op *p, uint32_t q_dirty,
 	rv_fault_zext(e, fop);
 	rv_fault_defer_flags(e, fop);
 	rv_fault_const_writes(e, fop);
-	rv_cold_return(e, e->unit->origins[p->origin].pc.value, false);
+	rv_cold_return_written(e, e->unit->origins[p->origin].pc.value, false, fop);
 }
 
 /* Cross-slab targets use bounded mutable cells. Within an immutable slab a
@@ -758,8 +801,16 @@ void rv_link_stubs(rv_emitter *e) {
 				/* Unwind the shadow return frame pushed before JAL ra, call_stub. */
 				rv_put(e, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
 				rv_addi(e, R_SP, R_SP, 16);
-				if (e->edge_path[i].has_budget_miss)
-					rv_bind(e, e->edge_path[i].budget_miss, rv_offset(e));
+				if (e->edge_path[i].has_budget_miss) {
+					if (e->art->deferred_edges & (1u << i)) {
+						uint32_t skip_defer = rv_edge(e, rv_j(0, 0));
+						rv_bind(e, e->edge_path[i].budget_miss, rv_offset(e));
+						rv_defer_flags(e, &e->unit->ops[e->edge_path[i].flag_op]);
+						rv_bind(e, skip_defer, rv_offset(e));
+					} else {
+						rv_bind(e, e->edge_path[i].budget_miss, rv_offset(e));
+					}
+				}
 			} else if (e->edge_path[i].has_budget_miss) {
 				if (e->art->deferred_edges & (1u << i)) {
 					uint32_t skip_defer = rv_edge(e, rv_j(0, 0));

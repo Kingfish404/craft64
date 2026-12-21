@@ -332,8 +332,22 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			}
 			if (e->side_flag[i] > 0) {
 				const c64_ir_op *fp = &u->ops[e->side_flag[i] - 1];
-				e->low_only[fp->a - 1] = false;
-				if (fp->b)
+				bool side_sign_a = false, side_sign_b = false;
+				if (p->tag == C64_IR_SIDE_EXIT && !p->mode && fp->tag == C64_IR_FLAGS &&
+					fp->mode == 1 && fp->type == C64_I32 &&
+					e->flag_mode[e->side_flag[i] - 1] == 2 &&
+					(p->condition <= C64_NE ||
+					(p->condition >= C64_GE && p->condition <= C64_LE))) {
+					bool a_s = produces_sign32(e, u, fp->a);
+					bool b_s = fp->b && produces_sign32(e, u, fp->b);
+					bool a_nn = is_nonneg32_val(u, fp->a);
+					bool b_nn = !fp->b || is_nonneg32_val(u, fp->b);
+					side_sign_a = a_s && (b_nn || b_s);
+					side_sign_b = b_s && (a_nn || a_s);
+				}
+				if (!side_sign_a)
+					e->low_only[fp->a - 1] = false;
+				if (fp->b && !side_sign_b)
 					e->low_only[fp->b - 1] = false;
 				if (fp->c)
 					e->low_only[fp->c - 1] = false;
@@ -348,7 +362,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			}
 			if (p->tag == C64_IR_WRITE &&
 				((cand_zext & (UINT32_C(1) << p->reg)) || (any_fault_cand && fault_cand[i]) ||
-				e->word_store[i]))
+				e->word_store[i] ||
+				(p->type == C64_I32 && !e->art->host[p->reg] && produces_sign32(e, u, p->a))))
 				continue;
 			bool word = p->type == C64_I32;
 			bool mask = p->tag == C64_IR_AND &&
@@ -362,8 +377,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 								(p->mode == C64_CLZ ||
 									(p->mode == C64_REVERSE32 && rv_has(e, C64_ZBB)))) ||
 								(p->tag >= C64_IR_AND && p->tag <= C64_IR_XOR) ||
-								(p->tag == C64_IR_SELECT && p->mode == C64_SELECT &&
-								!e->sel_fold[i].op));
+								(p->tag == C64_IR_SELECT && !e->sel_fold[i].op));
 			if (p->a && !(low || mask || (p->tag == C64_IR_EXTEND && p->bits <= 32) ||
 							(p->tag == C64_IR_BITFIELD && p->mode != C64_FIELD_INSERT &&
 							(word || p->bits < 32)) ||
@@ -483,10 +497,15 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				if (e->dead_flags[k])
 					continue;
 				if (q->tag == C64_IR_WRITE && q->a == v1) {
-					if (!e->fault_zext_end[k])
+					if (!e->fault_zext_end[k] && !e->word_store[k] &&
+						!(e->deferred_zext & (UINT32_C(1) << q->reg)))
 						ok = false;
 					continue;
 				}
+				if (q->tag == C64_IR_STORE && q->b == v1 && q->a != v1 && q->size <= 4)
+					continue;
+				if (q->tag == C64_IR_EXTEND && q->mode && q->bits == 32 && q->a == v1)
+					continue;
 				if (q->a == v1 || q->b == v1 || q->c == v1 ||
 					(e->patterns[k].valid && (e->patterns[k].a == v1 || e->patterns[k].b == v1)) ||
 					(e->sel_fold[k].op && (e->sel_fold[k].base == v1 || e->sel_fold[k].delta == v1)) ||

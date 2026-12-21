@@ -81,14 +81,15 @@ static int64_t detach(c64_process *p, uint64_t base) {
 	size_t pos = c64_page_position(p->vm, base / C64_PAGE_SIZE);
 	while (pos < p->vm->count) {
 		c64_page *first = p->vm->pages[pos];
-		if (first->shm_base != base) {
+		if (first->private_file || first->shm_base != base) {
 			if (found)
 				break;
 			++pos;
 			continue;
 		}
 		size_t end = pos + 1;
-		while (end < p->vm->count && p->vm->pages[end]->shm_base == base &&
+		while (end < p->vm->count && !p->vm->pages[end]->private_file &&
+				p->vm->pages[end]->shm_base == base &&
 				p->vm->pages[end]->number == first->number + end - pos)
 			++end;
 		c64_guest_range range = {{first->number * C64_PAGE_SIZE}, {(end - pos) * C64_PAGE_SIZE}};

@@ -1,5 +1,6 @@
 #include "compile/backend/rv64/emitter.h"
 #include "core/abi/exec_state.h"
+#include "core/base/arena.h"
 #include "core/vm/layout.h"
 #include <string.h>
 
@@ -156,6 +157,20 @@ void rv_li(rv_emitter *e, unsigned rd, uint64_t v) {
 		rv_li(e, rd, c64_sign_extend(v, 32));
 		rv_extend(e, rd, rd, 32, false);
 	} else {
+		unsigned tz = (unsigned)__builtin_ctzll(v);
+		if (tz > 0) {
+			int64_t s = (int64_t)v >> tz;
+			if (s >= -2048 && s <= 2047) {
+				rv_addi(e, rd, 0, (int)s);
+				rv_shift_i(e, rd, rd, tz, C64_SHIFT_LSL);
+				return;
+			}
+			if (s == (int64_t)(int32_t)s) {
+				rv_li(e, rd, (uint64_t)s);
+				rv_shift_i(e, rd, rd, tz, C64_SHIFT_LSL);
+				return;
+			}
+		}
 		rv_li(e, rd, c64_sign_extend(upper, 52));
 		rv_shift_i(e, rd, rd, 12, C64_SHIFT_LSL);
 		if (low)
@@ -244,70 +259,159 @@ static bool libc_thunk_writes_mem(uint16_t kind) {
 }
 
 static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
-	bool is_d = kind <= C64_LIBM_SCALBN;
+	bool is_sincos = kind == C64_LIBC_SINCOS || kind == C64_LIBC_SINCOSF;
+	bool is_d = is_sincos ? (kind == C64_LIBC_SINCOS) : (kind <= C64_LIBM_SCALBN);
 	unsigned fmt = is_d ? 1u : 0u;
 	unsigned fwidth = is_d ? 3u : 2u;
-	bool two_fp = (kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
-					(kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF);
-	bool three_fp = kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF;
+	bool two_fp = !is_sincos && ((kind >= C64_LIBM_ATAN2 && kind <= C64_LIBM_FMA) ||
+								(kind >= C64_LIBM_ATAN2F && kind <= C64_LIBM_FMAF));
+	bool three_fp = !is_sincos && (kind == C64_LIBM_FMA || kind == C64_LIBM_FMAF);
 	/* AAPCS64 and LP64D allocate integer and FP arguments independently. */
-	bool int_arg = kind == C64_LIBM_JN || kind == C64_LIBM_YN ||
+	bool int_arg = !is_sincos &&
+					(kind == C64_LIBM_JN || kind == C64_LIBM_YN ||
 					kind == C64_LIBM_JNF || kind == C64_LIBM_YNF ||
 					kind == C64_LIBM_LDEXP || kind == C64_LIBM_SCALBN ||
-					kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF;
-	uint32_t miss[6];
+					kind == C64_LIBM_LDEXPF || kind == C64_LIBM_SCALBNF);
+	bool pos_norm_only = kind == C64_LIBM_LOG || kind == C64_LIBM_LOG2 || kind == C64_LIBM_LOG10 ||
+						kind == C64_LIBM_LOGF || kind == C64_LIBM_LOG2F || kind == C64_LIBM_LOG10F;
+	bool nonneg_sqrt = kind == C64_LIBM_SQRT || kind == C64_LIBM_SQRTF;
+	uint32_t miss[12];
 	unsigned nmiss = 0;
-	/* Fall back to guest libm when strict FP is active (libm_table == nullptr) or FPCR != 0. */
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
-	miss[nmiss++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
-	rv_put(e, rv_i(RV_LOAD, R_T0, 6, R_T6, (int)offsetof(c64_guest_context, fpcr)));
-	miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-	/* Load fa0 (f10) directly from ctx->v[0]; fall back to guest libm on NaN/Inf. */
+	bool fast_fp = rv_has(e, C64_FAST_FP) && !three_fp;
+	int fclass_mask = fast_fp ? 0x3a5 : 0x381;
+	/* Fall back to guest libm when strict FP is active (libm_table == nullptr)
+		or FPCR has unsupported bits. In fast_fp mode, c64_jit_fp_modes() already
+		guarantees (ctx->fpcr & ~0x03000000) == 0 across native execution. */
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
+	miss[nmiss++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
+	if (!fast_fp) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 6, R_T6, (int)offsetof(c64_guest_context, fpcr)));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
+	if (is_sincos) {
+		/* Validate both output pointers are non-null, naturally aligned, in aperture, and writable. */
+		miss[nmiss++] = rv_edge(e, rv_b(0, rv_core[0], 0, 0));
+		miss[nmiss++] = rv_edge(e, rv_b(0, rv_core[1], 0, 0));
+		rv_alu(e, R_T0, 6, rv_core[0], rv_core[1], 0);
+		rv_shift_i(e, R_T1, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T0, is_d ? 7 : 3));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+		rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
+		rv_alu(e, R_T0, 0, R_T2, R_T0, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS));
+		rv_addi(e, R_T1, R_T1, -(int)C64_PERM_WRITE);
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+		rv_shift_i(e, R_T0, rv_core[1], 12, C64_SHIFT_LSR);
+		rv_alu(e, R_T0, 0, R_T2, R_T0, 0);
+		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS));
+		rv_addi(e, R_T1, R_T1, -(int)C64_PERM_WRITE);
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T1, 0, 0));
+	}
+	/* Load fa0 (f10) directly from ctx->v[0]; fall back to guest libm on domain/class miss. */
 	rv_put(e, rv_i(RV_FLOAD, 10u, fwidth, R_T6, (int)offsetof(c64_guest_context, v)));
 	rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass */
-	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-	miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	if (pos_norm_only) {
+		rv_addi(e, R_T0, R_T0, -0x40); /* positive normal only -> log never sets errno */
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else if (nonneg_sqrt) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, fast_fp ? 0x3a7 : 0x387)); /* allow +norm, +/-0 (+sub if !fast_fp) */
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	} else {
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, fclass_mask));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
 	if (two_fp) {
 		rv_put(e, rv_i(RV_FLOAD, 11u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 16)));
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 11u, 0)); /* fclass */
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, fclass_mask));
 		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
 	if (three_fp) {
 		rv_put(e, rv_i(RV_FLOAD, 12u, fwidth, R_T6, (int)(offsetof(c64_guest_context, v) + 32)));
 		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 12u, 0)); /* fclass */
-		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, fclass_mask));
 		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 	}
-	const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
-	unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
+	unsigned save[8], nsave = 0;
+	save[nsave++] = R_RA;
+	if (!rv_no_budget_count(e))
+		save[nsave++] = R_T3;
+	save[nsave++] = R_T4;
+	save[nsave++] = R_T5;
+	save[nsave++] = R_A5;
+	save[nsave++] = R_A6;
+	if (!rv_has(e, C64_ZBA))
+		save[nsave++] = R_A7;
 	for (unsigned i = 0; i < nsave; ++i)
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
 						(int)(offsetof(c64_native_frame, saved) + i * 8)));
-	if (int_arg)
+	if (is_sincos) {
+		rv_addi(e, R_SP, R_SP, -16);
+		rv_move(e, R_A0, R_SP);
+		rv_addi(e, R_A1, R_SP, 8);
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
+	} else if (int_arg) {
 		rv_extend(e, R_A0, rv_core[0], 32, true);
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, libm_table)));
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T0, (int)((kind - C64_LIBM_FIRST) * 8)));
+	}
+	unsigned slot = is_sincos ? (is_d ? C64_LIBM_TABLE_SINCOS : C64_LIBM_TABLE_SINCOSF)
+								: (unsigned)(kind - C64_LIBM_FIRST);
+	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T2, (int)(slot * 8u)));
 	rv_put(e, rv_i(RV_JALR, R_RA, 0, R_T0, 0));
 	for (unsigned i = 0; i < nsave; ++i)
 		rv_put(e, rv_i(RV_LOAD, save[i], 3, R_FRAME,
 						(int)(offsetof(c64_native_frame, saved) + i * 8)));
-	rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass result */
-	rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, 0x381));
-	miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-	if (is_d) {
-		rv_put(e, rv_s(RV_FSTORE, 3, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
-		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
+	rv_put(e, rv_i(RV_LOAD, R_T6, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
+	if (is_sincos) {
+		rv_put(e, rv_i(RV_FLOAD, 10u, fwidth, R_SP, 0));
+		rv_put(e, rv_i(RV_FLOAD, 11u, fwidth, R_SP, 8));
+		rv_addi(e, R_SP, R_SP, 16);
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0));
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T1, 11u, 0));
+		rv_alu(e, R_T0, 6, R_T0, R_T1, 0);
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, fclass_mask));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		rv_put(e, rv_s(RV_FSTORE, fwidth, rv_core[0], 10u, 0));
+		rv_put(e, rv_s(RV_FSTORE, fwidth, rv_core[1], 11u, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, reservation)));
+		uint32_t no_res = rv_edge(e, rv_b(0, R_T0, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 6, R_T0, offsetof(c64_reservation, size)));
+		uint32_t res_zero = rv_edge(e, rv_b(0, R_T1, 0, 0));
+		rv_put(e, rv_s(RV_STORE, 2, R_T0, 0, offsetof(c64_reservation, size)));
+		rv_put(e, rv_s(RV_STORE, 3, R_T0, 0, offsetof(c64_reservation, epoch)));
+		rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T0, offsetof(c64_reservation, address)));
+		uint32_t no_addr = rv_edge(e, rv_b(0, R_T1, 0, 0));
+		rv_put(e, rv_s(RV_STORE, 3, R_T1, 0, 0));
+		rv_bind(e, no_addr, rv_offset(e));
+		rv_bind(e, res_zero, rv_offset(e));
+		rv_bind(e, no_res, rv_offset(e));
+		rv_addi(e, R_T4, R_T4, 1);
 	} else {
-		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)offsetof(c64_guest_context, v)));
-		rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
-		rv_put(e, rv_s(RV_FSTORE, 2, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
+		bool exp_underflow_check = kind == C64_LIBM_EXP || kind == C64_LIBM_EXP2 ||
+									kind == C64_LIBM_EXPF || kind == C64_LIBM_EXP2F;
+		int out_mask = exp_underflow_check ? (fclass_mask | 0x18) : fclass_mask;
+		rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 1, R_T0, 10u, 0)); /* fclass result */
+		rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, out_mask));
+		miss[nmiss++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		if (is_d) {
+			rv_put(e, rv_s(RV_FSTORE, 3, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
+		} else {
+			rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)offsetof(c64_guest_context, v)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T6, 0, (int)(offsetof(c64_guest_context, v) + 8)));
+			rv_put(e, rv_s(RV_FSTORE, 2, R_T6, 10u, (int)offsetof(c64_guest_context, v)));
+		}
 	}
 	if (!rv_no_budget_count(e))
 		rv_addi(e, R_T3, R_T3, -1);
 	rv_move(e, R_A1, rv_core[30]);
-	rv_li(e, R_A2, e->unit->entry.value);
-	rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	if (e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ)) {
+		rv_li(e, R_A2, e->unit->entry.value);
+		rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	}
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
 	for (unsigned i = 0; i < nmiss; ++i)
 		rv_bind(e, miss[i], rv_offset(e));
@@ -325,33 +429,35 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 		uint32_t zero_n = UINT32_MAX;
 		if (is_strncmp)
 			zero_n = rv_edge(e, rv_b(0, rv_core[2], 0, 0)); /* beqz x2, zero_n */
-		rv_shift_i(e, R_T0, rv_core[0], rv_aperture_bits(e), C64_SHIFT_LSR);
-		fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-		rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
-		rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
-		rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
-		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
-		rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_READ));
-		fail[nfail++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
-		rv_shift_i(e, R_T0, rv_core[0], 52, C64_SHIFT_LSL);
-		rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
-		rv_li(e, R_A2, 4096);
-		rv_alu(e, R_A2, 0, R_A2, R_T0, 32); /* a2 = 4096 - (x0 & 4095) */
 		if (is_strcmp) {
-			rv_shift_i(e, R_T0, rv_core[1], rv_aperture_bits(e), C64_SHIFT_LSR);
+			/* Combine aperture, page-permission, and page-boundary checks for both pointers.
+				Hide the 4095-mask ALU setup inside the permissions[] load shadow. */
+			rv_alu(e, R_T0, 6, rv_core[0], rv_core[1], 0);
+			rv_shift_i(e, R_T0, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
 			fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-			rv_shift_i(e, R_T0, rv_core[1], 12, C64_SHIFT_LSR);
+			rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+			rv_li(e, R_A2, 4096);
+			rv_addi(e, R_A4, R_A2, -1); /* 4095 */
+			rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
 			rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
 			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
+			rv_shift_i(e, R_T0, rv_core[1], 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T2, 4, R_T0, 0));
+			rv_alu(e, R_A0, 7, rv_core[0], R_A4, 0); /* x0 & 4095 */
+			rv_alu(e, R_A1, 7, rv_core[1], R_A4, 0); /* x1 & 4095 */
+			rv_alu(e, R_T1, 7, R_T1, R_T2, 0);
 			rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_READ));
 			fail[nfail++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
-			rv_shift_i(e, R_T0, rv_core[1], 52, C64_SHIFT_LSL);
-			rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
-			rv_li(e, R_T1, 4096);
-			rv_alu(e, R_T1, 0, R_T1, R_T0, 32); /* t1 = 4096 - (x1 & 4095) */
-			uint32_t keep_a2 = rv_edge(e, rv_b(6, R_A2, R_T1, 0));
-			rv_move(e, R_A2, R_T1);
-			rv_bind(e, keep_a2, rv_offset(e));
+			if (rv_has(e, C64_ZBB)) {
+				rv_put(e, rv_scalar(RV_MAXU, R_T0, R_A0, R_A1));
+			} else {
+				rv_move(e, R_T0, R_A0);
+				uint32_t keep_t0 = rv_edge(e, rv_b(7, R_T0, R_A1, 0));
+				rv_move(e, R_T0, R_A1);
+				rv_bind(e, keep_t0, rv_offset(e));
+			}
+			rv_alu(e, R_A2, 0, R_A2, R_T0, 32); /* a2 = 4096 - max(x0 & 4095, x1 & 4095) */
 			if (is_strncmp) {
 				rv_move(e, R_T2, 0);
 				uint32_t page_lim = rv_edge(e, rv_b(6, R_A2, rv_core[2], 0));
@@ -359,14 +465,27 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 				rv_addi(e, R_T2, 0, 1);
 				rv_bind(e, page_lim, rv_offset(e));
 			}
-		}
-		if (rv_has(e, C64_BIASED)) {
-			rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-			rv_alu(e, R_A0, 0, rv_core[0], R_A4, 0);
 		} else {
-			rv_move(e, R_A0, rv_core[0]);
+			rv_shift_i(e, R_T0, rv_core[0], rv_aperture_bits(e), C64_SHIFT_LSR);
+			fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+			rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+			rv_li(e, R_A2, 4096);
+			rv_addi(e, R_A4, R_A2, -1);
+			rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
+			rv_alu(e, R_T0, 7, rv_core[0], R_A4, 0);
+			rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1, C64_PERM_READ));
+			fail[nfail++] = rv_edge(e, rv_b(0, R_T1, 0, 0));
+			rv_alu(e, R_A2, 0, R_A2, R_T0, 32); /* a2 = 4096 - (x0 & 4095) */
 		}
 		if (!rv_has(e, C64_RVV)) {
+			if (rv_has(e, C64_BIASED)) {
+				rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+				rv_alu(e, R_A0, 0, rv_core[0], R_A4, 0);
+			} else {
+				rv_move(e, R_A0, rv_core[0]);
+			}
 			if (is_strcmp) {
 				if (rv_has(e, C64_BIASED))
 					rv_alu(e, R_A1, 0, rv_core[1], R_A4, 0);
@@ -413,12 +532,32 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 				rv_bind(e, fail[i], rv_offset(e));
 			return;
 		}
+		bool biased = rv_has(e, C64_BIASED);
+		unsigned p0 = biased ? R_A0 : rv_core[0];
+		unsigned p1 = biased ? R_A1 : rv_core[1];
+		if (biased) {
+			rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+			rv_alu(e, R_A0, 0, rv_core[0], R_A4, 0);
+		}
+		uint32_t vset_e8m1 = (0xc0u << 20) | (R_A2 << 15) | (7u << 12) | (R_T0 << 7) | RV_VECTOR;
 		uint32_t vset_e8m4 = (0xc2u << 20) | (R_A2 << 15) | (7u << 12) | (R_T0 << 7) | RV_VECTOR;
 		if (is_strcmp) {
-			if (rv_has(e, C64_BIASED))
+			if (biased)
 				rv_alu(e, R_A1, 0, rv_core[1], R_A4, 0);
-			else
-				rv_move(e, R_A1, rv_core[1]);
+			/* Low-latency e8/m1 first probe covers short strings (<= VLEN/8 bytes)
+				in one vector uOp before stepping up to e8/m4 for long strings. */
+			rv_put(e, vset_e8m1);
+			rv_put(e, rv_vmem(false, 1, 0, p0));
+			rv_put(e, rv_vmem(false, 1, 1, p1));
+			rv_put(e, rv_vop(25, VV, 8, 0, 1));      /* vmsne.vv v8, v0, v1 */
+			rv_put(e, rv_vop(24, VI, 9, 0, 0));      /* vmseq.vi v9, v0, 0 */
+			rv_put(e, rv_vop(26, MVV, 8, 8, 9));     /* vmor.mm v8, v8, v9 */
+			rv_put(e, rv_vop(16, MVV, R_T1, 8, 17)); /* vfirst.m t1, v8 */
+			uint32_t found0 = rv_edge(e, rv_b(5, R_T1, 0, 0));
+			rv_alu(e, R_A0, 0, p0, R_T0, 0);
+			rv_alu(e, R_A1, 0, p1, R_T0, 0);
+			rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
+			uint32_t end0 = rv_edge(e, rv_b(0, R_A2, 0, 0));
 			uint32_t loop = rv_offset(e);
 			rv_put(e, vset_e8m4);
 			rv_put(e, rv_vmem(false, 1, 0, R_A0));
@@ -432,29 +571,44 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 			rv_alu(e, R_A1, 0, R_A1, R_T0, 0);
 			rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
 			rv_bind(e, rv_edge(e, rv_b(1, R_A2, 0, 0)), loop);
+			rv_bind(e, end0, rv_offset(e));
+			uint32_t eq_done = UINT32_MAX;
 			if (is_strncmp) {
 				fail[nfail++] = rv_edge(e, rv_b(0, R_T2, 0, 0));
 				rv_bind(e, zero_n, rv_offset(e));
 				rv_move(e, rv_core[0], 0);
-				uint32_t eq_done = rv_edge(e, rv_j(0, 0));
-				rv_bind(e, found, rv_offset(e));
-				rv_alu(e, R_A0, 0, R_A0, R_T1, 0);
-				rv_alu(e, R_A1, 0, R_A1, R_T1, 0);
-				rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A0, 0));
-				rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_A1, 0));
-				rv_alu(e, rv_core[0], 0, R_T0, R_T1, 32);
-				rv_bind(e, eq_done, rv_offset(e));
+				eq_done = rv_edge(e, rv_j(0, 0));
 			} else {
 				fail[nfail++] = rv_edge(e, rv_j(0, 0));
-				rv_bind(e, found, rv_offset(e));
-				rv_alu(e, R_A0, 0, R_A0, R_T1, 0);
-				rv_alu(e, R_A1, 0, R_A1, R_T1, 0);
-				rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A0, 0));
-				rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_A1, 0));
-				rv_alu(e, rv_core[0], 0, R_T0, R_T1, 32);
 			}
+			rv_bind(e, found, rv_offset(e));
+			rv_alu(e, R_A0, 0, R_A0, R_T1, 0);
+			rv_alu(e, R_A1, 0, R_A1, R_T1, 0);
+			if (!biased) {
+				uint32_t load_diff = rv_edge(e, rv_j(0, 0));
+				rv_bind(e, found0, rv_offset(e));
+				rv_alu(e, R_A0, 0, rv_core[0], R_T1, 0);
+				rv_alu(e, R_A1, 0, rv_core[1], R_T1, 0);
+				rv_bind(e, load_diff, rv_offset(e));
+			} else {
+				rv_bind(e, found0, rv_offset(e) - 8);
+			}
+			rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_A0, 0));
+			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_A1, 0));
+			rv_alu(e, rv_core[0], 0, R_T0, R_T1, 32);
+			if (is_strncmp)
+				rv_bind(e, eq_done, rv_offset(e));
 		} else {
-			rv_move(e, R_A1, R_A0);
+			if (biased)
+				rv_move(e, R_A1, R_A0);
+			rv_put(e, vset_e8m1);
+			rv_put(e, rv_vmem(false, 1, 0, p0));
+			rv_put(e, rv_vop(24, VI, 8, 0, 0));      /* vmseq.vi v8, v0, 0 */
+			rv_put(e, rv_vop(16, MVV, R_T1, 8, 17)); /* vfirst.m t1, v8 */
+			uint32_t found0 = rv_edge(e, rv_b(5, R_T1, 0, 0));
+			rv_alu(e, R_A0, 0, p0, R_T0, 0);
+			rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
+			uint32_t end0 = rv_edge(e, rv_b(0, R_A2, 0, 0));
 			uint32_t loop = rv_offset(e);
 			rv_put(e, vset_e8m4);
 			rv_put(e, rv_vmem(false, 1, 0, R_A0));
@@ -464,10 +618,15 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 			rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
 			rv_alu(e, R_A2, 0, R_A2, R_T0, 32);
 			rv_bind(e, rv_edge(e, rv_b(1, R_A2, 0, 0)), loop);
+			rv_bind(e, end0, rv_offset(e));
 			fail[nfail++] = rv_edge(e, rv_j(0, 0));
 			rv_bind(e, found, rv_offset(e));
 			rv_alu(e, R_A0, 0, R_A0, R_T1, 0);
-			rv_alu(e, rv_core[0], 0, R_A0, R_A1, 32);
+			rv_alu(e, rv_core[0], 0, R_A0, biased ? R_A1 : rv_core[0], 32);
+			uint32_t strlen_done = rv_edge(e, rv_j(0, 0));
+			rv_bind(e, found0, rv_offset(e));
+			rv_move(e, rv_core[0], R_T1);
+			rv_bind(e, strlen_done, rv_offset(e));
 		}
 		*fast_done = rv_edge(e, rv_j(0, 0));
 		for (unsigned i = 0; i < nfail; ++i)
@@ -788,7 +947,10 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 }
 
 static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
-	if (kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST) {
+	bool inline_fast = rv_has(e, C64_DIRECT_VA) && !rv_has(e, C64_BIASED) &&
+						!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES);
+	if ((kind >= C64_LIBM_FIRST && kind <= C64_LIBM_LAST) ||
+		(inline_fast && (kind == C64_LIBC_SINCOS || kind == C64_LIBC_SINCOSF))) {
 		rv_libm_thunk_prefix(e, kind);
 		return;
 	}
@@ -797,8 +959,6 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	uint32_t skip = UINT32_MAX;
 	uint32_t zero_ret = UINT32_MAX;
 	uint32_t rvv_done = UINT32_MAX;
-	bool inline_fast = rv_has(e, C64_DIRECT_VA) && !rv_has(e, C64_BIASED) &&
-						!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES);
 	bool inline_mem_kind = kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE ||
 							kind == C64_LIBC_MEMSET || kind == C64_LIBC_BZERO ||
 							kind == C64_LIBC_MEMCMP || kind == C64_LIBC_BCMP;
@@ -842,8 +1002,17 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	}
 	if (use_inline)
 		rv_emit_rvv_small_mem(e, kind, &rvv_done);
-	const unsigned save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7};
-	unsigned nsave = rv_has(e, C64_ZBA) ? 7u : 8u;
+	unsigned save[8], nsave = 0;
+	save[nsave++] = R_RA;
+	if (!rv_no_budget_count(e))
+		save[nsave++] = R_T3;
+	save[nsave++] = R_T4;
+	save[nsave++] = R_T5;
+	save[nsave++] = R_T6;
+	save[nsave++] = R_A5;
+	save[nsave++] = R_A6;
+	if (!rv_has(e, C64_ZBA))
+		save[nsave++] = R_A7;
 	for (unsigned i = 0; i < nsave; ++i)
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
 						(int)(offsetof(c64_native_frame, saved) + i * 8)));
@@ -902,8 +1071,10 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	if (!rv_no_budget_count(e))
 		rv_addi(e, R_T3, R_T3, -1);
 	rv_move(e, R_A1, rv_core[30]);
-	rv_li(e, R_A2, e->unit->entry.value);
-	rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	if (e->art->key.exact || !rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ)) {
+		rv_li(e, R_A2, e->unit->entry.value);
+		rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
+	}
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
 	if (skip != UINT32_MAX)
 		rv_bind(e, skip, rv_offset(e));
@@ -929,79 +1100,90 @@ static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a,
 	a->deferred_edges = 0;
 	a->cold_offset = 0;
 	a->kills_entry_flags = false;
-	rv_emitter e;
-	memset(&e, 0, offsetof(rv_emitter, instrumentation));
-	e.art = a;
-	e.unit = u;
-	e.chain = (a->key.flags & C64_CHAIN) != 0;
+	size_t emark = 0;
+	rv_emitter *ep = c64_host_scratch_push(sizeof(*ep), &emark);
+	if (!ep)
+		return C64_ERR_NOMEM;
+	memset(ep, 0, offsetof(rv_emitter, instrumentation));
+	ep->art = a;
+	ep->unit = u;
+	ep->chain = (a->key.flags & C64_CHAIN) != 0;
 	if (a->key.exact)
-		memset(e.instrumentation, 0, sizeof(e.instrumentation));
+		memset(ep->instrumentation, 0, sizeof(ep->instrumentation));
 	uint32_t nvals = u->values;
 	uint32_t nops = u->count;
 	for (uint32_t v = 0; v < nvals; ++v) {
-		e.uses[v] = 0;
-		e.locations[v] = 0;
-		e.omit[v] = false;
-		e.canonical_import[v] = false;
-		e.low_only[v] = false;
-		e.checked_val[v] = false;
+		ep->uses[v] = 0;
+		ep->locations[v] = 0;
+		ep->omit[v] = false;
+		ep->canonical_import[v] = false;
+		ep->low_only[v] = false;
+		ep->checked_val[v] = false;
+		ep->preloaded_import[v] = false;
 	}
 	for (uint32_t i = 0; i < nops; ++i) {
-		e.patterns[i].valid = false;
-		e.sel_fold[i].op = 0;
-		e.address_base[i] = 0;
-		e.displacement[i] = 0;
-		e.dead_write[i] = false;
-		e.word_store[i] = false;
-		e.aligned[i] = false;
-		e.signed_load[i] = false;
-		e.dead_flags[i] = false;
-		e.guarded[i] = false;
-		e.side_flag[i] = 0;
-		e.ccmp_flag[i] = 0;
-		e.fault_zext_end[i] = 0;
-		e.dead_const_end[i] = 0;
-		e.flag_mode[i] = 0;
+		ep->patterns[i].valid = false;
+		ep->sel_fold[i].op = 0;
+		ep->address_base[i] = 0;
+		ep->displacement[i] = 0;
+		ep->dead_write[i] = false;
+		ep->word_store[i] = false;
+		ep->aligned[i] = false;
+		ep->signed_load[i] = false;
+		ep->dead_flags[i] = false;
+		ep->guarded[i] = false;
+		ep->side_flag[i] = 0;
+		ep->ccmp_flag[i] = 0;
+		ep->fault_zext_end[i] = 0;
+		ep->dead_const_end[i] = 0;
+		ep->flag_mode[i] = 0;
 	}
 	if (u->vector_prefix)
-		memset(e.simd_flag, 0, u->instructions * sizeof(e.simd_flag[0]));
+		memset(ep->simd_flag, 0, u->instructions * sizeof(ep->simd_flag[0]));
 	for (unsigned i = 0; i < 32; ++i)
 		a->host[i] = 0;
-	if (e.chain)
-		rv_capsule_plan(&e, u);
-	c64_ir_upper_bits(u, e.upper);
-	if (e.chain && u_mut)
-		machine_views(u_mut, e.upper);
-	rv_allocate(&e, u);
-	if (e.status != C64_OK)
-		return e.status;
-	if (e.chain) {
+	if (ep->chain)
+		rv_capsule_plan(ep, u);
+	c64_ir_upper_bits(u, ep->upper);
+	if (ep->chain && u_mut)
+		machine_views(u_mut, ep->upper);
+	rv_allocate(ep, u);
+	c64_status res = ep->status;
+	if (res != C64_OK) {
+		c64_host_scratch_pop(ep, emark);
+		return res;
+	}
+	if (ep->chain) {
 		if (u->libc_thunk)
-			rv_libc_thunk_prefix(&e, u->libc_thunk);
-		rv_capsule_transfer(&e, true);
-		rv_select(&e, u);
-		if (a->key.exact && e.status == C64_OK)
-			rv_measure(&e);
-		for (uint32_t i = 0; i < a->reloc_count && e.status == C64_OK; ++i) {
+			rv_libc_thunk_prefix(ep, u->libc_thunk);
+		rv_capsule_transfer(ep, true);
+		rv_select(ep, u);
+		if (a->key.exact && ep->status == C64_OK)
+			rv_measure(ep);
+		for (uint32_t i = 0; i < a->reloc_count && ep->status == C64_OK; ++i) {
 			c64_reloc r = a->relocs[i];
 			int64_t delta = (int64_t)r.target - r.offset;
 			if (r.kind == C64_RELOC_BRANCH && (delta < -4096 || delta > 4094))
-				e.status = C64_ERR_CAPACITY;
+				ep->status = C64_ERR_CAPACITY;
 		}
-		return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
+		res = ep->status == C64_OK && seal ? c64_artifact_seal(a) : ep->status;
+		c64_host_scratch_pop(ep, emark);
+		return res;
 	}
-	rv_addi(&e, R_SP, R_SP, -(int)e.frame_bytes);
-	saved_registers(&e, false);
-	rv_move(&e, R_FRAME, R_A0);
-	rv_move(&e, R_LIMIT, R_A1);
-	rv_put(&e, rv_i(RV_LOAD, R_CTX, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
-	rv_select(&e, u);
-	for (uint32_t i = 0; i < e.exit_count; ++i)
-		rv_bind(&e, e.exits[i], rv_offset(&e));
-	saved_registers(&e, true);
-	rv_addi(&e, R_SP, R_SP, (int)e.frame_bytes);
-	rv_put(&e, rv_i(RV_JALR, 0, 0, R_RA, 0));
-	return e.status == C64_OK && seal ? c64_artifact_seal(a) : e.status;
+	rv_addi(ep, R_SP, R_SP, -(int)ep->frame_bytes);
+	saved_registers(ep, false);
+	rv_move(ep, R_FRAME, R_A0);
+	rv_move(ep, R_LIMIT, R_A1);
+	rv_put(ep, rv_i(RV_LOAD, R_CTX, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
+	rv_select(ep, u);
+	for (uint32_t i = 0; i < ep->exit_count; ++i)
+		rv_bind(ep, ep->exits[i], rv_offset(ep));
+	saved_registers(ep, true);
+	rv_addi(ep, R_SP, R_SP, (int)ep->frame_bytes);
+	rv_put(ep, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	res = ep->status == C64_OK && seal ? c64_artifact_seal(a) : ep->status;
+	c64_host_scratch_pop(ep, emark);
+	return res;
 }
 
 c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
@@ -1010,9 +1192,14 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
 	if (!u || !a || !(a->key.flags & C64_CHAIN))
 		return rv_lower_impl(nullptr, u, a, seal);
 	c64_ir machine = *u;
-	c64_ir_op ops[RV_VALUES];
+	size_t omark = 0;
+	c64_ir_op *ops = c64_host_scratch_push(u->count * sizeof(*ops), &omark);
+	if (!ops)
+		return C64_ERR_NOMEM;
 	machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
-	return rv_lower_impl(&machine, &machine, a, seal);
+	c64_status st = rv_lower_impl(&machine, &machine, a, seal);
+	c64_host_scratch_pop(ops, omark);
+	return st;
 }
 
 c64_status rv_lower_inplace(c64_ir *u, c64_artifact *a, bool seal) {

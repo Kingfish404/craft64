@@ -918,6 +918,9 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			sync_host_sigaction((unsigned)a[0], handler);
 			if (handler > 1 && is_forwardable_host_sig((unsigned)a[0]))
 				__atomic_store_n(&p->vm->async_signals, true, __ATOMIC_RELEASE);
+			if (handler > 1 && (a[0] == SIGSEGV || a[0] == SIGBUS) &&
+				__atomic_exchange_n(&p->vm->no_fault_sig, false, __ATOMIC_ACQ_REL))
+				c64_vm_invalidate_all_code(p->vm);
 			pthread_mutex_unlock(&p->thread_lock);
 			if (a[2] && memcmp(prev, old, sizeof(prev)) != 0 &&
 				c64_copyout(p, a[2], prev, sizeof(prev)))

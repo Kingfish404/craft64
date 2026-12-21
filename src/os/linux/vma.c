@@ -434,11 +434,13 @@ void c64_vma_seed_from_vm(c64_process *p) {
 		uint64_t start = first->number * C64_PAGE_SIZE;
 		uint64_t end = (first->number + (j - i)) * C64_PAGE_SIZE;
 		const char *name = nullptr;
-		if (end == C64_STACK_TOP)
+		uint8_t fork_flags = 0;
+		if (end == C64_STACK_TOP) {
 			name = "[stack]";
-		else if (start == C64_VDSO_BASE && end == C64_VDSO_BASE + C64_PAGE_SIZE)
+			fork_flags = C64_VMA_GROWSDOWN;
+		} else if (start == C64_VDSO_BASE && end == C64_VDSO_BASE + C64_PAGE_SIZE)
 			name = "[vdso]";
-		(void)c64_vma_insert(p, start, end, (uint8_t)first->permissions, 7, 0,
+		(void)c64_vma_insert(p, start, end, (uint8_t)first->permissions, 7, fork_flags,
 							first->anon_id ? first->anon_id : c64_vma_alloc_id(p), nullptr, 0,
 							name, false);
 		i = j;

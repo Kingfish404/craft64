@@ -61,12 +61,13 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 			uint32_t bit = UINT32_C(1) << p->reg;
 			writes |= bit;
 			seen_write |= bit;
-		} else if (p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE || p->tag == C64_IR_SIDE_EXIT) {
-			/* Before a faultable memory op or side exit, any register not yet
-				unconditionally written must hold its entry value. */
+		} else if (p->tag == C64_IR_SIDE_EXIT) {
+			/* Before a side exit (which may skip subsequent writes via a
+				diamond), any register not yet written must hold its entry value.
+				Faultable memory ops use rv_cold_return_written() to flush only
+				registers already valid at that op. */
 			read_before_write |= ~seen_write;
-			if (p->tag == C64_IR_SIDE_EXIT)
-				past_side = true;
+			past_side = true;
 		}
 	}
 	bool loop = (u->term.tag == C64_DIRECT || u->term.tag == C64_CONDITIONAL ||

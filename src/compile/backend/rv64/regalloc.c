@@ -403,8 +403,18 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 				if (u->vector_prefix)
 					for (uint32_t o = p->origin + 1; o < u->instructions; ++o)
 						if (u->origins[o].opcode == C64_OP_SIMD) {
-							no_fault_after = false;
-							break;
+							c64_helper sh;
+							bool pure_fast_fp =
+								!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
+								!rv_has(e, C64_FP_FZ) &&
+								c64_helper_classify(u->origins[o].word, &sh) && !sh.count &&
+								rv_v_scalar_fp_form(&sh) && rv_sfp_batchable(sh.id) &&
+								!((sh.effects.read_state | sh.effects.write_state) &
+								(C64_H_NZCV | C64_H_MEM));
+							if (!pure_fast_fp) {
+								no_fault_after = false;
+								break;
+							}
 						}
 				bool self_dead = false;
 				if (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
@@ -414,8 +424,18 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 					if (killed && u->vector_prefix)
 						for (uint32_t o = 0; o < p->origin; ++o)
 							if (u->origins[o].opcode == C64_OP_SIMD) {
-								killed = false;
-								break;
+								c64_helper sh;
+								bool pure_fast_fp =
+									!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
+									!rv_has(e, C64_FP_FZ) &&
+									c64_helper_classify(u->origins[o].word, &sh) && !sh.count &&
+									rv_v_scalar_fp_form(&sh) && rv_sfp_batchable(sh.id) &&
+									!((sh.effects.read_state | sh.effects.write_state) &
+									(C64_H_NZCV | C64_H_MEM));
+								if (!pure_fast_fp) {
+									killed = false;
+									break;
+								}
 							}
 					self_dead = killed && rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN);
 				}

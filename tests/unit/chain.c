@@ -751,7 +751,7 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 				C64_REQUIRE(c64_vm_write(e->vm, 0x40020, prog[2], sizeof(prog[2]), nullptr) == C64_OK);
 			j->stats = (c64_jit_stats){0};
 			j->reactivated_blocks = j->recompile_cold = j->recompile_source = j->recompile_epoch = 0;
-			c64_jit_rebind_exec(e, j);
+			c64_jit_rebind_exec(e, j, false);
 		}
 		C64_CHECK(run(e, i == 3 ? 16 : 0).kind == C64_EXIT_SYSCALL && e->context.x[0] == (i < 2 ? 11u : 22u));
 		if (!i) {
@@ -962,8 +962,13 @@ static void non_arena_links_never_dangle(void) {
 	if (ind) {
 		for (unsigned k = 0; k < ind->rx.link_count; ++k) {
 			const c64_bound_link *l = &ind->rx.links[k];
-			if (l->meta & C64_LINK_IS_PIC)
-				C64_CHECK(l->arena_id == C64_LINK_NO_ARENA && l->count == 8 && l->entry == nullptr);
+			if (l->meta & C64_LINK_IS_PIC) {
+				void *empty = e->jit->trampoline.base
+								? (uint8_t *)e->jit->trampoline.base + e->jit->ras_offset +
+									((l->meta & C64_LINK_IS_CALL) ? RV_PIC_CALL_EMPTY : 0)
+								: nullptr;
+				C64_CHECK(l->arena_id == C64_LINK_NO_ARENA && l->count == 8 && l->entry == empty);
+			}
 		}
 	}
 	e->jit->arena = saved_arena;

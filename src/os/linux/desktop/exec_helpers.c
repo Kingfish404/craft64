@@ -399,14 +399,16 @@ int c64_exec_read_fd_all(int fd, uint8_t **out_bytes, size_t *out_size, bool *ou
 		return 1;
 	size_t size = (size_t)st.st_size;
 	if (out_mapped) {
-		void *mapped = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-		if (mapped != MAP_FAILED) {
-			*out_bytes = mapped;
-			*out_size = size;
-			*out_mapped = true;
-			return 0;
-		}
 		*out_mapped = false;
+		if (size > 256u * 1024u) {
+			void *mapped = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+			if (mapped != MAP_FAILED) {
+				*out_bytes = mapped;
+				*out_size = size;
+				*out_mapped = true;
+				return 0;
+			}
+		}
 	}
 	if (size > 128u * 1024u * 1024u)
 		return 1;

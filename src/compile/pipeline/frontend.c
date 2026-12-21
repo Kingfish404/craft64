@@ -1,6 +1,7 @@
 #include "compile/pipeline/pipeline.h"
 #include "compile/frontend/aarch64/lift.h"
 #include "compile/backend/rv64/rv64.h"
+#include "core/base/arena.h"
 #include <string.h>
 
 bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, c64_decoded *d) {
@@ -61,17 +62,23 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 							unsigned *count, bool seal) {
 	if (!r || !out || !count || !successors || !r->key.count || r->key.count > C64_BLOCK_INSNS)
 		return C64_ERR_ARGUMENT;
-	alignas(c64_ir_op) uint8_t storage[RV_VALUES * (sizeof(c64_ir_op) + sizeof(uint32_t)) +
-										C64_BLOCK_INSNS * sizeof(c64_origin) + 16];
-	c64_arena arena = {.base = storage, .capacity = sizeof(storage)};
-	c64_ir unit;
-	c64_builder builder;
 	uint32_t cap = 24 * r->key.count;
 	if (cap > RV_VALUES)
 		cap = RV_VALUES;
+	size_t stor_cap = (size_t)cap * (sizeof(c64_ir_op) + sizeof(uint32_t)) +
+					(size_t)r->key.count * sizeof(c64_origin) + 64u;
+	size_t smark = 0;
+	uint8_t *storage = c64_host_scratch_push(stor_cap, &smark);
+	if (!storage)
+		return C64_ERR_NOMEM;
+	c64_arena arena = {.base = storage, .capacity = stor_cap};
+	c64_ir unit;
+	c64_builder builder;
 	c64_status st = c64_ir_begin(&builder, &unit, &arena, r->key.pc, r->key.count, cap);
-	if (st != C64_OK)
+	if (st != C64_OK) {
+		c64_host_scratch_pop(storage, smark);
 		return st;
+	}
 	unit.trace = (r->key.flags & C64_CHAIN) != 0;
 	unit.profile = r->profile;
 	unit.libc_thunk = r->libc_thunk;
@@ -151,8 +158,10 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	for (uint32_t i = 0; i < r->key.count; ++i) {
 		c64_decoded decoded;
 		c64_helper h;
-		if (!c64_jit_decode_tier(pc, r->key.source[i], &r->profile, r->key.flags, &decoded, &h))
+		if (!c64_jit_decode_tier(pc, r->key.source[i], &r->profile, r->key.flags, &decoded, &h)) {
+			c64_host_scratch_pop(storage, smark);
 			return C64_ERR_UNSUPPORTED;
+		}
 		if (decoded.info->opcode == C64_OP_SIMD)
 			++unit.vector_prefix;
 		builder.origin = i;
@@ -160,11 +169,15 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 		if (i + 1 < r->key.count && (term.tag == C64_COMPARE_ZERO || term.tag == C64_CONDITIONAL)) {
 			/* External frozen requests must obey the same side-exit rules
 				as the trace builder and artifact recovery validator. */
-			if (!unit.trace || !(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
+			if (!unit.trace || !(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES))) {
+				c64_host_scratch_pop(storage, smark);
 				return C64_ERR_FORMAT;
+			}
 			for (uint32_t k = 0; k <= i; ++k)
-				if (unit.origins[k].pc.value == term.target.value)
+				if (unit.origins[k].pc.value == term.target.value) {
+					c64_host_scratch_pop(storage, smark);
 					return C64_ERR_FORMAT;
+				}
 			/* If-convert short forward conditional skip over 1..4 pure ALU ops
 				(e.g. aha-mont64 modular reduction) into branchless Zicond SELECTs. */
 			bool if_converted = false;
@@ -267,11 +280,15 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 		pc = c64_trace_step(pc, r->key.source[i], &trace_lr);
 	}
 	st = c64_ir_end(&builder, term);
-	if (st != C64_OK)
+	if (st != C64_OK) {
+		c64_host_scratch_pop(storage, smark);
 		return st;
+	}
 #ifndef NDEBUG
-	if (c64_ir_verify(&unit) != C64_VERIFY_OK)
+	if (c64_ir_verify(&unit) != C64_VERIFY_OK) {
+		c64_host_scratch_pop(storage, smark);
 		return C64_ERR_FORMAT;
+	}
 #endif
 	c64_region_forward(&unit);
 	c64_ir_fold(&unit);
@@ -283,7 +300,9 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	}
 	*count = (unsigned)c64_ir_successors(&term, successors);
 	out->key = r->key;
-	return rv_lower_inplace(&unit, out, seal);
+	st = rv_lower_inplace(&unit, out, seal);
+	c64_host_scratch_pop(storage, smark);
+	return st;
 }
 
 c64_status c64_jit_compile(const c64_frozen *r, c64_artifact *out, c64_guest_pc successors[2],
@@ -300,7 +319,12 @@ bool c64_baseline_matches(const c64_artifact *a) {
 	unsigned count;
 	if (a->key.flags & (C64_RVV | C64_CHAIN))
 		request.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
-	c64_artifact expected;
-	return c64_jit_compile(&request, &expected, successors, &count) == C64_OK &&
-			!memcmp(expected.digest.bytes, a->digest.bytes, sizeof(a->digest.bytes));
+	size_t emark = 0;
+	c64_artifact *expected = c64_host_scratch_push(sizeof(*expected), &emark);
+	if (!expected)
+		return false;
+	bool ok = c64_jit_compile(&request, expected, successors, &count) == C64_OK &&
+			!memcmp(expected->digest.bytes, a->digest.bytes, sizeof(a->digest.bytes));
+	c64_host_scratch_pop(expected, emark);
+	return ok;
 }

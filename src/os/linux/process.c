@@ -100,6 +100,8 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 	pthread_cond_init(&p->thread_cond, nullptr);
 	p->locks_ready = true;
 	(void)c64_engine_set_zva(engine, 64u);
+	if (p->vm)
+		__atomic_store_n(&p->vm->no_fault_sig, true, __ATOMIC_RELEASE);
 	c64_linux_register_thunk_hooks();
 	c64_graphics_register_thunks();
 	for (unsigned i = 0; i < 3; ++i) {

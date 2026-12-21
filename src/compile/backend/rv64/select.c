@@ -19,7 +19,7 @@ static bool val_upper_zero(const rv_emitter *e, c64_value v) {
 	return false;
 }
 
-static bool narrow_result(const c64_ir_op *p) {
+static bool narrow_result(const c64_ir *u, const c64_ir_op *p) {
 	switch (p->tag) {
 	case C64_IR_IMPORT:
 	case C64_IR_LOAD:
@@ -39,7 +39,16 @@ static bool narrow_result(const c64_ir_op *p) {
 				(p->imm <= p->bits ||
 				(p->type == C64_I32 && (p->bits + 1u) + (32u - (unsigned)p->imm) < 32u));
 	case C64_IR_SELECT:
-		return p->mode == C64_SELECT || (p->mode == C64_INCREMENT && !p->a && !p->b);
+		if (p->mode == C64_SELECT)
+			return true;
+		if (p->mode == C64_INCREMENT) {
+			bool az = !p->a || (u->ops[u->definitions[p->a - 1]].tag == C64_IR_CONST &&
+								u->ops[u->definitions[p->a - 1]].imm == 0);
+			bool bz = !p->b || (u->ops[u->definitions[p->b - 1]].tag == C64_IR_CONST &&
+								u->ops[u->definitions[p->b - 1]].imm == 0);
+			return az && bz;
+		}
+		return false;
 	default:
 		return false;
 	}
@@ -67,7 +76,7 @@ static bool immediate(const c64_ir *u, const c64_ir_op *p, int *imm, unsigned *f
 	default:
 		return false;
 	}
-	if (p->type == C64_I32 && (p->tag == C64_IR_SUB || p->tag == C64_IR_ADD))
+	if (p->type == C64_I32)
 		k = c64_sign_extend(k, 32);
 	if (k != c64_sign_extend(k, 12))
 		return false;
@@ -87,6 +96,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	if (e->fused && (size_t)(p - e->unit->ops) == e->flag_op) {
 		if (!e->edge_flags && e->unit->term.tag != C64_CONDITIONAL) {
 			e->a0_val = 0;
+			e->t0_hi_live = false;
 			rv_defer_flags(e, p);
 		}
 		return;
@@ -94,6 +104,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	if ((p->tag == C64_IR_FLAGS || p->tag == C64_IR_LOGIC_FLAGS) &&
 		e->flag_mode[p - e->unit->ops] == 1) {
 		e->a0_val = 0;
+		e->t0_hi_live = false;
 		rv_defer_flags(e, p);
 		return;
 	}
@@ -119,30 +130,47 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	unsigned f;
 	int imm;
 	if (pattern->valid) {
-		unsigned a = rv_input(e, pattern->a, R_T0);
-		unsigned b = pattern->b ? rv_input(e, pattern->b, R_T1) : pattern->immediate;
-		if (pattern->op == RV_CZERO_EQZ) {
-			if (pattern->immediate == 0)
-				rv_put(e, rv_i(RV_IMM, R_T1, 7, b, 1));
-			else
-				rv_put(e, rv_scalar(RV_BEXTI, R_T1, b, pattern->immediate));
-			b = R_T1;
-		}
+		e->t0_hi_live = false;
+		unsigned a, b;
 		if (p->type == C64_I32 && (pattern->op == RV_MIN || pattern->op == RV_MAX)) {
-			rv_extend(e, R_T0, a, 32, true);
-			rv_extend(e, R_T1, b, 32, true);
+			const c64_ir_op *da = &e->unit->ops[e->unit->definitions[pattern->a - 1]];
+			const c64_ir_op *db = &e->unit->ops[e->unit->definitions[pattern->b - 1]];
+			if (da->tag == C64_IR_CONST && !e->locations[pattern->a - 1]) {
+				rv_li(e, R_T0, (uint64_t)(int64_t)(int32_t)da->imm);
+			} else {
+				a = rv_input(e, pattern->a, R_T0);
+				rv_extend(e, R_T0, a, 32, true);
+			}
+			if (db->tag == C64_IR_CONST && !e->locations[pattern->b - 1]) {
+				rv_li(e, R_T1, (uint64_t)(int64_t)(int32_t)db->imm);
+			} else {
+				b = rv_input(e, pattern->b, R_T1);
+				rv_extend(e, R_T1, b, 32, true);
+			}
 			a = R_T0;
 			b = R_T1;
+		} else {
+			a = rv_input(e, pattern->a, R_T0);
+			b = pattern->b ? rv_input(e, pattern->b, R_T1) : pattern->immediate;
+			if (pattern->op == RV_CZERO_EQZ) {
+				if (pattern->immediate == 0)
+					rv_put(e, rv_i(RV_IMM, R_T1, 7, b, 1));
+				else
+					rv_put(e, rv_scalar(RV_BEXTI, R_T1, b, pattern->immediate));
+				b = R_T1;
+			}
 		}
 		rv_put(e, rv_scalar(pattern->op, rd, a, b));
 		result = rd;
 	} else if (p->tag == C64_IR_AND && e->unit->ops[e->unit->definitions[p->b - 1]].tag == C64_IR_CONST &&
 				(e->unit->ops[e->unit->definitions[p->b - 1]].imm == UINT16_MAX ||
 				e->unit->ops[e->unit->definitions[p->b - 1]].imm == UINT32_MAX)) {
+		e->t0_hi_live = false;
 		unsigned bits = e->unit->ops[e->unit->definitions[p->b - 1]].imm == UINT16_MAX ? 16u : 32u;
 		rv_extend(e, rd, rv_input(e, p->a, R_T0), bits, false);
 		result = rd;
 	} else if (immediate(e->unit, p, &imm, &f)) {
+		e->t0_hi_live = false;
 		unsigned a = rv_input(e, p->a, R_T0);
 		rv_put(e, rv_i(p->type == C64_I32 && f == 0 ? RV_IMMW : RV_IMM, rd, f, a, imm));
 		result = rd;
@@ -188,7 +216,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 							}
 						}
 						if (!const_mem && lo != 0 && rv_has(e, C64_FAST_LUI_MEM)) {
-							rv_put(e, rv_u(RV_LUI, R_T0, (unsigned)(hi >> 12) & 0xfffffu));
+							if (!e->t0_hi_live || e->t0_hi != hi) {
+								rv_put(e, rv_u(RV_LUI, R_T0, (unsigned)(hi >> 12) & 0xfffffu));
+								e->t0_hi_live = true;
+								e->t0_hi = hi;
+							}
 							a = R_T0;
 							e->const_mem_disp = (int)lo;
 							e->const_mem_active = true;
@@ -198,6 +230,12 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 				}
 			}
 		}
+		bool keep_t0 = const_mem || (p->tag == C64_IR_WRITE && e->art->host[p->reg] &&
+									!(!e->locations[p->a - 1] &&
+									e->unit->ops[e->unit->definitions[p->a - 1]].tag == C64_IR_CONST) &&
+									e->locations[p->a - 1] > 0);
+		if (!keep_t0)
+			e->t0_hi_live = false;
 		unsigned r = (p->tag == C64_IR_IMPORT || p->tag == C64_IR_WRITE) ? e->art->host[p->reg] : 0;
 		bool const_write = p->tag == C64_IR_WRITE && r && !e->locations[p->a - 1] &&
 							e->unit->ops[e->unit->definitions[p->a - 1]].tag == C64_IR_CONST;
@@ -207,8 +245,15 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 		uint32_t start = e->art->word_count;
 		switch (p->tag) {
 		case C64_IR_IMPORT:
-			if (p->type == C64_I64 && (e->checked_gpr & (UINT32_C(1) << p->reg)))
-				e->checked_val[p->dst - 1] = true;
+			if (p->type == C64_I64) {
+				e->gpr_val[p->reg] = p->dst;
+				if (e->checked_gpr & (UINT32_C(1) << p->reg))
+					e->checked_val[p->dst - 1] = true;
+			}
+			if (e->preloaded_import[p->dst - 1]) {
+				result = rd;
+				break;
+			}
 			if (r)
 				rv_extend(e, rd, r, e->low_only[p->dst - 1] || e->canonical_import[p->dst - 1]
 										? 64 : c64_ir_width(p->type), false);
@@ -220,8 +265,13 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 			e->written_gpr |= UINT32_C(1) << p->reg;
 			e->checked_gpr &= ~(UINT32_C(1) << p->reg);
 			e->aligned_bases &= ~(UINT32_C(1) << p->reg);
-			if (p->type == C64_I64 && e->checked_val[p->a - 1])
-				e->checked_gpr |= UINT32_C(1) << p->reg;
+			e->gpr_val[p->reg] = p->type == C64_I64 ? p->a : 0;
+			if (p->type == C64_I64) {
+				const c64_ir_op *wd = &e->unit->ops[e->unit->definitions[p->a - 1]];
+				if (e->checked_val[p->a - 1] ||
+					(wd->tag == C64_IR_CONST && wd->imm < rv_aperture(e)))
+					e->checked_gpr |= UINT32_C(1) << p->reg;
+			}
 			if (r) {
 				if (const_write) {
 					uint64_t cval = e->unit->ops[e->unit->definitions[p->a - 1]].imm;
@@ -230,7 +280,10 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 					rv_move(e, r, a);
 			} else if (e->word_store[p - e->unit->ops])
 				rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), a, p->reg * 8));
-			else
+			else if (p->type == C64_I32 && e->low_only[p->a - 1] && !rv_is_zero32(e, p->a)) {
+				rv_extend(e, R_T0, a, 32, false);
+				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_T0, p->reg * 8));
+			} else
 				rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), a, p->reg * 8));
 			break;
 		case C64_IR_FLAGS:
@@ -290,11 +343,17 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 							val_upper_zero(e, pattern->a);
 		bool dirty_bitwise = false;
 		if (!pattern->valid && p->type == C64_I32 && !e->low_only[p->dst - 1]) {
+			bool neg_imm = false;
+			if (p->b && e->unit->ops[e->unit->definitions[p->b - 1]].tag == C64_IR_CONST) {
+				uint64_t sk = c64_sign_extend(e->unit->ops[e->unit->definitions[p->b - 1]].imm, 32);
+				neg_imm = (int64_t)sk < 0 && sk == c64_sign_extend(sk, 12);
+			}
 			if (p->tag == C64_IR_AND)
-				dirty_bitwise = !val_upper_zero(e, p->a) && !val_upper_zero(e, p->b);
-			else if (p->tag == C64_IR_OR || p->tag == C64_IR_XOR ||
-					(p->tag == C64_IR_SELECT && p->mode == C64_SELECT &&
-						!e->sel_fold[op_idx].op))
+				dirty_bitwise = neg_imm ? !val_upper_zero(e, p->a)
+										: (!val_upper_zero(e, p->a) && !val_upper_zero(e, p->b));
+			else if (p->tag == C64_IR_OR || p->tag == C64_IR_XOR)
+				dirty_bitwise = neg_imm || !val_upper_zero(e, p->a) || !val_upper_zero(e, p->b);
+			else if (p->tag == C64_IR_SELECT && p->mode == C64_SELECT && !e->sel_fold[op_idx].op)
 				dirty_bitwise = !val_upper_zero(e, p->a) || !val_upper_zero(e, p->b);
 		}
 		bool nonneg_add32 = false;
@@ -313,7 +372,7 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 				nonneg_add32 = true;
 		}
 		if (p->type == C64_I32 && !e->low_only[p->dst - 1] && !nonneg_add32 &&
-			(!narrow_result(p) || dirty_bitwise ||
+			(!narrow_result(e->unit, p) || dirty_bitwise ||
 			(pattern->valid &&
 				(pattern->op == RV_ORN || pattern->op == RV_XNOR ||
 				((pattern->op == RV_ANDN || pattern->op == RV_CZERO_EQZ) && !andn_clean) ||
@@ -383,12 +442,25 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		rv_plan_loop_consts(e, u, is_self_loop);
 		rv_plan_vector_loop(e, u);
 		rv_plan_diamonds(e, u);
+		if (!e->art->key.exact && rv_has(e, C64_FAST_FP)) {
+			bool writes_fpcr = false;
+			for (uint32_t i = 0; u->vector_prefix && i < u->instructions; ++i) {
+				c64_helper h;
+				if (u->origins[i].opcode == C64_OP_SIMD &&
+					(!rv_classify_helper(u->origins[i].word, &h) ||
+					(h.effects.write_state & C64_H_FPCR))) {
+					writes_fpcr = true;
+					break;
+				}
+			}
+			if (!writes_fpcr)
+				e->fpcr_checked = true;
+		}
 		unsigned guards = rv_entry_guards(e, u, exits);
 		/* rv_entry_guards emits the upper-lane and FPCR checks together,
-			after the two optional integer checks and before pointer proofs.
-			Capture fpcr_checked here, before body operations can set it. */
+			after the two optional integer checks and before pointer proofs. */
 		unsigned fp_first = (e->word_guards ? 1u : 0u) + (e->nonneg32_guards ? 1u : 0u);
-		unsigned fp_guards = (e->loop_f_pin ? 1u : 0u) + (e->fpcr_checked ? 1u : 0u);
+		unsigned fp_guards = e->fp_entry_guards;
 		bool kills_flags = !u->libc_thunk && (!guards || !e->art->key.exact) &&
 							c64_ir_flags_killed(u);
 		if (kills_flags && u->vector_prefix) {
@@ -400,8 +472,18 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				}
 			for (uint32_t o = 0; o < first_flag; ++o)
 				if (u->origins[o].opcode == C64_OP_SIMD) {
-					kills_flags = false;
-					break;
+					c64_helper h;
+					bool pure_fast_fp =
+						!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
+						!rv_has(e, C64_FP_FZ) &&
+						rv_classify_helper(u->origins[o].word, &h) && !h.count &&
+						rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
+						!((h.effects.read_state | h.effects.write_state) &
+						(C64_H_NZCV | C64_H_MEM));
+					if (!pure_fast_fp) {
+						kills_flags = false;
+						break;
+					}
 				}
 		}
 		e->art->kills_entry_flags = kills_flags;
@@ -449,6 +531,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				e->fcmp_fused = false;
 				e->fcmp_deferred = false;
 				e->a0_val = 0;
+				e->t0_hi_live = false;
+				memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				e->vset_pos = 0;
 				e->vxrm_mode = 0;
 				for (uint32_t v = 0; v < u->values; ++v) {
@@ -466,16 +550,24 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			if (u->origins[i].opcode == C64_OP_SIMD) {
 				e->pred_flag_op = 0;
 				e->a0_val = 0;
+				e->t0_hi_live = false;
 				c64_helper h;
 				bool classified = c64_helper_classify(u->origins[i].word, &h);
 				if (classified) {
 					e->checked_gpr &= ~h.effects.write_gpr;
 					e->aligned_bases &= ~h.effects.write_gpr;
 					e->written_gpr |= h.effects.write_gpr;
+					uint32_t wm = h.effects.write_gpr;
+					while (wm) {
+						unsigned g = (unsigned)__builtin_ctz(wm);
+						wm &= wm - 1u;
+						e->gpr_val[g] = 0;
+					}
 				} else {
 					e->checked_gpr = 0;
 					e->aligned_bases = 0;
 					e->written_gpr = ~UINT32_C(0);
+					memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				}
 				rv_vector_emit(e, i);
 				if (!classified || (h.effects.write_state & C64_H_NZCV))
@@ -485,6 +577,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			bool store = false, skipped_diamond = false;
 			while (op < u->count && u->ops[op].origin == i) {
 				if (rv_try_branchless_diamond(e, u, op, is_self_loop, &op, &i)) {
+					e->t0_hi_live = false;
 					skipped_diamond = true;
 					break;
 				}
@@ -494,6 +587,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					!e->loop_defers_fflags && !e->loop_defers_vxsat &&
 					i >= last_simd && (e->q_loaded || e->q_dirty || e->q_size || e->vxsat_pending)))) {
 					e->a0_val = 0;
+					e->t0_hi_live = false;
 					rv_vector_flush(e);
 				}
 				store |= u->ops[op].tag == C64_IR_STORE;
@@ -523,7 +617,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 									e->fflags_pending || e->loop_defers_fflags,
 									e->vxsat_pending || e->loop_defers_vxsat);
-				rv_capsule_transfer(e, false);
+				rv_fault_const_writes(e, op);
+				rv_capsule_exit(e, rv_op_written_mask(e, op));
 				if (!skip_t3)
 					rv_addi(e, R_T3, R_T3, (int)(u->instructions - i - 1));
 				rv_li(e, R_A1, u->origins[i].pc.value + 4);
@@ -550,6 +645,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 									.frontier = C64_AFTER_INSTRUCTION,
 									.resume = C64_RESUME_DISPATCH});
 		e->a0_val = 0;
+		e->t0_hi_live = false;
 		e->page_base_live = false;
 		e->loop_const_live = false;
 		rv_chain_tail(e, u);

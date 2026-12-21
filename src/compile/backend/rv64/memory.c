@@ -456,7 +456,7 @@ void rv_memory_cold(rv_emitter *e) {
 			if (!rv_no_budget_count(e))
 				rv_addi(e, R_T3, R_T3, (int)(e->unit->instructions - p->origin - 1));
 			rv_li(e, R_A0, C64_EXIT_BLOCK | (uint64_t)(p->origin + 1) << 8);
-			rv_cold_return(e, e->unit->origins[p->origin].pc.value + 4, false);
+			rv_cold_return_written(e, e->unit->origins[p->origin].pc.value + 4, false, next_op);
 			rv_bind(e, clean, rv_offset(e));
 		}
 		rv_vector_cold_reload(e, c->q_loaded, c->q_size, c->vset_word, c->vxrm_mode, false);

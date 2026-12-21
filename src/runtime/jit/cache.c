@@ -1,3 +1,4 @@
+#include "core/base/arena.h"
 #include "core/host/linux/rx_mem.h"
 #include "runtime/jit/arena.h"
 #include "runtime/jit/hi_tlb.h"
@@ -117,6 +118,7 @@ void c64_jit_fork_child(c64_jit *j) {
 		j->fork_repeats = 0;
 		j->fork_cold_steps = 0;
 		memset(j->fork_seen, 0, sizeof(j->fork_seen));
+		memset(j->fork_hits, 0, sizeof(j->fork_hits));
 	}
 }
 
@@ -133,6 +135,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 	j->fork_repeats = 0;
 	j->fork_cold_steps = 0;
 	memset(j->fork_seen, 0, sizeof(j->fork_seen));
+	memset(j->fork_hits, 0, sizeof(j->fork_hits));
 	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	return true;
 }
@@ -437,7 +440,10 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	if (c64_thunk_lookup(__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, pc.value, &is_ifunc))
 		return false;
 	unsigned flags = c64_jit_pc_flags(e, pc.value);
-	c64_artifact art;
+	size_t amark = 0;
+	c64_artifact *art = c64_host_scratch_push(sizeof(*art), &amark);
+	if (!art)
+		return false;
 	uint64_t gen = 0;
 	c64_cache_lookup lk = C64_CACHE_MISS;
 	c64_vm_rdlock(e->vm);
@@ -450,20 +456,22 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 		const uint8_t *page_data = c64_page_data(e->vm, p);
 		gen = c64_page_version(e->vm, p);
 		lk = c64_shm_lookup_pc(pc.value, flags, C64_NATIVE_ABI, e->jit->exact, &e->jit->profile,
-								page_data, &art);
+								page_data, art);
 	}
 	c64_vm_rdunlock(e->vm);
-	if (lk != C64_CACHE_HIT)
+	if (lk != C64_CACHE_HIT) {
+		c64_host_scratch_pop(art, amark);
 		return false;
+	}
 	c64_frozen req;
 	req.key.pc = pc;
 	req.key.abi = C64_NATIVE_ABI;
 	req.key.profile = e->jit->profile;
 	req.key.image = e->jit->image;
 	req.key.exact = e->jit->exact;
-	req.key.count = art.key.count;
-	req.key.flags = art.key.flags;
-	memcpy(req.key.source, art.key.source, (size_t)art.key.count * sizeof(uint32_t));
+	req.key.count = art->key.count;
+	req.key.flags = art->key.flags;
+	memcpy(req.key.source, art->key.source, (size_t)art->key.count * sizeof(uint32_t));
 	req.key.mapping_epoch = e->vm->mapping_epoch;
 	req.key.generation = gen;
 	req.static_code = true;
@@ -471,20 +479,24 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	req.libc_thunk = 0;
 	req.libc_thunk_mops = false;
 	c64_jit_block fresh = {0};
-	if (c64_shared_rx_eligible(e, &req, &art)) {
-		c64_status sst = c64_shared_rx_publish(e, &req, &art, true, false, &fresh);
+	if (c64_shared_rx_eligible(e, &req, art)) {
+		c64_status sst = c64_shared_rx_publish(e, &req, art, true, false, &fresh);
 		if (sst == C64_OK) {
+			c64_host_scratch_pop(art, amark);
 			c64_jit_block *installed = c64_jit_install_slot(e, &fresh);
 			if (out)
 				*out = installed;
 			return true;
 		}
-		if (sst != C64_ERR_CAPACITY)
+		if (sst != C64_ERR_CAPACITY) {
+			c64_host_scratch_pop(art, amark);
 			return false;
+		}
 	}
 	e->jit->batching = true;
 	e->jit->batch_cap = 1u;
-	c64_status st = c64_install_result(e, &req, &art, &fresh, true);
+	c64_status st = c64_install_result(e, &req, art, &fresh, true);
+	c64_host_scratch_pop(art, amark);
 	if (st != C64_OK) {
 		e->jit->batching = false;
 		return false;
@@ -558,11 +570,32 @@ c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_blo
 	Advance rebind_epoch and incoming_epoch in O(1) without writing to j->blocks
 	(avoiding thousands of CoW page faults after fork+execve); c64_chain_reactivate
 	verifies each slab lazily on first execution in the new address space. */
+static void clear_negative_slots(c64_jit *j) {
+	if (!j->negative_count && !j->neg_overflow)
+		return;
+	if (!j->neg_overflow && j->negative_count <= 64u) {
+		for (unsigned ni = 0; ni < j->negative_count; ++ni) {
+			uint32_t slot = j->neg_slots[ni];
+			if (j->blocks[slot].negative)
+				c64_jit_clear_slot(j, &j->blocks[slot]);
+		}
+	} else {
+		size_t total = (size_t)j->set_count * j->way_count;
+		for (size_t i = 0; i < total; ++i)
+			if (j->blocks[i].negative)
+				c64_jit_clear_slot(j, &j->blocks[i]);
+	}
+	j->negative_count = 0;
+	j->neg_overflow = false;
+}
+
 static void rebind(c64_engine *e, c64_jit *j) {
 	e->jit = j;
 	if (j->shared) {
-		c64_shared_rx_release(j->shared);
-		j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
+		if (!c64_shared_rx_reset_if_empty(j->shared)) {
+			c64_shared_rx_release(j->shared);
+			j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
+		}
 		j->shared_icache_epoch = 0;
 		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
 	}
@@ -577,26 +610,9 @@ static void rebind(c64_engine *e, c64_jit *j) {
 		memset(j->incoming, 0, (size_t)j->set_count * C64_INCOMING_SCALE * sizeof(*j->incoming));
 	j->pic_head = 0;
 	j->pic_log_len = 0;
-	if (j->table) {
-		c64_chain_table_reset(j->table);
-		memset(j->table_pages, 0, sizeof(j->table_pages));
-	}
-	if (j->negative_count || j->neg_overflow) {
-		if (!j->neg_overflow && j->negative_count <= 64u) {
-			for (unsigned ni = 0; ni < j->negative_count; ++ni) {
-				uint32_t slot = j->neg_slots[ni];
-				if (j->blocks[slot].negative)
-					c64_jit_clear_slot(j, &j->blocks[slot]);
-			}
-		} else {
-			size_t total = (size_t)j->set_count * j->way_count;
-			for (size_t i = 0; i < total; ++i)
-				if (j->blocks[i].negative)
-					c64_jit_clear_slot(j, &j->blocks[i]);
-		}
-		j->negative_count = 0;
-		j->neg_overflow = false;
-	}
+	if (j->table)
+		c64_chain_table_clear_dirty(j->table, j->table_pages);
+	clear_negative_slots(j);
 	c64_hi_tlb_reset(j, UINT64_MAX, false);
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
 	bool async_sig = __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE);
@@ -619,6 +635,7 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
+	j->no_fault_sig = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
 	j->has_suspended = false;
 	j->fork_cold_filter = false;
 	j->exec_ready_time = 0;
@@ -635,7 +652,8 @@ void c64_jit_rebind(c64_engine *e, c64_jit *j) {
 	rebind(e, j);
 }
 
-void c64_jit_rebind_exec(c64_engine *e, c64_jit *j) {
+void c64_jit_rebind_exec_preserved(c64_engine *e, c64_jit *j, bool cold_filter,
+									const c64_exec_preserve *preserved) {
 	if (!e || !j)
 		return;
 	j->use_memo = false;
@@ -644,7 +662,64 @@ void c64_jit_rebind_exec(c64_engine *e, c64_jit *j) {
 		c64_bundle_close(&j->backend->bundle);
 		j->backend->bundle = (c64_bundle){0};
 	}
+	if (preserved && !preserved->overflow && preserved->exec_count > 0 && !cold_filter &&
+		!j->exact && j->rebind_epoch >= 2 && e->vm->direct.mapping) {
+		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+		bool async_sig = __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE);
+		bool next_async_irq = j->async_irq, next_open_budget = j->open_budget;
+		if (j->open_budget || j->async_irq) {
+			next_async_irq = threaded || async_sig;
+			next_open_budget = !next_async_irq;
+		}
+		bool fast_stores = next_open_budget || next_async_irq || threaded;
+		bool hi_va = __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+		bool fp_fz = false, fast_fp = false;
+		c64_jit_fp_modes(j, e->vm, e->context.fpcr, false, &fast_fp, &fp_fz);
+		unsigned next_flags = C64_CHAIN | j->isa | e->vm->direct.flags |
+							(next_open_budget ? C64_OPEN_BUDGET : 0u) |
+							(next_async_irq ? C64_ASYNC_IRQ : 0u) |
+							(fast_stores ? C64_FAST_STORES : 0u) | (hi_va ? C64_HI_VA : 0u) |
+							(fp_fz ? C64_FP_FZ : 0u) | (fast_fp ? C64_FAST_FP : 0u);
+		if (!threaded && next_flags == j->flags &&
+			j->no_fault_sig == __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) &&
+			(!j->shared || c64_shared_rx_reset_if_empty(j->shared))) {
+			e->jit = j;
+			j->async_irq = next_async_irq;
+			j->open_budget = next_open_budget;
+			if (j->shared) {
+				j->shared_icache_epoch = 0;
+				j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+			}
+			if (e->vm->mapping_epoch <= j->mapping_epoch)
+				e->vm->mapping_epoch = j->mapping_epoch + 1;
+			c64_chain_suspend_unpreserved(j, preserved->exec_ranges, preserved->exec_count);
+			clear_negative_slots(j);
+			c64_hi_tlb_reset(j, UINT64_MAX, false);
+			if (j->desktop)
+				e->vm->prefer_wide_aperture = true;
+			j->unguard_rebind_epoch = 0;
+			j->mapping_epoch = e->vm->mapping_epoch;
+			j->code_epoch = e->vm->code_epoch;
+			j->exec_map_epoch = e->vm->exec_map_epoch;
+			j->has_suspended = false;
+			j->fork_cold_filter = false;
+			j->exec_ready_time = 0;
+			j->exec_dispatch_ns = 0;
+			return;
+		}
+	}
 	rebind(e, j);
+	if (cold_filter && !j->exact) {
+		j->fork_cold_filter = true;
+		j->fork_repeats = 0;
+		j->fork_cold_steps = 0;
+		memset(j->fork_seen, 0, sizeof(j->fork_seen));
+		memset(j->fork_hits, 0, sizeof(j->fork_hits));
+	}
+}
+
+void c64_jit_rebind_exec(c64_engine *e, c64_jit *j, bool cold_filter) {
+	c64_jit_rebind_exec_preserved(e, j, cold_filter, nullptr);
 }
 
 size_t c64_jit_memory_bytes(const c64_jit *j) {

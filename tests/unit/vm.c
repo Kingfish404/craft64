@@ -491,8 +491,10 @@ void c64_test_vm(void) {
 			C64_CHECK(!(mv->direct.flags & C64_INDEX_GUARD));
 			C64_CHECK(!mv->has_high_va);
 			c64_page *dp = c64_translate_page(mv, (dstack.start.value + 4096) >> 12);
-			C64_REQUIRE(dp && !dp->anon_mmap && !dp->shared_host);
 			uint8_t *direct_ptr = (uint8_t *)(mv->direct.bias + dstack.start.value + 4096);
+			C64_REQUIRE(dp && ((!dp->anon_mmap && !dp->shared_host) ||
+								(dp->anon_mmap && dp->direct_borrowed &&
+								dp->shared_host == direct_ptr)));
 			C64_CHECK(!memcmp(direct_ptr, bytes, 8));
 			direct_ptr[0] ^= 0xffu;
 			memset(out, 0, sizeof(out));

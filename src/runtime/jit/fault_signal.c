@@ -260,7 +260,7 @@ static bool try_jit_fault(int sig, siginfo_t *info, void *opaque, const c64_nati
 			size_t span = (size_t)p->size + (size_t)(first - lo);
 			if (!aligned_pc && (uintptr_t)info->si_addr - lo >= span)
 				goto miss;
-			c64_jit_project(f->ctx, map, p, regs);
+			f->ctx->pc = p->guest_pc;
 			if (f->exact & 1u) {
 				++f->direct_faults;
 				--f->body_words;

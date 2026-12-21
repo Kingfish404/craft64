@@ -721,6 +721,9 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 	if (v.kind != C64_EXIT_PROCESS)
 		c64_desktop_exit_group(p, 125);
 	clear_tid(&main);
+	if (p->fork_child && !p->vfork_share_vm && p->vfork_pipe_fd < 0 && !p->run.loader_timing &&
+		__atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) <= 1)
+		_exit(p->exit_status);
 	pthread_mutex_lock(&p->fd_lock);
 	if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE) ||
 		__atomic_load_n(&p->live_threads, __ATOMIC_ACQUIRE) <= 1)
@@ -870,8 +873,12 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		bool direct = p->vm->direct.mapping != nullptr;
 		c64_va_mode va_mode = cur->engine->jit ? cur->engine->jit->va_mode : C64_VA_PORTABLE;
 		uint64_t vfork_base_mut = __atomic_load_n(&p->vm->mutation, __ATOMIC_ACQUIRE);
+		if (direct && vfork_share_vm && !c64_direct_materialize_memfd(p->vm))
+			c64_direct_close(p->vm, true);
+		direct = p->vm->direct.mapping != nullptr;
+		bool need_sync = direct && (vfork_share_vm || p->vm->direct_has_memfd);
 		int sync_fd[2] = {-1, -1};
-		bool keep_parent_direct = direct && pipe2(sync_fd, O_CLOEXEC) == 0;
+		bool keep_parent_direct = direct && (!need_sync || pipe2(sync_fd, O_CLOEXEC) == 0);
 		if (direct && !keep_parent_direct)
 			c64_direct_close(p->vm, true);
 		if (cur->engine && cur->engine->jit)
@@ -908,16 +915,20 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			c64_fork_copy copy = {0};
 			uint64_t child = timing ? c64_monotonic_ns() : 0;
 			if (keep_parent_direct) {
-				close(sync_fd[0]);
+				if (need_sync)
+					close(sync_fd[0]);
 				if (vfork_share_vm) {
-					direct_kept = true;
+					direct_kept = c64_direct_vfork_child(p->vm);
+					if (!direct_kept)
+						c64_direct_close(p->vm, true);
 				} else {
 					direct_kept = c64_direct_fork_child(p->vm, timing ? &copy : nullptr);
 					if (!direct_kept)
 						c64_direct_close(p->vm, true);
 					++p->vm->mapping_epoch;
 				}
-				close(sync_fd[1]);
+				if (need_sync)
+					close(sync_fd[1]);
 			}
 			uint64_t detached = timing ? c64_monotonic_ns() : 0;
 			/* With the pool detached, the child translates its path to exec synchronously. */
@@ -1042,13 +1053,15 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 								c64_monotonic_ns() - start);
 		} else {
 			if (keep_parent_direct) {
-				close(sync_fd[1]);
-				if (pid > 0) {
-					char done;
-					while (read(sync_fd[0], &done, 1) < 0 && errno == EINTR) {
+				if (need_sync) {
+					close(sync_fd[1]);
+					if (pid > 0) {
+						char done;
+						while (read(sync_fd[0], &done, 1) < 0 && errno == EINTR) {
+						}
 					}
+					close(sync_fd[0]);
 				}
-				close(sync_fd[0]);
 			} else if (direct && __atomic_load_n(&p->vm->threaded, __ATOMIC_ACQUIRE)) {
 				/* Fallback when pipe2 failed: reopen the aperture while other
 					threads are stopped and make every JIT resynchronize. */

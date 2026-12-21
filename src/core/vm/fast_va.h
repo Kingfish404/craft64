@@ -13,6 +13,7 @@ void c64_direct_map_shared(c64_vm *vm, c64_guest_range range, unsigned permissio
 							uint64_t offset);
 bool c64_direct_map_private_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
 								uint64_t offset);
+bool c64_direct_map_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions);
 bool c64_direct_evacuate_borrowed(c64_vm *vm, size_t first, size_t end, bool only_pinned);
 void c64_direct_zero(c64_vm *vm, c64_guest_range range);
 

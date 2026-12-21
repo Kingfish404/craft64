@@ -4,6 +4,7 @@
 
 #define C64_STACK_TOP UINT64_C(0x1fffff000)
 #define C64_STACK_SIZE (8u * 1024u * 1024u)
+#define C64_STACK_INITIAL (128u * 1024u)
 #define C64_VDSO_BASE (C64_STACK_TOP - C64_STACK_SIZE - 2u * C64_PAGE_SIZE)
 #define C64_VDSO_CLOCK_GETTIME_OFF 0x800u
 #define C64_VDSO_GETTIMEOFDAY_OFF 0x820u
@@ -33,7 +34,7 @@ typedef struct {
 typedef struct {
 	uint64_t pc, entry, base, phdr, heap, vdso, mmap_base;
 	uint16_t phnum;
-	bool stack_exec, use_creds, desktop_hwcap;
+	bool stack_exec, use_creds, desktop_hwcap, sparse_stack;
 	uint32_t uid, euid, gid, egid;
 	const char *execfn;
 } c64_image_info;

@@ -292,6 +292,7 @@ static c64_status stack(c64_loader *loader, const c64_image_config *image) {
 	ctx->pc.value = loader->image.pc;
 	if (loader->run.desktop) {
 		loader->image.desktop_hwcap = true;
+		loader->image.sparse_stack = true;
 		loader->image.use_creds = true;
 		loader->image.uid = (uint32_t)getuid();
 		loader->image.euid = (uint32_t)geteuid();

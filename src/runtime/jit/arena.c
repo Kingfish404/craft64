@@ -92,6 +92,35 @@ void c64_chain_table_reset(c64_chain_entry *table) {
 	memset(table, 0, RV_CHAIN_TOTAL_BYTES);
 #endif
 }
+void c64_chain_table_clear_dirty(c64_chain_entry *table, uint64_t table_pages[RV_CHAIN_PAGE_WORDS]) {
+	if (!table) {
+		memset(table_pages, 0, RV_CHAIN_PAGE_WORDS * sizeof(*table_pages));
+		return;
+	}
+	unsigned dirty = 0;
+	for (unsigned w = 0; w < RV_CHAIN_PAGE_WORDS; ++w)
+		dirty += (unsigned)__builtin_popcountll(table_pages[w]);
+	if (!dirty)
+		return;
+	if (dirty > 128u) {
+		c64_chain_table_reset(table);
+		memset(table_pages, 0, RV_CHAIN_PAGE_WORDS * sizeof(*table_pages));
+		return;
+	}
+	uint8_t *tbytes = (uint8_t *)(void *)table;
+	uint8_t *mbytes = (uint8_t *)(void *)rv_chain_meta(table);
+	for (unsigned w = 0; w < RV_CHAIN_PAGE_WORDS; ++w) {
+		uint64_t bits = table_pages[w];
+		table_pages[w] = 0;
+		while (bits) {
+			unsigned b = (unsigned)__builtin_ctzll(bits);
+			bits &= bits - 1u;
+			size_t pg = (size_t)w * 64u + b;
+			memset(tbytes + pg * 4096u, 0, 4096u);
+			memset(mbytes + pg * 512u, 0, 512u);
+		}
+	}
+}
 void c64_chain_table_destroy(c64_chain_entry *table) {
 #if C64_NATIVE
 	if (table)

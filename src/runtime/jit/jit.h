@@ -49,8 +49,9 @@ typedef struct {
 	c64_executable rx;
 	c64_fault_map faults;
 	uint32_t incoming_epoch;
-	uint8_t guard_fails;
+	uint16_t libc_thunk;
 	int8_t page2_delta;
+	uint8_t guard_fails : 2;
 	bool negative : 1;
 	bool helper : 1;
 	bool kills_flags : 1;
@@ -63,6 +64,7 @@ static_assert(sizeof(c64_jit_block) == 112 || sizeof(void *) != 8);
 #define C64_LINK_PATCHED (UINT32_C(1) << 26)
 #define C64_LINK_IS_PIC (UINT32_C(1) << 27)
 #define C64_LINK_HAS_RW (UINT32_C(1) << 28)
+#define C64_LINK_IS_CALL (UINT32_C(1) << 29)
 #define C64_LINK_MODE_MASK ((UINT32_C(1) << 25) - UINT32_C(1))
 #define C64_LINK_PREV_HEAD (UINT32_C(1) << 31)
 #define C64_LINK_PREV_PIC UINT32_MAX
@@ -154,12 +156,13 @@ typedef struct c64_jit {
 	struct c64_backend *backend;
 	bool batching, open_budget, async_irq, keep_async_irq, desktop, icache_dirty,
 		has_suspended, borrowed_trampoline, use_memo, use_shm, neg_overflow, set_overflowed,
-		is_worker, fork_cold_filter, fast_syscall_declined;
+		is_worker, fork_cold_filter, fast_syscall_declined, no_fault_sig;
 	unsigned batch_cap, negative_count;
 	uint8_t fork_repeats;
 	uint16_t fork_cold_steps;
 	uint32_t neg_slots[64];
-	uint64_t fork_seen[64];
+	uint64_t fork_seen[128];
+	uint8_t fork_hits[128];
 	bool region_diagnostics, mesh_diagnostics, perf_map, perf_dump;
 	int perf_fd;
 	c64_rx_slab *profiled_slabs;
@@ -310,6 +313,7 @@ static inline void c64_jit_table_remove(c64_jit *j, const c64_jit_block *b) {
 const c64_fault_map *c64_chain_fault_map(const c64_jit *j, uintptr_t pc);
 c64_chain_entry *c64_chain_table_create(void);
 void c64_chain_table_reset(c64_chain_entry *table);
+void c64_chain_table_clear_dirty(c64_chain_entry *table, uint64_t table_pages[RV_CHAIN_PAGE_WORDS]);
 void c64_chain_table_destroy(c64_chain_entry *table);
 c64_jit_block *c64_jit_blocks_alloc(size_t count);
 void c64_jit_blocks_reset(c64_jit_block *blocks, size_t count);
@@ -318,6 +322,7 @@ void c64_chain_publish(c64_engine *e, c64_jit_block *block);
 size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *block);
 void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit);
+void c64_chain_suspend_unpreserved(c64_jit *j, const c64_page_span *ranges, unsigned count);
 void c64_chain_drop_rw_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_destroy(c64_jit *j);
 typedef enum { C64_REACT_OK, C64_REACT_SOURCE, C64_REACT_EPOCH } c64_reactivate_status;
@@ -354,7 +359,9 @@ void c64_signal_interrupt(void *ucontext);
 c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_digest *image);
 c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent);
 void c64_jit_rebind(c64_engine *e, c64_jit *j);
-void c64_jit_rebind_exec(c64_engine *e, c64_jit *j);
+void c64_jit_rebind_exec(c64_engine *e, c64_jit *j, bool cold_filter);
+void c64_jit_rebind_exec_preserved(c64_engine *e, c64_jit *j, bool cold_filter,
+									const c64_exec_preserve *preserved);
 void c64_jit_destroy(c64_jit *jit);
 void c64_jit_destroy_detached(c64_jit *jit);
 enum { C64_CFG_LIMIT = 32 };
@@ -364,6 +371,38 @@ typedef struct c64_cfg_node {
 	bool reads_flags, kills_flags, is_call, has_wflags;
 } c64_cfg_node;
 void c64_jit_discover(const c64_frozen *r, c64_cfg_node *node);
+void c64_jit_discover_ex(const c64_frozen *r, c64_cfg_node *node, bool allow_mem);
+
+static inline void c64_cfg_observe_flags(const c64_decoded *d, const c64_helper *h,
+										bool allow_mem, c64_cfg_node *n, bool *observed) {
+	unsigned fx = d->info->effects;
+	if (fx & C64_EFFECT_WFLAGS)
+		n->has_wflags = true;
+	if (*observed)
+		return;
+	if (d->info->opcode == C64_OP_SIMD) {
+		bool simd_mem = h->count != 0 ||
+						((h->effects.read_state | h->effects.write_state) & C64_H_MEM) != 0;
+		if ((h->effects.read_state & C64_H_NZCV) || (simd_mem && !allow_mem)) {
+			n->reads_flags = true;
+			*observed = true;
+		} else if (h->effects.write_state & C64_H_NZCV) {
+			n->kills_flags = true;
+			*observed = true;
+		}
+		return;
+	}
+	if (((fx & C64_EFFECT_FLOW) && d->info->opcode != C64_OP_B) || (fx & C64_EFFECT_RFLAGS) ||
+		(!allow_mem && (fx & (C64_EFFECT_READ | C64_EFFECT_WRITE)))) {
+		n->reads_flags = true;
+		*observed = true;
+		return;
+	}
+	if (fx & C64_EFFECT_WFLAGS) {
+		n->kills_flags = true;
+		*observed = true;
+	}
+}
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *request);
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
 									c64_cfg_node *node);

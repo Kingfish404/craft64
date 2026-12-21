@@ -181,7 +181,7 @@ bool c64_sparse_set_shared_file(c64_process *p, uint64_t start, uint64_t end, ui
 }
 
 void c64_vm_apply_fork_advice(c64_process *p) {
-	if (!p || !p->vm)
+	if (!p || !p->vm || !p->vm->has_fork_advice)
 		return;
 	/* Remove MADV_DONTFORK sparse extents first. */
 	for (size_t i = 0; i < p->sparse_count;) {
@@ -469,6 +469,8 @@ bool c64_sparse_materialize_range(c64_process *p, uint64_t addr, size_t size, c6
 			cur = part_end;
 		}
 	}
+	if (!any && grow_stack_down(p, start, access, nullptr))
+		any = true;
 	c64_gate_release(p);
 #ifdef __linux__
 	if (had_shared)

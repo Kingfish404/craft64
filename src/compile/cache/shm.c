@@ -24,7 +24,7 @@ static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(4096) << 20; /* 4096 MiB au
 static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
 static shm_region shm = {.fd = -1};
 static shm_region aot_ro = {.fd = -1};
-static int shm_state;     /* 0 = uninit, 1 = active, -1 = disabled/failed */
+static int shm_state;     /* 0 = uninit, 1 = active, 2 = deferred post-fork remap, -1 = disabled/failed */
 static int aot_ro_active; /* 0 = closed, 1 = read-only bundle mapped */
 static bool shm_stats_enabled;
 static bool shm_stats_registered;
@@ -35,6 +35,46 @@ static uint64_t shm_proc_misses;
 static uint64_t shm_proc_puts;
 static uint64_t aot_proc_hits;
 static thread_local uint32_t shm_tls_hits;
+
+static bool shm_ensure_mapped(void) {
+	int st = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE);
+	if (st == 1)
+		return true;
+	if (st != 2)
+		return false;
+	pthread_mutex_lock(&shm_lock);
+	st = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE);
+	if (st == 1) {
+		pthread_mutex_unlock(&shm_lock);
+		return true;
+	}
+	if (st != 2 || shm.fd < 0 || !shm.capacity) {
+		pthread_mutex_unlock(&shm_lock);
+		return false;
+	}
+	void *map = mmap(nullptr, (size_t)shm.capacity, PROT_READ | PROT_WRITE, MAP_SHARED, shm.fd, 0);
+	if (map == MAP_FAILED) {
+		close(shm.fd);
+		shm = (shm_region){.fd = -1};
+		__atomic_store_n(&shm_state, -1, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&shm_lock);
+		return false;
+	}
+#ifdef MADV_HUGEPAGE
+	(void)madvise(map, (size_t)shm.capacity, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_DONTFORK
+	(void)madvise(map, (size_t)shm.capacity, MADV_DONTFORK);
+#endif
+	uint32_t *buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET);
+	shm.base = map;
+	shm.hdr = map;
+	shm.buckets = buckets;
+	shm.pc_buckets = buckets + SHM_BUCKETS;
+	__atomic_store_n(&shm_state, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&shm_lock);
+	return true;
+}
 
 static void shm_stats_dump(void) {
 	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !shm.hdr)
@@ -219,6 +259,9 @@ static bool shm_try_attach(int dir_fd, const char *name, const uint64_t fp[2]) {
 #ifdef MADV_HUGEPAGE
 	(void)madvise(map, (size_t)size, MADV_HUGEPAGE);
 #endif
+#ifdef MADV_DONTFORK
+	(void)madvise(map, (size_t)size, MADV_DONTFORK);
+#endif
 	uint32_t *buckets = (uint32_t *)(void *)((uint8_t *)map + SHM_BUCKET_OFFSET);
 	shm = (shm_region){
 		.base = map,
@@ -343,6 +386,9 @@ static bool shm_open_in_dir(const char *dir, uint64_t max_bytes, bool explicit_e
 #ifdef MADV_HUGEPAGE
 	(void)madvise(map, (size_t)cap, MADV_HUGEPAGE);
 #endif
+#ifdef MADV_DONTFORK
+	(void)madvise(map, (size_t)cap, MADV_DONTFORK);
+#endif
 	shm_sweep_stale(dir_fd, name);
 	flock(dir_fd, LOCK_UN);
 	close(dir_fd);
@@ -428,10 +474,10 @@ bool c64_shm_enable(bool default_on) {
 		return false;
 	int state = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE);
 	if (state != 0)
-		return state == 1;
+		return state == 1 || state == 2;
 	pthread_mutex_lock(&shm_lock);
 	if (shm_state != 0) {
-		bool active = shm_state == 1;
+		bool active = shm_state == 1 || shm_state == 2;
 		pthread_mutex_unlock(&shm_lock);
 		return active;
 	}
@@ -504,7 +550,7 @@ bool c64_shm_enable(bool default_on) {
 
 bool c64_shm_open_dir(const char *dir, uint64_t max_bytes) {
 	pthread_mutex_lock(&shm_lock);
-	if (shm_state == 1) {
+	if (shm_state == 1 || shm_state == 2) {
 		if (shm.base)
 			munmap(shm.base, (size_t)shm.capacity);
 		if (shm.fd >= 0)
@@ -550,18 +596,18 @@ void c64_shm_close_bundle(void) {
 }
 
 bool c64_shm_save_bundle(const char *path) {
-	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !path || path[0] != '/')
+	if (!shm_ensure_mapped() || !path || path[0] != '/')
 		return false;
 	return c64_shm_write_bundle(&shm, path);
 }
 
 bool c64_shm_active(void) {
-	return __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1 ||
-			__atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
+	int st = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE);
+	return st == 1 || st == 2 || __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 }
 
 bool c64_shm_exists(const c64_block_key *key) {
-	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_shm = shm_ensure_mapped();
 	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 	if ((!has_shm && !has_aot) || !key || !key->count || key->count > C64_BLOCK_INSNS)
 		return false;
@@ -594,7 +640,7 @@ static c64_cache_lookup shm_decode_hit(const c64_shm_entry *e, bool from_aot, c6
 }
 
 c64_cache_lookup c64_shm_lookup(c64_frozen *r, c64_artifact *a) {
-	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_shm = shm_ensure_mapped();
 	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 	if ((!has_shm && !has_aot) || !r || !a)
 		return C64_CACHE_MISS;
@@ -661,7 +707,7 @@ static c64_cache_lookup shm_lookup_pc_in(const shm_region *reg, bool from_aot, u
 c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bool exact,
 									const c64_digest *profile, const uint8_t *page_data,
 									c64_artifact *a) {
-	bool has_shm = __atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) == 1;
+	bool has_shm = shm_ensure_mapped();
 	bool has_aot = __atomic_load_n(&aot_ro_active, __ATOMIC_ACQUIRE) == 1;
 	if ((!has_shm && !has_aot) || !profile || !page_data || !a || (pc & 3u) != 0)
 		return C64_CACHE_MISS;
@@ -674,7 +720,7 @@ c64_cache_lookup c64_shm_lookup_pc(uint64_t pc, uint32_t flags, uint32_t abi, bo
 }
 
 bool c64_shm_put(const c64_block_key *request, const c64_artifact *a) {
-	if (__atomic_load_n(&shm_state, __ATOMIC_ACQUIRE) != 1 || !request || !a ||
+	if (!shm_ensure_mapped() || !request || !a ||
 		__atomic_load_n(&shm.hdr->full_flag, __ATOMIC_RELAXED) != 0 ||
 		!c64_shm_packable(request, a))
 		return false;
@@ -731,9 +777,19 @@ void c64_shm_postfork_parent(void) {
 }
 
 void c64_shm_fork_child(void) {
-	/* MAP_SHARED region and fd are inherited directly without CoW faults. */
+	/* With MADV_DONTFORK, the 4 GiB MAP_SHARED VMA is omitted across fork();
+		retain shm.fd and lazily re-mmap only if this child actually queries shm. */
 	pthread_mutex_unlock(&shm_lock);
 	shm_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+#ifdef MADV_DONTFORK
+	if (__atomic_load_n(&shm_state, __ATOMIC_RELAXED) == 1 && shm.base && shm.fd >= 0) {
+		shm.base = nullptr;
+		shm.hdr = nullptr;
+		shm.buckets = nullptr;
+		shm.pc_buckets = nullptr;
+		__atomic_store_n(&shm_state, 2, __ATOMIC_RELEASE);
+	}
+#endif
 	__atomic_store_n(&shm_proc_hits, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&shm_proc_misses, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&shm_proc_puts, 0, __ATOMIC_RELAXED);

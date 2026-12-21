@@ -56,23 +56,54 @@ static c64_value population(const c64_ir *u, const c64_ir_op *p, unsigned width)
 	v = masked(u, definition(u, sub->b), ones * 85);
 	return shifted_right(definition(u, v), 1) == sub->a ? sub->a : 0;
 }
+static bool same_val(const c64_ir *u, c64_value x, c64_value y, unsigned width) {
+	if (x == y)
+		return true;
+	const c64_ir_op *dx = definition(u, x), *dy = definition(u, y);
+	uint64_t mask = c64_low_mask(width);
+	return dx && dy && dx->tag == C64_IR_CONST && dy->tag == C64_IR_CONST &&
+			(dx->imm & mask) == (dy->imm & mask);
+}
+static bool neg_const(const c64_ir *u, c64_value x, c64_value y, unsigned width) {
+	const c64_ir_op *dx = definition(u, x), *dy = definition(u, y);
+	if (!dx || !dy || dx->tag != C64_IR_CONST || dy->tag != C64_IR_CONST)
+		return false;
+	uint64_t mask = c64_low_mask(width);
+	uint64_t half = UINT64_C(1) << (width - 1u);
+	uint64_t k = dx->imm & mask;
+	return k > 0 && k < half && ((dy->imm & mask) == ((0 - k) & mask));
+}
 static struct rv_pattern minmax(const c64_ir *u, const c64_ir_op *p) {
 	if (p->mode != C64_SELECT)
+		return (struct rv_pattern){0};
+	unsigned width = c64_ir_width(p->type);
+	bool sign = p->condition >= C64_GE && p->condition <= C64_LE;
+	if (!sign && p->condition != C64_HI && p->condition != C64_CC && p->condition != C64_CS &&
+		p->condition != C64_LS)
 		return (struct rv_pattern){0};
 	size_t i = (size_t)(p - u->ops);
 	while (i) {
 		const c64_ir_op *f = &u->ops[--i];
 		if (f->tag < C64_IR_FLAGS)
 			continue;
-		if (f->tag != C64_IR_FLAGS || !f->mode || p->type != f->type)
+		if (f->tag != C64_IR_FLAGS || p->type != f->type)
 			break;
-		bool reverse = p->a == f->b && p->b == f->a;
-		if (!reverse && (p->a != f->a || p->b != f->b))
-			break;
-		bool sign = p->condition >= C64_GE && p->condition <= C64_LE;
-		if (!sign && p->condition != C64_HI && p->condition != C64_CC && p->condition != C64_CS &&
-			p->condition != C64_LS)
-			break;
+		bool reverse = false;
+		if (f->mode) {
+			reverse = same_val(u, p->a, f->b, width) && same_val(u, p->b, f->a, width);
+			if (!reverse && !(same_val(u, p->a, f->a, width) && same_val(u, p->b, f->b, width)))
+				break;
+		} else {
+			if (!sign)
+				break;
+			bool fwd = (same_val(u, p->a, f->a, width) && neg_const(u, f->b, p->b, width)) ||
+						(same_val(u, p->a, f->b, width) && neg_const(u, f->a, p->b, width));
+			reverse = !fwd &&
+						((same_val(u, p->b, f->a, width) && neg_const(u, f->b, p->a, width)) ||
+						(same_val(u, p->b, f->b, width) && neg_const(u, f->a, p->a, width)));
+			if (!fwd && !reverse)
+				break;
+		}
 		bool min = p->condition == C64_LT || p->condition == C64_LE || p->condition == C64_CC ||
 					p->condition == C64_LS;
 		if (u->vector_prefix) {

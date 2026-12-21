@@ -73,7 +73,7 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 	for (;;) {
 		if (!gated)
 			c64_vm_rdlock(p->vm);
-		bool had_direct = p->vm->direct.alias != nullptr;
+		bool had_direct = p->vm->direct.mapping != nullptr;
 		c64_page *first_page = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, uperm);
 		c64_page *second_page = nullptr;
 		void *u = nullptr, *v = nullptr;
@@ -127,7 +127,7 @@ static int64_t futex_call(c64_process *p, const uint64_t a[6]) C64_NO_THREAD_SAF
 			c64_gate_enter_shared(p, t);
 		else
 			c64_vm_rdlock(p->vm);
-		bool direct_closed = p->vm->direct.alias == nullptr;
+		bool direct_closed = p->vm->direct.mapping == nullptr;
 		if (!direct_closed) {
 			if (gated && t)
 				c64_gate_leave_shared(t);
@@ -505,7 +505,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				c64_gate_enter_shared(p, t);
 			else
 				c64_vm_rdlock(p->vm);
-			bool had_direct = p->vm->direct.alias != nullptr;
+			bool had_direct = p->vm->direct.mapping != nullptr;
 			uintptr_t reg_addr = 0;
 			int64_t err = 0;
 			size_t pinned = 0;
@@ -555,7 +555,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				c64_desktop_futex_wait_unregister(p, t);
 			for (size_t i = 0; i < pinned; ++i)
 				c64_page_free(held[i]);
-			if (!(reg_addr && !p->vm->direct.alias && (rc >= 0 || rc == -EINTR || rc == -EFAULT)))
+			if (!(reg_addr && !p->vm->direct.mapping && (rc >= 0 || rc == -EINTR || rc == -EFAULT)))
 				return rc;
 			if (c64_interrupt_requested(p))
 				return -EINTR;
@@ -581,7 +581,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 				c64_gate_enter_shared(p, t);
 			else
 				c64_vm_rdlock(p->vm);
-			bool had_direct = p->vm->direct.alias != nullptr;
+			bool had_direct = p->vm->direct.mapping != nullptr;
 			c64_page *pg = c64_futex_page(p->vm, a[0] / C64_PAGE_SIZE, C64_PERM_READ);
 			void *u = nullptr;
 			uintptr_t reg_addr = 0;
@@ -614,7 +614,7 @@ int64_t c64_desktop_task(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], 
 			if (reg_addr)
 				c64_desktop_futex_wait_unregister(p, t);
 			c64_page_free(pg);
-			if (!(reg_addr && !p->vm->direct.alias && (rc == 0 || rc == -EINTR || rc == -EFAULT)))
+			if (!(reg_addr && !p->vm->direct.mapping && (rc == 0 || rc == -EINTR || rc == -EFAULT)))
 				return rc;
 			if (c64_interrupt_requested(p))
 				return -EINTR;

@@ -1,4 +1,5 @@
 #include "runtime/interpreter/interpreter.h"
+#include "core/base/arena.h"
 #include "core/host/linux/host.h"
 #include "runtime/jit/hi_tlb.h"
 #include "runtime/jit/shared_rx.h"
@@ -82,11 +83,17 @@ static size_t shared_exit_off, shared_ras_off, shared_slow_off;
 static c64_status shared_tramp_status = C64_ERR_ENGINE_UNAVAILABLE;
 
 static void init_shared_trampoline(void) {
-	c64_artifact a;
+	size_t amark = 0;
+	c64_artifact *a = c64_host_scratch_push(sizeof(*a), &amark);
+	if (!a) {
+		shared_tramp_status = C64_ERR_NOMEM;
+		return;
+	}
 	shared_tramp_status =
-		rv_trampoline_emit(&a, &shared_exit_off, &shared_ras_off, &shared_slow_off);
+		rv_trampoline_emit(a, &shared_exit_off, &shared_ras_off, &shared_slow_off);
 	if (shared_tramp_status == C64_OK)
-		shared_tramp_status = c64_publish_words(a.words, a.word_count, &shared_tramp);
+		shared_tramp_status = c64_publish_words(a->words, a->word_count, &shared_tramp);
+	c64_host_scratch_pop(a, amark);
 }
 
 static c64_status acquire_trampoline(c64_jit *j) {
@@ -342,8 +349,12 @@ c64_status c64_chain_prefix(c64_engine *e, c64_jit_block *b, unsigned count, c64
 		return C64_OK;
 	}
 	c64_chain_discard_slab(e->jit, p);
-	c64_artifact a;
-	c64_status st = c64_jit_compile_local(e, &r, &a, p);
+	size_t amark = 0;
+	c64_artifact *a = c64_host_scratch_push(sizeof(*a), &amark);
+	if (!a)
+		return C64_ERR_NOMEM;
+	c64_status st = c64_jit_compile_local(e, &r, a, p);
+	c64_host_scratch_pop(a, amark);
 	if (st == C64_OK) {
 		p->unguarded = r.unguarded;
 		if (e->jit->perf_map)
@@ -566,24 +577,19 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			const c64_thunk_hooks *th = __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
 			if (c64_thunk_lookup(th, e->vm, resolver_pc, &is_ifunc) && is_ifunc) {
 				uint64_t ret_pc = e->context.x[30];
-				uint64_t retired = 0;
-				for (unsigned step = 0; step < 4096; ++step) {
-					c64_report_view v = c64_interp_step(e);
-					retired += v.instructions;
-					if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
-						v.instructions = total_retired + retired;
-						return v;
-					}
-					if (e->context.pc.value == ret_pc) {
-						c64_thunk_resolve_ifunc(th, e->vm, resolver_pc, e->context.x[0]);
-						total_retired += retired;
-						if (!open_budget && total_retired >= limit)
-							return c64_boundary(e, C64_EXIT_BRANCH, total_retired);
-						goto next_iter;
-					}
+				c64_report_view v = c64_interp_run_until(e, ret_pc, 4096u);
+				if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+					v.instructions += total_retired;
+					return v;
+				}
+				total_retired += v.instructions;
+				if (e->context.pc.value == ret_pc) {
+					c64_thunk_resolve_ifunc(th, e->vm, resolver_pc, e->context.x[0]);
+					if (!open_budget && total_retired >= limit)
+						return c64_boundary(e, C64_EXIT_BRANCH, total_retired);
+					goto next_iter;
 				}
 				c64_thunk_resolve_ifunc(th, e->vm, resolver_pc, 0);
-				total_retired += retired;
 				if (!open_budget && total_retired >= limit)
 					return c64_boundary(e, C64_EXIT_BLOCK, total_retired);
 				goto next_iter;
@@ -612,6 +618,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
 			((j->flags & C64_FP_FZ) != 0) == fp_fz &&
 			((j->flags & C64_FAST_FP) != 0) == fast_fp &&
+			j->no_fault_sig == __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) &&
 			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
 			j->mapping_epoch == e->vm->mapping_epoch &&
 			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
@@ -712,27 +719,29 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			} else if (!hit) {
 				uint64_t fpc = e->context.pc.value;
 				uint64_t ftag = fpc | UINT64_C(1);
-				unsigned fslot = (unsigned)(((fpc >> 2) ^ (fpc >> 8)) & 63u);
-				if (j->fork_seen[fslot] != ftag && j->fork_cold_steps < 200u) {
+				unsigned fslot = (unsigned)(((fpc >> 2) ^ (fpc >> 9)) & 127u);
+				if (j->fork_seen[fslot] != ftag) {
 					j->fork_seen[fslot] = ftag;
+					j->fork_hits[fslot] = 1u;
+				} else if (j->fork_hits[fslot] < 255u) {
+					++j->fork_hits[fslot];
+				}
+				if (j->fork_hits[fslot] < 8u && j->fork_cold_steps < 8192u) {
 					++j->fork_cold_steps;
-					for (unsigned steps = 0; steps < 64u && !c64_interrupt_pending() &&
-											(open_budget || total_retired < limit);
-						++steps) {
-						c64_report_view v = c64_interp_step(e);
-						total_retired += v.instructions;
-						if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
-							v.instructions = total_retired;
-							return v;
-						}
-						if (v.kind == C64_EXIT_BRANCH)
-							break;
+					unsigned max_steps = 2048u;
+					if (!open_budget && limit - total_retired < max_steps)
+						max_steps = (unsigned)(limit - total_retired);
+					c64_report_view v = c64_interp_run_cold_ex(e, max_steps, j->table);
+					total_retired += v.instructions;
+					if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+						v.instructions = total_retired;
+						return v;
 					}
 					if (!open_budget && total_retired >= limit)
 						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
 					continue;
 				}
-				if (j->fork_cold_steps >= 200u || ++j->fork_repeats >= 16u)
+				if (j->fork_cold_steps >= 8192u || ++j->fork_repeats >= 64u)
 					j->fork_cold_filter = false;
 			}
 		}
