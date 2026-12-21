@@ -118,8 +118,19 @@ bool c64_desktop_extract_guest_cmdline(const c64_process *p, pid_t pid, char **o
 										size_t *out_len, char out_exe[C64_PATH_LIMIT]);
 int c64_desktop_proc_fd_path(c64_desktop_call *c, uint64_t dir, char path[C64_PATH_LIMIT]);
 int64_t c64_desktop_proc_fd_entries(c64_process *p, int fd, uint64_t out, size_t capacity);
-int c64_guest_maps_fd(c64_process *p);
-int c64_guest_smaps_fd(c64_process *p, bool rollup);
+enum {
+	C64_PROC_MAPS_NONE = 0,
+	C64_PROC_MAPS = 1,
+	C64_PROC_SMAPS = 2,
+	C64_PROC_SMAPS_ROLLUP = 3
+};
+
+int c64_guest_maps_fd(c64_process *p, uint64_t *epoch_out);
+int c64_guest_smaps_fd(c64_process *p, bool rollup, uint64_t *epoch_out);
+int c64_peer_maps_fd(pid_t pid, uint8_t kind, uint64_t *epoch_out);
+int c64_peer_maps_fill_fd(pid_t pid, uint8_t kind, int fd, uint64_t *epoch_out);
+bool c64_peer_vma_epoch_matches(pid_t pid, uint64_t expected_epoch);
+void c64_proc_maps_refresh(c64_process *p, c64_file *f);
 int c64_guest_limits_fd(c64_process *p);
 
 /* Shared IPC/socket gather-scatter & Direct-VA I/O helpers (ipc.c / socket.c). */

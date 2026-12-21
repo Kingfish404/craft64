@@ -713,32 +713,52 @@ int c64_desktop_path(c64_desktop_call *c, uint64_t dir, uint64_t address, bool f
 		}
 	}
 	if (c->scratch_fd < 0 &&
-		c64_desktop_parse_proc_leaf(c, dir, path, "maps", &proc_pid, &proc_self) && proc_self) {
-		int fd = c64_guest_maps_fd(p);
-		if (fd < 0)
+		c64_desktop_parse_proc_leaf(c, dir, path, "maps", &proc_pid, &proc_self)) {
+		uint64_t epoch = 0;
+		int fd = proc_self ? c64_guest_maps_fd(p, &epoch)
+							: c64_peer_maps_fd(proc_pid, C64_PROC_MAPS, &epoch);
+		if (fd >= 0) {
+			c->scratch_fd = fd;
+			c->proc_maps_kind = C64_PROC_MAPS;
+			c->proc_maps_pid = proc_self ? 0 : proc_pid;
+			c->proc_maps_epoch = epoch;
+			snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+			return 0;
+		}
+		if (proc_self || (fd != -ENOSYS && fd != -ESRCH && fd != -EPERM))
 			return fd;
-		c->scratch_fd = fd;
-		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
-		return 0;
 	}
 	if (c->scratch_fd < 0 &&
-		c64_desktop_parse_proc_leaf(c, dir, path, "smaps", &proc_pid, &proc_self) && proc_self) {
-		int fd = c64_guest_smaps_fd(p, false);
-		if (fd < 0)
+		c64_desktop_parse_proc_leaf(c, dir, path, "smaps", &proc_pid, &proc_self)) {
+		uint64_t epoch = 0;
+		int fd = proc_self ? c64_guest_smaps_fd(p, false, &epoch)
+							: c64_peer_maps_fd(proc_pid, C64_PROC_SMAPS, &epoch);
+		if (fd >= 0) {
+			c->scratch_fd = fd;
+			c->proc_maps_kind = C64_PROC_SMAPS;
+			c->proc_maps_pid = proc_self ? 0 : proc_pid;
+			c->proc_maps_epoch = epoch;
+			snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+			return 0;
+		}
+		if (proc_self || (fd != -ENOSYS && fd != -ESRCH && fd != -EPERM))
 			return fd;
-		c->scratch_fd = fd;
-		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
-		return 0;
 	}
 	if (c->scratch_fd < 0 &&
-		c64_desktop_parse_proc_leaf(c, dir, path, "smaps_rollup", &proc_pid, &proc_self) &&
-		proc_self) {
-		int fd = c64_guest_smaps_fd(p, true);
-		if (fd < 0)
+		c64_desktop_parse_proc_leaf(c, dir, path, "smaps_rollup", &proc_pid, &proc_self)) {
+		uint64_t epoch = 0;
+		int fd = proc_self ? c64_guest_smaps_fd(p, true, &epoch)
+							: c64_peer_maps_fd(proc_pid, C64_PROC_SMAPS_ROLLUP, &epoch);
+		if (fd >= 0) {
+			c->scratch_fd = fd;
+			c->proc_maps_kind = C64_PROC_SMAPS_ROLLUP;
+			c->proc_maps_pid = proc_self ? 0 : proc_pid;
+			c->proc_maps_epoch = epoch;
+			snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
+			return 0;
+		}
+		if (proc_self || (fd != -ENOSYS && fd != -ESRCH && fd != -EPERM))
 			return fd;
-		c->scratch_fd = fd;
-		snprintf(path, C64_PATH_LIMIT, "/proc/self/fd/%d", fd);
-		return 0;
 	}
 	if (c->scratch_fd < 0 &&
 		c64_desktop_parse_proc_leaf(c, dir, path, "limits", &proc_pid, &proc_self) && proc_self) {

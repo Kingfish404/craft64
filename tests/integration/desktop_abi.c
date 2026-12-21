@@ -1109,7 +1109,7 @@ static void test_darling_abi_compat(void) {
 	unlink(sock_path);
 	rmdir(dir);
 
-	/* 4. Cross-process process_vm_readv / process_vm_writev (Direct-VA + high-VA). */
+	/* 4. Cross-process process_vm_readv / writev and /proc/<pid>/{maps,smaps} refresh. */
 	int c2p[2], p2c[2];
 	assert(pipe(c2p) == 0 && pipe(p2c) == 0);
 	pid_t child = fork();
@@ -1120,6 +1120,8 @@ static void test_darling_abi_compat(void) {
 		char *lo = mmap(NULL, 8192u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		assert(lo != MAP_FAILED);
 		memcpy(lo + 128u, "LOW_INIT_MAGIC!", 15);
+		char *ro = mmap(NULL, 4096u, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		assert(ro != MAP_FAILED);
 		char *hi = mmap((void *)(uintptr_t)0x0000000ffffd0000ULL, 65536u, PROT_READ | PROT_WRITE,
 						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 		uint64_t hi_va = 0;
@@ -1127,7 +1129,7 @@ static void test_darling_abi_compat(void) {
 			memcpy(hi + 4096u + 64u, "HI_INIT_DARLING", 15);
 			hi_va = (uint64_t)(uintptr_t)(hi + 4096u + 64u);
 		}
-		uint64_t msg[2] = {(uint64_t)(uintptr_t)(lo + 128u), hi_va};
+		uint64_t msg[3] = {(uint64_t)(uintptr_t)(lo + 128u), hi_va, (uint64_t)(uintptr_t)ro};
 		assert(write(c2p[1], msg, sizeof(msg)) == (ssize_t)sizeof(msg));
 		char go = 0;
 		assert(read(p2c[0], &go, 1) == 1 && (go == 'W' || go == 'S'));
@@ -1135,12 +1137,16 @@ static void test_darling_abi_compat(void) {
 			assert(memcmp(lo + 128u, "LOW_PEER_WRITE!", 15) == 0);
 			if (hi_va)
 				assert(memcmp(hi + 4096u + 64u, "HI_PEER_WRITTEN", 15) == 0);
+			assert(mprotect(ro, 4096u, PROT_READ | PROT_WRITE) == 0);
+			ro[0] = 0x42;
+			assert(write(c2p[1], "M", 1) == 1);
+			assert(read(p2c[0], &go, 1) == 1 && go == 'Q');
 		}
 		_exit(0);
 	}
 	close(c2p[1]);
 	close(p2c[0]);
-	uint64_t addrs[2] = {0, 0};
+	uint64_t addrs[3] = {0, 0, 0};
 	assert(read(c2p[0], addrs, sizeof(addrs)) == (ssize_t)sizeof(addrs));
 	char rbuf[16] = {0};
 	struct iovec liov = {.iov_base = rbuf, .iov_len = 15};
@@ -1163,7 +1169,47 @@ static void test_darling_abi_compat(void) {
 			wiov.iov_base = (void *)"HI_PEER_WRITTEN";
 			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
 		}
+		/* Verify /proc/<child>/maps and smaps report guest VAs and refresh on lseek(0). */
+		char mpath[64], spath[64];
+		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", (int)child);
+		snprintf(spath, sizeof(spath), "/proc/%d/smaps", (int)child);
+		int mfd = open(mpath, O_RDONLY | O_CLOEXEC);
+		int sfd = open(spath, O_RDONLY | O_CLOEXEC);
+		assert(mfd >= 0 && sfd >= 0);
+		char *mbuf = calloc(1, 65536u);
+		assert(mbuf != NULL);
+		ssize_t mn = read(mfd, mbuf, 65535u);
+		assert(mn > 0);
+		mbuf[mn] = 0;
+		char needle[64];
+		snprintf(needle, sizeof(needle), "%08lx-%08lx r--p", (unsigned long)addrs[2],
+				(unsigned long)(addrs[2] + 4096u));
+		assert(strstr(mbuf, needle) != NULL);
+		if (addrs[1]) {
+			snprintf(needle, sizeof(needle), "%08lx-%08lx rw-p",
+					(unsigned long)0x0000000ffffd0000ULL,
+					(unsigned long)0x0000000ffffe0000ULL);
+			assert(strstr(mbuf, needle) != NULL);
+		}
+		ssize_t sn = read(sfd, mbuf, 65535u);
+		assert(sn > 0);
+		mbuf[sn] = 0;
+		assert(strstr(mbuf, "Private_Dirty:") != NULL);
 		assert(write(p2c[1], "W", 1) == 1);
+		char ack = 0;
+		assert(read(c2p[0], &ack, 1) == 1 && ack == 'M');
+		/* Cached fd must refresh on lseek(0, SEEK_SET) after child mprotect(). */
+		assert(lseek(mfd, 0, SEEK_SET) == 0);
+		mn = read(mfd, mbuf, 65535u);
+		assert(mn > 0);
+		mbuf[mn] = 0;
+		snprintf(needle, sizeof(needle), "%08lx-%08lx rw-p", (unsigned long)addrs[2],
+				(unsigned long)(addrs[2] + 4096u));
+		assert(strstr(mbuf, needle) != NULL);
+		free(mbuf);
+		close(sfd);
+		close(mfd);
+		assert(write(p2c[1], "Q", 1) == 1);
 	} else {
 		/* qemu-riscv64 linux-user returns ENOSYS for host process_vm_readv. */
 		assert(prc == -1 && errno == ENOSYS);
@@ -1177,6 +1223,59 @@ static void test_darling_abi_compat(void) {
 	errno = 0;
 	assert(syscall(SYS_process_vm_readv, (pid_t)9999999, &liov, 1UL, &riov, 1UL, 0UL) == -1 &&
 			errno == ESRCH);
+
+	/* dup / F_DUPFD_CLOEXEC must yield distinct host fds for epoll (libkqueue EVFILT_READ+WRITE). */
+	int sv[2] = {-1, -1};
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+	int ep_dfd = dup(sv[0]);
+	assert(ep_dfd >= 0 && ep_dfd != sv[0]);
+	int fdfd = fcntl(sv[0], F_DUPFD_CLOEXEC, 30);
+	assert(fdfd >= 30 && fdfd != sv[0] && fdfd != ep_dfd);
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep >= 0);
+	struct epoll_event ev_in = {.events = EPOLLIN, .data.u64 = 0x1111u};
+	struct epoll_event ev_out1 = {.events = EPOLLOUT, .data.u64 = 0x2222u};
+	struct epoll_event ev_out2 = {.events = EPOLLOUT, .data.u64 = 0x3333u};
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev_in) == 0);
+	/* Duplicate ADD on the same fd must still fail with EEXIST. */
+	errno = 0;
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev_out1) == -1 && errno == EEXIST);
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, ep_dfd, &ev_out1) == 0);
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, fdfd, &ev_out2) == 0);
+	assert(write(sv[1], "Z", 1) == 1);
+	struct epoll_event got[4];
+	int nready = epoll_wait(ep, got, 4, 1000);
+	assert(nready == 3);
+	unsigned mask = 0;
+	for (int i = 0; i < nready; ++i) {
+		if (got[i].data.u64 == 0x1111u && (got[i].events & EPOLLIN))
+			mask |= 1u;
+		if (got[i].data.u64 == 0x2222u && (got[i].events & EPOLLOUT))
+			mask |= 2u;
+		if (got[i].data.u64 == 0x3333u && (got[i].events & EPOLLOUT))
+			mask |= 4u;
+	}
+	assert(mask == 7u);
+	assert(close(sv[0]) == 0);
+	char rx = 0;
+	assert(read(ep_dfd, &rx, 1) == 1 && rx == 'Z');
+	assert(epoll_ctl(ep, EPOLL_CTL_DEL, ep_dfd, NULL) == 0);
+	assert(epoll_ctl(ep, EPOLL_CTL_DEL, fdfd, NULL) == 0);
+	close(ep_dfd);
+	close(fdfd);
+	close(sv[1]);
+
+	/* ADD orig -> dup -> close(orig) -> ADD dup_fd must also succeed. */
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev_in) == 0);
+	int post_dup = dup(sv[0]);
+	assert(post_dup >= 0 && post_dup != sv[0]);
+	assert(close(sv[0]) == 0);
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, post_dup, &ev_out1) == 0);
+	assert(epoll_ctl(ep, EPOLL_CTL_DEL, post_dup, NULL) == 0);
+	close(post_dup);
+	close(sv[1]);
+	close(ep);
 }
 
 int main(int argc, char **argv) {

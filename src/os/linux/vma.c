@@ -112,15 +112,25 @@ uint64_t c64_vma_alloc_id(c64_process *p) {
 	return ++p->vma_next_id;
 }
 
+static inline void vma_seq_begin(c64_process *p) {
+	__atomic_fetch_add(&p->vma_epoch, 1u, __ATOMIC_RELEASE);
+}
+
+static inline void vma_seq_end(c64_process *p) {
+	__atomic_fetch_add(&p->vma_epoch, 1u, __ATOMIC_RELEASE);
+}
+
 void c64_vma_destroy_all(c64_process *p) {
 	if (!p)
 		return;
+	vma_seq_begin(p);
 	for (size_t i = 0; i < p->vma_count; ++i)
 		vma_clear_fields(&p->vmas[i]);
 	free(p->vmas);
 	p->vmas = nullptr;
 	p->vma_count = p->vma_capacity = 0;
 	p->vma_total_bytes = 0;
+	vma_seq_end(p);
 }
 
 size_t c64_vma_find(const c64_process *p, uint64_t addr) {
@@ -238,7 +248,7 @@ static bool vma_split_at(c64_process *p, uint64_t addr) {
 	return true;
 }
 
-bool c64_vma_remove(c64_process *p, uint64_t start, uint64_t end) {
+static bool vma_remove_unlocked(c64_process *p, uint64_t start, uint64_t end) {
 	if (start >= end || !p->vma_count)
 		return true;
 	if (!vma_split_at(p, start) || !vma_split_at(p, end))
@@ -257,17 +267,26 @@ bool c64_vma_remove(c64_process *p, uint64_t start, uint64_t end) {
 	return true;
 }
 
+bool c64_vma_remove(c64_process *p, uint64_t start, uint64_t end) {
+	if (start >= end || !p->vma_count)
+		return true;
+	vma_seq_begin(p);
+	bool ok = vma_remove_unlocked(p, start, end);
+	vma_seq_end(p);
+	return ok;
+}
+
 bool c64_vma_insert(c64_process *p, uint64_t start, uint64_t end, uint8_t perm, uint8_t max_perm,
 					uint8_t fork_flags, uint64_t mapping_id, c64_vma_backing *backing,
 					uint64_t file_offset, const char *anon_name, bool sealed) {
 	if (start >= end)
 		return true;
-	if (!vma_ensure_room(p, 3))
-		return false;
 	char *name_copy = anon_name ? dup_str(anon_name) : nullptr;
 	if (anon_name && !name_copy)
 		return false;
-	if (!c64_vma_remove(p, start, end)) {
+	vma_seq_begin(p);
+	if (!vma_ensure_room(p, 3) || !vma_remove_unlocked(p, start, end)) {
+		vma_seq_end(p);
 		free(name_copy);
 		return false;
 	}
@@ -288,19 +307,24 @@ bool c64_vma_insert(c64_process *p, uint64_t start, uint64_t end, uint8_t perm, 
 	++p->vma_count;
 	p->vma_total_bytes += end - start;
 	vma_coalesce_around(p, i);
+	vma_seq_end(p);
 	return true;
 }
 
 bool c64_vma_set_perm(c64_process *p, uint64_t start, uint64_t end, uint8_t perm) {
 	if (start >= end || !p->vma_count)
 		return true;
-	if (!vma_split_at(p, start) || !vma_split_at(p, end))
+	vma_seq_begin(p);
+	if (!vma_split_at(p, start) || !vma_split_at(p, end)) {
+		vma_seq_end(p);
 		return false;
+	}
 	size_t first = c64_vma_find(p, start);
 	for (size_t i = first; i < p->vma_count && p->vmas[i].start < end; ++i)
 		p->vmas[i].perm = perm;
 	if (first < p->vma_count)
 		vma_coalesce_around(p, first);
+	vma_seq_end(p);
 	return true;
 }
 
@@ -308,33 +332,43 @@ bool c64_vma_set_fork_flags(c64_process *p, uint64_t start, uint64_t end, uint8_
 							uint8_t clear_mask) {
 	if (start >= end || !p->vma_count)
 		return true;
-	if (!vma_split_at(p, start) || !vma_split_at(p, end))
+	vma_seq_begin(p);
+	if (!vma_split_at(p, start) || !vma_split_at(p, end)) {
+		vma_seq_end(p);
 		return false;
+	}
 	size_t first = c64_vma_find(p, start);
 	for (size_t i = first; i < p->vma_count && p->vmas[i].start < end; ++i)
 		p->vmas[i].fork_flags = (uint8_t)((p->vmas[i].fork_flags & ~clear_mask) | set_mask);
 	if (first < p->vma_count)
 		vma_coalesce_around(p, first);
+	vma_seq_end(p);
 	return true;
 }
 
 bool c64_vma_set_name(c64_process *p, uint64_t start, uint64_t end, const char *name) {
 	if (start >= end || !p->vma_count)
 		return true;
-	if (!vma_split_at(p, start) || !vma_split_at(p, end))
+	vma_seq_begin(p);
+	if (!vma_split_at(p, start) || !vma_split_at(p, end)) {
+		vma_seq_end(p);
 		return false;
+	}
 	size_t first = c64_vma_find(p, start);
 	for (size_t i = first; i < p->vma_count && p->vmas[i].start < end; ++i) {
 		if (p->vmas[i].backing && p->vmas[i].backing->is_file)
 			continue;
 		char *copy = name ? dup_str(name) : nullptr;
-		if (name && !copy)
+		if (name && !copy) {
+			vma_seq_end(p);
 			return false;
+		}
 		free(p->vmas[i].anon_name);
 		p->vmas[i].anon_name = copy;
 	}
 	if (first < p->vma_count)
 		vma_coalesce_around(p, first);
+	vma_seq_end(p);
 	return true;
 }
 
@@ -351,14 +385,19 @@ int64_t c64_mseal(c64_process *p, const uint64_t a[6]) {
 	uint64_t end = a[0] + len;
 	if (!c64_vma_range_covered(p, a[0], end))
 		return -C64_ENOMEM;
-	if (!vma_split_at(p, a[0]) || !vma_split_at(p, end))
+	vma_seq_begin(p);
+	if (!vma_split_at(p, a[0]) || !vma_split_at(p, end)) {
+		vma_seq_end(p);
 		return -C64_ENOMEM;
+	}
 	for (size_t i = c64_vma_find(p, a[0]); i < p->vma_count && p->vmas[i].start < end; ++i)
 		p->vmas[i].sealed = true;
+	vma_seq_end(p);
 	return 0;
 }
 
 void c64_vma_apply_fork(c64_process *p) {
+	vma_seq_begin(p);
 	size_t dst = 0;
 	uint64_t total = 0;
 	for (size_t i = 0; i < p->vma_count; ++i) {
@@ -373,6 +412,7 @@ void c64_vma_apply_fork(c64_process *p) {
 	}
 	p->vma_count = dst;
 	p->vma_total_bytes = total;
+	vma_seq_end(p);
 }
 
 void c64_vma_seed_from_vm(c64_process *p) {

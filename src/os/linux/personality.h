@@ -65,6 +65,10 @@ typedef struct c64_file {
 	struct dirent *pending;
 	unsigned scratch_cursor;
 	bool scratch_dir, proc_fd_dir, fanotify_fd;
+	uint8_t proc_maps_kind;
+	uint32_t epoll_gfd_plus1;
+	pid_t proc_maps_pid;
+	uint64_t proc_maps_epoch;
 	const c64_mount *mount;
 	struct c64_file *retire_next;
 } c64_file;
@@ -108,7 +112,7 @@ struct c64_process {
 	size_t sparse_count, sparse_capacity;
 	struct c64_vma *vmas;
 	size_t vma_count, vma_capacity;
-	uint64_t vma_next_id, vma_total_bytes;
+	uint64_t vma_next_id, vma_total_bytes, vma_epoch;
 	uint64_t sparse_last_end;
 	unsigned sparse_seq_shift;
 	bool desktop, locks_ready, fork_child, fork_keep_slice, fork_pool_stale;

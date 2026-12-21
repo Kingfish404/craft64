@@ -3,6 +3,7 @@
 #include "os/linux/vma.h"
 #include "os/format/elf/elf.h"
 #ifdef __linux__
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,19 +49,13 @@ static uint64_t count_vma_resident_kb(const c64_process *p, const c64_vma *v) {
 	return pages * (C64_PAGE_SIZE / 1024u);
 }
 
-int c64_guest_maps_fd(c64_process *p) {
-	int fd = memfd_create("maps", MFD_CLOEXEC);
-	if (fd < 0)
-		return -errno;
+static int guest_maps_fill_fd(c64_process *p, int fd, uint64_t *epoch_out) {
 	int dup_fd = dup(fd);
-	if (dup_fd < 0) {
-		close(fd);
+	if (dup_fd < 0)
 		return -errno;
-	}
 	FILE *f = fdopen(dup_fd, "w");
 	if (!f) {
 		close(dup_fd);
-		close(fd);
 		return -ENOMEM;
 	}
 	c64_thread *t = c64_current_thread;
@@ -68,6 +63,7 @@ int c64_guest_maps_fd(c64_process *p) {
 	if (entered)
 		c64_gate_enter_shared(p, t);
 	c64_vm_rdlock(p->vm);
+	uint64_t epoch = __atomic_load_n(&p->vma_epoch, __ATOMIC_ACQUIRE);
 	char name[C64_PATH_LIMIT];
 	for (size_t i = 0; i < p->vma_count; ++i) {
 		const c64_vma *v = &p->vmas[i];
@@ -91,27 +87,33 @@ int c64_guest_maps_fd(c64_process *p) {
 		c64_gate_leave_shared(t);
 	bool ok = fflush(f) == 0;
 	fclose(f);
-	if (!ok) {
-		close(fd);
+	if (!ok)
 		return -EIO;
-	}
 	(void)lseek(fd, 0, SEEK_SET);
+	if (epoch_out)
+		*epoch_out = epoch;
+	return 0;
+}
+
+int c64_guest_maps_fd(c64_process *p, uint64_t *epoch_out) {
+	int fd = memfd_create("maps", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	int rc = guest_maps_fill_fd(p, fd, epoch_out);
+	if (rc < 0) {
+		close(fd);
+		return rc;
+	}
 	return fd;
 }
 
-int c64_guest_smaps_fd(c64_process *p, bool rollup) {
-	int fd = memfd_create(rollup ? "smaps_rollup" : "smaps", MFD_CLOEXEC);
-	if (fd < 0)
-		return -errno;
+static int guest_smaps_fill_fd(c64_process *p, bool rollup, int fd, uint64_t *epoch_out) {
 	int dup_fd = dup(fd);
-	if (dup_fd < 0) {
-		close(fd);
+	if (dup_fd < 0)
 		return -errno;
-	}
 	FILE *f = fdopen(dup_fd, "w");
 	if (!f) {
 		close(dup_fd);
-		close(fd);
 		return -ENOMEM;
 	}
 	c64_thread *t = c64_current_thread;
@@ -119,6 +121,7 @@ int c64_guest_smaps_fd(c64_process *p, bool rollup) {
 	if (entered)
 		c64_gate_enter_shared(p, t);
 	c64_vm_rdlock(p->vm);
+	uint64_t epoch = __atomic_load_n(&p->vma_epoch, __ATOMIC_ACQUIRE);
 	uint64_t total_rss = 0, total_anon = 0, total_shared = 0, total_priv = 0;
 	uint64_t lo_addr = p->vma_count ? p->vmas[0].start : 0;
 	uint64_t hi_addr = p->vma_count ? p->vmas[p->vma_count - 1].end : 0;
@@ -191,12 +194,64 @@ int c64_guest_smaps_fd(c64_process *p, bool rollup) {
 		c64_gate_leave_shared(t);
 	bool ok = fflush(f) == 0;
 	fclose(f);
-	if (!ok) {
-		close(fd);
+	if (!ok)
 		return -EIO;
-	}
 	(void)lseek(fd, 0, SEEK_SET);
+	if (epoch_out)
+		*epoch_out = epoch;
+	return 0;
+}
+
+int c64_guest_smaps_fd(c64_process *p, bool rollup, uint64_t *epoch_out) {
+	int fd = memfd_create(rollup ? "smaps_rollup" : "smaps", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	int rc = guest_smaps_fill_fd(p, rollup, fd, epoch_out);
+	if (rc < 0) {
+		close(fd);
+		return rc;
+	}
 	return fd;
+}
+
+void c64_proc_maps_refresh(c64_process *p, c64_file *f) {
+	if (!f || f->proc_maps_kind < C64_PROC_MAPS || f->proc_maps_kind > C64_PROC_SMAPS_ROLLUP ||
+		f->host < 0)
+		return;
+	uint64_t cur_epoch = __atomic_load_n(&f->proc_maps_epoch, __ATOMIC_ACQUIRE);
+	if (f->proc_maps_kind == C64_PROC_MAPS) {
+		if (f->proc_maps_pid == 0) {
+			uint64_t pe = __atomic_load_n(&p->vma_epoch, __ATOMIC_ACQUIRE);
+			if ((pe & 1u) == 0 && pe == cur_epoch)
+				return;
+		} else if (c64_peer_vma_epoch_matches(f->proc_maps_pid, cur_epoch)) {
+			return;
+		}
+	}
+	char proc_path[64], target[64];
+	snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", f->host);
+	ssize_t tlen = readlink(proc_path, target, sizeof(target) - 1u);
+	if (tlen < 7 || strncmp(target, "/memfd:", 7) != 0)
+		return;
+	int wfd = open(proc_path, O_RDWR | O_CLOEXEC);
+	if (wfd < 0)
+		return;
+	if (ftruncate(wfd, 0) == 0 && lseek(wfd, 0, SEEK_SET) == 0) {
+		uint64_t next_epoch = cur_epoch;
+		int rc;
+		if (f->proc_maps_pid == 0) {
+			if (f->proc_maps_kind == C64_PROC_MAPS)
+				rc = guest_maps_fill_fd(p, wfd, &next_epoch);
+			else
+				rc = guest_smaps_fill_fd(p, f->proc_maps_kind == C64_PROC_SMAPS_ROLLUP, wfd,
+										&next_epoch);
+		} else {
+			rc = c64_peer_maps_fill_fd(f->proc_maps_pid, f->proc_maps_kind, wfd, &next_epoch);
+		}
+		if (rc == 0)
+			__atomic_store_n(&f->proc_maps_epoch, next_epoch, __ATOMIC_RELEASE);
+	}
+	close(wfd);
 }
 
 static void fmt_rlim(uint64_t val, char out[32]) {

@@ -213,6 +213,47 @@ typedef struct {
 	uint64_t data;
 } guest_event;
 
+/* Lazily split a shared dup/fcntl c64_file into an independent host fd only
+	when registered with epoll_ctl(EPOLL_CTL_ADD). This preserves zero-syscall
+	dup/close throughput while matching Linux's per-(file, fd) epoll keys. */
+static bool epoll_split_shared_fd(c64_process *p, uint64_t guest_fd, bool force_split) {
+	if (guest_fd >= C64_FD_LIMIT)
+		return false;
+	c64_file *old = nullptr;
+	pthread_mutex_lock(&p->fd_lock);
+	c64_fd_slot *slot = &c64_fd_slots(p)[guest_fd];
+	c64_file *f = slot->file;
+	if (f && f->host >= 0 && !f->pipe && !f->directory && !f->proc_maps_kind) {
+		unsigned refs = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+		uint32_t owner = __atomic_load_n(&f->epoll_gfd_plus1, __ATOMIC_ACQUIRE);
+		if (refs > 1 || (force_split && owner != 0 && owner != (uint32_t)guest_fd + 1u)) {
+			int dup_host = fcntl(f->host, F_DUPFD_CLOEXEC, 3);
+			if (dup_host >= 0) {
+				c64_file *copy = calloc(1, sizeof(*copy));
+				if (copy) {
+					copy->host = dup_host;
+					copy->kind = f->kind;
+					copy->refs = 1;
+					copy->flags = f->flags;
+					copy->proc_fd_dir = f->proc_fd_dir;
+					copy->fanotify_fd = f->fanotify_fd;
+					copy->mount = f->mount;
+					__atomic_store_n(&slot->file, copy, __ATOMIC_RELEASE);
+					old = f;
+				} else {
+					close(dup_host);
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&p->fd_lock);
+	if (old) {
+		c64_file_release(p, old);
+		return true;
+	}
+	return false;
+}
+
 static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64_t a[6]) {
 	c64_process *p = c->p;
 	if (nr == 21) {
@@ -224,7 +265,29 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 			ev.events = g.events;
 			ev.data.u64 = g.data;
 		}
-		return c64_host_result(epoll_ctl(fd, (int)a[1], c64_desktop_fd(c, a[2]), &ev));
+		if (a[1] == EPOLL_CTL_ADD)
+			(void)epoll_split_shared_fd(p, a[2], false);
+		int tfd = c64_desktop_fd(c, a[2]);
+		c64_file *tf = (tfd >= 0 && c->count > 0) ? c->files[c->count - 1] : nullptr;
+		int64_t rc = c64_host_result(epoll_ctl(fd, (int)a[1], tfd, &ev));
+		if (a[1] == EPOLL_CTL_ADD && rc == -EEXIST && tf) {
+			uint32_t owner = __atomic_load_n(&tf->epoll_gfd_plus1, __ATOMIC_ACQUIRE);
+			if (owner != 0 && owner != (uint32_t)a[2] + 1u && epoll_split_shared_fd(p, a[2], true)) {
+				tfd = c64_desktop_fd(c, a[2]);
+				tf = (tfd >= 0 && c->count > 0) ? c->files[c->count - 1] : nullptr;
+				rc = c64_host_result(epoll_ctl(fd, EPOLL_CTL_ADD, tfd, &ev));
+			}
+		}
+		if (a[1] == EPOLL_CTL_ADD && rc == 0 && tf) {
+			uint32_t zero = 0;
+			(void)__atomic_compare_exchange_n(&tf->epoll_gfd_plus1, &zero, (uint32_t)a[2] + 1u,
+											false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+		} else if (a[1] == EPOLL_CTL_DEL && rc == 0 && tf) {
+			uint32_t expect = (uint32_t)a[2] + 1u;
+			(void)__atomic_compare_exchange_n(&tf->epoll_gfd_plus1, &expect, 0u, false,
+											__ATOMIC_RELEASE, __ATOMIC_RELAXED);
+		}
+		return rc;
 	}
 	if ((int)a[2] <= 0 || a[2] > C64_IO_LIMIT / sizeof(guest_event))
 		return -EINVAL;
@@ -582,6 +645,8 @@ int64_t c64_desktop_ipc(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 	case 68: {
 		if (c->count > 0 && c->files[c->count - 1]->fanotify_fd)
 			return c64_desktop_fanotify_io(c, fd, nr, a);
+		if (c->count > 0 && c->files[c->count - 1]->proc_maps_kind && nr == 67 && a[3] == 0)
+			c64_proc_maps_refresh(p, c->files[c->count - 1]);
 		bool input = !(nr & 1);
 		bool vector = nr == 65 || nr == 66;
 		if (vector) {

@@ -431,7 +431,35 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				c64_file_release(p, tf);
 			return false;
 		}
+		c64_file *owner_f = tf ? tf : c64_fd_slots(p)[a[2]].file;
+		if (a[1] == EPOLL_CTL_ADD && owner_f &&
+			__atomic_load_n(&owner_f->refs, __ATOMIC_ACQUIRE) > (tf ? 2u : 1u)) {
+			if (ef)
+				c64_file_release(p, ef);
+			if (tf)
+				c64_file_release(p, tf);
+			return false;
+		}
 		int64_t rc = c64_host_result(epoll_ctl(efd, (int)a[1], tfd, &ev));
+		if (a[1] == EPOLL_CTL_ADD && rc == -EEXIST && owner_f) {
+			uint32_t owner = __atomic_load_n(&owner_f->epoll_gfd_plus1, __ATOMIC_ACQUIRE);
+			if (owner != 0 && owner != (uint32_t)a[2] + 1u) {
+				if (ef)
+					c64_file_release(p, ef);
+				if (tf)
+					c64_file_release(p, tf);
+				return false;
+			}
+		} else if (a[1] == EPOLL_CTL_ADD && rc == 0 && owner_f) {
+			uint32_t zero = 0;
+			(void)__atomic_compare_exchange_n(&owner_f->epoll_gfd_plus1, &zero,
+											(uint32_t)a[2] + 1u, false, __ATOMIC_RELEASE,
+											__ATOMIC_RELAXED);
+		} else if (a[1] == EPOLL_CTL_DEL && rc == 0 && owner_f) {
+			uint32_t expect = (uint32_t)a[2] + 1u;
+			(void)__atomic_compare_exchange_n(&owner_f->epoll_gfd_plus1, &expect, 0u, false,
+											__ATOMIC_RELEASE, __ATOMIC_RELAXED);
+		}
 		if (ef)
 			c64_file_release(p, ef);
 		if (tf)
@@ -926,7 +954,7 @@ bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc) {
 	} else if (nr == 62u && __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) <= 1) {
 		if (a[0] < C64_FD_LIMIT) {
 			c64_file *f = c64_fd_slots(p)[a[0]].file;
-			if (f && f->host >= 0) {
+			if (f && f->host >= 0 && !f->proc_maps_kind) {
 #if defined(__riscv) && __riscv_xlen == 64
 				a[0] = (uint64_t)raw_syscall3(SYS_lseek, f->host, (long)a[1], (long)a[2]);
 #else

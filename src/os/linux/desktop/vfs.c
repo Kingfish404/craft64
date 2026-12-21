@@ -119,8 +119,19 @@ static int64_t path_call(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]) 
 				return -ENOTDIR;
 			oflags &= ~O_NOFOLLOW;
 		}
-		return c64_desktop_install(p, openat(dir, path, oflags, (mode_t)a[3]),
-									(a[2] & C64_O_CLOEXEC) != 0, 0);
+		int64_t gfd = c64_desktop_install(p, openat(dir, path, oflags, (mode_t)a[3]),
+										(a[2] & C64_O_CLOEXEC) != 0, 0);
+		if (gfd >= 0 && c->proc_maps_kind) {
+			pthread_mutex_lock(&p->fd_lock);
+			c64_file *mf = c64_fd_get(p, (uint64_t)gfd);
+			if (mf) {
+				mf->proc_maps_kind = c->proc_maps_kind;
+				mf->proc_maps_pid = c->proc_maps_pid;
+				mf->proc_maps_epoch = c->proc_maps_epoch;
+			}
+			pthread_mutex_unlock(&p->fd_lock);
+		}
+		return gfd;
 	}
 	case 78: {
 		if ((int64_t)a[3] <= 0)
@@ -534,7 +545,18 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		int open_fd = (int)syscall(SYS_openat2, dir, path, &host_how, sizeof(host_how));
 		if (open_fd < 0 && errno == ENOSYS && !host_how.resolve)
 			open_fd = openat(dir, path, (int)host_how.flags, (mode_t)host_how.mode);
-		return c64_desktop_install(p, open_fd, (how.flags & C64_O_CLOEXEC) != 0, 0);
+		int64_t gfd = c64_desktop_install(p, open_fd, (how.flags & C64_O_CLOEXEC) != 0, 0);
+		if (gfd >= 0 && c->proc_maps_kind) {
+			pthread_mutex_lock(&p->fd_lock);
+			c64_file *mf = c64_fd_get(p, (uint64_t)gfd);
+			if (mf) {
+				mf->proc_maps_kind = c->proc_maps_kind;
+				mf->proc_maps_pid = c->proc_maps_pid;
+				mf->proc_maps_epoch = c->proc_maps_epoch;
+			}
+			pthread_mutex_unlock(&p->fd_lock);
+		}
+		return gfd;
 #else
 		return -ENOSYS;
 #endif
@@ -869,8 +891,12 @@ int64_t c64_desktop_vfs(c64_desktop_call *c, uint64_t nr, const uint64_t a[6], b
 		return c64_host_result(syncfs(fd));
 	case 268:
 		return c64_host_result(setns(fd, (int)a[1]));
-	default:
+	default: {
+		if (c->count > 0 && c->files[c->count - 1]->proc_maps_kind && (int)a[2] == SEEK_SET &&
+			(off_t)a[1] == 0)
+			c64_proc_maps_refresh(p, c->files[c->count - 1]);
 		return c64_host_result(lseek(fd, (off_t)a[1], (int)a[2]));
+	}
 	}
 }
 #endif

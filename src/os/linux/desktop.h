@@ -43,6 +43,9 @@ typedef struct c64_desktop_call {
 	c64_file *files[C64_FD_LIMIT];
 	size_t count;
 	int scratch_fd; /* Host descriptor closed when the syscall finishes, or -1. */
+	uint8_t proc_maps_kind;
+	pid_t proc_maps_pid;
+	uint64_t proc_maps_epoch;
 } c64_desktop_call;
 c64_fd_table *c64_fd_table_copy(c64_fd_table *source);
 void c64_fd_table_release(c64_process *p, c64_fd_table *table);

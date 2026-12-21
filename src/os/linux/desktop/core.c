@@ -138,6 +138,9 @@ int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6]
 	call.p = p;
 	call.count = 0;
 	call.scratch_fd = -1;
+	call.proc_maps_kind = C64_PROC_MAPS_NONE;
+	call.proc_maps_pid = 0;
+	call.proc_maps_epoch = 0;
 	static c64_desktop_handler *const handlers[] = {
 		c64_desktop_task, c64_desktop_signal, c64_desktop_vfs,    c64_desktop_mount_sys,
 		c64_desktop_sys_misc, c64_desktop_ipc, c64_desktop_socket, c64_desktop_shm,

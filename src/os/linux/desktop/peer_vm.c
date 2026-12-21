@@ -1,24 +1,33 @@
 #define _GNU_SOURCE
 #include "os/linux/desktop/internal.h"
 #include "os/linux/desktop_memory.h"
+#include "os/linux/vma.h"
+#include "os/format/elf/elf.h"
 #ifdef __linux__
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define C64_PEER_VM_MAGIC UINT64_C(0x4336345045455231) /* "C64PEER1" */
+#define C64_PEER_VM_MAGIC UINT64_C(0x4336345045455232) /* "C64PEER2" */
 #define C64_PEER_VM_MARKER "/memfd:c64-vm-meta"
 
 typedef struct {
 	uint64_t magic;
 	uint64_t vm_slot_addr;
+	uint64_t process_addr;
 	uint64_t vm_struct_size;
 	uint64_t page_struct_size;
+	uint64_t process_struct_size;
+	uint64_t vma_struct_size;
+	uint64_t backing_struct_size;
 } c64_peer_vm_meta;
 
 typedef struct {
@@ -29,6 +38,7 @@ typedef struct {
 	pid_t pid;
 	uint64_t meta_va;
 	uint64_t vm_slot_addr;
+	uint64_t process_addr;
 	uint64_t vm_va;
 	uint64_t mapping_epoch;
 	uint64_t ap_pages;
@@ -71,8 +81,12 @@ void c64_peer_vm_publish(c64_process *p) {
 		return;
 	c64_peer_vm_meta *meta = mem;
 	meta->vm_slot_addr = (uintptr_t)&p->vm;
+	meta->process_addr = (uintptr_t)p;
 	meta->vm_struct_size = sizeof(c64_vm);
 	meta->page_struct_size = sizeof(c64_page);
+	meta->process_struct_size = sizeof(c64_process);
+	meta->vma_struct_size = sizeof(c64_vma);
+	meta->backing_struct_size = sizeof(c64_vma_backing);
 	__atomic_store_n(&meta->magic, C64_PEER_VM_MAGIC, __ATOMIC_RELEASE);
 	p->vm_meta = mem;
 }
@@ -232,7 +246,11 @@ static int acquire_peer_vm(pid_t pid, bool force_refresh, c64_peer_vm_entry *out
 			continue;
 		}
 		if (meta.magic != C64_PEER_VM_MAGIC || meta.vm_struct_size != sizeof(c64_vm) ||
-			meta.page_struct_size != sizeof(c64_page) || !meta.vm_slot_addr) {
+			meta.page_struct_size != sizeof(c64_page) ||
+			meta.process_struct_size != sizeof(c64_process) ||
+			meta.vma_struct_size != sizeof(c64_vma) ||
+			meta.backing_struct_size != sizeof(c64_vma_backing) || !meta.vm_slot_addr ||
+			!meta.process_addr) {
 			peer_cache_drop(pid);
 			meta_va = 0;
 			continue;
@@ -254,6 +272,7 @@ static int acquire_peer_vm(pid_t pid, bool force_refresh, c64_peer_vm_entry *out
 		c64_peer_vm_entry *e = peer_cache_alloc(pid);
 		e->meta_va = meta_va;
 		e->vm_slot_addr = meta.vm_slot_addr;
+		e->process_addr = meta.process_addr;
 		populate_entry_from_vm(e, vm_va, &rvm);
 		*out = *e;
 		return 0;
@@ -476,5 +495,343 @@ done:
 	free(liov);
 	free(riov);
 	return total;
+}
+
+typedef struct {
+	uint64_t remote_ptr;
+	uint64_t dev, ino;
+	bool shared, is_file;
+	char path[C64_PATH_LIMIT];
+} c64_peer_backing_cache;
+
+static bool host_peer_read_cstr(pid_t pid, uint64_t remote_va, char out[C64_PATH_LIMIT]) {
+	out[0] = 0;
+	if (!remote_va)
+		return false;
+	size_t off = 0;
+	while (off + 1 < C64_PATH_LIMIT) {
+		uint64_t va = remote_va + off;
+		size_t pg_rem = C64_PAGE_SIZE - (size_t)(va & (C64_PAGE_SIZE - 1u));
+		size_t want = C64_PATH_LIMIT - 1u - off;
+		if (pg_rem < want)
+			want = pg_rem;
+		if (!host_peer_read(pid, va, out + off, want, nullptr)) {
+			out[off] = 0;
+			return off > 0;
+		}
+		void *nul = memchr(out + off, 0, want);
+		if (nul)
+			return true;
+		off += want;
+	}
+	out[C64_PATH_LIMIT - 1u] = 0;
+	return true;
+}
+
+static const c64_peer_backing_cache *peer_backing_lookup(pid_t pid, uint64_t remote_ptr,
+														c64_peer_backing_cache *cache,
+														size_t *cache_len, size_t cache_cap) {
+	if (!remote_ptr)
+		return nullptr;
+	for (size_t i = 0; i < *cache_len; ++i) {
+		if (cache[i].remote_ptr == remote_ptr)
+			return &cache[i];
+	}
+	c64_vma_backing rb = {0};
+	if (!host_peer_read(pid, remote_ptr, &rb, sizeof(rb), nullptr))
+		return nullptr;
+	size_t slot = *cache_len < cache_cap ? (*cache_len)++ : (cache_cap - 1u);
+	c64_peer_backing_cache *dst = &cache[slot];
+	memset(dst, 0, sizeof(*dst));
+	dst->remote_ptr = remote_ptr;
+	dst->dev = rb.dev;
+	dst->ino = rb.ino;
+	dst->shared = rb.shared;
+	dst->is_file = rb.is_file;
+	if (rb.path)
+		(void)host_peer_read_cstr(pid, (uintptr_t)rb.path, dst->path);
+	return dst;
+}
+
+static uint64_t peer_vma_resident_kb(pid_t pid, const c64_peer_vm_entry *ve, const c64_vma *v) {
+	if (!v->perm || v->end <= v->start)
+		return 0;
+	uint64_t first_pg = v->start / C64_PAGE_SIZE;
+	uint64_t end_pg = v->end / C64_PAGE_SIZE;
+	if (!ve->has_direct || !ve->direct_perms || first_pg >= ve->ap_pages)
+		return (end_pg - first_pg) * (C64_PAGE_SIZE / 1024u);
+	uint64_t direct_end = end_pg < ve->ap_pages ? end_pg : ve->ap_pages;
+	uint64_t pages = end_pg > direct_end ? (end_pg - direct_end) : 0;
+	uint8_t buf[C64_PAGE_SIZE];
+	bool writable = (v->perm & C64_PERM_WRITE) != 0;
+	for (uint64_t pg = first_pg; pg < direct_end;) {
+		uint64_t chunk = direct_end - pg;
+		if (chunk > sizeof(buf))
+			chunk = sizeof(buf);
+		if (!host_peer_read(pid, ve->direct_perms + pg, buf, (size_t)chunk, nullptr))
+			break;
+		for (uint64_t k = 0; k < chunk; ++k) {
+			uint8_t dp = buf[k];
+			if (writable ? ((dp & C64_PERM_WRITE) != 0) : (dp != 0))
+				++pages;
+		}
+		pg += chunk;
+	}
+	return pages * (C64_PAGE_SIZE / 1024u);
+}
+
+bool c64_peer_vma_epoch_matches(pid_t pid, uint64_t expected_epoch) {
+	c64_peer_vm_entry *cached = peer_cache_find(pid);
+	if (!cached || !cached->process_addr)
+		return false;
+	uint64_t cur = 0;
+	if (!host_peer_read(pid, cached->process_addr + offsetof(c64_process, vma_epoch), &cur,
+						sizeof(cur), nullptr))
+		return false;
+	return (cur & 1u) == 0 && cur == expected_epoch;
+}
+
+int c64_peer_maps_fill_fd(pid_t pid, uint8_t kind, int fd, uint64_t *epoch_out) {
+	c64_peer_vm_entry ve = {0};
+	int rc = acquire_peer_vm(pid, false, &ve);
+	if (rc < 0)
+		return rc;
+	if (!ve.process_addr)
+		return -ENOSYS;
+
+	c64_vma *vmas = nullptr;
+	size_t vma_count = 0;
+	uint64_t brk_val = 0, heap_floor = 0, snap_epoch = 0;
+	bool got_snap = false;
+
+	for (unsigned attempt = 0; attempt < 6u; ++attempt) {
+		uint64_t e1 = 0, e2 = 0, vmas_va = 0;
+		size_t cnt = 0;
+		uint64_t p_brk = 0, p_floor = 0;
+		struct iovec liov[5] = {
+			{.iov_base = &e1, .iov_len = sizeof(e1)},
+			{.iov_base = &vmas_va, .iov_len = sizeof(vmas_va)},
+			{.iov_base = &cnt, .iov_len = sizeof(cnt)},
+			{.iov_base = &p_brk, .iov_len = sizeof(p_brk)},
+			{.iov_base = &p_floor, .iov_len = sizeof(p_floor)},
+		};
+		struct iovec riov[5] = {
+			{.iov_base = (void *)(uintptr_t)(ve.process_addr + offsetof(c64_process, vma_epoch)),
+				.iov_len = sizeof(e1)},
+			{.iov_base = (void *)(uintptr_t)(ve.process_addr + offsetof(c64_process, vmas)),
+				.iov_len = sizeof(vmas_va)},
+			{.iov_base = (void *)(uintptr_t)(ve.process_addr + offsetof(c64_process, vma_count)),
+				.iov_len = sizeof(cnt)},
+			{.iov_base = (void *)(uintptr_t)(ve.process_addr + offsetof(c64_process, brk)),
+				.iov_len = sizeof(p_brk)},
+			{.iov_base = (void *)(uintptr_t)(ve.process_addr + offsetof(c64_process, heap_floor)),
+				.iov_len = sizeof(p_floor)},
+		};
+		size_t expect = sizeof(e1) + sizeof(vmas_va) + sizeof(cnt) + sizeof(p_brk) + sizeof(p_floor);
+		ssize_t n = process_vm_readv(pid, liov, 5, riov, 5, 0);
+		if (n != (ssize_t)expect) {
+			int err = n < 0 ? errno : EFAULT;
+			if (err == ESRCH || err == EPERM) {
+				peer_cache_drop(pid);
+				return -err;
+			}
+			if (attempt == 0 && acquire_peer_vm(pid, true, &ve) == 0 && ve.process_addr)
+				continue;
+			return -EFAULT;
+		}
+		if ((e1 & 1u) != 0) {
+			sched_yield();
+			continue;
+		}
+		if (cnt > (1u << 20))
+			return -EIO;
+		c64_vma *buf = nullptr;
+		if (cnt > 0) {
+			if (!vmas_va) {
+				sched_yield();
+				continue;
+			}
+			buf = malloc(cnt * sizeof(*buf));
+			if (!buf)
+				return -ENOMEM;
+			int err = 0;
+			if (!host_peer_read(pid, vmas_va, buf, cnt * sizeof(*buf), &err)) {
+				free(buf);
+				if (err == ESRCH || err == EPERM) {
+					peer_cache_drop(pid);
+					return -err;
+				}
+				sched_yield();
+				continue;
+			}
+		}
+		int err = 0;
+		if (!host_peer_read(pid, ve.process_addr + offsetof(c64_process, vma_epoch), &e2,
+							sizeof(e2), &err)) {
+			free(buf);
+			if (err == ESRCH || err == EPERM) {
+				peer_cache_drop(pid);
+				return -err;
+			}
+			return -EFAULT;
+		}
+		if (e1 != e2) {
+			free(buf);
+			sched_yield();
+			continue;
+		}
+		vmas = buf;
+		vma_count = cnt;
+		brk_val = p_brk;
+		heap_floor = p_floor;
+		snap_epoch = e1;
+		got_snap = true;
+		break;
+	}
+	if (!got_snap)
+		return -EAGAIN;
+
+	int dup_fd = dup(fd);
+	if (dup_fd < 0) {
+		free(vmas);
+		return -errno;
+	}
+	FILE *f = fdopen(dup_fd, "w");
+	if (!f) {
+		close(dup_fd);
+		free(vmas);
+		return -ENOMEM;
+	}
+
+	enum { C64_PEER_BACKING_CACHE = 64 };
+	c64_peer_backing_cache *bcache = calloc(C64_PEER_BACKING_CACHE, sizeof(*bcache));
+	size_t bcache_len = 0;
+	bool is_smaps = kind == C64_PROC_SMAPS;
+	bool is_rollup = kind == C64_PROC_SMAPS_ROLLUP;
+	uint64_t total_rss = 0, total_anon = 0, total_shared = 0, total_priv = 0;
+	uint64_t lo_addr = vma_count ? vmas[0].start : 0;
+	uint64_t hi_addr = vma_count ? vmas[vma_count - 1].end : 0;
+	char name[C64_PATH_LIMIT];
+	char anon_buf[C64_PATH_LIMIT];
+
+	for (size_t i = 0; i < vma_count; ++i) {
+		const c64_vma *v = &vmas[i];
+		const c64_peer_backing_cache *b =
+			bcache ? peer_backing_lookup(pid, (uintptr_t)v->backing, bcache, &bcache_len,
+										C64_PEER_BACKING_CACHE)
+				: nullptr;
+		bool shared = b && b->shared;
+		uint64_t off = b ? v->file_offset : 0;
+		unsigned maj = b ? major(b->dev) : 0;
+		unsigned min = b ? minor(b->dev) : 0;
+		uint64_t ino = b ? b->ino : 0;
+		name[0] = 0;
+		if (b && b->path[0]) {
+			snprintf(name, sizeof(name), "%s", b->path);
+		} else if (v->anon_name && host_peer_read_cstr(pid, (uintptr_t)v->anon_name, anon_buf) &&
+				anon_buf[0]) {
+			if (anon_buf[0] == '[')
+				snprintf(name, sizeof(name), "%s", anon_buf);
+			else
+				snprintf(name, sizeof(name), "[anon:%.4080s]", anon_buf);
+		} else if (v->start < brk_val && v->end > heap_floor && v->start >= heap_floor) {
+			strcpy(name, "[heap]");
+		} else if (v->end == C64_STACK_TOP) {
+			strcpy(name, "[stack]");
+		} else if (v->start == C64_VDSO_BASE && v->end == C64_VDSO_BASE + C64_PAGE_SIZE) {
+			strcpy(name, "[vdso]");
+		}
+
+		if (is_smaps || is_rollup) {
+			uint64_t size_kb = (v->end - v->start) / 1024u;
+			uint64_t rss_kb = peer_vma_resident_kb(pid, &ve, v);
+			uint64_t anon_kb = (!b || !b->is_file) && !shared ? rss_kb : 0;
+			uint64_t sh_kb = shared ? rss_kb : 0;
+			uint64_t pr_kb = shared ? 0 : rss_kb;
+			total_rss += rss_kb;
+			total_anon += anon_kb;
+			total_shared += sh_kb;
+			total_priv += pr_kb;
+			if (is_rollup)
+				continue;
+			fprintf(f, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c %08" PRIx64 " %02x:%02x %" PRIu64,
+					v->start, v->end, v->perm & C64_PERM_READ ? 'r' : '-',
+					v->perm & C64_PERM_WRITE ? 'w' : '-', v->perm & C64_PERM_EXEC ? 'x' : '-',
+					shared ? 's' : 'p', off, maj, min, ino);
+			if (name[0])
+				fprintf(f, "%*s%s\n", 8, "", name);
+			else
+				fputc('\n', f);
+			fprintf(f,
+					"Size:           %8" PRIu64 " kB\n"
+					"KernelPageSize:        4 kB\n"
+					"MMUPageSize:           4 kB\n"
+					"Rss:            %8" PRIu64 " kB\n"
+					"Pss:            %8" PRIu64 " kB\n"
+					"Shared_Clean:   %8" PRIu64 " kB\n"
+					"Shared_Dirty:          0 kB\n"
+					"Private_Clean:         0 kB\n"
+					"Private_Dirty:  %8" PRIu64 " kB\n"
+					"Referenced:     %8" PRIu64 " kB\n"
+					"Anonymous:      %8" PRIu64 " kB\n"
+					"VmFlags:%s%s%s%s%s\n",
+					size_kb, rss_kb, rss_kb, sh_kb, pr_kb, rss_kb, anon_kb,
+					v->perm & C64_PERM_READ ? " rd" : "", v->perm & C64_PERM_WRITE ? " wr" : "",
+					v->perm & C64_PERM_EXEC ? " ex" : "", shared ? " sh" : "",
+					v->sealed ? " sl" : "");
+		} else {
+			fprintf(f, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c %08" PRIx64 " %02x:%02x %" PRIu64,
+					v->start, v->end, v->perm & C64_PERM_READ ? 'r' : '-',
+					v->perm & C64_PERM_WRITE ? 'w' : '-', v->perm & C64_PERM_EXEC ? 'x' : '-',
+					shared ? 's' : 'p', off, maj, min, ino);
+			if (name[0])
+				fprintf(f, "%*s%s\n", 8, "", name);
+			else
+				fputc('\n', f);
+		}
+	}
+	if (is_rollup) {
+		fprintf(f,
+				"%08" PRIx64 "-%08" PRIx64 " ---p 00000000 00:00 0          [rollup]\n"
+				"Rss:            %8" PRIu64 " kB\n"
+				"Pss:            %8" PRIu64 " kB\n"
+				"Pss_Anon:       %8" PRIu64 " kB\n"
+				"Pss_File:       %8" PRIu64 " kB\n"
+				"Pss_Shmem:      %8" PRIu64 " kB\n"
+				"Shared_Clean:   %8" PRIu64 " kB\n"
+				"Shared_Dirty:          0 kB\n"
+				"Private_Clean:         0 kB\n"
+				"Private_Dirty:  %8" PRIu64 " kB\n"
+				"Referenced:     %8" PRIu64 " kB\n"
+				"Anonymous:      %8" PRIu64 " kB\n",
+				lo_addr, hi_addr, total_rss, total_rss, total_anon,
+				total_rss >= total_anon + total_shared ? total_rss - total_anon - total_shared : 0,
+				total_shared, total_shared, total_priv, total_rss, total_anon);
+	}
+	free(bcache);
+	free(vmas);
+	bool ok = fflush(f) == 0;
+	fclose(f);
+	if (!ok)
+		return -EIO;
+	(void)lseek(fd, 0, SEEK_SET);
+	if (epoch_out)
+		*epoch_out = snap_epoch;
+	return 0;
+}
+
+int c64_peer_maps_fd(pid_t pid, uint8_t kind, uint64_t *epoch_out) {
+	const char *label = kind == C64_PROC_SMAPS_ROLLUP ? "smaps_rollup"
+						: kind == C64_PROC_SMAPS      ? "smaps"
+													: "maps";
+	int fd = memfd_create(label, MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	int rc = c64_peer_maps_fill_fd(pid, kind, fd, epoch_out);
+	if (rc < 0) {
+		close(fd);
+		return rc;
+	}
+	return fd;
 }
 #endif

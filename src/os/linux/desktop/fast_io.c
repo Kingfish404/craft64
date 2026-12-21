@@ -98,6 +98,13 @@ static inline bool fast_is_fanotify(c64_process *p, uint64_t guest) {
 	return f && f->fanotify_fd;
 }
 
+static bool fast_is_proc_maps(c64_process *p, uint64_t guest) {
+	if (guest >= C64_FD_LIMIT)
+		return false;
+	c64_file *f = __atomic_load_n(&c64_fd_slots(p)[guest].file, __ATOMIC_ACQUIRE);
+	return f && f->proc_maps_kind != 0;
+}
+
 bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t nr) {
 	uint64_t *a = e->context.x;
 	c64_vm *vm = p->vm;
@@ -106,7 +113,8 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 	case 64: /* write */
 	case 67: /* pread64 */
 	case 68: /* pwrite64 */ {
-		if (!a[2] || a[2] > C64_IO_LIMIT || fast_is_fanotify(p, a[0]))
+		if (!a[2] || a[2] > C64_IO_LIMIT || fast_is_fanotify(p, a[0]) ||
+			(nr == 67 && a[3] == 0 && fast_is_proc_maps(p, a[0])))
 			return false;
 		bool is_read = nr == 63 || nr == 67;
 		void *buf = c64_fast_direct_ptr(vm, a[1], (size_t)a[2], is_read);
@@ -281,6 +289,8 @@ bool c64_desktop_fast_io(c64_process *p, c64_thread *t, c64_engine *e, uint64_t 
 		return true;
 	}
 	case 62: /* lseek */ {
+		if ((int)a[2] == SEEK_SET && (off_t)a[1] == 0 && fast_is_proc_maps(p, a[0]))
+			return false;
 		c64_file *f = nullptr;
 		int host = c64_fast_pin_fd(p, t, a[0], &f);
 		if (host < 0)
