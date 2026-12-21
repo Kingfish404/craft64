@@ -31,9 +31,9 @@ Measured on **SpacemiT K3**, **SiFive Premier P550**, and **UltraRISC UR-CP100**
 
 | Workload | K3 | P550 | UR-CP100 | vs QEMU | % Native |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| CoreMark (iter/s, higher is better) | **10,304.45** | **8,514.59** | **7,965.82** | **4.17x** | **75.0% / 77.0% / 71.3%** |
-| Embench-IoT (ms, lower is better) | **95.85** | **135.82** | **129.22** | **4.77x** | **65.5% / 61.4% / 52.4%** |
-| UnixBench 1C (index, higher is better) | **433.6 / 334.5** | **259.0 / 201.6** | **374.4 / 294.5** | **2.64x** | **58.3% / 52.1% / 52.3%** |
+| CoreMark (iter/s, higher is better) | **10,418.84** | **8,514.59** | **7,965.82** | **4.21x** | **77.0% / 77.0% / 71.3%** |
+| Embench-IoT (ms, lower is better) | **89.43** | **135.82** | **129.22** | **5.12x** | **70.2% / 61.4% / 52.4%** |
+| UnixBench 1C (index, higher is better) | **552.4 / 495.2** | **259.0 / 201.6** | **374.4 / 294.5** | **3.37x** | **74.3% / 52.1% / 52.3%** |
 
 Notes:
 - Platforms: K3 is 8x `X100` at 2.4 GHz with RVA23 + RVV 1.0 `VLEN=256`; P550 is 4-core scalar `rv64gc_zba_zbb` without RVV on `Sv48`; UR-CP100 is 8-core scalar RVA22 without RVV on `Sv48`.

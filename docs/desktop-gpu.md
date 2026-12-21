@@ -19,7 +19,7 @@ CRaft64 supports two complementary hardware GPU acceleration routes on RV64 Linu
 
 ### Route 1: Direct host EGL 1.5 / GLES 3.2 / Vulkan thunk
 
-- **Implementation**: [src/bridge/graphics/graphics_thunk.c](../src/bridge/graphics/graphics_thunk.c) dynamically loads host `libX11.so.6`, `libEGL.so.1`, `libGLESv2.so.2`, and `libvulkan.so.1` via `dlopen` (zero extra link dependencies), intercepting **59 EGL 1.5**, **312 GL/GLES 3.0-3.2**, and **124 Vulkan** symbols.
+- **Implementation**: [src/bridge/graphics/graphics_thunk.c](../src/bridge/graphics/graphics_thunk.c) dynamically loads host `libX11.so.6`, `libEGL.so.1`, `libGLESv2.so.2`, and `libvulkan.so.1` via `dlopen` (zero extra link dependencies), intercepting host EGL 1.5, GL/GLES 3.0-3.2, and Vulkan symbols.
 - **Display & memory bridging**: Bridges guest X11 `Display*` handles to host `XOpenDisplay(getenv("DISPLAY"))` with 32-bit XID passthrough; transparently promotes virtual-X11 (TigerVNC) `EGL_BAD_MATCH` window surfaces to hardware Pbuffers blitted via `XPutImage` on `eglSwapBuffers`; handles >1 TiB high-VA data pointers with bounce buffers; and maps `glMapBufferRange` zero-copy into guest VA via `c64_vm_map_host_buffer`.
 - **Control**: Set `CRAFT64_GRAPHICS_THUNKS=1` (`0` to disable; auto-disabled when `LIBGL_ALWAYS_SOFTWARE=1` or `GALLIUM_DRIVER` selects `virpipe`, `llvmpipe`, or `softpipe`).
 
