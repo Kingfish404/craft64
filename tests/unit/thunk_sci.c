@@ -936,7 +936,73 @@ static void test_libm_errno_fallback(void) {
 	C64_CHECK(fabsf(sqrtf_fn(9.0f) - 3.0f) < 1e-6f && errno == EAGAIN);
 }
 
+static void test_guest_malloc_and_gfortran_ieee(void) {
+	c64_test_begin("libgfortran IEEE procedure entry/exit leaf thunks save and restore FP state");
+	const c64_host_lib_desc *gf = library("libgfortran.so");
+	C64_REQUIRE(gf != nullptr);
+	const c64_host_sym_desc *ent = nullptr, *ext = nullptr;
+	for (size_t i = 0; i < gf->sym_count; ++i) {
+		if (!strcmp(gf->syms[i].name, "_gfortran_ieee_procedure_entry"))
+			ent = &gf->syms[i];
+		if (!strcmp(gf->syms[i].name, "_gfortran_ieee_procedure_exit"))
+			ext = &gf->syms[i];
+	}
+	C64_REQUIRE(ent && ext && ent->custom && ext->custom);
+	c64_vm *vm = data_vm();
+	C64_REQUIRE(vm != nullptr);
+	c64_guest_context ctx = {.fpcr = 0x01c00000u, .fpsr = 0x15u};
+	c64_reservation res = {.address = &ctx.exclusive_address};
+	c64_native_frame f = {.vm = vm, .ctx = &ctx, .bias = vm->direct.bias, .reservation = &res};
+	ctx.x[0] = A;
+	C64_REQUIRE(ent->custom(&f, nullptr) == 1);
+	C64_CHECK(ctx.fpcr == 0x01c00000u && ctx.fpsr == 0);
+	ctx.fpcr = 0x00400000u;
+	ctx.fpsr = 0x04u;
+	ctx.x[0] = A;
+	C64_REQUIRE(ext->custom(&f, nullptr) == 1);
+	C64_CHECK(ctx.fpcr == 0x01c00000u && ctx.fpsr == (0x15u | 0x04u) && ctx.fp_mode_epoch == 1);
+	ctx.fpcr = 0x0100u;
+	C64_CHECK(ent->custom(&f, nullptr) == 0);
+	ctx.fpcr = 0;
+
+	c64_test_begin("guest_malloc slab allocator handles small, medium, large and fallback bias");
+	c64_native_frame biased = f;
+	biased.bias = 4096;
+	C64_CHECK(c64_thunk_dispatch_gmalloc(&biased, vm, 64, 0, 0, C64_LIBC_MALLOC) == 0);
+	if (vm->direct.mapping && vm->direct.bias == 0 && (vm->direct.flags & C64_WIDE_APERTURE)) {
+		f.bias = 0;
+		const uint64_t sizes[] = {16, 48, 128, 256, 1024, 65536};
+		uint64_t ptrs[C64_COUNT(sizes)] = {0};
+		for (size_t i = 0; i < C64_COUNT(sizes); ++i) {
+			C64_REQUIRE(c64_thunk_dispatch_gmalloc(&f, vm, sizes[i], 0, 0, C64_LIBC_MALLOC) == 1);
+			ptrs[i] = f.thunk_ret;
+			C64_REQUIRE(ptrs[i] != 0 && (ptrs[i] & 15u) == 0);
+			uint8_t pat = (uint8_t)(0x31u + i);
+			memset((void *)(uintptr_t)ptrs[i], pat, (size_t)sizes[i]);
+			C64_REQUIRE(c64_thunk_dispatch_gmalloc(&f, vm, ptrs[i], 0, 0,
+													C64_LIBC_MALLOC_USABLE_SIZE) == 1);
+			C64_CHECK(f.thunk_ret >= sizes[i]);
+		}
+		C64_REQUIRE(c64_thunk_dispatch_gmalloc(&f, vm, ptrs[1], 320, 0, C64_LIBC_REALLOC) == 1);
+		ptrs[1] = f.thunk_ret;
+		C64_REQUIRE(ptrs[1] != 0);
+		for (size_t k = 0; k < 48; ++k)
+			C64_CHECK(((const uint8_t *)(uintptr_t)ptrs[1])[k] == 0x32u);
+		for (size_t i = 0; i < C64_COUNT(sizes); ++i)
+			C64_CHECK(c64_thunk_dispatch_gmalloc(&f, vm, ptrs[i], 0, 0, C64_LIBC_FREE) == 1);
+		C64_REQUIRE(c64_thunk_dispatch_gmalloc(&f, vm, 16, 8, 0, C64_LIBC_CALLOC) == 1);
+		uint64_t zp = f.thunk_ret;
+		C64_REQUIRE(zp != 0);
+		for (size_t k = 0; k < 128; ++k)
+			C64_CHECK(((const uint8_t *)(uintptr_t)zp)[k] == 0);
+		C64_CHECK(c64_thunk_dispatch_gmalloc(&f, vm, zp, 0, 0, C64_LIBC_FREE) == 1);
+		C64_CHECK(c64_thunk_dispatch_gmalloc(&f, vm, 0, 0, 0, C64_LIBC_FREE) == 1);
+	}
+	c64_vm_destroy(vm);
+}
+
 void c64_test_thunk_sci(void) {
+	test_guest_malloc_and_gfortran_ieee();
 	descriptors();
 	c64_vm *vm = data_vm();
 	C64_REQUIRE(vm);

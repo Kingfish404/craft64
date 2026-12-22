@@ -49,7 +49,8 @@ typedef struct {
 	c64_executable rx;
 	c64_fault_map faults;
 	uint32_t incoming_epoch;
-	uint16_t libc_thunk;
+	uint16_t libc_thunk : 15;
+	uint16_t baseline : 1;
 	int8_t page2_delta;
 	uint8_t guard_fails : 2;
 	bool negative : 1;
@@ -60,26 +61,26 @@ typedef struct {
 	bool shared : 1;
 } c64_jit_block;
 static_assert(sizeof(c64_jit_block) == 112 || sizeof(void *) != 8);
-#define C64_LINK_NEEDS_FLAGS (UINT32_C(1) << 25)
-#define C64_LINK_PATCHED (UINT32_C(1) << 26)
-#define C64_LINK_IS_PIC (UINT32_C(1) << 27)
-#define C64_LINK_HAS_RW (UINT32_C(1) << 28)
-#define C64_LINK_IS_CALL (UINT32_C(1) << 29)
-#define C64_LINK_MODE_MASK ((UINT32_C(1) << 25) - UINT32_C(1))
+#define C64_LINK_NEEDS_FLAGS (UINT32_C(1) << 26)
+#define C64_LINK_PATCHED (UINT32_C(1) << 27)
+#define C64_LINK_IS_PIC (UINT32_C(1) << 28)
+#define C64_LINK_HAS_RW (UINT32_C(1) << 29)
+#define C64_LINK_IS_CALL (UINT32_C(1) << 30)
+#define C64_LINK_MODE_MASK ((UINT32_C(1) << 26) - UINT32_C(1))
 #define C64_LINK_PREV_HEAD (UINT32_C(1) << 31)
 #define C64_LINK_PREV_PIC UINT32_MAX
 #define C64_LINK_NO_ARENA UINT16_MAX
 static_assert(C64_ARENA_LIMIT + 16u <= 2047u);
 static inline uint32_t c64_link_pack_mode(unsigned m) {
-	return (m & 0x1ffu) | ((m >> 2) & 0x3e00u) | ((m >> 7) & 0x01ffc000u);
+	return (m & 0x1ffu) | ((m >> 2) & 0x3e00u) | ((m >> 6) & 0x03ffc000u);
 }
 static inline unsigned c64_link_unpack_mode(uint32_t p) {
-	return (p & 0x1ffu) | ((p & 0x3e00u) << 2) | ((p & 0x01ffc000u) << 7);
+	return (p & 0x1ffu) | ((p & 0x3e00u) << 2) | ((p & 0x03ffc000u) << 6);
 }
 static_assert((((C64_MODE_MASK & 0x1ffu) | ((C64_MODE_MASK >> 2) & 0x3e00u) |
-				((C64_MODE_MASK >> 7) & 0x01ffc000u)) <= C64_LINK_MODE_MASK) &&
+				((C64_MODE_MASK >> 6) & 0x03ffc000u)) <= C64_LINK_MODE_MASK) &&
 				(((C64_MODE_MASK & 0x1ffu) | (((C64_MODE_MASK >> 2) & 0x3e00u) << 2) |
-				(((C64_MODE_MASK >> 7) & 0x01ffc000u) << 7)) == C64_MODE_MASK));
+				(((C64_MODE_MASK >> 6) & 0x03ffc000u) << 6)) == C64_MODE_MASK));
 static inline uint32_t c64_link_make_ref(uint16_t arena_id, uint32_t cell_idx) {
 	return ((uint32_t)(arena_id + 1u) << 20) | (cell_idx & 0xfffffu);
 }
@@ -105,7 +106,8 @@ typedef struct c64_bound_link {
 static_assert(offsetof(c64_bound_link, count) == 0 && offsetof(c64_bound_link, entry) == 8 &&
 				offsetof(c64_bound_link, pc) == 16 &&
 				offsetof(c64_bound_link, fixed_entry) == 24 &&
-				offsetof(c64_bound_link, miss) == 32);
+				offsetof(c64_bound_link, miss) == 32 &&
+				offsetof(c64_bound_link, orig_word) == 44);
 static_assert(sizeof(c64_bound_link) == 64 || sizeof(void *) != 8);
 #define C64_BLOCK_SLOT_PREFIX UINT32_MAX
 typedef struct {
@@ -149,7 +151,7 @@ typedef struct c64_jit {
 	uint32_t pic_head;
 	c64_rx_arena **arena_slots;
 	unsigned arena_slot_cap, arena_slot_hint;
-	c64_rx_arena *arena, *arena_head, *arena_tail, *gc_hand;
+	c64_rx_arena *arena, *tier1_arena, *arena_head, *arena_tail, *gc_hand;
 	unsigned arena_count, arena_limit, rw_arena_count;
 	uint32_t gc_epoch;
 	c64_rx_slab *building;
@@ -180,6 +182,16 @@ typedef struct c64_jit {
 	c64_jit_block shared_scratch;
 	uint64_t unguard_rebind_epoch;
 	uint64_t instance_id;
+#define C64_COLD_SLOTS 65536u
+#define C64_COLD_MASK (C64_COLD_SLOTS - 1u)
+#define C64_TIER_SLOTS 2048u
+#define C64_TIER_MASK (C64_TIER_SLOTS - 1u)
+	uint8_t *cold_counts;
+	int16_t *tier_counts;
+	int16_t *tier_counts_mid;
+	uint64_t *tier2_bits;
+	unsigned cold_threshold;
+	bool cold_threshold_fixed;
 	uint64_t unguarded_pcs[1u << C64_UNGUARD_SET_BITS][C64_UNGUARD_WAYS];
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
@@ -190,6 +202,13 @@ static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, cntvct) == offsetof(c64_jit_hot, cntvct) &&
 				offsetof(c64_jit, crypto) == offsetof(c64_jit_hot, crypto) &&
 				offsetof(c64_jit, fast_syscall) == offsetof(c64_jit_hot, fast_syscall));
+
+static inline bool c64_jit_cold_seen(const c64_jit *j, uint64_t pc) {
+	if (!j->cold_counts)
+		return false;
+	unsigned slot = (unsigned)(((pc >> 2) ^ (pc >> 14) ^ (pc >> 22)) & C64_COLD_MASK);
+	return j->cold_counts[slot] > 0;
+}
 
 static inline size_t c64_jit_cache_index(const c64_jit *j, uint64_t pc) {
 	return ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) & (j->set_count - 1u);
@@ -320,6 +339,10 @@ void c64_jit_blocks_reset(c64_jit_block *blocks, size_t count);
 void c64_jit_blocks_free(c64_jit_block *blocks, size_t count);
 void c64_chain_publish(c64_engine *e, c64_jit_block *block);
 size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *block);
+size_t c64_chain_discard_slab_defer_pic(c64_jit *j, c64_jit_block *block,
+										uintptr_t *out_start, uintptr_t *out_limit);
+void c64_chain_clear_pics_batch(c64_jit *j, const uintptr_t *starts, const uintptr_t *limits,
+								unsigned count);
 void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_probation_range(c64_jit *j, uintptr_t start, uintptr_t limit);
 void c64_chain_suspend_unpreserved(c64_jit *j, const c64_page_span *ranges, unsigned count);
@@ -406,6 +429,11 @@ static inline void c64_cfg_observe_flags(const c64_decoded *d, const c64_helper 
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *request);
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
 									c64_cfg_node *node);
+c64_status c64_jit_freeze_discover_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
+											c64_cfg_node *node, c64_decoded *predecoded);
+c64_status c64_jit_freeze_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
+											c64_cfg_node *node, c64_decoded *predecoded,
+											bool *used_single);
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *request);
 c64_status c64_jit_install(c64_engine *e, const c64_frozen *request, const c64_artifact *a,
 							c64_jit_block *block);
@@ -417,12 +445,29 @@ c64_status c64_jit_compile_local(c64_engine *e, const c64_frozen *request, c64_a
 typedef enum { C64_MISS_COLD, C64_MISS_SOURCE, C64_MISS_EPOCH } c64_miss_reason;
 c64_jit_block *c64_jit_find(c64_engine *e, c64_guest_pc pc, c64_miss_reason *reason);
 c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh);
+c64_jit_block *c64_jit_install_slot_defer_pic(c64_engine *e, c64_jit_block *fresh,
+												uintptr_t *out_start, uintptr_t *out_limit);
 c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit, bool seed,
 									c64_miss_reason root_reason, c64_jit_block **out);
 c64_status c64_jit_lookup(c64_engine *e, c64_guest_pc pc, bool seed, c64_jit_block **out);
 unsigned c64_jit_pc_flags(const c64_engine *e, uint64_t pc);
 void c64_jit_remember_unguarded(c64_engine *e, uint64_t pc);
 bool c64_jit_unguard(c64_engine *e, uint64_t pc);
+bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc);
+void c64_link_patch_pic_mega(c64_jit *j, c64_bound_link *l);
+void c64_jit_patch_pic_mega(c64_engine *e, uint64_t source_pc);
+static inline bool c64_jit_is_tier2(const c64_jit *j, uint64_t pc) {
+	if (!j->tier2_bits)
+		return false;
+	unsigned bit = (unsigned)(((pc >> 2) ^ (pc >> 18)) & 65535u);
+	return (j->tier2_bits[bit >> 6] & (UINT64_C(1) << (bit & 63u))) != 0;
+}
+static inline void c64_jit_mark_tier2(c64_jit *j, uint64_t pc) {
+	if (!j->tier2_bits)
+		return;
+	unsigned bit = (unsigned)(((pc >> 2) ^ (pc >> 18)) & 65535u);
+	j->tier2_bits[bit >> 6] |= UINT64_C(1) << (bit & 63u);
+}
 c64_status c64_jit_seed(c64_engine *e);
 c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget);
 void c64_jit_project(c64_guest_context *ctx, const c64_fault_map *map, const c64_fault_state *point,

@@ -61,7 +61,18 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 		rv_addi(e, R_A0, a, disp);
 		effective = R_A0;
 	}
-	if (!e->guarded[op] && !(guard_window && e->checked_val[addr_val - 1])) {
+	bool addr_checked = guard_window && e->checked_val[addr_val - 1];
+	if (guard_window && !e->guarded[op] && !addr_checked) {
+		const c64_ir *u = e->unit;
+		const c64_ir_op *adef = &u->ops[u->definitions[addr_val - 1]];
+		if (adef->tag == C64_IR_AND && adef->a && adef->b) {
+			const c64_ir_op *bdef = &u->ops[u->definitions[adef->b - 1]];
+			if (e->checked_val[adef->a - 1] ||
+				(bdef->tag == C64_IR_CONST && (bdef->imm >> rv_aperture_bits(e)) == 0))
+				addr_checked = true;
+		}
+	}
+	if (!e->guarded[op] && !addr_checked) {
 		rv_shift_i(e, R_A4, guard_window ? a : effective, rv_aperture_bits(e), C64_SHIFT_LSR);
 		bool bail_on_high = guard_window && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) &&
 							!art->key.exact && p->origin > 0;
@@ -77,6 +88,12 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 			const c64_ir *u = e->unit;
 			uint32_t def_idx = u->definitions[addr_val - 1];
 			const c64_ir_op *def = &u->ops[def_idx];
+			if (def->tag == C64_IR_AND && def->a && def->b) {
+				const c64_ir_op *bdef = &u->ops[u->definitions[def->b - 1]];
+				uint64_t hi_mask = UINT64_MAX << rv_aperture_bits(e);
+				if (bdef->tag == C64_IR_CONST && (bdef->imm & hi_mask) == hi_mask)
+					e->checked_val[def->a - 1] = true;
+			}
 			if (def->tag == C64_IR_IMPORT && def->type == C64_I64) {
 				bool alive = true;
 				for (uint32_t m = def_idx + 1; m < op; ++m)

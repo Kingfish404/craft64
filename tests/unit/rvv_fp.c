@@ -200,12 +200,19 @@ static void stride_bounds(void) {
 		ops[3].imm = pass ? (UINT64_C(1) << 63) : 16;
 		c64_artifact a = {.key.flags = C64_CHAIN | C64_DIRECT_VA | C64_GUARD | C64_OPEN_BUDGET,
 						.host = {[0] = R_A5, [5] = R_A6}};
-		rv_emitter e = {.art = &a, .unit = &u, .chain = true, .fused = true, .flag_op = 7,
-						.guarded = {[2] = true}, .locations = {[4] = R_A5, [5] = R_A6}};
-		rv_plan_loop_flag(&e, &u);
-		C64_CHECK(e.loop_flag_delta == (pass ? 0 : -16));
-		C64_CHECK(rv_entry_guards(&e, &u, exits) == 1);
-		C64_CHECK(e.stride_proven == !pass && e.pass1_guards == 1 - pass);
+		size_t emark = 0;
+		rv_emitter *ep = rv_emitter_alloc(&u, &a, &emark);
+		C64_REQUIRE(ep != nullptr);
+		ep->fused = true;
+		ep->flag_op = 7;
+		ep->guarded[2] = true;
+		ep->locations[4] = R_A5;
+		ep->locations[5] = R_A6;
+		rv_plan_loop_flag(ep, &u);
+		C64_CHECK(ep->loop_flag_delta == (pass ? 0 : -16));
+		C64_CHECK(rv_entry_guards(ep, &u, exits) == 1);
+		C64_CHECK(ep->stride_proven == !pass && ep->pass1_guards == 1 - pass);
+		rv_emitter_free(ep, emark);
 	}
 }
 

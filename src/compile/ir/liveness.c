@@ -5,9 +5,12 @@ void c64_ir_last_uses(const c64_ir *u, uint32_t *last) {
 		const c64_ir_op *op = &u->ops[n];
 		if (op->dst)
 			last[op->dst - 1] = n;
-		const c64_value inputs[] = {op->a, op->b, op->c};
-		for (unsigned i = 0; i < c64_ir_arity(op); ++i)
-			last[inputs[i] - 1] = n;
+		if (op->a)
+			last[op->a - 1] = n;
+		if (op->b)
+			last[op->b - 1] = n;
+		if (op->c)
+			last[op->c - 1] = n;
 	}
 	if (u->term.value)
 		last[u->term.value - 1] = u->count;

@@ -818,7 +818,45 @@ static const c64_host_sym_desc libxxhash_syms[] = {
 	{"XXH3_64bits_withSeed", nullptr, thunk_xxh64, false},
 };
 
+static uint64_t thunk_gfortran_ieee_entry(c64_native_frame *f, void *sym) {
+	(void)sym;
+	uint64_t dst = f->ctx->x[0];
+	if (!dst || (f->ctx->fpcr & 0x9f00u) != 0)
+		return 0;
+	uint32_t env[2] = {f->ctx->fpcr, f->ctx->fpsr};
+	if (c64_vm_write(f->vm, dst, env, sizeof(env), nullptr) != C64_OK)
+		return 0;
+	f->ctx->fpsr &= ~UINT32_C(0x1f);
+	return 1;
+}
+
+static uint64_t thunk_gfortran_ieee_exit(c64_native_frame *f, void *sym) {
+	(void)sym;
+	uint64_t src = f->ctx->x[0];
+	if (!src || (f->ctx->fpcr & 0x9f00u) != 0)
+		return 0;
+	uint32_t env[2] = {0, 0};
+	if (c64_vm_read(f->vm, src, env, sizeof(env), nullptr) != C64_OK)
+		return 0;
+	if ((env[0] & 0x9f00u) != 0)
+		return 0;
+	if (f->ctx->fpcr != env[0]) {
+		f->ctx->fpcr = env[0];
+		++f->ctx->fp_mode_epoch;
+	}
+	f->ctx->fpsr = env[1] | (f->ctx->fpsr & UINT32_C(0x1f));
+	return 1;
+}
+
+static const char *const gfortran_names[] = {"", nullptr};
+static const c64_host_sym_desc libgfortran_syms[] = {
+	{"_gfortran_ieee_procedure_entry", nullptr, thunk_gfortran_ieee_entry, false},
+	{"_gfortran_ieee_procedure_exit", nullptr, thunk_gfortran_ieee_exit, false},
+};
+
 static const c64_host_lib_desc base_libs[] = {
+	{"libgfortran.so", gfortran_names, libgfortran_syms,
+	sizeof(libgfortran_syms) / sizeof(*libgfortran_syms)},
 	{"libz.so", libz_names, libz_syms, sizeof(libz_syms) / sizeof(*libz_syms)},
 	{"libzstd.so", libzstd_names, libzstd_syms, sizeof(libzstd_syms) / sizeof(*libzstd_syms)},
 	{"libcrypto.so", libcrypto_names, libcrypto_syms,

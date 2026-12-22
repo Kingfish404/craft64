@@ -280,7 +280,7 @@ static void release_arena(c64_rx_arena *a) {
 }
 
 static bool arena_pinned(const c64_jit *j, const c64_rx_arena *a) {
-	return a == j->arena || (j->building && a == j->building->arena);
+	return a == j->arena || a == j->tier1_arena || (j->building && a == j->building->arena);
 }
 
 /* Zero-overhead Epoch + Probation-CLOCK Arena GC:
@@ -476,7 +476,7 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 		if (code_bytes > (1024u << 10)) {
 			static _Atomic unsigned color_seq;
 			unsigned color = __atomic_fetch_add(&color_seq, 1u, __ATOMIC_RELAXED) & 7u;
-			a->hot_off = (768u << 10) + ((size_t)color << 12);
+			a->hot_off = (512u << 10) + ((size_t)color << 12);
 			a->hot_limit = 1536u << 10;
 		} else {
 			a->hot_off = 0;
@@ -511,21 +511,22 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 	return a;
 }
 
-c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links) {
-	c64_rx_arena *a = j->arena;
+c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links, bool tier1) {
+	c64_rx_arena **slot = tier1 ? &j->tier1_arena : &j->arena;
+	c64_rx_arena *a = *slot;
 	if (a && (c64_arena_hot_avail(a) < need_code ||
 				(a->hot_off && c64_arena_cold_avail(a) < 16384u) ||
 				a->max_cells - a->cells < need_links)) {
 		a->state = C64_ARENA_SEALED;
 		a->last_seen_epoch = j->gc_epoch;
 		release_arena(a);
-		j->arena = a = nullptr;
+		*slot = a = nullptr;
 	}
 	if (!a) {
 		a = new_arena(j);
 		if (!a)
 			return nullptr;
-		j->arena = a;
+		*slot = a;
 	} else if (!a->huge_tried && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
 		a->huge_tried = true;
 		if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes))
@@ -673,6 +674,10 @@ void c64_jit_detach_arena(c64_jit *j) {
 			release_arena(j->arena);
 			j->arena = nullptr;
 		}
+		if (j->tier1_arena) {
+			release_arena(j->tier1_arena);
+			j->tier1_arena = nullptr;
+		}
 	}
 #else
 	(void)j;
@@ -763,7 +768,7 @@ void c64_jit_arena_prefork(c64_jit *j) {
 #if C64_NATIVE
 	if (!j)
 		return;
-	bool has_rw = j->arena != nullptr;
+	bool has_rw = j->arena != nullptr || j->tier1_arena != nullptr;
 	for (c64_rx_arena *a = j->arena_head; !has_rw && a; a = a->next)
 		if (a->rw)
 			has_rw = true;
@@ -792,6 +797,12 @@ void c64_jit_arena_prefork(c64_jit *j) {
 		j->arena->last_seen_epoch = j->gc_epoch;
 		release_arena(j->arena);
 		j->arena = nullptr;
+	}
+	if (j->tier1_arena) {
+		j->tier1_arena->state = C64_ARENA_SEALED;
+		j->tier1_arena->last_seen_epoch = j->gc_epoch;
+		release_arena(j->tier1_arena);
+		j->tier1_arena = nullptr;
 	}
 	for (c64_rx_arena *a = j->arena_head; a; a = a->next) {
 		if (a->rw) {

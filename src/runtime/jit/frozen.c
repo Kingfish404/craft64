@@ -1,5 +1,8 @@
 #include "runtime/jit/jit.h"
 #include "compile/cache/storage.h"
+#include "compile/pool/compiler.h"
+#include "core/base/arena.h"
+#include <string.h>
 
 static void cfg_finish_node(c64_cfg_node *n, const c64_decoded *last) {
 	c64_guest_pc next = {last->pc.value + 4};
@@ -89,9 +92,9 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 	for (unsigned j = 0; j < vcount; ++j)
 		if (visited[j].value == target)
 			return false;
-	c64_guest_pc cur = {target}, seen[12];
+	c64_guest_pc cur = {target}, seen[16];
 	unsigned leaf_sides = 0, leaf_ext = 0;
-	for (unsigned step = 0; step < 12; ++step) {
+	for (unsigned step = 0; step < 16; ++step) {
 		if (vcount + 1 + step >= C64_BLOCK_INSNS ||
 			!same_or_adj_static_page(e, r, base_page, cur.value, &tmp_second, false))
 			return false;
@@ -145,13 +148,25 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 }
 
 static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *r,
-								c64_cfg_node *n) {
+								c64_cfg_node *n, c64_decoded *predecoded, bool single_block,
+								bool *used_single) {
 	c64_block_key *k = &r->key;
 	r->profile = e->profile;
+	r->predecoded = nullptr;
 	r->libc_thunk = 0;
 	r->libc_thunk_mops = false;
 	r->unguarded = (flags & (C64_GUARD | C64_INDEX_GUARD)) !=
 					(e->jit->flags & (C64_GUARD | C64_INDEX_GUARD));
+	r->kills_flags_known = false;
+	r->kills_flags = false;
+	r->baseline = false;
+	r->tier_up_mode = 0;
+	r->plt_reg_a = 0;
+	r->plt_reg_b = 0;
+	r->plt_target = 0;
+	r->plt_got_addr = 0;
+	if (used_single)
+		*used_single = false;
 	if (!e->jit->exact &&
 		(flags & (C64_CHAIN | C64_DIRECT_VA)) == (C64_CHAIN | C64_DIRECT_VA) &&
 		((flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) ||
@@ -172,7 +187,11 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 						.flags = flags,
 						.mapping_epoch = e->vm->mapping_epoch,
 						.generation = c64_vm_page_generation(e->vm, pc.value)};
-	c64_guest_pc here = pc, visited[C64_BLOCK_INSNS];
+	size_t vmark = 0;
+	c64_guest_pc *visited = c64_host_scratch_push(C64_BLOCK_INSNS * sizeof(*visited), &vmark);
+	if (!visited)
+		return C64_ERR_NOMEM;
+	c64_guest_pc here = pc;
 	uint64_t low = pc.value, high = pc.value, inline_lr = 0;
 	unsigned side_exits = 0, ext_exits = 0;
 	uint64_t last_target = 0;
@@ -184,6 +203,13 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	c64_decoded last_d = {0};
 	uint64_t base_page = pc.value / C64_PAGE_SIZE;
 	uint64_t second_page = 0;
+	const bool direct_fast = !e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions;
+	const bool vm_threaded = direct_fast && __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
+	const uint8_t *direct_perms = direct_fast ? e->vm->direct.permissions : nullptr;
+	const uint64_t direct_ap = direct_fast ? c64_vm_aperture(e->vm) : 0u;
+	const uintptr_t direct_bias = direct_fast ? e->vm->direct.bias : 0u;
+	uint64_t direct_cached_pg = UINT64_MAX;
+	c64_status ret = C64_ERR_ALIGNMENT;
 	for (unsigned i = 0; i < C64_BLOCK_INSNS; ++i) {
 		if (here.value / C64_PAGE_SIZE != base_page &&
 			((!inline_lr && side_exits > 2u) ||
@@ -191,14 +217,36 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			break;
 		visited[i] = here;
 		uint32_t word;
-		c64_status st = c64_vm_fetch(e->vm, here.value, &word, nullptr);
+		c64_status st = C64_OK;
+		if (direct_fast && !(here.value & 3u) && here.value < direct_ap) {
+			uint64_t pg = here.value >> 12;
+			if (pg != direct_cached_pg) {
+				uint8_t perm = vm_threaded ? __atomic_load_n(&direct_perms[pg], __ATOMIC_ACQUIRE)
+											: direct_perms[pg];
+				if ((perm & (C64_PERM_EXEC | C64_PERM_READ | C64_PERM_MAY_BUS)) ==
+					(C64_PERM_EXEC | C64_PERM_READ))
+					direct_cached_pg = pg;
+				else
+					st = c64_vm_fetch(e->vm, here.value, &word, nullptr);
+			}
+			if (pg == direct_cached_pg)
+				memcpy(&word, (const void *)(direct_bias + here.value), sizeof(word));
+		} else {
+			st = c64_vm_fetch(e->vm, here.value, &word, nullptr);
+		}
 		if (st != C64_OK) {
 			if (i) {
-				if (n)
+				if (n) {
 					cfg_finish_node(n, &last_d);
-				return C64_OK;
+					r->kills_flags_known = true;
+					r->kills_flags = n->kills_flags;
+				}
+				r->predecoded = predecoded;
+				ret = C64_OK;
+				goto done;
 			}
-			return st;
+			ret = st;
+			goto done;
 		}
 		c64_decoded d;
 		c64_helper h = {0};
@@ -209,12 +257,32 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 				break;
 			}
 			k->source[k->count++] = word;
-			return C64_ERR_UNSUPPORTED;
+			ret = C64_ERR_UNSUPPORTED;
+			goto done;
 		}
+		if (predecoded)
+			predecoded[k->count] = d;
 		k->source[k->count++] = word;
 		last_d = d;
-		if (d.info->opcode == C64_OP_SIMD && (h.effects.write_state & C64_H_FPSR))
-			fp_index = i;
+		if (d.info->opcode == C64_OP_SIMD) {
+			bool bl_simd =
+				h.id == C64_H_HINT || h.id == C64_H_DMB || h.id == C64_H_DSB ||
+				h.id == C64_H_ISB || h.id == C64_H_READ_TLS || h.id == C64_H_LDR_LITERAL ||
+				h.id == C64_H_LDAR || h.id == C64_H_STLR ||
+				((h.id == C64_H_MOVI_D || h.id == C64_H_MOVI_BYTE ||
+				(h.id == C64_H_MOVI_WORD && !(h.word & (1u << 29)))) &&
+				c64_modified_immediate(h.word, 1) == 0) ||
+				(h.id == C64_H_VORR && h.rn == h.rm && (h.length == 8u || h.length == 16u)) ||
+				(h.id == C64_H_FMOV && (h.size == 4u || h.size == 8u)) ||
+				(h.id == C64_H_DUP && h.size == 8u && h.length == 16u) ||
+				((h.id == C64_H_V_SCALED || h.id == C64_H_V_UNSCALED || h.id == C64_H_V_PAIR) &&
+				!h.lane && !h.register_post && (h.count == 1u || h.count == 2u) &&
+				(h.size == 4u || h.size == 8u || h.size == 16u));
+			if (!bl_simd)
+				single_block = false;
+			if (h.effects.write_state & C64_H_FPSR)
+				fp_index = i;
+		}
 		if (n)
 			c64_cfg_observe_flags(&d, &h, allow_mem, n, &observed);
 		if (!(k->flags & C64_CHAIN) && (d.info->effects & C64_EFFECT_WRITE))
@@ -223,6 +291,28 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			bool cond = d.info->form == C64_FORM_CB19 || d.info->form == C64_FORM_TB14 ||
 						d.info->form == C64_FORM_COND19;
 			uint64_t tgt = (cond || d.info->opcode == C64_OP_B) ? c64_pc_target(&d).value : 0;
+			if (single_block) {
+				bool tight_loop = d.info->opcode != C64_OP_BL &&
+								(cond || d.info->opcode == C64_OP_B) &&
+								tgt <= pc.value && pc.value - tgt <= 64u;
+				if (tight_loop) {
+					single_block = false;
+				} else if (cond && open_chain && side_exits < 8u && tgt > here.value &&
+						((tgt - here.value <= 64u) || ext_exits < 4u)) {
+					if (tgt - here.value > 64u)
+						++ext_exits;
+					++side_exits;
+					straight = false;
+					if (n && n->side_count < 12)
+						n->side_targets[n->side_count++] = (c64_guest_pc){tgt};
+					here.value += 4u;
+					continue;
+				} else {
+					if (used_single)
+						*used_single = true;
+					break;
+				}
+			}
 			bool internal_target = false;
 			if (cond) {
 				for (unsigned j = 0; j <= i; ++j)
@@ -235,8 +325,12 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 							if (n) {
 								*n = (c64_cfg_node){.pc = pc};
 								c64_jit_discover_ex(r, n, allow_mem);
+								r->kills_flags_known = true;
+								r->kills_flags = n->kills_flags;
 							}
-							return C64_OK;
+							r->predecoded = predecoded;
+							ret = C64_OK;
+							goto done;
 						}
 						internal_target = true;
 						break;
@@ -280,11 +374,21 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 					break;
 			}
 		}
+		if (single_block && k->count >= 64u) {
+			if (used_single)
+				*used_single = true;
+			break;
+		}
 		here = c64_trace_step(here, word, &inline_lr);
 		if (here.value == pc.value) {
-			if (n)
+			if (n) {
 				cfg_finish_node(n, &last_d);
-			return C64_OK;
+				r->kills_flags_known = true;
+				r->kills_flags = n->kills_flags;
+			}
+			r->predecoded = predecoded;
+			ret = C64_OK;
+			goto done;
 		}
 		if (here.value > high)
 			high = here.value;
@@ -293,21 +397,113 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 		else
 			for (unsigned j = 0; j <= i; ++j)
 				if (visited[j].value == here.value) {
-					if (n)
+					if (n) {
 						cfg_finish_node(n, &last_d);
-					return C64_OK;
+						r->kills_flags_known = true;
+						r->kills_flags = n->kills_flags;
+					}
+					r->predecoded = predecoded;
+					ret = C64_OK;
+					goto done;
 				}
 	}
 	if (k->count) {
-		if (n)
+		if (used_single && single_block)
+			*used_single = true;
+		if (n) {
 			cfg_finish_node(n, &last_d);
-		return C64_OK;
+			r->kills_flags_known = true;
+			r->kills_flags = n->kills_flags;
+		}
+		r->predecoded = predecoded;
+		ret = C64_OK;
 	}
-	return C64_ERR_ALIGNMENT;
+done:
+	if (ret == C64_OK) {
+		r->page2_known = true;
+		if (second_page && second_page != base_page) {
+			int64_t pd = (int64_t)second_page - (int64_t)base_page;
+			r->page2_delta = (pd == 1 || pd == -1) ? (int8_t)pd : 0;
+		} else {
+			r->page2_delta = 0;
+		}
+	}
+	if (ret == C64_OK && !k->exact && !r->libc_thunk &&
+		(k->flags & (C64_CHAIN | C64_DIRECT_VA)) == (C64_CHAIN | C64_DIRECT_VA) &&
+		(k->flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) && (k->count == 4u || k->count == 5u)) {
+		unsigned base = k->count == 5u ? 1u : 0u;
+		bool bti_ok = base == 0u || k->source[0] == 0xd503245fu;
+		if (bti_ok) {
+			c64_decoded pd_loc[4];
+			bool dec_ok = true;
+			if (predecoded) {
+				for (unsigned q = 0; q < 4u; ++q)
+					pd_loc[q] = predecoded[base + q];
+			} else {
+				for (unsigned q = 0; q < 4u; ++q) {
+					c64_helper th = {0};
+					if (!c64_jit_decode_tier((c64_guest_pc){pc.value + (uint64_t)(base + q) * 4u},
+											k->source[base + q], &r->profile, k->flags, &pd_loc[q],
+											&th)) {
+						dec_ok = false;
+						break;
+					}
+				}
+			}
+			if (dec_ok && pd_loc[0].info->opcode == C64_OP_ADRP &&
+				pd_loc[0].rd.role == C64_REG_GPR && pd_loc[1].info->opcode == C64_OP_LDR &&
+				pd_loc[1].access_bytes == 8u && pd_loc[1].address_mode == C64_ADDR_SCALED &&
+				pd_loc[1].rn.role == C64_REG_GPR && pd_loc[1].rn.index == pd_loc[0].rd.index &&
+				pd_loc[1].rd.role == C64_REG_GPR && pd_loc[1].rd.index != pd_loc[0].rd.index &&
+				pd_loc[2].info->opcode == C64_OP_ADD_IMM && pd_loc[2].rd.width == 64 &&
+				pd_loc[2].rd.role == C64_REG_GPR && pd_loc[2].rd.index == pd_loc[0].rd.index &&
+				pd_loc[2].rn.role == C64_REG_GPR && pd_loc[2].rn.index == pd_loc[0].rd.index &&
+				pd_loc[2].imm.value == (uint64_t)c64_displacement(&pd_loc[1].imm) &&
+				pd_loc[3].info->opcode == C64_OP_BR && pd_loc[3].rn.role == C64_REG_GPR &&
+				pd_loc[3].rn.index == pd_loc[1].rd.index) {
+				uint64_t got_addr =
+					c64_pc_target(&pd_loc[0]).value + (uint64_t)c64_displacement(&pd_loc[1].imm);
+				if (!(got_addr & 7u)) {
+					c64_vm_rdlock(e->vm);
+					c64_page *gp = c64_translate_page(e->vm, got_addr / C64_PAGE_SIZE);
+					bool ro_got = gp && (gp->permissions & C64_PERM_READ) &&
+								!(gp->permissions & C64_PERM_WRITE) && !gp->shared_writable &&
+								!gp->external_host;
+					c64_vm_rdunlock(e->vm);
+					uint64_t target = 0;
+					if (ro_got &&
+						c64_vm_read(e->vm, got_addr, &target, sizeof(target), nullptr) == C64_OK &&
+						target && !(target & 3u)) {
+						bool is_ifunc = false;
+						uint16_t tk = c64_thunk_lookup(
+							__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, target,
+							&is_ifunc);
+						bool is_math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
+									(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
+						if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm))) {
+							r->libc_thunk = tk;
+						} else if (!e->jit->backend ||
+									(!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0)) {
+							r->plt_reg_a = (uint8_t)pd_loc[0].rd.index;
+							r->plt_reg_b = (uint8_t)pd_loc[1].rd.index;
+							r->plt_got_addr = got_addr;
+							r->plt_target = target;
+							if (n) {
+								n->successor[0] = (c64_guest_pc){target};
+								n->count = 1;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	c64_host_scratch_pop(visited, vmark);
+	return ret;
 }
 
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *r) {
-	return freeze_impl(e, pc, flags, r, nullptr);
+	return freeze_impl(e, pc, flags, r, nullptr, nullptr, false, nullptr);
 }
 
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *r) {
@@ -315,5 +511,16 @@ c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *r) {
 }
 
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *r, c64_cfg_node *n) {
-	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n);
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, nullptr, false, nullptr);
+}
+
+c64_status c64_jit_freeze_discover_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *r,
+											c64_cfg_node *n, c64_decoded *predecoded) {
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, false, nullptr);
+}
+
+c64_status c64_jit_freeze_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *r,
+											c64_cfg_node *n, c64_decoded *predecoded,
+											bool *used_single) {
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, true, used_single);
 }

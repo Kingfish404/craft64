@@ -73,7 +73,7 @@ if [ "$(od -An -tu1 -j18 -N2 "$cli" | xargs)" = "243 0" ]; then
 	for pre in off entry; do
 		run 42 "$@" "$cli" --engine jit --jit-pretranslate "$pre" --jit-stats "$scratch/exit"
 		grep -q 'jit_stats compiled_blocks=1 ' "$scratch/err"
-		grep -q 'codegen_abi_id=15$' "$scratch/err"
+		grep -q 'codegen_abi_id=16$' "$scratch/err"
 		grep -q 'native_instructions=3 fallbacks=0 ' "$scratch/err"
 		if [ "$pre" = entry ]; then seeded=1; else seeded=0; fi
 		grep -q "pretranslated_blocks=$seeded " "$scratch/err"

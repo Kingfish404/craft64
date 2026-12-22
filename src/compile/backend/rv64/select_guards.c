@@ -45,6 +45,9 @@ static unsigned guard_preload_reg(rv_emitter *e, const c64_ir *u, unsigned g, bo
 			if (r == e->generation_reg || r == e->bias_reg || r == e->loop_flag_sreg ||
 				r == e->page_base_reg)
 				return 0;
+			for (unsigned h = 0; h < 32u; ++h)
+				if (e->art->host[h] == r)
+					return 0;
 			for (unsigned k = 0; k < e->loop_const_count; ++k)
 				if (e->loop_const[k].reg == r)
 					return 0;
@@ -713,6 +716,114 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		}
 	}
 	e->aligned_bases &= pointers & ~vec_writes;
+	/* Global SP aperture invariant under zero-bias Direct-VA + C64_FAST_STORES:
+		guarded blocks assume SP < aperture on entry and preserve it on every exit. */
+	bool sp_inv = e->chain && rv_has(e, C64_DIRECT_VA) && rv_has(e, C64_FAST_STORES) &&
+				!rv_has(e, C64_BIASED) && !e->art->key.exact;
+	int64_t sp_entry_add = 0;
+	if (sp_inv && rv_has(e, C64_GUARD)) {
+		uint32_t sp_bit = UINT32_C(1) << 31;
+		if (!(e->aligned_bases & sp_bit))
+			pointers &= ~sp_bit;
+		if ((written | vec_writes) & sp_bit) {
+			bool handled = false;
+			if (!(vec_writes & sp_bit) && e->art->host[31]) {
+				uint32_t sp_writes = 0, first_sp_w = UINT32_MAX, last_sp_w = UINT32_MAX;
+				for (uint32_t i = 0; i < u->count; ++i)
+					if (u->ops[i].tag == C64_IR_WRITE && !e->dead_write[i] && u->ops[i].reg == 31) {
+						if (!sp_writes)
+							first_sp_w = i;
+						++sp_writes;
+						last_sp_w = i;
+					}
+				if ((sp_writes == 1 || sp_writes == 2) && u->ops[first_sp_w].type == C64_I64 &&
+					u->ops[last_sp_w].type == C64_I64) {
+					c64_value wval = u->ops[first_sp_w].a;
+					const c64_ir_op *wd = &u->ops[u->definitions[wval - 1]];
+					if ((wd->tag == C64_IR_ADD || wd->tag == C64_IR_SUB) &&
+						wd->type == C64_I64 && wd->a && wd->b) {
+						const c64_ir_op *wa = &u->ops[u->definitions[wd->a - 1]];
+						const c64_ir_op *wb = &u->ops[u->definitions[wd->b - 1]];
+						if (wa->tag == C64_IR_IMPORT && wa->type == C64_I64 && wa->reg == 31 &&
+							wb->tag == C64_IR_CONST && wb->imm != UINT64_C(0x8000000000000000)) {
+							int64_t delta = wd->tag == C64_IR_ADD ? (int64_t)wb->imm : -(int64_t)wb->imm;
+							if (delta < 0 && delta >= -32768) {
+								/* Prologue SUB SP, #N: witnessed if an unconditional [SP_new+disp]
+									executes before any side exit, trapping on [0, 64 KiB) or
+									non-canonical wraparound. */
+								bool witnessed = false;
+								for (uint32_t j = 0; j < u->count && !witnessed; ++j) {
+									const c64_ir_op *q = &u->ops[j];
+									if (q->tag == C64_IR_SIDE_EXIT || e->diamond_join[q->origin])
+										break;
+									if ((q->tag != C64_IR_LOAD && q->tag != C64_IR_STORE) || !e->guarded[j])
+										continue;
+									c64_value av = e->address_base[j] ? e->address_base[j] : q->a;
+									int64_t disp = e->displacement[j];
+									if (av == wval && disp >= -4096 && disp <= 4096) {
+										witnessed = true;
+										break;
+									}
+									const c64_ir_op *ad = &u->ops[u->definitions[av - 1]];
+									if (ad->tag == C64_IR_IMPORT && ad->type == C64_I64 && ad->reg == 31 &&
+										u->definitions[av - 1] > first_sp_w && disp >= -4096 && disp <= 4096) {
+										witnessed = true;
+										break;
+									}
+									c64_pointer_proof proof;
+									if (c64_ir_pointer_proof(u, q, idx_ok, rv_aperture(e), &proof) &&
+										!proof.constant && !proof.indexed &&
+										u->ops[u->definitions[proof.base - 1]].reg == 31 &&
+										proof.offset >= delta - 4096 && proof.offset <= delta + 4096)
+										witnessed = true;
+								}
+								if (witnessed && sp_writes == 1) {
+									e->sp_safe_write = first_sp_w + 1u;
+									handled = true;
+								} else if (witnessed && sp_writes == 2) {
+									/* Balanced frame: SP_new = SP_entry - N ... SP_exit = SP_entry. */
+									c64_value wval2 = u->ops[last_sp_w].a;
+									const c64_ir_op *wd2 = &u->ops[u->definitions[wval2 - 1]];
+									bool balanced = wd2->tag == C64_IR_IMPORT && wd2->type == C64_I64 &&
+													wd2->reg == 31 && u->definitions[wval2 - 1] < first_sp_w;
+									if (!balanced && (wd2->tag == C64_IR_ADD || wd2->tag == C64_IR_SUB) &&
+										wd2->type == C64_I64 && wd2->a && wd2->b) {
+										const c64_ir_op *wa2 = &u->ops[u->definitions[wd2->a - 1]];
+										const c64_ir_op *wb2 = &u->ops[u->definitions[wd2->b - 1]];
+										bool base_ok = wd2->a == wval ||
+													(wa2->tag == C64_IR_IMPORT && wa2->type == C64_I64 &&
+													wa2->reg == 31 && u->definitions[wd2->a - 1] > first_sp_w);
+										if (base_ok && wb2->tag == C64_IR_CONST &&
+											wb2->imm != UINT64_C(0x8000000000000000)) {
+											int64_t delta2 = wd2->tag == C64_IR_ADD ? (int64_t)wb2->imm
+																					: -(int64_t)wb2->imm;
+											balanced = (delta + delta2) == 0;
+										}
+									}
+									if (balanced) {
+										e->sp_safe_write = first_sp_w + 1u;
+										e->sp_safe_write2 = last_sp_w + 1u;
+										handled = true;
+									}
+								}
+							} else if (sp_writes == 1 && delta > 0 && delta <= 32768 && !self) {
+								sp_entry_add = delta;
+								e->sp_safe_write = first_sp_w + 1u;
+								handled = true;
+							} else if (sp_writes == 1 && delta == 0) {
+								e->sp_safe_write = first_sp_w + 1u;
+								handled = true;
+							}
+						}
+					}
+				}
+			}
+			if (!handled)
+				e->sp_guard_writes = true;
+		}
+	} else if (sp_inv && !rv_has(e, C64_GUARD) && ((written | vec_writes) & (UINT32_C(1) << 31))) {
+		e->sp_guard_writes = true;
+	}
 	uint32_t loop_proven = 0;
 	if (rv_has(e, C64_GUARD) && !e->art->key.exact) {
 		uint64_t check_written = pointers & written & ~vec_writes & ~e->aligned_bases;
@@ -976,6 +1087,21 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 			count += vector_q_range_guards(e, u, self, exits + count,
 											count < 33u ? 33u - count : 0u);
 	}
+	if (sp_entry_add) {
+		if (count < 33u) {
+			if (sp_entry_add <= 2047) {
+				rv_addi(e, R_T0, e->art->host[31], (int)sp_entry_add);
+			} else {
+				rv_li(e, R_T1, (uint64_t)sp_entry_add);
+				rv_alu(e, R_T0, 0, e->art->host[31], R_T1, 0);
+			}
+			rv_shift_i(e, R_T0, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
+			exits[count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		} else {
+			e->sp_safe_write = 0;
+			e->sp_guard_writes = true;
+		}
+	}
 	if (!self) {
 		e->pass1_guards = count;
 		e->loop = rv_offset(e);
@@ -984,6 +1110,8 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		e->vset_pos = 0;
 	}
 	e->checked_gpr |= pointers & ~written & ~vec_writes;
+	if (sp_inv && rv_has(e, C64_GUARD))
+		e->checked_gpr |= UINT32_C(1) << 31;
 	return count;
 }
 

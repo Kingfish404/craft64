@@ -138,7 +138,15 @@ bool c64_deopts_valid(const c64_artifact *a) {
 									((a->key.flags & C64_GUARD) || !a->key.exact);
 				if (h.count && has_vec_deopt) {
 					bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
-					if (!(a->key.flags & C64_RVV) && (is_ldst || h.size == 16)) {
+					if (a->is_baseline) {
+						while (cursor < a->deopt_count && a->deopts[cursor].instruction == i) {
+							c64_deopt d = a->deopts[cursor++];
+							if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
+								(d.slow & 3) || d.slow <= d.offset || d.recovery != d.slow)
+								return false;
+							++faults;
+						}
+					} else if (!(a->key.flags & C64_RVV) && (is_ldst || h.size == 16)) {
 						if (!is_ldst && h.load && h.count <= 2) {
 							unsigned n = (unsigned)h.count * 2u;
 							for (unsigned k = 0; k < n; ++k, ++cursor, ++faults) {
@@ -221,6 +229,19 @@ bool c64_deopts_valid(const c64_artifact *a) {
 				return false;
 			c64_deopt d = a->deopts[cursor++];
 			rv_decoded access;
+			if (a->is_baseline) {
+				if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
+					d.frontier != (element ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION) ||
+					d.instruction != i || d.element != element ||
+					d.size != source.access_bytes ||
+					d.access != (store ? C64_ACCESS_WRITE : C64_ACCESS_READ) ||
+					(d.slow & 3) || d.slow <= d.offset || d.recovery != d.slow ||
+					!rv_decode(a->words[d.offset / 4], &access) ||
+					access.opcode != (store ? RV_STORE : RV_LOAD))
+					return false;
+				++faults;
+				continue;
+			}
 			bool direct = (a->key.flags & C64_DIRECT_VA) != 0;
 			unsigned base = direct && !(a->key.flags & C64_BIASED) ? R_A1 : R_A4;
 			if (d.reason != C64_DEOPT_MEMORY || d.resume != C64_RESUME_GUEST_FAULT ||
@@ -245,6 +266,8 @@ bool c64_deopts_valid(const c64_artifact *a) {
 			++faults;
 		}
 	}
+	if (a->is_baseline)
+		return cursor == a->deopt_count;
 	return control_point(a, cursor, a->key.count - 1, false) && cursor + 1 == a->deopt_count;
 }
 

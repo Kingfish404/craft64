@@ -97,10 +97,12 @@ static bool disjoint_mod4096(int64_t d1, uint8_t s1, int64_t d2, uint8_t s2) {
 }
 
 bool c64_region_mem_forward(c64_ir *u, bool allow_store_forward) {
+	if (u->effects < 2u)
+		return false;
 	/* Mark in-block diamond join origins so values stored/loaded inside a skipped
 		branch body can never forward past the join point. */
 	bool has_join = false;
-	bool join_origin[C64_BLOCK_INSNS];
+	uint64_t join_bits[(C64_BLOCK_INSNS + 63u) / 64u] = {0};
 	if (u->instructions > 2u) {
 		for (uint32_t i = 0; i < u->count; ++i) {
 			if (u->ops[i].tag != C64_IR_SIDE_EXIT)
@@ -109,13 +111,8 @@ bool c64_region_mem_forward(c64_ir *u, bool allow_store_forward) {
 			for (uint32_t k = u->ops[i].origin + 1u;
 				k < u->instructions && k < C64_BLOCK_INSNS; ++k) {
 				if (u->origins[k].pc.value == tgt) {
-					if (!has_join) {
-						memset(join_origin, 0,
-								u->instructions < C64_BLOCK_INSNS ? u->instructions
-																: C64_BLOCK_INSNS);
-						has_join = true;
-					}
-					join_origin[k] = true;
+					has_join = true;
+					join_bits[k >> 6] |= UINT64_C(1) << (k & 63u);
 					break;
 				}
 			}
@@ -131,7 +128,8 @@ bool c64_region_mem_forward(c64_ir *u, bool allow_store_forward) {
 		if (has_join) {
 			while (last_origin < p->origin) {
 				++last_origin;
-				if (last_origin < C64_BLOCK_INSNS && join_origin[last_origin])
+				if (last_origin < C64_BLOCK_INSNS &&
+					((join_bits[last_origin >> 6] >> (last_origin & 63u)) & 1u))
 					nslots = 0;
 			}
 		}

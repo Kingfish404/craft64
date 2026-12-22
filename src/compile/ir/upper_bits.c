@@ -29,13 +29,14 @@ void c64_ir_upper_bits(const c64_ir *u, c64_upper *properties) {
 			properties[p->dst - 1] =
 				upper == C64_UPPER_UNKNOWN && p->type == C64_I64 ? C64_UPPER_DEAD : upper;
 		}
-		c64_value inputs[] = {p->a, p->b, p->c};
-		for (unsigned j = 0; j < c64_ir_arity(p); ++j) {
-			bool low_only = (p->tag == C64_IR_EXTEND && p->bits <= 32) ||
-							(p->tag == C64_IR_STORE && j == 1 && p->size <= 4);
-			if (!low_only && properties[inputs[j] - 1] == C64_UPPER_DEAD)
-				properties[inputs[j] - 1] = C64_UPPER_UNKNOWN;
-		}
+		if (p->a && !(p->tag == C64_IR_EXTEND && p->bits <= 32) &&
+			properties[p->a - 1] == C64_UPPER_DEAD)
+			properties[p->a - 1] = C64_UPPER_UNKNOWN;
+		if (p->b && !(p->tag == C64_IR_STORE && p->size <= 4) &&
+			properties[p->b - 1] == C64_UPPER_DEAD)
+			properties[p->b - 1] = C64_UPPER_UNKNOWN;
+		if (p->c && properties[p->c - 1] == C64_UPPER_DEAD)
+			properties[p->c - 1] = C64_UPPER_UNKNOWN;
 	}
 	if (u->term.value && properties[u->term.value - 1] == C64_UPPER_DEAD)
 		properties[u->term.value - 1] = C64_UPPER_UNKNOWN;

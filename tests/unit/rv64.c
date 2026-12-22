@@ -422,10 +422,13 @@ static void spill_across_call(void) {
 								.mapping_epoch = 1,
 								.generation = 1,
 								.source = {0xf9400040}}};
-	rv_emitter allocation = {.art = &a};
-	rv_allocate(&allocation, &u);
-	C64_REQUIRE(allocation.status == C64_OK && allocation.spills >= 8 &&
-				allocation.frame_bytes % 16 == 0);
+	size_t emark = 0;
+	rv_emitter *allocation = rv_emitter_alloc(&u, &a, &emark);
+	C64_REQUIRE(allocation != nullptr);
+	rv_allocate(allocation, &u);
+	C64_REQUIRE(allocation->status == C64_OK && allocation->spills >= 8 &&
+				allocation->frame_bytes % 16 == 0);
+	rv_emitter_free(allocation, emark);
 	C64_REQUIRE(rv_compile(&u, &a) == C64_OK && c64_artifact_validate(&a) == C64_OK);
 	c64_report_view v = c64_interpret(ref, &u, &arena, (c64_budget){true, 1});
 	uint64_t result;

@@ -586,6 +586,97 @@ void rv_v_flush_vxsat_or(rv_emitter *e, unsigned extra) {
 }
 
 
+bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_write_gpr) {
+	if (!rv_has(e, C64_ZBB) || e->art->key.exact)
+		return false;
+	const c64_ir *u = e->unit;
+	unsigned i = *originp;
+	if (i + 1u >= u->instructions || u->origins[i].opcode != C64_OP_SIMD)
+		return false;
+	c64_helper h0;
+	if (!c64_helper_classify(u->origins[i].word, &h0))
+		return false;
+	bool from_gpr = h0.id == C64_H_X_TO_D || h0.id == C64_H_W_TO_S;
+	unsigned cnt_i = from_gpr ? i + 1u : i;
+	unsigned addv_i = cnt_i + 1u;
+	if (addv_i >= u->instructions || e->diamond_join[addv_i] ||
+		(from_gpr && e->diamond_join[cnt_i]))
+		return false;
+	if (u->origins[cnt_i].opcode != C64_OP_SIMD || u->origins[addv_i].opcode != C64_OP_SIMD)
+		return false;
+	c64_helper hcnt, haddv;
+	if (from_gpr) {
+		if (!c64_helper_classify(u->origins[cnt_i].word, &hcnt))
+			return false;
+	} else {
+		hcnt = h0;
+	}
+	if (hcnt.id != C64_H_CNT || hcnt.size != 1u ||
+		(from_gpr ? (hcnt.length != 8u || hcnt.rn != h0.rd || hcnt.rd != h0.rd)
+				: (hcnt.length != 8u && hcnt.length != 16u)))
+		return false;
+	if (!c64_helper_classify(u->origins[addv_i].word, &haddv) ||
+		haddv.id != C64_H_ADDV || haddv.size != 1u || haddv.length != hcnt.length ||
+		haddv.rn != hcnt.rd || haddv.rd != hcnt.rd)
+		return false;
+	if (e->diamond_join[i]) {
+		memset(e->sve_p_checked, 0, sizeof(e->sve_p_checked));
+		rv_v_bcast_clear(e);
+	}
+	unsigned dst_v = hcnt.rd;
+	uint32_t db = rv_v_bit(dst_v);
+	if (from_gpr) {
+		rv_v_flush_deferred_zext(e, i, false);
+		unsigned src = rv_v_gpr(e, h0.rn, R_A0, false);
+		rv_put(e, rv_scalar(h0.id == C64_H_X_TO_D ? RV_CPOP : RV_CPOPW, R_A0, src, 0));
+	} else {
+		unsigned src_v = hcnt.rn;
+		uint32_t sb = rv_v_bit(src_v);
+		if (hcnt.length == 8u && (e->f_loaded & e->f_double & sb) && e->f_reg[src_v]) {
+			rv_put(e, rv_float(RV_FMOVE_TO_INT, 1, 0, R_A0, e->f_reg[src_v], 0));
+		} else {
+			if (e->q_dirty & sb)
+				rv_v_flush_one(e, src_v);
+			if (e->f_dirty & sb)
+				rv_v_flush_scalar_one(e, src_v);
+			rv_put(e, rv_i(RV_LOAD, R_A0, 3, rv_ctx(e), rv_v_vec_offset(src_v)));
+		}
+		rv_put(e, rv_scalar(RV_CPOP, R_A0, R_A0, 0));
+		if (hcnt.length == 16u) {
+			rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), rv_v_vec_offset(src_v) + 8));
+			rv_put(e, rv_scalar(RV_CPOP, R_T0, R_T0, 0));
+			rv_alu(e, R_A0, 0, R_A0, R_T0, 0);
+		}
+	}
+	e->q_loaded &= ~db;
+	e->q_dirty &= ~db;
+	e->f_loaded &= ~db;
+	e->f_dirty &= ~db;
+	e->f_double &= ~db;
+	rv_v_bcast_inv(e, db);
+	int doff = rv_v_vec_offset(dst_v);
+	rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), R_A0, doff));
+	rv_put(e, rv_s(RV_STORE, 3, rv_ctx(e), 0, doff + 8));
+	unsigned last_i = addv_i;
+	if (addv_i + 1u < u->instructions && !e->diamond_join[addv_i + 1u] &&
+		u->origins[addv_i + 1u].opcode == C64_OP_SIMD) {
+		c64_helper hout;
+		if (c64_helper_classify(u->origins[addv_i + 1u].word, &hout) && hout.rn == dst_v &&
+			((hout.id == C64_H_UMOV && hout.size == 1u && hout.lane_index == 0u &&
+			(hout.word & (1u << 12))) ||
+			hout.id == C64_H_S_TO_W || hout.id == C64_H_D_TO_X)) {
+			if (hout.rd < 31u) {
+				rv_v_write_gpr(e, hout.rd, R_A0);
+				if (extra_write_gpr)
+					*extra_write_gpr |= UINT32_C(1) << hout.rd;
+			}
+			last_i = addv_i + 1u;
+		}
+	}
+	*originp = last_i;
+	return true;
+}
+
 void rv_vector_emit(rv_emitter *e, unsigned i) {
 	if (e->diamond_join[i]) {
 		memset(e->sve_p_checked, 0, sizeof(e->sve_p_checked));

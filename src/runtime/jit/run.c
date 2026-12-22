@@ -164,6 +164,23 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	j->desktop = run->desktop;
 	if (run->desktop)
 		e->vm->prefer_wide_aperture = true;
+	if (j->desktop && !j->exact && run->pretranslate == C64_PRETRANSLATE_ENTRY &&
+		!run->region_diagnostics && !run->hot_mesh_diagnostics && !run->perf_map &&
+		run->cache_mode != C64_CACHE_DIRECTORY) {
+		unsigned thresh = 32u;
+		bool fixed = false;
+		const char *ct = getenv("CRAFT64_COLD_THRESHOLD");
+		if (ct && ct[0]) {
+			char *end = nullptr;
+			unsigned long v = strtoul(ct, &end, 10);
+			if (end && *end == '\0' && v <= 255ul) {
+				thresh = (unsigned)v;
+				fixed = true;
+			}
+		}
+		j->cold_threshold = thresh;
+		j->cold_threshold_fixed = fixed;
+	}
 	j->async_irq = want_open && !j->exact && threaded;
 	j->open_budget = want_open && !j->async_irq;
 	j->use_memo = run->cache_mode != C64_CACHE_OFF;
@@ -280,6 +297,8 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	j->perf_fd = -1;
 	j->va_mode = parent->va_mode;
 	j->desktop = parent->desktop;
+	j->cold_threshold = parent->cold_threshold / 4u;
+	j->cold_threshold_fixed = true;
 	j->use_memo = parent->use_memo;
 	j->use_shm = parent->use_shm;
 	j->isa = parent->isa;
@@ -544,6 +563,8 @@ static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bo
 	f->ras_exit = (uint8_t *)j->trampoline.base + j->ras_offset;
 	f->memory_slow = (uint8_t *)j->trampoline.base + j->slow_offset;
 	f->table = j->table;
+	f->slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
+	f->slots[RV_GM_FAST_SLOT] = 0u;
 }
 
 c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget) {
@@ -556,6 +577,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 	c64_native_frame f;
 	bool frame_ready = false;
 	uint64_t total_retired = 0;
+	bool came_from_rx = false;
 
 	for (;;) {
 		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
@@ -599,6 +621,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		c64_jit_block *b = nullptr;
 		void *entry = nullptr;
 		bool fast_stores = !exact && (open_budget || threaded);
+		bool single_pic = async_irq && !threaded &&
+						!(j->keep_async_irq && !(j->flags & C64_SINGLE_PIC));
 		bool hi_va = !exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 		uint32_t sfp = __atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_RELAXED);
 		if (sfp)
@@ -614,6 +638,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		if (!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
+			((j->flags & C64_SINGLE_PIC) != 0) == single_pic &&
 			((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
 			((j->flags & C64_FP_FZ) != 0) == fp_fz &&
@@ -710,39 +735,94 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				}
 			}
 		}
-		if (!entry && j->fork_cold_filter && !exact) {
+		if (!entry && !exact && !j->exact &&
+			(j->fork_cold_filter || (j->cold_threshold > 0 && e->vm->direct.mapping))) {
+			c64_chain_sync(e);
 			c64_jit_block *hit = c64_jit_find(e, e->context.pc, nullptr);
+			if (!hit && j->shared && __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE)) {
+				uint64_t fpc = e->context.pc.value;
+				uint64_t gen = c64_vm_page_generation(e->vm, fpc);
+				unsigned flags = c64_jit_pc_flags(e, fpc);
+				c64_jit_block shared_blk = {0};
+				if (gen && c64_shared_rx_lookup(e, e->context.pc, gen, flags, &shared_blk))
+					hit = c64_jit_install_slot(e, &shared_blk);
+			}
 			if (hit && !hit->negative && hit->rx.base &&
 				(admitted >= C64_BLOCK_INSNS || admitted >= hit->key.count)) {
 				b = hit;
 				entry = hit->rx.base;
 			} else if (!hit) {
 				uint64_t fpc = e->context.pc.value;
-				uint64_t ftag = fpc | UINT64_C(1);
-				unsigned fslot = (unsigned)(((fpc >> 2) ^ (fpc >> 9)) & 127u);
-				if (j->fork_seen[fslot] != ftag) {
-					j->fork_seen[fslot] = ftag;
-					j->fork_hits[fslot] = 1u;
-				} else if (j->fork_hits[fslot] < 255u) {
-					++j->fork_hits[fslot];
-				}
-				if (j->fork_hits[fslot] < 8u && j->fork_cold_steps < 8192u) {
-					++j->fork_cold_steps;
-					unsigned max_steps = 2048u;
-					if (!open_budget && limit - total_retired < max_steps)
-						max_steps = (unsigned)(limit - total_retired);
-					c64_report_view v = c64_interp_run_cold_ex(e, max_steps, j->table);
-					total_retired += v.instructions;
-					if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
-						v.instructions = total_retired;
-						return v;
+				if (j->cold_threshold > 0 && e->vm->direct.mapping && !j->fork_cold_filter) {
+					unsigned eff_thresh = j->cold_threshold;
+					if (!j->cold_threshold_fixed) {
+						uint64_t comp = j->stats.compile_requests;
+						if (threaded)
+							eff_thresh = j->cold_threshold / 4u;
+						else if (comp < 6144u)
+							eff_thresh = 96u;
+						else
+							eff_thresh = 4u;
 					}
-					if (!open_budget && total_retired >= limit)
-						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
-					continue;
+					if (eff_thresh > 0u) {
+						if (!j->cold_counts)
+							j->cold_counts = calloc(C64_COLD_SLOTS, sizeof(*j->cold_counts));
+						if (j->cold_counts) {
+							unsigned slot =
+								(unsigned)(((fpc >> 2) ^ (fpc >> 14) ^ (fpc >> 22)) & C64_COLD_MASK);
+							unsigned bump = (came_from_rx && eff_thresh >= 16u) ? 4u : 1u;
+							unsigned hits = (unsigned)j->cold_counts[slot] + bump;
+							if (hits < eff_thresh) {
+								j->cold_counts[slot] = (uint8_t)hits;
+								came_from_rx = false;
+								unsigned max_steps = 8192u;
+								if (!open_budget && limit - total_retired < max_steps)
+									max_steps = (unsigned)(limit - total_retired);
+								bool promote = false;
+								c64_report_view v = c64_interp_run_cold_tier(
+									e, max_steps, j->table, j->cold_counts, C64_COLD_MASK,
+									eff_thresh, &promote);
+								total_retired += v.instructions;
+								if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+									v.instructions = total_retired;
+									return v;
+								}
+								if (!open_budget && total_retired >= limit)
+									return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+								if (!promote)
+									continue;
+							} else {
+								j->cold_counts[slot] = (uint8_t)eff_thresh;
+							}
+						}
+					}
+				} else if (j->fork_cold_filter) {
+					uint64_t ftag = fpc | UINT64_C(1);
+					unsigned fslot = (unsigned)(((fpc >> 2) ^ (fpc >> 9)) & 127u);
+					if (j->fork_seen[fslot] != ftag) {
+						j->fork_seen[fslot] = ftag;
+						j->fork_hits[fslot] = 1u;
+					} else if (j->fork_hits[fslot] < 255u) {
+						++j->fork_hits[fslot];
+					}
+					if (j->fork_hits[fslot] < 8u && j->fork_cold_steps < 8192u) {
+						++j->fork_cold_steps;
+						unsigned max_steps = 2048u;
+						if (!open_budget && limit - total_retired < max_steps)
+							max_steps = (unsigned)(limit - total_retired);
+						c64_report_view v = c64_interp_run_cold_ex(e, max_steps, j->table);
+						total_retired += v.instructions;
+						if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+							v.instructions = total_retired;
+							return v;
+						}
+						if (!open_budget && total_retired >= limit)
+							return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+						continue;
+					}
+					if (j->fork_cold_steps >= 8192u || ++j->fork_repeats >= 64u)
+						j->fork_cold_filter = false;
 				}
-				if (j->fork_cold_steps >= 8192u || ++j->fork_repeats >= 64u)
-					j->fork_cold_filter = false;
 			}
 		}
 		if (!entry) {
@@ -857,6 +937,20 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			}
 			continue;
 		}
+		if (!exact && (j->flags & (C64_DIRECT_VA | C64_GUARD | C64_FAST_STORES)) ==
+				(C64_DIRECT_VA | C64_GUARD | C64_FAST_STORES) &&
+			!(j->flags & C64_BIASED) && e->context.sp >= c64_vm_aperture(e->vm)) {
+			/* Guarded blocks assume guest SP < aperture on entry and maintain it across
+				chaining; if guest SP leaves the aperture, step in the interpreter. */
+			c64_report_view v = fallback(j, c64_interp_step(e), false);
+			total_retired += v.instructions;
+			if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||
+				(!open_budget && total_retired >= limit)) {
+				v.instructions = total_retired;
+				return v;
+			}
+			continue;
+		}
 		if (exact || !frame_ready) {
 			init_native_frame(&f, e, j, exact, real_open, async_irq);
 			frame_ready = true;
@@ -887,6 +981,11 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
 		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->mapping_epoch, fast_stores);
+		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
+		f.slots[RV_GM_FAST_SLOT] =
+			(!exact && !threaded && e->vm->direct.bias == 0)
+				? (uintptr_t)__atomic_load_n(&e->vm->gmalloc, __ATOMIC_RELAXED)
+				: 0u;
 		/* An interrupt that arrived before the frame became visible to the signal
 			handler could not shorten the budget. Leave before entering native code. */
 		c64_signal_frame(&f);
@@ -899,6 +998,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			j->exec_ready_time = 0;
 		}
 		uint64_t result = c64_native_call(&j->trampoline, &f, admitted);
+		came_from_rx = true;
 		c64_signal_frame(nullptr);
 		result = c64_native_result(&f, result);
 		if (j->flags & C64_DIRECT_VA) {
@@ -909,7 +1009,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		}
 		if ((int64_t)f.flag_kind != RV_FLAGS_PACKED)
 			c64_native_resolve_flags(&f);
-		bool replay = result == C64_GUARD_EXIT || result == C64_REPLAY_EXIT;
+		bool replay = result == C64_GUARD_EXIT || result == C64_REPLAY_EXIT ||
+					result == C64_TIER_UP_EXIT || result == C64_GMALLOC_GROW_EXIT;
 		uint64_t retired = 0;
 		if (!open_budget || exact) {
 			if (f.remaining > admitted)
@@ -950,6 +1051,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			stats->ras_underflows += f.ras_underflows;
 		}
 		if (replay) {
+			if (result == C64_GMALLOC_GROW_EXIT)
+				return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+			if (!exact && result == C64_TIER_UP_EXIT) {
+				if (c64_jit_promote_tier2(e, f.source_pc) && e->context.pc.value == f.source_pc)
+					continue;
+			}
 			if (!exact && result == C64_GUARD_EXIT) {
 				if (c64_jit_unguard(e, f.source_pc) && e->context.pc.value == f.source_pc)
 					continue;
@@ -981,6 +1088,10 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 					return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
 			}
 			continue;
+		}
+		if (!exact && (result & 255u) == C64_PIC_MEGA_EXIT) {
+			c64_jit_patch_pic_mega(e, f.source_pc);
+			result = (result & ~UINT64_C(255)) | C64_EXIT_BRANCH;
 		}
 		c64_exit_kind kind = (c64_exit_kind)(result & 255);
 		if (kind == C64_EXIT_BLOCK || kind == C64_EXIT_BRANCH) {

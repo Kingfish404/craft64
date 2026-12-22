@@ -10,6 +10,9 @@ enum {
 	/* Both retry the current instruction. Only a guard miss trains the memory tier. */
 	C64_GUARD_EXIT = 128,
 	C64_REPLAY_EXIT = 129,
+	C64_TIER_UP_EXIT = 130,
+	C64_PIC_MEGA_EXIT = 131,
+	C64_GMALLOC_GROW_EXIT = 132,
 	RV_CHAIN_BITS = 17,
 	RV_CHAIN_SIZE = 1u << RV_CHAIN_BITS,
 	RV_CHAIN_WAY_SHIFT = 2,
@@ -28,6 +31,8 @@ enum {
 	RV_CHAIN_BOUNDED = -16,
 	RV_FAST_SYSCALL = -20,
 	RV_PIC_CALL_EMPTY = -24,
+	RV_RESOLVE_FLAGS = -28,
+	RV_CHAIN_LOOKUP = -32,
 	RV_SHADOW_DEPTH = 128,
 	C64_HI_TLB_BITS = 13,
 	C64_HI_TLB_SIZE = 1u << C64_HI_TLB_BITS,
@@ -36,7 +41,7 @@ enum {
 	C64_HI_BUS_READ = 4,
 	C64_HI_BUS_WRITE = 8,
 	C64_HI_TAG_SHIFT = 4,
-	C64_PIC_LOG_CAP = 1024
+	C64_PIC_LOG_CAP = 16384
 };
 
 /* Fold adjacent groups of instruction address bits, independent of associativity. */
@@ -143,12 +148,47 @@ typedef uint64_t (*c64_native_fn)(c64_native_frame *, uint64_t);
 
 enum { RV_FLOAT_CALLEE = 12, RV_FLOAT_SCRATCH = 21 };
 /* Frame slots[0..11] are unused by regalloc because fs0..fs11 live on the host
-	stack; reserve slots[0..1] (16 bytes) for scalarized NEON scratch staging. */
-enum { RV_NEON_SCRATCH_FIRST = 0, RV_NEON_SCRATCH_SLOTS = 2 };
+	stack; reserve slots[0..1] (16 bytes) for scalarized NEON scratch staging,
+	slot 2 for Tier-2 loop flag scratch, slot 3 for Tier-1 tier_counts_mid,
+	and slot 4 for single-thread inline gmalloc fast cache pointer. */
+enum {
+	RV_NEON_SCRATCH_FIRST = 0,
+	RV_NEON_SCRATCH_SLOTS = 2,
+	RV_TIER_COUNTS_SLOT = 3,
+	RV_GM_FAST_SLOT = 4,
+};
 #define RV_NEON_SCRATCH_OFF \
 	(offsetof(c64_native_frame, slots) + (size_t)RV_NEON_SCRATCH_FIRST * sizeof(uint64_t))
+#define RV_TIER_COUNTS_OFF \
+	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_TIER_COUNTS_SLOT * sizeof(uint64_t)))
+#define RV_GM_FAST_OFF \
+	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_GM_FAST_SLOT * sizeof(uint64_t)))
 static_assert(RV_NEON_SCRATCH_FIRST + RV_NEON_SCRATCH_SLOTS <= RV_FLOAT_CALLEE);
+static_assert((unsigned)RV_TIER_COUNTS_SLOT < (unsigned)RV_FLOAT_CALLEE);
+static_assert((unsigned)RV_GM_FAST_SLOT < (unsigned)RV_FLOAT_CALLEE);
 static_assert(RV_NEON_SCRATCH_OFF + (size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint64_t) <= 2048);
+static_assert(RV_TIER_COUNTS_OFF < 2048);
+static_assert(RV_GM_FAST_OFF < 2048);
+
+/* Shared fixed layout of the inline single-thread gmalloc fast cache (offset 0 of c64_gmalloc). */
+enum {
+	C64_GM_FAST_CLASSES = 12u, /* 16..128 (step 16), 160..256 (step 32) */
+	C64_GM_FAST_MAX = 256u,
+	C64_GM_FAST_CAP = 128u,
+	C64_GM_BASE_HI32 = 6u,     /* C64_GM_BASE == 0x600000000 (4 GiB window) */
+	C64_GM_SLAB_MAGIC_OFF = 0u,
+	C64_GM_SLAB_CLASS_OFF = 40u,
+};
+typedef struct c64_gm_fast_cache {
+	uint64_t head[C64_GM_FAST_CLASSES];
+	uint16_t count[C64_GM_FAST_CLASSES];
+	uint64_t magic;
+	const uint64_t *slab_bits;
+} c64_gm_fast_cache;
+static_assert(offsetof(c64_gm_fast_cache, head) == 0);
+static_assert(offsetof(c64_gm_fast_cache, count) == 96);
+static_assert(offsetof(c64_gm_fast_cache, magic) == 120);
+static_assert(offsetof(c64_gm_fast_cache, slab_bits) == 128);
 /* LP64D callee-saved fs0..fs11 (0..11) and caller-saved ft0..ft8 (12..20)
 	keep raw 64-bit SSA values without touching L1D slots. */
 static inline unsigned rv_float_scratch(unsigned slot) {

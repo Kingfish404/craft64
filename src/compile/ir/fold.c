@@ -1,5 +1,6 @@
 #include "compile/ir/ir.h"
 #include "core/abi/versions.h"
+#include "core/base/arena.h"
 #include <string.h>
 
 uint32_t c64_ir_flags(uint64_t a, uint64_t b, uint64_t result, c64_ir_type type, bool subtract) {
@@ -133,7 +134,7 @@ static inline uint32_t expr_sig(const c64_ir_op *op) {
 	terminator has consumed the last old ID. */
 void c64_ir_fold(c64_ir *u) {
 	bool has_join = false;
-	bool join_origin[C64_BLOCK_INSNS];
+	uint64_t join_bits[(C64_BLOCK_INSNS + 63u) / 64u] = {0};
 	if (u->instructions > 2u) {
 		for (uint32_t i = 0; i < u->count; ++i) {
 			if (u->ops[i].tag != C64_IR_SIDE_EXIT)
@@ -142,20 +143,21 @@ void c64_ir_fold(c64_ir *u) {
 			for (uint32_t k = u->ops[i].origin + 1u;
 				k < u->instructions && k < C64_BLOCK_INSNS; ++k) {
 				if (u->origins[k].pc.value == tgt) {
-					if (!has_join) {
-						memset(join_origin, 0,
-								u->instructions < C64_BLOCK_INSNS ? u->instructions
-																: C64_BLOCK_INSNS);
-						has_join = true;
-					}
-					join_origin[k] = true;
+					has_join = true;
+					join_bits[k >> 6] |= UINT64_C(1) << (k & 63u);
 					break;
 				}
 			}
 		}
 	}
 	uint16_t cse[256] = {0};
-	uint16_t new_def[C64_IR_OPS];
+	uint16_t small_def[128];
+	size_t dmark = 0;
+	uint16_t *new_def = u->values <= 128u
+							? small_def
+							: c64_host_scratch_push((size_t)u->values * sizeof(*new_def), &dmark);
+	if (!new_def)
+		return;
 	uint32_t cse_floor = 0, last_origin = 0;
 	uint16_t count = 0, values = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
@@ -163,7 +165,8 @@ void c64_ir_fold(c64_ir *u) {
 		if (has_join) {
 			while (last_origin < op.origin) {
 				++last_origin;
-				if (last_origin < C64_BLOCK_INSNS && join_origin[last_origin])
+				if (last_origin < C64_BLOCK_INSNS &&
+					((join_bits[last_origin >> 6] >> (last_origin & 63u)) & 1u))
 					cse_floor = count;
 			}
 		}
@@ -296,7 +299,8 @@ void c64_ir_fold(c64_ir *u) {
 		u->term.value = u->ops[u->definitions[u->term.value - 1]].dst;
 	u->count = count;
 	u->values = values;
-	for (uint32_t i = 0; i < count; ++i)
-		if (u->ops[i].dst)
-			u->definitions[u->ops[i].dst - 1] = i;
+	for (uint32_t i = 0; i < values; ++i)
+		u->definitions[i] = new_def[i];
+	if (new_def != small_def)
+		c64_host_scratch_pop(new_def, dmark);
 }

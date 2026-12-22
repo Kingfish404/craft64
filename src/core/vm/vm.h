@@ -66,6 +66,12 @@ struct c64_vm {
 	c64_code_inval static_code_inval[C64_STATIC_INVAL_SLOTS];
 	const c64_thunk_hooks *thunk_hooks;
 	const c64_mem_ops *mem_ops;
+	bool custom_malloc;
+	bool gmalloc_grow_pending;
+	void *gmalloc;
+	uint64_t (*anon_alloc)(void *ctx, uint64_t hint, uint64_t limit, size_t size);
+	void (*anon_free)(void *ctx, uint64_t addr, size_t size);
+	void *anon_ctx;
 };
 static_assert(offsetof(c64_vm, mapping_epoch) == offsetof(c64_vm_hot, mapping_epoch) &&
 				offsetof(c64_vm, mutation) == offsetof(c64_vm_hot, mutation) &&

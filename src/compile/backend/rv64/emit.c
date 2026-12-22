@@ -190,7 +190,10 @@ static void saved_registers(rv_emitter *e, bool restore) {
 /* Type-changing views remain explicit in verified IR. Once selected they
 	share one machine interval whenever the register representation agrees. */
 static void machine_views(c64_ir *u, const c64_upper *upper) {
-	c64_value alias[RV_VALUES + 1];
+	size_t amark = 0;
+	c64_value *alias = c64_host_scratch_push(((size_t)u->values + 1u) * sizeof(*alias), &amark);
+	if (!alias)
+		return;
 	alias[0] = 0;
 	for (uint32_t i = 0; i < u->count; ++i) {
 		c64_ir_op *p = &u->ops[i];
@@ -206,6 +209,7 @@ static void machine_views(c64_ir *u, const c64_upper *upper) {
 			alias[p->dst] = p->a;
 	}
 	u->term.value = alias[u->term.value];
+	c64_host_scratch_pop(alias, amark);
 }
 
 static bool libc_thunk_writes_mem(uint16_t kind) {
@@ -252,6 +256,13 @@ static bool libc_thunk_writes_mem(uint16_t kind) {
 	case C64_LIBC_CLOCK_GETTIME:
 	case C64_LIBC_GETTIMEOFDAY:
 	case C64_LIBC_CLOCK_GETRES:
+	case C64_LIBC_MALLOC:
+	case C64_LIBC_FREE:
+	case C64_LIBC_CALLOC:
+	case C64_LIBC_REALLOC:
+	case C64_LIBC_REALLOCARRAY:
+	case C64_LIBC_OP_NEW:
+	case C64_LIBC_OP_NEW_NOTHROW:
 		return true;
 	default:
 		return kind >= C64_THUNK_HOST_BASE;
@@ -733,21 +744,30 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 	uint32_t fail[10];
 	unsigned nfail = 0;
 	uint32_t zero_n = rv_edge(e, rv_b(0, nreg, 0, 0)); /* beqz n, zero_n */
-	unsigned max_len = rv_has(e, C64_RVV) ? 257u : 65u;
-	rv_put(e, rv_i(RV_IMM, R_T0, 3, nreg, (int)max_len)); /* sltiu t0, n, max_len */
-	fail[nfail++] = rv_edge(e, rv_b(0, R_T0, 0, 0)); /* beqz t0, fail */
+	rv_li(e, R_A4, 4097);
+	if (rv_has(e, C64_RVV)) {
+		fail[nfail++] = rv_edge(e, rv_b(7, nreg, R_A4, 0)); /* bgeu n, 4097, fail */
+	} else {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, nreg, 65)); /* sltiu t0, n, 65 */
+		fail[nfail++] = rv_edge(e, rv_b(0, R_T0, 0, 0)); /* beqz t0, fail */
+	}
 	if (is_cpy) {
 		rv_alu(e, R_T0, 0, rv_core[0], rv_core[1], 32); /* sub t0, dst, src */
 		fail[nfail++] = rv_edge(e, rv_b(6, R_T0, nreg, 0)); /* bltu (dst-src), n, fail */
 	}
-	/* x0 < aperture and (x0 & 4095) + n <= 4096 */
-	rv_shift_i(e, R_T0, rv_core[0], rv_aperture_bits(e), C64_SHIFT_LSR);
+	/* Combined aperture check for x0 (and x1 when two_src). */
+	if (two_src) {
+		rv_alu(e, R_T0, 6, rv_core[0], rv_core[1], 0);
+		rv_shift_i(e, R_T0, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
+	} else {
+		rv_shift_i(e, R_T0, rv_core[0], rv_aperture_bits(e), C64_SHIFT_LSR);
+	}
 	fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	/* (x0 & 4095) + n <= 4096 */
 	rv_shift_i(e, R_T0, rv_core[0], 52, C64_SHIFT_LSL);
 	rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
 	rv_alu(e, R_T0, 0, R_T0, nreg, 0); /* add t0, (x0 & 4095), n */
-	rv_li(e, R_T1, 4097);
-	fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_T1, 0)); /* bgeu t0, 4097, fail */
+	fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_A4, 0)); /* bgeu t0, 4097, fail */
 	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
 	rv_shift_i(e, R_T0, rv_core[0], 12, C64_SHIFT_LSR);
 	rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
@@ -760,13 +780,10 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 		fail[nfail++] = rv_edge(e, rv_b(1, R_T1, 0, 0)); /* needs RW, !EXEC, !aliased */
 	}
 	if (two_src) {
-		rv_shift_i(e, R_T0, rv_core[1], rv_aperture_bits(e), C64_SHIFT_LSR);
-		fail[nfail++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		rv_shift_i(e, R_T0, rv_core[1], 52, C64_SHIFT_LSL);
 		rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSR);
 		rv_alu(e, R_T0, 0, R_T0, nreg, 0);
-		rv_li(e, R_T1, 4097);
-		fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_T1, 0));
+		fail[nfail++] = rv_edge(e, rv_b(7, R_T0, R_A4, 0));
 		rv_shift_i(e, R_T0, rv_core[1], 12, C64_SHIFT_LSR);
 		rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
 		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T0, 0));
@@ -946,6 +963,95 @@ static void rv_emit_rvv_small_mem(rv_emitter *e, uint16_t kind, uint32_t *fast_d
 		rv_bind(e, fail[i], rv_offset(e));
 }
 
+static void rv_emit_gmalloc_fast(rv_emitter *e, uint16_t kind, uint32_t *done_out) {
+	if (kind == C64_LIBC_MALLOC || kind == C64_LIBC_OP_NEW || kind == C64_LIBC_OP_NEW_NOTHROW) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, RV_GM_FAST_OFF));
+		uint32_t m0 = rv_edge(e, rv_b(0, R_T0, 0, 0));
+		rv_addi(e, R_T1, rv_core[0], -1);
+		rv_put(e, rv_i(RV_IMM, R_T2, 3, R_T1, C64_GM_FAST_MAX));
+		uint32_t m1 = rv_edge(e, rv_b(0, R_T2, 0, 0));
+		rv_put(e, rv_i(RV_IMM, R_T2, 3, R_T1, 128));
+		uint32_t mid = rv_edge(e, rv_b(0, R_T2, 0, 0));
+		rv_shift_i(e, R_T1, R_T1, 4, C64_SHIFT_LSR);
+		uint32_t have_cls = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, mid, rv_offset(e));
+		rv_addi(e, R_T1, R_T1, -128);
+		rv_shift_i(e, R_T1, R_T1, 5, C64_SHIFT_LSR);
+		rv_addi(e, R_T1, R_T1, 8);
+		rv_bind(e, have_cls, rv_offset(e));
+		rv_shift_i(e, R_T2, R_T1, 3, C64_SHIFT_LSL);
+		rv_alu(e, R_T2, 0, R_T0, R_T2, 0);
+		rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_T2, 0));
+		uint32_t m2 = rv_edge(e, rv_b(0, R_A0, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_A1, 3, R_A0, 0));
+		rv_put(e, rv_s(RV_STORE, 3, R_T2, R_A1, 0));
+		rv_shift_i(e, R_T1, R_T1, 1, C64_SHIFT_LSL);
+		rv_alu(e, R_T1, 0, R_T0, R_T1, 0);
+		rv_put(e, rv_i(RV_LOAD, R_A1, 5, R_T1, (int)offsetof(c64_gm_fast_cache, count)));
+		rv_addi(e, R_A1, R_A1, -1);
+		rv_put(e, rv_s(RV_STORE, 1, R_T1, R_A1, (int)offsetof(c64_gm_fast_cache, count)));
+		rv_move(e, rv_core[0], R_A0);
+		*done_out = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, m0, rv_offset(e));
+		rv_bind(e, m1, rv_offset(e));
+		rv_bind(e, m2, rv_offset(e));
+		return;
+	}
+	if (kind == C64_LIBC_FREE) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, RV_GM_FAST_OFF));
+		uint32_t m0 = rv_edge(e, rv_b(0, R_T0, 0, 0));
+		rv_shift_i(e, R_T1, rv_core[0], 32, C64_SHIFT_LSR);
+		rv_addi(e, R_T1, R_T1, -(int)C64_GM_BASE_HI32);
+		uint32_t m1 = rv_edge(e, rv_b(1, R_T1, 0, 0));
+		rv_shift_i(e, R_A2, rv_core[0], 48, C64_SHIFT_LSL);
+		rv_shift_i(e, R_A2, R_A2, 48, C64_SHIFT_LSR);
+		rv_put(e, rv_i(RV_IMM, R_A3, 7, R_A2, 15));
+		uint32_t m2 = rv_edge(e, rv_b(1, R_A3, 0, 0));
+		rv_put(e, rv_i(RV_IMM, R_A3, 3, R_A2, 64));
+		uint32_t m3 = rv_edge(e, rv_b(1, R_A3, 0, 0));
+		rv_shift_i(e, R_T2, rv_core[0], 16, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T1, R_T2, 16, C64_SHIFT_LSL);
+		rv_shift_i(e, R_T2, R_T2, 48, C64_SHIFT_LSL);
+		rv_shift_i(e, R_T2, R_T2, 48, C64_SHIFT_LSR);
+		rv_shift_i(e, R_A0, R_T2, 6, C64_SHIFT_LSR);
+		rv_shift_i(e, R_A0, R_A0, 3, C64_SHIFT_LSL);
+		rv_put(e, rv_i(RV_LOAD, R_A1, 3, R_T0, (int)offsetof(c64_gm_fast_cache, slab_bits)));
+		rv_alu(e, R_A0, 0, R_A1, R_A0, 0);
+		rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_A0, 0));
+		rv_alu(e, R_A0, 5, R_A0, R_T2, 0);
+		rv_put(e, rv_i(RV_IMM, R_A0, 7, R_A0, 1));
+		uint32_t m4 = rv_edge(e, rv_b(0, R_A0, 0, 0));
+		rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_T1, (int)C64_GM_SLAB_MAGIC_OFF));
+		rv_put(e, rv_i(RV_LOAD, R_A1, 3, R_T0, (int)offsetof(c64_gm_fast_cache, magic)));
+		uint32_t m5 = rv_edge(e, rv_b(1, R_A0, R_A1, 0));
+		rv_put(e, rv_i(RV_LOAD, R_A0, 5, R_T1, (int)C64_GM_SLAB_CLASS_OFF));
+		rv_put(e, rv_i(RV_IMM, R_A1, 3, R_A0, C64_GM_FAST_CLASSES));
+		uint32_t m6 = rv_edge(e, rv_b(0, R_A1, 0, 0));
+		rv_shift_i(e, R_T2, R_A0, 1, C64_SHIFT_LSL);
+		rv_alu(e, R_T2, 0, R_T0, R_T2, 0);
+		rv_put(e, rv_i(RV_LOAD, R_A1, 5, R_T2, (int)offsetof(c64_gm_fast_cache, count)));
+		rv_put(e, rv_i(RV_IMM, R_A2, 3, R_A1, C64_GM_FAST_CAP));
+		uint32_t m7 = rv_edge(e, rv_b(0, R_A2, 0, 0));
+		rv_addi(e, R_A1, R_A1, 1);
+		rv_put(e, rv_s(RV_STORE, 1, R_T2, R_A1, (int)offsetof(c64_gm_fast_cache, count)));
+		rv_shift_i(e, R_T2, R_A0, 3, C64_SHIFT_LSL);
+		rv_alu(e, R_T2, 0, R_T0, R_T2, 0);
+		rv_put(e, rv_i(RV_LOAD, R_A1, 3, R_T2, 0));
+		rv_put(e, rv_s(RV_STORE, 3, rv_core[0], R_A1, 0));
+		rv_put(e, rv_s(RV_STORE, 3, R_T2, rv_core[0], 0));
+		rv_move(e, rv_core[0], 0);
+		*done_out = rv_edge(e, rv_j(0, 0));
+		rv_bind(e, m0, rv_offset(e));
+		rv_bind(e, m1, rv_offset(e));
+		rv_bind(e, m2, rv_offset(e));
+		rv_bind(e, m3, rv_offset(e));
+		rv_bind(e, m4, rv_offset(e));
+		rv_bind(e, m5, rv_offset(e));
+		rv_bind(e, m6, rv_offset(e));
+		rv_bind(e, m7, rv_offset(e));
+	}
+}
+
 static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	bool inline_fast = rv_has(e, C64_DIRECT_VA) && !rv_has(e, C64_BIASED) &&
 						!e->art->key.exact && rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES);
@@ -966,7 +1072,9 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 							kind == C64_LIBC_STRLEN || kind == C64_LIBC_STRCHR ||
 							kind == C64_LIBC_MEMCHR;
 	bool use_inline = inline_fast && (inline_str_kind || inline_mem_kind);
-	if (e->unit->libc_thunk_mops) {
+	if (kind == C64_LIBC_FREE) {
+		zero_ret = rv_edge(e, rv_b(0, rv_core[0], 0, 0)); /* beqz x0, zero_ret */
+	} else if (e->unit->libc_thunk_mops) {
 		if (kind == C64_LIBC_MEMCPY || kind == C64_LIBC_MEMMOVE || kind == C64_LIBC_MEMSET)
 			zero_ret = rv_edge(e, rv_b(0, rv_core[2], 0, 0)); /* beqz x2, zero_ret */
 	} else if (use_inline) {
@@ -1002,6 +1110,9 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	}
 	if (use_inline)
 		rv_emit_rvv_small_mem(e, kind, &rvv_done);
+	else if (inline_fast && (kind == C64_LIBC_MALLOC || kind == C64_LIBC_OP_NEW ||
+							kind == C64_LIBC_OP_NEW_NOTHROW || kind == C64_LIBC_FREE))
+		rv_emit_gmalloc_fast(e, kind, &rvv_done);
 	unsigned save[8], nsave = 0;
 	save[nsave++] = R_RA;
 	if (!rv_no_budget_count(e))
@@ -1057,6 +1168,13 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_put(e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
 		rv_addi(e, R_T4, R_T4, 1);
 	}
+	uint32_t grow_br = UINT32_MAX;
+	if (kind == C64_LIBC_MALLOC || kind == C64_LIBC_FREE || kind == C64_LIBC_CALLOC ||
+		kind == C64_LIBC_REALLOC || kind == C64_LIBC_REALLOCARRAY ||
+		kind == C64_LIBC_OP_NEW || kind == C64_LIBC_OP_NEW_NOTHROW) {
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, R_A0, 2)); /* sltiu t0, a0, 2 */
+		grow_br = rv_edge(e, rv_b(0, R_T0, 0, 0)); /* beqz t0, grow_exit (a0 >= 2) */
+	}
 	uint32_t miss = rv_edge(e, rv_b(0, R_A0, 0, 0));
 	if (is_leaf_host)
 		rv_put(e, rv_i(RV_LOAD, rv_core[0], 3, R_T6, 0));
@@ -1076,23 +1194,131 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_li(e, R_A0, C64_EXIT_BRANCH | (UINT64_C(1) << 8));
 	}
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
+	if (grow_br != UINT32_MAX) {
+		rv_bind(e, grow_br, rv_offset(e));
+		rv_li(e, R_A1, e->unit->entry.value);
+		rv_li(e, R_A2, e->unit->entry.value);
+		rv_li(e, R_A0, C64_GMALLOC_GROW_EXIT);
+		rv_chain_return(e);
+	}
 	if (skip != UINT32_MAX)
 		rv_bind(e, skip, rv_offset(e));
 	rv_bind(e, miss, rv_offset(e));
 }
 
-static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a, bool seal) {
+rv_emitter *rv_emitter_alloc(const c64_ir *u, c64_artifact *a, size_t *mark) {
+	size_t nops = u->count ? (size_t)u->count : 1u;
+	size_t nvals = u->values ? (size_t)u->values : 1u;
+	size_t dyn_bytes = 0;
+	/* Order by decreasing alignment (8 -> 4 -> 2 -> 1) so every slice is naturally aligned. */
+	size_t off_vec_cold = 0;
+	if (u->vector_prefix) {
+		off_vec_cold = dyn_bytes;
+		dyn_bytes = (dyn_bytes + (size_t)C64_BLOCK_INSNS * sizeof(*((rv_emitter *)0)->vec_cold) + 7u) &
+					~(size_t)7u;
+	}
+	size_t off_patterns = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(struct rv_pattern) + 7u) & ~(size_t)7u;
+	size_t off_sel_fold = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(struct rv_sel_fold) + 7u) & ~(size_t)7u;
+	size_t off_addr_base = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(c64_value) + 7u) & ~(size_t)7u;
+	size_t off_side_flag = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(int32_t) + 7u) & ~(size_t)7u;
+	size_t off_ccmp_flag = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(int32_t) + 7u) & ~(size_t)7u;
+	size_t off_last = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nvals * sizeof(uint32_t) + 7u) & ~(size_t)7u;
+	size_t off_uses = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nvals * sizeof(uint32_t) + 7u) & ~(size_t)7u;
+	size_t off_locations = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nvals * sizeof(int) + 7u) & ~(size_t)7u;
+	size_t off_upper = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nvals * sizeof(c64_upper) + 7u) & ~(size_t)7u;
+	size_t off_exits = 0;
+	if (!(a->key.flags & C64_CHAIN)) {
+		off_exits = dyn_bytes;
+		dyn_bytes += C64_RELOCS * sizeof(uint32_t);
+	}
+	size_t off_disp = dyn_bytes;
+	dyn_bytes = (dyn_bytes + nops * sizeof(int16_t) + 1u) & ~(size_t)1u;
+	size_t off_fz_end = dyn_bytes;
+	dyn_bytes += nops * sizeof(uint16_t);
+	size_t off_dc_end = dyn_bytes;
+	dyn_bytes += nops * sizeof(uint16_t);
+	size_t off_ddst = dyn_bytes;
+	dyn_bytes += nops * sizeof(uint16_t);
+	size_t off_fmode = dyn_bytes;
+	dyn_bytes += nops * sizeof(uint8_t);
+	size_t off_op_bools = dyn_bytes;
+	dyn_bytes += nops * 6u * sizeof(bool);
+	size_t off_val_bools = dyn_bytes;
+	dyn_bytes += nvals * 5u * sizeof(bool);
+	size_t off_inst = 0;
+	if (a->key.exact) {
+		off_inst = dyn_bytes;
+		dyn_bytes += C64_CODE_WORDS * sizeof(uint8_t);
+	}
+	size_t ep_aligned = (sizeof(rv_emitter) + 7u) & ~(size_t)7u;
+	uint8_t *ebuf = c64_host_scratch_push(ep_aligned + dyn_bytes, mark);
+	if (!ebuf)
+		return nullptr;
+	rv_emitter *ep = (rv_emitter *)(void *)ebuf;
+	memset(ep, 0, offsetof(rv_emitter, fault_zext_ops));
+	uint8_t *dyn = ebuf + ep_aligned;
+	memset(dyn, 0, dyn_bytes);
+	ep->art = a;
+	ep->unit = u;
+	ep->chain = (a->key.flags & C64_CHAIN) != 0;
+	ep->vec_cold = u->vector_prefix ? (struct rv_vec_cold *)(void *)(dyn + off_vec_cold) : nullptr;
+	ep->patterns = (struct rv_pattern *)(void *)(dyn + off_patterns);
+	ep->sel_fold = (struct rv_sel_fold *)(void *)(dyn + off_sel_fold);
+	ep->address_base = (c64_value *)(void *)(dyn + off_addr_base);
+	ep->side_flag = (int32_t *)(void *)(dyn + off_side_flag);
+	ep->ccmp_flag = (int32_t *)(void *)(dyn + off_ccmp_flag);
+	ep->last = (uint32_t *)(void *)(dyn + off_last);
+	ep->uses = (uint32_t *)(void *)(dyn + off_uses);
+	ep->locations = (int *)(void *)(dyn + off_locations);
+	ep->upper = (c64_upper *)(void *)(dyn + off_upper);
+	ep->exits = ep->chain ? nullptr : (uint32_t *)(void *)(dyn + off_exits);
+	ep->displacement = (int16_t *)(void *)(dyn + off_disp);
+	ep->fault_zext_end = (uint16_t *)(void *)(dyn + off_fz_end);
+	ep->dead_const_end = (uint16_t *)(void *)(dyn + off_dc_end);
+	ep->diamond_dst = (uint16_t *)(void *)(dyn + off_ddst);
+	ep->flag_mode = dyn + off_fmode;
+	bool *ob = (bool *)(void *)(dyn + off_op_bools);
+	ep->dead_write = ob;
+	ep->word_store = ob + nops;
+	ep->aligned = ob + 2u * nops;
+	ep->signed_load = ob + 3u * nops;
+	ep->dead_flags = ob + 4u * nops;
+	ep->guarded = ob + 5u * nops;
+	bool *vb = (bool *)(void *)(dyn + off_val_bools);
+	ep->canonical_import = vb;
+	ep->low_only = vb + nvals;
+	ep->omit = vb + 2u * nvals;
+	ep->checked_val = vb + 3u * nvals;
+	ep->preloaded_import = vb + 4u * nvals;
+	ep->instrumentation = a->key.exact ? (dyn + off_inst) : nullptr;
+	if (u->vector_prefix)
+		memset(ep->simd_flag, 0, u->instructions * sizeof(ep->simd_flag[0]));
+	return ep;
+}
+
+void rv_emitter_free(rv_emitter *e, size_t mark) {
+	c64_host_scratch_pop(e, mark);
+}
+
+static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a, bool seal,
+								bool verify) {
 	if (u && u->count > RV_VALUES)
 		return C64_ERR_CAPACITY;
-#ifndef NDEBUG
-	if (!a || c64_ir_verify(u) != C64_VERIFY_OK || u->values > RV_VALUES ||
+#if defined(C64_VERIFY_IR) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+	verify = true;
+#endif
+	if (!u || !a || (verify && c64_ir_verify(u) != C64_VERIFY_OK) || u->values > RV_VALUES ||
 		u->instructions != a->key.count || u->entry.value != a->key.pc.value)
 		return C64_ERR_FORMAT;
-#else
-	if (!u || !a || u->values > RV_VALUES || u->instructions != a->key.count ||
-		u->entry.value != a->key.pc.value)
-		return C64_ERR_FORMAT;
-#endif
 	for (uint32_t i = 0; i < u->instructions; ++i)
 		if (u->origins[i].word != a->key.source[i])
 			return C64_ERR_FORMAT;
@@ -1100,46 +1326,11 @@ static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a,
 	a->deferred_edges = 0;
 	a->cold_offset = 0;
 	a->kills_entry_flags = false;
+	a->is_baseline = false;
 	size_t emark = 0;
-	rv_emitter *ep = c64_host_scratch_push(sizeof(*ep), &emark);
+	rv_emitter *ep = rv_emitter_alloc(u, a, &emark);
 	if (!ep)
 		return C64_ERR_NOMEM;
-	memset(ep, 0, offsetof(rv_emitter, instrumentation));
-	ep->art = a;
-	ep->unit = u;
-	ep->chain = (a->key.flags & C64_CHAIN) != 0;
-	if (a->key.exact)
-		memset(ep->instrumentation, 0, sizeof(ep->instrumentation));
-	uint32_t nvals = u->values;
-	uint32_t nops = u->count;
-	for (uint32_t v = 0; v < nvals; ++v) {
-		ep->uses[v] = 0;
-		ep->locations[v] = 0;
-		ep->omit[v] = false;
-		ep->canonical_import[v] = false;
-		ep->low_only[v] = false;
-		ep->checked_val[v] = false;
-		ep->preloaded_import[v] = false;
-	}
-	for (uint32_t i = 0; i < nops; ++i) {
-		ep->patterns[i].valid = false;
-		ep->sel_fold[i].op = 0;
-		ep->address_base[i] = 0;
-		ep->displacement[i] = 0;
-		ep->dead_write[i] = false;
-		ep->word_store[i] = false;
-		ep->aligned[i] = false;
-		ep->signed_load[i] = false;
-		ep->dead_flags[i] = false;
-		ep->guarded[i] = false;
-		ep->side_flag[i] = 0;
-		ep->ccmp_flag[i] = 0;
-		ep->fault_zext_end[i] = 0;
-		ep->dead_const_end[i] = 0;
-		ep->flag_mode[i] = 0;
-	}
-	if (u->vector_prefix)
-		memset(ep->simd_flag, 0, u->instructions * sizeof(ep->simd_flag[0]));
 	for (unsigned i = 0; i < 32; ++i)
 		a->host[i] = 0;
 	if (ep->chain)
@@ -1190,20 +1381,20 @@ c64_status rv_lower(const c64_ir *u, c64_artifact *a, bool seal) {
 	if (u && u->count > RV_VALUES)
 		return C64_ERR_CAPACITY;
 	if (!u || !a || !(a->key.flags & C64_CHAIN))
-		return rv_lower_impl(nullptr, u, a, seal);
+		return rv_lower_impl(nullptr, u, a, seal, true);
 	c64_ir machine = *u;
 	size_t omark = 0;
 	c64_ir_op *ops = c64_host_scratch_push(u->count * sizeof(*ops), &omark);
 	if (!ops)
 		return C64_ERR_NOMEM;
 	machine.ops = memcpy(ops, u->ops, u->count * sizeof(*ops));
-	c64_status st = rv_lower_impl(&machine, &machine, a, seal);
+	c64_status st = rv_lower_impl(&machine, &machine, a, seal, true);
 	c64_host_scratch_pop(ops, omark);
 	return st;
 }
 
 c64_status rv_lower_inplace(c64_ir *u, c64_artifact *a, bool seal) {
-	return rv_lower_impl(u, u, a, seal);
+	return rv_lower_impl(u, u, a, seal, false);
 }
 
 c64_status rv_compile(const c64_ir *u, c64_artifact *a) {

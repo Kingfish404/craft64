@@ -2,6 +2,7 @@
 #include "runtime/jit/jit.h"
 #include "runtime/jit/arena.h"
 #include "compile/backend/rv64/rv64.h"
+#include "compile/pipeline/pipeline.h"
 #include "core/base/endian.h"
 #include "test.h"
 #include "runtime/executor/executor.h"
@@ -554,8 +555,105 @@ static void compressed_offsets(void) {
 }
 #endif
 
+static unsigned count_aperture_srli(const c64_artifact *a) {
+	unsigned n = 0, limit = a->cold_offset ? a->cold_offset / 4u : a->word_count;
+	for (unsigned i = 0; i < limit; ++i) {
+		uint32_t w = a->words[i];
+		if ((w & 0x7fu) == 0x13u && ((w >> 12) & 7u) == 5u && ((w >> 26) == 0u) &&
+			((w >> 20) & 63u) == 35u)
+			++n;
+	}
+	return n;
+}
+
+static void spec_opt_codegen_tests(void) {
+	c64_test_begin("Tier-1 baseline lowering, entry pointer guard hoisting and RVC");
+	c64_frozen r = example();
+	r.key.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD |
+				C64_SCALAR_ISA;
+	r.baseline = true;
+	r.tier_up_mode = 3;
+	const uint32_t bl_words[] = {
+		0x93407c02u, /* sxtw x2, w0 */
+		0x53007c23u, /* uxtw w3, w1 */
+		0x93401c04u, /* sxtb x4, w0 */
+		0x53003c25u, /* uxth w5, w1 */
+		0xf9400002u, /* ldr x2, [x0] */
+		0xf9400023u, /* ldr x3, [x1] */
+		0x8b030042u, /* add x2, x2, x3 */
+		0xf9000002u, /* str x2, [x0] */
+	};
+	r.key.count = C64_COUNT(bl_words);
+	memcpy(r.key.source, bl_words, sizeof(bl_words));
+	c64_decoded bl_dec[C64_COUNT(bl_words)];
+	for (unsigned i = 0; i < C64_COUNT(bl_words); ++i)
+		C64_REQUIRE(c64_decode((c64_guest_pc){r.key.pc.value + 4u * i}, bl_words[i], &r.profile,
+								&bl_dec[i]) == C64_DECODED);
+	r.predecoded = bl_dec;
+	c64_artifact a = {0};
+	c64_guest_pc succ[2] = {0};
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_lower(&r, &a, succ, &sc, false) == C64_OK);
+	C64_CHECK(a.is_baseline == 1);
+	C64_CHECK(a.deopt_count == 3);
+	C64_CHECK(count_aperture_srli(&a) == 1);
+#if C64_NATIVE
+	uint16_t comp[C64_CODE_WORDS], offsets[C64_CODE_WORDS + 1];
+	uint32_t n = c64_rvc_plan_artifact(&a, true, comp, offsets);
+	C64_REQUIRE(n > 0 && a.cold_offset > 0);
+	C64_CHECK(offsets[a.cold_offset / 4u] < a.cold_offset);
+	c64_fault_map fmap;
+	C64_REQUIRE(c64_fault_map_build_mapped(&a, 0x10000, 0x30000, offsets[a.cold_offset / 4u],
+											offsets, nullptr, false, &fmap) == C64_OK);
+	C64_CHECK(fmap.count == 3);
+	c64_fault_map_destroy(&fmap);
+#endif
+	c64_test_begin("Zbb CPOP vector popcount fusion");
+	r = example();
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	r.key.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | C64_RVV | C64_SCALAR_ISA;
+	const uint32_t cpop_words[] = {
+		0x9e670000u, /* fmov d0, x0 */
+		0x0e205800u, /* cnt v0.8b, v0.8b */
+		0x0e31b800u, /* addv b0, v0.8b */
+		0x0e013c00u, /* umov w0, v0.b[0] */
+	};
+	r.key.count = C64_COUNT(cpop_words);
+	memcpy(r.key.source, cpop_words, sizeof(cpop_words));
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_artifact_validate(&a) == C64_OK);
+	bool saw_cpop = false;
+	for (unsigned i = 0; i < a.cold_offset / 4u; ++i)
+		if ((a.words[i] & 0xfff0707fu) == 0x60201013u)
+			saw_cpop = true;
+	C64_CHECK(saw_cpop);
+	c64_test_begin("AND-mask pointer guard elision and 12-bit base folding");
+	r = example();
+	r.key.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_DIRECT_VA | C64_GUARD | C64_SCALAR_ISA;
+	const uint32_t mask_words[] = {
+		0xf9400002u, /* ldr x2, [x0] */
+		0x9274cc03u, /* and x3, x0, #~0xfff */
+		0xf9400064u, /* ldr x4, [x3] */
+	};
+	r.key.count = C64_COUNT(mask_words);
+	memcpy(r.key.source, mask_words, sizeof(mask_words));
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_artifact_validate(&a) == C64_OK);
+	C64_CHECK(count_aperture_srli(&a) == 1);
+	const uint32_t fold_words[] = {
+		0x90000001u, /* adrp x1, #0 */
+		0x91040021u, /* add x1, x1, #0x100 */
+		0x8b000c22u, /* add x2, x1, x0, lsl #3 */
+		0xf9400843u, /* ldr x3, [x2, #16] */
+		0xf9400c44u, /* ldr x4, [x2, #24] */
+	};
+	r.key.count = C64_COUNT(fold_words);
+	memcpy(r.key.source, fold_words, sizeof(fold_words));
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && c64_artifact_validate(&a) == C64_OK);
+	C64_CHECK(count_aperture_srli(&a) == 1);
+}
+
 void c64_test_compiler(void) {
 	integer_artifacts();
+	spec_opt_codegen_tests();
 #if C64_NATIVE
 	compressed_offsets();
 #endif

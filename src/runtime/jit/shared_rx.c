@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "core/base/arena.h"
 #include "runtime/jit/shared_rx.h"
 #include "compile/backend/rv64/rv64.h"
 #include "core/base/endian.h"
@@ -23,7 +24,7 @@ enum {
 	C64_SHARED_PENDING_POLLS = 2048,
 	C64_SHARED_BLOCK_CHUNK = 512,
 	C64_SHARED_LINK_BYTES = 512u << 10,
-	C64_SHARED_CODE_BYTES = 2304u << 10
+	C64_SHARED_CODE_BYTES = 2048u << 10
 };
 
 typedef struct c64_shared_block {
@@ -247,7 +248,7 @@ static c64_shared_arena *shared_new_arena(c64_shared_rx *srx) C64_REQUIRES(srx->
 	sa->rx_limit = (uintptr_t)(rx + C64_SHARED_CODE_BYTES);
 	sa->link_bytes = C64_SHARED_LINK_BYTES;
 	sa->code_bytes = C64_SHARED_CODE_BYTES;
-	sa->hot_off = (768u << 10) + ((idx & 7u) << 12);
+	sa->hot_off = (512u << 10) + ((idx & 7u) << 12);
 	sa->hot_limit = 1536u << 10;
 	sa->max_cells = (unsigned)(C64_SHARED_LINK_BYTES / sizeof(c64_bound_link));
 	sa->arena_id = (uint16_t)idx;
@@ -670,9 +671,16 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		page2_gen = c64_vm_page_generation(e->vm, p2_addr);
 	}
 
-	uint16_t comp[C64_CODE_WORDS];
-	uint16_t off_map[C64_CODE_WORDS + 1];
 	bool use_rvc = rv_rvc_enabled();
+	size_t smark = 0;
+	uint16_t *comp = nullptr, *off_map = nullptr;
+	if (use_rvc) {
+		size_t need = ((size_t)a->word_count * 2u + 1u) * sizeof(uint16_t);
+		comp = c64_host_scratch_push(need, &smark);
+		if (!comp)
+			return C64_ERR_NOMEM;
+		off_map = comp + a->word_count;
+	}
 	size_t raw_n = (size_t)a->word_count * 4u;
 	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, true, comp, off_map) : raw_n;
 	const uint16_t *omap = use_rvc ? off_map : nullptr;
@@ -684,6 +692,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		(!r->unguarded || existing->unguarded)) {
 		fill_local_handle(e, srx, existing, out);
 		c64_mutex_unlock(&srx->lock);
+		if (comp)
+			c64_host_scratch_pop(comp, smark);
 		return C64_OK;
 	}
 	if (!srx->pc_buckets) {
@@ -695,6 +705,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 			srx->pc_buckets = nullptr;
 			srx->incoming = nullptr;
 			c64_mutex_unlock(&srx->lock);
+			if (comp)
+				c64_host_scratch_pop(comp, smark);
 			return C64_ERR_CAPACITY;
 		}
 	}
@@ -706,6 +718,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		sa = shared_new_arena(srx);
 		if (!sa) {
 			c64_mutex_unlock(&srx->lock);
+			if (comp)
+				c64_host_scratch_pop(comp, smark);
 			return C64_ERR_CAPACITY;
 		}
 		srx->active_arena = sa;
@@ -714,6 +728,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	size_t avail = shared_hot_avail(sa);
 	if (avail < n || sa->max_cells - sa->cells < a->link_count) {
 		c64_mutex_unlock(&srx->lock);
+		if (comp)
+			c64_host_scratch_pop(comp, smark);
 		return C64_ERR_CAPACITY;
 	}
 	size_t rx_off = sa->hot_off + sa->used;
@@ -796,6 +812,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	}
 	if (st != C64_OK) {
 		c64_mutex_unlock(&srx->lock);
+		if (comp)
+			c64_host_scratch_pop(comp, smark);
 		return st;
 	}
 
@@ -846,6 +864,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	c64_shared_block *sb = shared_alloc_block(srx);
 	if (!sb) {
 		c64_mutex_unlock(&srx->lock);
+		if (comp)
+			c64_host_scratch_pop(comp, smark);
 		return C64_ERR_NOMEM;
 	}
 	c64_executable rx = {
@@ -860,12 +880,16 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	c64_fault_table *ftab = (fn || a->key.exact) ? shared_arena_fault_table(sa, fn) : nullptr;
 	if ((fn || a->key.exact) && !ftab) {
 		c64_mutex_unlock(&srx->lock);
+		if (comp)
+			c64_host_scratch_pop(comp, smark);
 		return C64_ERR_NOMEM;
 	}
 	c64_fault_map fmap = {0};
 	uint32_t split_off = rx.cold_base && rx.cold_size ? rx.size : 0;
 	st = c64_fault_map_build_mapped(a, (uintptr_t)rx.base, (uintptr_t)rx.cold_base, split_off,
 									omap, ftab, true, &fmap);
+	if (comp)
+		c64_host_scratch_pop(comp, smark);
 	if (st != C64_OK) {
 		c64_mutex_unlock(&srx->lock);
 		return st;

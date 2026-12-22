@@ -42,6 +42,9 @@ void c64_jit_destroy(c64_jit *j) {
 	free(j->incoming);
 	free(j->arena_slots);
 	free(j->pic_log);
+	free(j->cold_counts);
+	free(j->tier_counts);
+	free(j->tier2_bits);
 	free(j);
 }
 
@@ -86,6 +89,12 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 		memset(j->set_ref, 0, j->set_count);
 	if (j->set_tags)
 		memset(j->set_tags, 0, (size_t)j->set_count * j->way_count * sizeof(*j->set_tags));
+	if (j->cold_counts)
+		memset(j->cold_counts, 0, C64_COLD_SLOTS * sizeof(*j->cold_counts));
+	if (j->tier_counts)
+		memset(j->tier_counts, 0, C64_TIER_SLOTS * sizeof(*j->tier_counts));
+	if (j->tier2_bits)
+		memset(j->tier2_bits, 0, 1024u * sizeof(*j->tier2_bits));
 	j->gc_hand = nullptr;
 	j->has_suspended = false;
 	j->keep_async_irq = false;
@@ -220,7 +229,12 @@ c64_jit_block *c64_jit_find(c64_engine *e, c64_guest_pc pc, c64_miss_reason *rea
 	return nullptr;
 }
 
-c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh) {
+c64_jit_block *c64_jit_install_slot_defer_pic(c64_engine *e, c64_jit_block *fresh,
+												uintptr_t *out_start, uintptr_t *out_limit) {
+	if (out_start)
+		*out_start = 0;
+	if (out_limit)
+		*out_limit = 0;
 	size_t idx = c64_jit_cache_index(e->jit, fresh->key.pc.value);
 	c64_jit_block *ways = &e->jit->blocks[idx * e->jit->way_count];
 	c64_jit_block *victim = nullptr;
@@ -278,7 +292,7 @@ c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh) {
 			and preserves incoming private links until shared_inval_epoch bumps. */
 		c64_jit_clear_slot(e->jit, victim);
 	} else {
-		c64_chain_discard_slab(e->jit, victim);
+		c64_chain_discard_slab_defer_pic(e->jit, victim, out_start, out_limit);
 	}
 	*victim = *fresh;
 	c64_jit_set_tag(e->jit, victim);
@@ -294,6 +308,10 @@ c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh) {
 		c64_profile_block(e->jit, victim);
 	c64_chain_publish(e, victim);
 	return victim;
+}
+
+c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh) {
+	return c64_jit_install_slot_defer_pic(e, fresh, nullptr, nullptr);
 }
 
 static void relink_incoming_block(c64_jit *j, c64_jit_block *b, unsigned new_sets,
@@ -476,8 +494,15 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	req.key.generation = gen;
 	req.static_code = true;
 	req.unguarded = flags != e->jit->flags;
+	req.predecoded = nullptr;
 	req.libc_thunk = 0;
 	req.libc_thunk_mops = false;
+	req.kills_flags_known = false;
+	req.kills_flags = false;
+	req.baseline = false;
+	req.tier_up_mode = 0;
+	req.page2_known = false;
+	req.page2_delta = 0;
 	c64_jit_block fresh = {0};
 	if (c64_shared_rx_eligible(e, &req, art)) {
 		c64_status sst = c64_shared_rx_publish(e, &req, art, true, false, &fresh);
@@ -621,6 +646,8 @@ static void rebind(c64_engine *e, c64_jit *j) {
 		j->open_budget = !j->async_irq;
 	}
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
+	bool single_pic = !j->exact && j->async_irq && !threaded &&
+					!(j->keep_async_irq && !(j->flags & C64_SINGLE_PIC));
 	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 	bool fp_fz = false, fast_fp = false;
 	c64_jit_fp_modes(j, e->vm, e->context.fpcr, j->exact, &fast_fp, &fp_fz);
@@ -629,9 +656,9 @@ static void rebind(c64_engine *e, c64_jit *j) {
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
-				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
-				(hi_va ? C64_HI_VA : 0u) | (fp_fz ? C64_FP_FZ : 0u) |
-				(fast_fp ? C64_FAST_FP : 0u);
+				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (single_pic ? C64_SINGLE_PIC : 0u) |
+				(fast_stores ? C64_FAST_STORES : 0u) | (hi_va ? C64_HI_VA : 0u) |
+				(fp_fz ? C64_FP_FZ : 0u) | (fast_fp ? C64_FAST_FP : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = e->vm->code_epoch;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
@@ -672,12 +699,14 @@ void c64_jit_rebind_exec_preserved(c64_engine *e, c64_jit *j, bool cold_filter,
 			next_open_budget = !next_async_irq;
 		}
 		bool fast_stores = next_open_budget || next_async_irq || threaded;
+		bool single_pic = next_async_irq && !threaded;
 		bool hi_va = __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
 		bool fp_fz = false, fast_fp = false;
 		c64_jit_fp_modes(j, e->vm, e->context.fpcr, false, &fast_fp, &fp_fz);
 		unsigned next_flags = C64_CHAIN | j->isa | e->vm->direct.flags |
 							(next_open_budget ? C64_OPEN_BUDGET : 0u) |
 							(next_async_irq ? C64_ASYNC_IRQ : 0u) |
+							(single_pic ? C64_SINGLE_PIC : 0u) |
 							(fast_stores ? C64_FAST_STORES : 0u) | (hi_va ? C64_HI_VA : 0u) |
 							(fp_fz ? C64_FP_FZ : 0u) | (fast_fp ? C64_FAST_FP : 0u);
 		if (!threaded && next_flags == j->flags &&

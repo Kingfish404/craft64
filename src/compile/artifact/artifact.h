@@ -69,6 +69,7 @@ typedef struct {
 	unsigned deferred_edges;
 	uint32_t cold_offset;
 	bool kills_entry_flags;
+	bool is_baseline;
 	c64_direct_link links[C64_LINKS];
 	uint8_t host[32];
 	uint32_t words[C64_CODE_WORDS];

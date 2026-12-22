@@ -1,4 +1,5 @@
 #include "compile/backend/rv64/emitter.h"
+#include "core/base/arena.h"
 #include <string.h>
 
 /* Hoist joint address-range and natural-alignment checks for SP-based multi-store
@@ -146,6 +147,8 @@ static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
 		if ((p->tag != C64_IR_LOAD && p->tag != C64_IR_STORE) || !rv_has(e, C64_DIRECT_VA))
 			continue;
 		const c64_ir_op *addr = &u->ops[u->definitions[p->a - 1]];
+		const c64_ir_op *best_addr = addr;
+		int64_t best_off = 0;
 		uint64_t off = 0;
 		for (;;) {
 			if (addr->tag == C64_IR_OFFSET) {
@@ -168,11 +171,13 @@ static void regalloc_fold_address_bases(rv_emitter *e, const c64_ir *u) {
 			} else {
 				break;
 			}
+			if (off == c64_sign_extend(off, 12)) {
+				best_addr = addr;
+				best_off = (int64_t)off;
+			}
 		}
-		if (off != c64_sign_extend(off, 12))
-			continue;
-		e->address_base[i] = addr->dst;
-		e->displacement[i] = (int16_t)(int64_t)off;
+		e->address_base[i] = best_addr->dst;
+		e->displacement[i] = (int16_t)best_off;
 		if (e->last[e->address_base[i] - 1] < i)
 			e->last[e->address_base[i] - 1] = i;
 	}
@@ -311,6 +316,9 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 	if (!e->chain)
 		return;
+	size_t cmark = 0;
+	uint32_t *consumers = nullptr;
+	uint32_t *simd_consumers = nullptr;
 	bool has_ccmp = false;
 	for (uint32_t found = 0; found < u->count; ++found) {
 		const c64_ir_op *fp = &u->ops[found];
@@ -319,8 +327,15 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 		if ((fp->tag != C64_IR_FLAGS && fp->tag != C64_IR_LOGIC_FLAGS) ||
 			e->dead_flags[found] || (e->fused && found == e->flag_op))
 			continue;
-		uint32_t consumers[RV_VALUES];
-		uint32_t simd_consumers[C64_BLOCK_INSNS];
+		if (!consumers) {
+			size_t n = (size_t)u->count + (u->vector_prefix ? (size_t)u->instructions : 0u);
+			consumers = c64_host_scratch_push(n * sizeof(*consumers), &cmark);
+			if (!consumers) {
+				e->status = C64_ERR_NOMEM;
+				return;
+			}
+			simd_consumers = u->vector_prefix ? (consumers + u->count) : nullptr;
+		}
 		uint32_t count = 0, scount = 0;
 		bool read = false, killed = false, saw_effect = false;
 		uint32_t scanned = fp->origin + 1;
@@ -482,6 +497,8 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 	}
+	if (consumers)
+		c64_host_scratch_pop(consumers, cmark);
 	/* Fuse CMP + CCMP + B.cond side-exit into 2 direct RV64 branches. */
 	if (has_ccmp) {
 		uint32_t side_total = 0;

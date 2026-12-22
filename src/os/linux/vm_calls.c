@@ -1143,3 +1143,38 @@ int64_t c64_madvise(c64_process *p, const uint64_t a[6]) {
 	}
 	return 0;
 }
+
+uint64_t c64_linux_gmalloc_alloc_unlocked(void *ctx, uint64_t hint, uint64_t limit, size_t size) {
+	c64_process *p = ctx;
+	if (!p || !p->vm || !size || (size & 0xffffu))
+		return 0;
+	uint64_t cur = (hint + 0xffffu) & ~UINT64_C(0xffff);
+	while (cur + size <= limit) {
+		if (!c64_vma_overlap_bytes(p, cur, cur + size)) {
+			size_t pos = c64_page_position(p->vm, cur / C64_PAGE_SIZE);
+			uint64_t last_pg = (cur + size - 1u) / C64_PAGE_SIZE;
+			if (pos >= p->vm->count || p->vm->pages[pos]->number > last_pg) {
+				if (c64_vm_map(p->vm, (c64_guest_range){{cur}, {size}},
+								C64_PERM_READ | C64_PERM_WRITE) != C64_OK)
+					return 0;
+				uint64_t mid = c64_vma_alloc_id(p);
+				pos = c64_page_position(p->vm, cur / C64_PAGE_SIZE);
+				for (size_t i = 0; i < size / C64_PAGE_SIZE; ++i)
+					p->vm->pages[pos + i]->anon_id = mid;
+				(void)c64_vma_insert(p, cur, cur + size, C64_PERM_READ | C64_PERM_WRITE, 7, 0,
+									mid, nullptr, 0, nullptr, false);
+				return cur;
+			}
+		}
+		cur += 0x10000u;
+	}
+	return 0;
+}
+
+void c64_linux_gmalloc_free_unlocked(void *ctx, uint64_t addr, size_t size) {
+	c64_process *p = ctx;
+	if (!p || !p->vm || !size || (addr & 0xfffu) || (size & 0xfffu))
+		return;
+	(void)c64_vm_unmap(p->vm, (c64_guest_range){{addr}, {size}});
+	(void)c64_vma_remove(p, addr, addr + size);
+}

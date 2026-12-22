@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "core/base/arena.h"
 #include "core/base/endian.h"
 #include "core/host/linux/host.h"
 #include "runtime/jit/arena.h"
@@ -126,8 +127,15 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 						? a->cold_offset / 4u
 						: wc;
 	size_t nwords = ((size_t)hot_wc + 63u) >> 6;
-	uint64_t pin32_bits[(C64_CODE_WORDS + 63) / 64];
-	uint64_t align4_bits[(C64_CODE_WORDS + 63) / 64];
+	uint64_t small_bits[8];
+	size_t bmark = 0;
+	uint64_t *bits_buf = nwords <= 4u
+							? small_bits
+							: c64_host_scratch_push(2u * nwords * sizeof(uint64_t), &bmark);
+	if (!bits_buf)
+		return 0u;
+	uint64_t *pin32_bits = bits_buf;
+	uint64_t *align4_bits = bits_buf + (nwords <= 4u ? 4u : nwords);
 	memset(pin32_bits, 0, nwords * sizeof(uint64_t));
 	memset(align4_bits, 0, nwords * sizeof(uint64_t));
 	for (uint32_t i = 0; i < a->reloc_count; ++i) {
@@ -144,6 +152,8 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 			uint32_t w = l.address / 4u;
 			rvc_bit_set(pin32_bits, w, hot_wc);
 			rvc_bit_set(pin32_bits, w + 1u, hot_wc);
+			if (patchable_links)
+				rvc_bit_set(align4_bits, w, hot_wc);
 			continue;
 		}
 		bool compact = l.address == l.jump;
@@ -183,6 +193,8 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 			rvc_bit_clear(align4_bits, anchor_w + 2u, hot_wc);
 	}
 	uint32_t cur = rv_rvc_plan(a->words, hot_wc, pin32_bits, align4_bits, comp_out, off_map);
+	if (bits_buf != small_bits)
+		c64_host_scratch_pop(bits_buf, bmark);
 	if (hot_wc < wc) {
 		uint32_t last_end = hot_wc
 								? (uint32_t)off_map[hot_wc - 1u] + (comp_out[hot_wc - 1u] ? 2u : 4u)
@@ -226,6 +238,42 @@ static inline uint8_t *split_ptr(uint8_t *hot, uint8_t *cold, size_t hot_n, uint
 }
 #endif
 
+#if C64_NATIVE
+static bool fits_auipc_jalr(intptr_t delta) {
+	return !(delta & 1) && delta >= -(INT64_C(1) << 31) + 4096 &&
+		delta <= (INT64_C(1) << 31) - 4096;
+}
+
+static void patch_far_auipc_jalr(uint32_t *rw, intptr_t delta, bool *dirty) {
+	int lo = (int)((delta + 2048) & 4095) - 2048;
+	unsigned hi = (unsigned)((delta - lo) / 4096) & 0xfffffu;
+	uint32_t w0 = rv_u(RV_AUIPC, R_T1, hi);
+	uint32_t w1 = rv_i(RV_JALR, 0, 0, R_T1, lo);
+	if (__atomic_load_n(&rw[0], __ATOMIC_RELAXED) == w0 &&
+		__atomic_load_n(&rw[1], __ATOMIC_RELAXED) == w1)
+		return;
+	__atomic_store_n(&rw[0], w0, __ATOMIC_RELEASE);
+	__atomic_store_n(&rw[1], w1, __ATOMIC_RELEASE);
+	*dirty = true;
+}
+
+static void restore_cell_load(uint32_t *rw, const uint8_t *rx, const c64_bound_link *l, bool *dirty) {
+	intptr_t delta = (intptr_t)((uintptr_t)&l->entry - (uintptr_t)rx);
+	int lo = (int)((delta + 2048) & 4095) - 2048;
+	unsigned hi = (unsigned)((delta - lo) / 4096) & 0xfffffu;
+	uint32_t w0 = rv_u(RV_AUIPC, R_T1, hi);
+	uint32_t w1 = rv_i(RV_LOAD, R_T2, 3, R_T1, lo);
+	if (__atomic_load_n(&rw[0], __ATOMIC_RELAXED) != w0) {
+		__atomic_store_n(&rw[0], w0, __ATOMIC_RELEASE);
+		*dirty = true;
+	}
+	if (__atomic_load_n(&rw[1], __ATOMIC_RELAXED) != w1) {
+		__atomic_store_n(&rw[1], w1, __ATOMIC_RELEASE);
+		*dirty = true;
+	}
+}
+#endif
+
 void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 #if C64_NATIVE
 	if (!l || !(l->meta & C64_LINK_HAS_RW) || !j || l->arena_id == C64_LINK_NO_ARENA ||
@@ -236,31 +284,90 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 		return;
 	uint32_t *jump_rx = (uint32_t *)(void *)(ar->rx + l->jump_off);
 	uint32_t *jump_rw = (uint32_t *)(void *)(ar->rw + l->jump_off);
+	bool is_in_place = (l->orig_word & 127u) == RV_AUIPC;
+	bool is_call = (l->orig_word & 127u) == RV_JAL && ((l->orig_word >> 7) & 31u) == R_RA;
+	uint32_t *stub_rx = nullptr, *stub_rw = nullptr;
+	if (is_call && l->miss && (uintptr_t)l->miss >= (uintptr_t)ar->rx + 12u &&
+		(uintptr_t)l->miss <= (uintptr_t)(ar->rx + ar->code_bytes)) {
+		uintptr_t srx = (uintptr_t)l->miss - 12u;
+		if (!(srx & 3u) && (c64_load_le32((const uint8_t *)srx) & 127u) == RV_AUIPC) {
+			stub_rx = (uint32_t *)srx;
+			stub_rw = (uint32_t *)(void *)(ar->rw + (srx - (uintptr_t)ar->rx));
+		}
+	}
 	if (target) {
 		intptr_t delta = (intptr_t)target - (intptr_t)jump_rx;
 		if (delta >= -1048576 && delta <= 1048574 && !(delta & 1)) {
-			unsigned rd = (l->orig_word & 127u) == RV_JAL ? ((l->orig_word >> 7) & 31u) : 0u;
+			unsigned rd = is_call ? R_RA : 0u;
 			uint32_t w = rv_j(rd, (int)delta);
 			if (w) {
-				if ((l->meta & C64_LINK_PATCHED) &&
-					__atomic_load_n(jump_rw, __ATOMIC_RELAXED) == w)
-					return;
-				__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
-				j->icache_dirty = true;
+				if (!(l->meta & C64_LINK_PATCHED) ||
+					__atomic_load_n(jump_rw, __ATOMIC_RELAXED) != w) {
+					__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
+					j->icache_dirty = true;
+				}
+				l->meta |= C64_LINK_PATCHED;
+				return;
+			}
+		} else if (is_in_place && l->jump_off + 8u <= ar->code_bytes && fits_auipc_jalr(delta)) {
+			/* Thread-private arena: patch 2-word PC-relative auipc+jalr (+/-2 GiB)
+				directly in place to avoid cell D-cache loads and indirect BTB misses. */
+			patch_far_auipc_jalr(jump_rw, delta, &j->icache_dirty);
+			l->meta |= C64_LINK_PATCHED;
+			return;
+		} else if (stub_rw) {
+			intptr_t sdelta = (intptr_t)target - (intptr_t)stub_rx;
+			if (fits_auipc_jalr(sdelta)) {
+				if (__atomic_load_n(jump_rw, __ATOMIC_RELAXED) != l->orig_word) {
+					__atomic_store_n(jump_rw, l->orig_word, __ATOMIC_RELEASE);
+					j->icache_dirty = true;
+				}
+				patch_far_auipc_jalr(stub_rw, sdelta, &j->icache_dirty);
 				l->meta |= C64_LINK_PATCHED;
 				return;
 			}
 		}
 	}
 	if (l->meta & C64_LINK_PATCHED) {
-		__atomic_store_n(jump_rw, l->orig_word, __ATOMIC_RELEASE);
-		j->icache_dirty = true;
+		if (is_in_place && l->jump_off + 8u <= ar->code_bytes) {
+			restore_cell_load(jump_rw, (const uint8_t *)jump_rx, l, &j->icache_dirty);
+		} else {
+			if (__atomic_load_n(jump_rw, __ATOMIC_RELAXED) != l->orig_word) {
+				__atomic_store_n(jump_rw, l->orig_word, __ATOMIC_RELEASE);
+				j->icache_dirty = true;
+			}
+			if (stub_rw)
+				restore_cell_load(stub_rw, (const uint8_t *)stub_rx, l, &j->icache_dirty);
+		}
 		l->meta &= ~C64_LINK_PATCHED;
 	}
 #else
 	(void)j;
 	(void)l;
 	(void)target;
+#endif
+}
+
+void c64_link_patch_pic_mega(c64_jit *j, c64_bound_link *l) {
+#if C64_NATIVE
+	if (!j || !l || !(l->meta & C64_LINK_IS_PIC))
+		return;
+	l->orig_word = 1u;
+	if (l->arena_id == C64_LINK_NO_ARENA || l->admit_delta <= 0 || (l->admit_delta & 1) ||
+		c64_icache_syscall_blocked() || !c64_icache_patch_coherent())
+		return;
+	c64_rx_arena *ar = j->arena_slots[l->arena_id];
+	if (!ar || !ar->rw || (l->jump_off & 3u) || l->jump_off + 4u > ar->code_bytes)
+		return;
+	uint32_t *rw = (uint32_t *)(void *)(ar->rw + l->jump_off);
+	uint32_t jw = rv_j(0, l->admit_delta);
+	if (__atomic_load_n(rw, __ATOMIC_RELAXED) != jw) {
+		__atomic_store_n(rw, jw, __ATOMIC_RELEASE);
+		j->icache_dirty = true;
+	}
+#else
+	(void)j;
+	(void)l;
 #endif
 }
 
@@ -330,8 +437,11 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
 		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
-	uint16_t comp[C64_CODE_WORDS];
 	bool use_rvc = off_map != nullptr && rv_rvc_enabled();
+	size_t cmark = 0;
+	uint16_t *comp = use_rvc ? c64_host_scratch_push((size_t)a->word_count * sizeof(*comp), &cmark) : nullptr;
+	if (use_rvc && !comp)
+		return C64_ERR_NOMEM;
 	size_t raw_n = (size_t)a->word_count * 4u;
 	size_t n = use_rvc ? (size_t)c64_rvc_plan_artifact(a, true, comp, off_map) : raw_n;
 	const uint16_t *omap = use_rvc ? off_map : nullptr;
@@ -355,12 +465,15 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 				need_links = a->link_count;
 			if (need_links > 128u)
 				need_links = 128u;
-			s = c64_arena_new_slab(j, need_code, need_links);
+			s = c64_arena_new_slab(j, need_code, need_links, a->is_baseline);
 		}
 		if (!s)
 			s = c64_slab_alloc_single(batch, batch ? j->batch_cap : 1u, n);
-		if (!s)
+		if (!s) {
+			if (comp)
+				c64_host_scratch_pop(comp, cmark);
 			return C64_ERR_NOMEM;
+		}
 		s->batched = batch && cap > 1;
 		if (batch)
 			j->building = s;
@@ -429,6 +542,8 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 				memcpy(cold_rw, (const uint8_t *)a->words + hot_n, cold_n);
 		}
 	}
+	if (comp)
+		c64_host_scratch_pop(comp, cmark);
 	for (uint32_t i = 0; st == C64_OK && i < a->reloc_count; ++i) {
 		const c64_reloc *r = &a->relocs[i];
 		uint32_t w;
@@ -464,15 +579,22 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 							? (uint8_t *)j->trampoline.base + j->ras_offset +
 								(is_call ? RV_PIC_CALL_EMPTY : 0)
 							: nullptr;
+			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
+			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
+			int16_t mega_delta = 0;
+			if (l.check > l.address && m_check > m_addr && m_check - m_addr <= 32766u &&
+				!((m_check - m_addr) & 1u))
+				mega_delta = (int16_t)(m_check - m_addr);
 			*cell = (c64_bound_link){.count = ar_id == C64_LINK_NO_ARENA ? 8u : 0u,
 									.entry = empty,
 									.pc = 1,
 									.fixed_entry = empty,
 									.miss = (void *)(uintptr_t)1,
+									.jump_off = (uint32_t)((uintptr_t)anchor_rx - (uintptr_t)code_origin),
+									.orig_word = ar_id == C64_LINK_NO_ARENA ? 1u : 0u,
 									.arena_id = ar_id,
+									.admit_delta = mega_delta,
 									.meta = C64_LINK_IS_PIC | (is_call ? C64_LINK_IS_CALL : 0u)};
-			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
-			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
 			int low = (int)((delta + 2048) & 4095) - 2048;
 			unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;

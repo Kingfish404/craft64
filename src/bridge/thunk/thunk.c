@@ -162,6 +162,28 @@ static const sym_kind_map libc_syms[] = {
 	{"__gettimeofday", C64_LIBC_GETTIMEOFDAY},
 	{"clock_getres", C64_LIBC_CLOCK_GETRES},
 	{"__clock_getres", C64_LIBC_CLOCK_GETRES},
+	{"malloc", C64_LIBC_MALLOC},
+	{"__libc_malloc", C64_LIBC_MALLOC},
+	{"free", C64_LIBC_FREE},
+	{"__libc_free", C64_LIBC_FREE},
+	{"cfree", C64_LIBC_FREE},
+	{"calloc", C64_LIBC_CALLOC},
+	{"__libc_calloc", C64_LIBC_CALLOC},
+	{"realloc", C64_LIBC_REALLOC},
+	{"__libc_realloc", C64_LIBC_REALLOC},
+	{"reallocarray", C64_LIBC_REALLOCARRAY},
+	{"__libc_reallocarray", C64_LIBC_REALLOCARRAY},
+	{"malloc_usable_size", C64_LIBC_MALLOC_USABLE_SIZE},
+	{"_Znwm", C64_LIBC_OP_NEW},
+	{"_Znam", C64_LIBC_OP_NEW},
+	{"_ZnwmRKSt9nothrow_t", C64_LIBC_OP_NEW_NOTHROW},
+	{"_ZnamRKSt9nothrow_t", C64_LIBC_OP_NEW_NOTHROW},
+	{"_ZdlPv", C64_LIBC_FREE},
+	{"_ZdlPvm", C64_LIBC_FREE},
+	{"_ZdaPv", C64_LIBC_FREE},
+	{"_ZdaPvm", C64_LIBC_FREE},
+	{"_ZdlPvRKSt9nothrow_t", C64_LIBC_FREE},
+	{"_ZdaPvRKSt9nothrow_t", C64_LIBC_FREE},
 };
 
 static const sym_kind_map libm_syms[] = {
@@ -255,7 +277,8 @@ static const sym_kind_map libm_syms[] = {
 
 static bool libc_soname(const char *name) {
 	return !strncmp(name, "libc.so", 7) || !strncmp(name, "libc-", 5) ||
-			!strncmp(name, "librt.so", 8) || !strncmp(name, "librt-", 6);
+			!strncmp(name, "librt.so", 8) || !strncmp(name, "librt-", 6) ||
+			!strncmp(name, "libstdc++.so", 12);
 }
 
 static bool math_soname(const char *name) {
@@ -348,9 +371,15 @@ static unsigned slot_lower_bound(const c64_libc_slot *slots, unsigned count, uin
 	return lo;
 }
 
+static void c64_vm_on_destroy(c64_vm *vm) {
+	c64_gmalloc_destroy(vm);
+	c64_host_thunk_vm_cleanup(vm);
+}
+
 static void c64_vm_clone_libc_thunks(const c64_vm *src, c64_vm *dst) {
 	if (!src || !dst)
 		return;
+	c64_gmalloc_clone(src, dst);
 	pthread_mutex_lock(&thunk_lock);
 	unsigned count = __atomic_load_n(&src->libc_thunk_count, __ATOMIC_ACQUIRE);
 	if (count && src->libc_thunks) {
@@ -374,8 +403,10 @@ static const c64_thunk_hooks default_thunk_hooks = {
 	.native_libc = c64_native_libc_thunk,
 	.native_libm_table = c64_native_libm_fast_table,
 	.dispatch_host = c64_host_thunk_dispatch,
-	.on_vm_destroy = c64_host_thunk_vm_cleanup,
+	.on_vm_destroy = c64_vm_on_destroy,
 	.clone_thunks = c64_vm_clone_libc_thunks,
+	.gmalloc_grow = c64_gmalloc_grow,
+	.gmalloc_prepare = c64_gmalloc_prepare,
 };
 
 static void register_slot(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc) {
@@ -679,6 +710,8 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 			size_t want = str_sz - val < sizeof(soname) - 1 ? (size_t)(str_sz - val)
 															: sizeof(soname) - 1;
 			if (pread_full(fd, soname, want, str_off + val)) {
+				if (strstr(soname, "malloc") || strstr(soname, "asan") || strstr(soname, "tsan"))
+					vm->custom_malloc = true;
 				is_libc = libc_soname(soname);
 				is_libm = math_soname(soname);
 				if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
@@ -974,8 +1007,10 @@ void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size) {
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc) {
 	if (is_ifunc)
 		*is_ifunc = false;
-	unsigned count = vm ? __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) : 0;
-	if (!count || !thunk_bloom_maybe(vm, pc))
+	if (!vm || !thunk_bloom_maybe(vm, pc))
+		return C64_LIBC_NONE;
+	unsigned count = __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE);
+	if (!count)
 		return C64_LIBC_NONE;
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	if (threaded) {

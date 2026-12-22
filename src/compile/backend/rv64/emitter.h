@@ -66,7 +66,7 @@ typedef struct {
 	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, nx_in_a0_at, nx_in_a3_at;
 	bool has_fp_flags;
 	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
-	uint32_t cold_ret_off, cold_guard_off;
+	uint32_t cold_ret_off, cold_guard_off, cold_bare_ret_off;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
 	int loop_flag_delta, const_mem_disp;
@@ -83,6 +83,14 @@ typedef struct {
 		uint32_t dispatch, admit, ready, kind, local, budget_miss, flag_op;
 		bool has_budget_miss;
 	} edge_path[C64_LINKS];
+	struct {
+		uint32_t push, full, mismatch, ret_miss;
+		bool active, has_ret_miss;
+	} call_cold;
+	struct {
+		uint32_t hit, mega, refill, probe, resume, miss, irq_miss, kind;
+		bool active, has_probe, has_irq_miss, call;
+	} pic_cold;
 	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
 	c64_status status;
 	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, pass1_guards,
@@ -93,29 +101,17 @@ typedef struct {
 	c64_condition pred_cond;
 	unsigned tramp_count;
 	uint16_t fault_zext_count, dead_const_count;
+	uint32_t sp_safe_write, sp_safe_write2;
+	unsigned sp_cold_count;
+	bool sp_guard_writes;
 	bool has_deferred_flags;
 	/* Per guest origin, zero means no indexed address proof. Otherwise
 		the value is the permitted RVV element width in bytes. */
 	uint8_t vec_indexed[C64_BLOCK_INSNS];
 	uint8_t vec_q_elem[C64_BLOCK_INSNS];
 	bool q_range_ok[C64_BLOCK_INSNS];
-	/* Arrays have per-block extents. Last uses, upper bits, exits, side exits
-		and cold records are initialized by their producers. */
-	uint8_t instrumentation[C64_CODE_WORDS];
-	uint16_t fault_zext_ops[RV_SPARSE_FAULT_OPS], dead_const_ops[RV_SPARSE_FAULT_OPS];
-	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
-	struct rv_side_exit {
-		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
-		uint64_t target;
-		uint32_t f_dirty, f_double;
-		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
-		bool defer_in_stub, fallback_nzcv, flush_fflags, flush_vxsat, fcmp_materialize, fcmp_zero;
-	} side[RV_SIDE_LIMIT];
-	uint32_t origin_pc[C64_BLOCK_INSNS];
-	uint32_t diamond_checked[C64_BLOCK_INSNS];
-	uint16_t diamond_dst[RV_VALUES];
-	bool diamond_join[C64_BLOCK_INSNS];
-	bool diamond_fpcr[C64_BLOCK_INSNS];
+	/* Dynamic per-block scratch pointers (packed to u->count / u->values for L1D locality). */
+	uint8_t *instrumentation;
 	struct rv_vec_cold {
 		uint32_t origin, deopt[8], deopt_count, fail[8], fail_count, q_dirty;
 		uint32_t fp_branch, fp_resume;
@@ -129,30 +125,49 @@ typedef struct {
 		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
 		bool sync_exit, flush_fflags, flush_vxsat, defer_flag, saved_nx, replay_fail;
 		bool has_hi_tlb, hi_tlb_write, hi_tlb_keep_t0, fcmp_materialize, fcmp_zero;
-	} vec_cold[C64_BLOCK_INSNS];
-	uint16_t sve_p_checked[8];
-	uint32_t last[RV_VALUES], uses[RV_VALUES];
+	} *vec_cold;
+	uint32_t *last, *uses;
 	struct rv_pattern {
 		rv_scalar_op op;
 		c64_value a, b;
 		unsigned immediate;
 		bool valid;
-	} patterns[RV_VALUES];
+	} *patterns;
 	struct rv_sel_fold {
 		c64_value base, delta;
 		uint8_t op, invert;
-	} sel_fold[RV_VALUES];
-	c64_value address_base[RV_VALUES];
-	int16_t displacement[RV_VALUES];
-	bool canonical_import[RV_VALUES], low_only[RV_VALUES], dead_write[RV_VALUES],
-		word_store[RV_VALUES];
-	bool aligned[RV_VALUES], signed_load[RV_VALUES], dead_flags[RV_VALUES], guarded[RV_VALUES],
-		omit[RV_VALUES], checked_val[RV_VALUES], preloaded_import[RV_VALUES];
-	int32_t side_flag[RV_VALUES], ccmp_flag[RV_VALUES];
+	} *sel_fold;
+	c64_value *address_base;
+	int16_t *displacement;
+	bool *canonical_import, *low_only, *dead_write, *word_store;
+	bool *aligned, *signed_load, *dead_flags, *guarded, *omit, *checked_val, *preloaded_import;
+	int32_t *side_flag, *ccmp_flag;
+	uint16_t *fault_zext_end, *dead_const_end, *diamond_dst;
+	uint8_t *flag_mode;
+	c64_upper *upper;
+	int *locations;
+	uint32_t *exits;
+	/* Uninitialized tail: initialized on demand by producers. */
+	uint16_t fault_zext_ops[RV_SPARSE_FAULT_OPS], dead_const_ops[RV_SPARSE_FAULT_OPS];
+	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
+	struct {
+		uint32_t branch, tramp, op, origin;
+		uint32_t q_dirty, f_dirty, f_double;
+		bool flush_fflags, flush_vxsat;
+	} sp_cold[8];
+	struct rv_side_exit {
+		uint32_t op, origin, branch, tramp, flag_op, q_dirty, diamond_origin;
+		uint64_t target;
+		uint32_t f_dirty, f_double;
+		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
+		bool defer_in_stub, fallback_nzcv, flush_fflags, flush_vxsat, fcmp_materialize, fcmp_zero;
+	} side[RV_SIDE_LIMIT];
+	uint32_t origin_pc[C64_BLOCK_INSNS];
+	uint32_t diamond_checked[C64_BLOCK_INSNS];
+	bool diamond_join[C64_BLOCK_INSNS];
+	bool diamond_fpcr[C64_BLOCK_INSNS];
 	int32_t simd_flag[C64_BLOCK_INSNS];
-	uint16_t fault_zext_end[RV_VALUES];
-	uint16_t dead_const_end[RV_VALUES];
-	uint8_t flag_mode[RV_VALUES];
+	uint16_t sve_p_checked[8];
 	struct rv_cold_access {
 		uint32_t op, point, fault, resume, commit, bail, misalign, pair_second, slow[4];
 		uint32_t q_dirty, q_loaded;
@@ -162,9 +177,6 @@ typedef struct {
 		uint32_t vset_word;
 		bool flush_fflags, flush_vxsat;
 	} cold[C64_FAULTS];
-	c64_upper upper[RV_VALUES];
-	int locations[RV_VALUES];
-	uint32_t exits[C64_RELOCS];
 } rv_emitter;
 
 static inline unsigned rv_ctx(const rv_emitter *e) {
@@ -183,6 +195,7 @@ static inline bool rv_no_budget_count(const rv_emitter *e) {
 	return e->chain && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !e->art->key.exact;
 }
 void rv_vector_emit(rv_emitter *e, unsigned origin);
+bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_write_gpr);
 bool rv_v_crypto_native(const c64_helper *h, unsigned flags);
 void rv_vector_flush(rv_emitter *e);
 void rv_vector_pin(rv_emitter *e, uint32_t mask, uint32_t ro_mask);
@@ -199,6 +212,8 @@ void rv_vector_cold(rv_emitter *e);
 void rv_measure(rv_emitter *e);
 void rv_count(rv_emitter *e, int offset);
 void rv_adjust_count(rv_emitter *e, int offset, int delta);
+rv_emitter *rv_emitter_alloc(const c64_ir *u, c64_artifact *a, size_t *mark);
+void rv_emitter_free(rv_emitter *e, size_t mark);
 void rv_capsule_plan(rv_emitter *e, const c64_ir *u);
 void rv_capsule_transfer(rv_emitter *e, bool enter);
 void rv_capsule_exit(rv_emitter *e, uint32_t dirty_mask);
@@ -208,6 +223,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u);
 void rv_defer_flags(rv_emitter *e, const c64_ir_op *p);
 void rv_resolve_entry_flags(rv_emitter *e);
 void rv_link_stubs(rv_emitter *e);
+void rv_tail_cold(rv_emitter *e);
 void rv_tail_leave(rv_emitter *e, unsigned kind, bool known, uint64_t pc);
 void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool call);
 unsigned rv_tail_compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition cond, bool load,

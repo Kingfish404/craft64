@@ -110,7 +110,12 @@ void rv_predicate(rv_emitter *e, c64_condition cond) {
 	}
 	uint32_t done = rv_edge(e, rv_j(0, 0));
 	rv_bind(e, other, rv_offset(e));
-	resolve_call(e);
+	if (e->chain) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
+		rv_put(e, rv_i(RV_JALR, R_T0, 0, R_T0, RV_RESOLVE_FLAGS));
+	} else {
+		resolve_call(e);
+	}
 	rv_bind(e, known, rv_offset(e));
 	packed_predicate(e, cond);
 	rv_bind(e, done, rv_offset(e));
@@ -406,6 +411,11 @@ void rv_resolve_entry_flags(rv_emitter *e) {
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
 	rv_addi(e, R_T0, R_T0, -RV_FLAGS_PACKED);
 	uint32_t ready = rv_edge(e, rv_b(0, R_T0, 0, 0));
-	resolve_call(e);
+	if (e->chain) {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
+		rv_put(e, rv_i(RV_JALR, R_T0, 0, R_T0, RV_RESOLVE_FLAGS));
+	} else {
+		resolve_call(e);
+	}
 	rv_bind(e, ready, rv_offset(e));
 }

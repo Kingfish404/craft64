@@ -26,12 +26,13 @@ enum {
 	C64_DEAD_TAKEN = 512,
 	C64_DEAD_NEXT = 1024,
 	C64_DEAD_SIDE_SHIFT = 16,
-	C64_DEAD_SIDE_MAX = 5,
+	C64_DEAD_SIDE_MAX = 4,
+	C64_SINGLE_PIC = 0x00100000u,
 	C64_FAST_FP = 0x00200000u,
 	C64_ZVFH = 0x00400000u,
 	C64_ZFH = 0x00800000u,
 	C64_DEAD_INT_SIDES = 0x01000000u,
-	C64_DEAD_SIDE_MASK = 0x011f0000u
+	C64_DEAD_SIDE_MASK = 0x010f0000u
 };
 
 #define C64_ZVCRYPTO 0x80000000u
@@ -42,9 +43,9 @@ enum {
 	(unsigned)C64_INDEX_GUARD | (unsigned)C64_WIDE_APERTURE | (unsigned)C64_STRICT_ALIGN)
 #define C64_MODE_MASK \
 	(511u | (unsigned)C64_OPEN_BUDGET | (unsigned)C64_RVV | (unsigned)C64_FAST_STORES | \
-	(unsigned)C64_FAST_LUI_MEM | (unsigned)C64_ASYNC_IRQ | (unsigned)C64_FAST_FP | \
-	(unsigned)C64_FP_FZ | (unsigned)C64_WIDE_APERTURE | (unsigned)C64_STRICT_ALIGN | \
-	(unsigned)C64_HI_VA | C64_EXT_ISA)
+	(unsigned)C64_FAST_LUI_MEM | (unsigned)C64_ASYNC_IRQ | (unsigned)C64_SINGLE_PIC | \
+	(unsigned)C64_FAST_FP | (unsigned)C64_FP_FZ | (unsigned)C64_WIDE_APERTURE | \
+	(unsigned)C64_STRICT_ALIGN | (unsigned)C64_HI_VA | C64_EXT_ISA)
 static_assert(((unsigned)C64_MODE_MASK & (unsigned)C64_DEAD_SIDE_MASK) == 0);
 
 #endif

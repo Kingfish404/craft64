@@ -1259,8 +1259,9 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		if (!vk_env || strcmp(vk_env, "1") != 0)
 			return false;
 	}
-	void *handle = lib->host_names ? open_host_lib(lib) : nullptr;
-	if (lib->host_names && !handle)
+	bool in_process = !lib->host_names || !lib->host_names[0] || !lib->host_names[0][0];
+	void *handle = in_process ? nullptr : open_host_lib(lib);
+	if (!in_process && !handle)
 		return false;
 	uint8_t lib_gl_gate = 0u;
 	if (!strncmp(lib->soname_prefix, "libGLESv2.so", 12) ||
@@ -1327,7 +1328,9 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 				bool obs = (lib->syms[i].flags & C64_HOST_OBSERVER) != 0;
 				if (lib_gl_gate == 2u && !obs && !strncmp(name, "glX", 3))
 					break;
-				void *hsym = obs ? (void *)(uintptr_t)1 : (handle ? c64_dlsym(handle, name) : nullptr);
+				void *hsym = (obs || (in_process && lib->syms[i].custom))
+								? (void *)(uintptr_t)1
+								: (handle ? c64_dlsym(handle, name) : nullptr);
 				if (!hsym && egl_gpa)
 					hsym = egl_gpa(name);
 				if (!hsym)

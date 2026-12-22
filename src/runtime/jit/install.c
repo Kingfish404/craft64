@@ -1,3 +1,4 @@
+#include "core/base/arena.h"
 #include "runtime/jit/jit.h"
 #include <string.h>
 
@@ -27,8 +28,9 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 	if (r->key.mapping_epoch != e->vm->mapping_epoch ||
 		r->key.generation != c64_vm_page_generation(e->vm, r->key.pc.value) ||
 		r->key.exact != e->jit->exact || (r->key.flags & mode_mask) != (e->jit->flags & mode_mask) ||
-		memcmp(r->key.profile.bytes, e->jit->profile.bytes, 32) ||
-		memcmp(r->key.image.bytes, e->jit->image.bytes, 32) ||
+		((!locally_compiled || check_source) &&
+		(memcmp(r->key.profile.bytes, e->jit->profile.bytes, 32) ||
+		memcmp(r->key.image.bytes, e->jit->image.bytes, 32))) ||
 		(check_source &&
 		(locally_compiled
 				? (a->key.abi != r->key.abi || a->key.exact != r->key.exact ||
@@ -38,26 +40,33 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 				: (c64_block_identity(&r->key, &expected) != C64_OK ||
 				memcmp(a->identity.bytes, expected.bytes, 32) != 0))))
 		return C64_ERR_FORMAT;
-	c64_guest_pc pc = r->key.pc;
-	uint64_t p0 = pc.value / C64_PAGE_SIZE;
 	int8_t page2_delta = 0;
-	uint64_t lr = 0;
-	for (uint32_t i = 0; i < r->key.count; ++i) {
-		uint32_t word = r->key.source[i];
-		if (check_source) {
-			uint32_t fetched = 0;
-			if (c64_vm_fetch(e->vm, pc.value, &fetched, nullptr) != C64_OK || fetched != word)
-				return C64_ERR_FORMAT;
+	if (!check_source && r->page2_known) {
+		page2_delta = r->page2_delta;
+	} else {
+		c64_guest_pc pc = r->key.pc;
+		uint64_t p0 = pc.value / C64_PAGE_SIZE;
+		uint64_t lr = 0;
+		for (uint32_t i = 0; i < r->key.count; ++i) {
+			uint32_t word = r->key.source[i];
+			if (check_source) {
+				uint32_t fetched = 0;
+				if (c64_vm_fetch(e->vm, pc.value, &fetched, nullptr) != C64_OK || fetched != word)
+					return C64_ERR_FORMAT;
+			}
+			uint64_t pg = pc.value / C64_PAGE_SIZE;
+			if (pg != p0) {
+				int64_t delta = (int64_t)pg - (int64_t)p0;
+				if (delta == 1 || delta == -1)
+					page2_delta = (int8_t)delta;
+			}
+			pc = c64_trace_step(pc, word, &lr);
 		}
-		uint64_t pg = pc.value / C64_PAGE_SIZE;
-		if (pg != p0) {
-			int64_t delta = (int64_t)pg - (int64_t)p0;
-			if (delta == 1 || delta == -1)
-				page2_delta = (int8_t)delta;
-		}
-		pc = c64_trace_step(pc, word, &lr);
 	}
-	uint16_t off_map[C64_CODE_WORDS + 1];
+	size_t omark = 0;
+	uint16_t *off_map = c64_host_scratch_push(((size_t)a->word_count + 1u) * sizeof(*off_map), &omark);
+	if (!off_map)
+		return C64_ERR_NOMEM;
 	bool compressed = false;
 	c64_status st = c64_publish_links_mapped(a, e->jit, locally_compiled, &block->rx, off_map, &compressed);
 	if (st == C64_OK) {
@@ -66,17 +75,24 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 			block->key = c64_block_meta_from_key(&r->key);
 			bool kills = a->kills_entry_flags;
 			if (!kills && !e->jit->exact && !r->libc_thunk) {
-				bool allow_mem = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
-				c64_cfg_node dn = {0};
-				c64_jit_discover_ex(r, &dn, allow_mem);
-				kills = dn.kills_flags;
+				if (r->kills_flags_known) {
+					kills = r->kills_flags;
+				} else {
+					bool allow_mem = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
+					c64_cfg_node dn = {0};
+					c64_jit_discover_ex(r, &dn, allow_mem);
+					kills = dn.kills_flags;
+				}
 			}
 			block->kills_flags = kills;
-			block->libc_thunk = r->libc_thunk;
+			block->libc_thunk = r->libc_thunk & 0x7fffu;
+			block->baseline = a->is_baseline ? 1u : 0u;
 			block->page2_delta = page2_delta;
 		} else
 			c64_unpublish(&block->rx);
 	}
+	if (off_map)
+		c64_host_scratch_pop(off_map, omark);
 	return st;
 }
 

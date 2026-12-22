@@ -52,6 +52,7 @@ c64_status c64_artifact_check_layout(const c64_artifact *a) {
 		((k->flags & C64_OPEN_BUDGET) && !(k->flags & C64_CHAIN)) ||
 		((k->flags & C64_ASYNC_IRQ) &&
 		(!(k->flags & C64_CHAIN) || (k->flags & C64_OPEN_BUDGET) || k->exact)) ||
+		((k->flags & C64_SINGLE_PIC) && (!(k->flags & C64_ASYNC_IRQ) || k->exact)) ||
 		((k->flags & C64_FAST_STORES) && !(k->flags & C64_CHAIN)) ||
 		((k->flags & C64_HI_VA) && (!(k->flags & C64_CHAIN) || k->exact)) ||
 		((k->flags & C64_FP_FZ) && (!(k->flags & C64_CHAIN) || k->exact)) ||
@@ -72,7 +73,9 @@ c64_status c64_artifact_check_layout(const c64_artifact *a) {
 		if (l.target.value == UINT64_MAX) {
 			if (!(k->flags & C64_CHAIN) || !(k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES)) ||
 				k->exact || ((l.address | l.check | l.jump) & 3) || l.address != l.jump ||
-				l.jump != l.check || l.address / 4 + 1 >= a->word_count ||
+				l.check < l.address || l.check / 4 >= a->word_count ||
+				(a->cold_offset && l.check >= a->cold_offset) ||
+				l.address / 4 + 1 >= a->word_count ||
 				a->words[l.address / 4] != rv_u(RV_AUIPC, R_T1, 0) ||
 				a->words[l.address / 4 + 1] != rv_i(RV_IMM, R_T1, 0, R_T1, 0))
 				return C64_ERR_FORMAT;

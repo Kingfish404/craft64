@@ -113,13 +113,13 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 	bool a0_reuse =
 		e->chain &&
 		(p->tag == C64_IR_WRITE ||
+		(p->tag == C64_IR_SIDE_EXIT && p->mode != 0 && !e->diamond_dst[op_idx]) ||
 		(p->tag >= C64_IR_ADD && p->tag <= C64_IR_XOR) ||
 		(p->tag >= C64_IR_LSL && p->tag <= C64_IR_ASR) ||
 		(p->tag == C64_IR_ROR && rv_has(e, C64_ZBB)) ||
 		p->tag == C64_IR_EXTEND ||
-		(p->tag == C64_IR_LOAD && rv_has(e, C64_DIRECT_VA) && !e->unit->vector_prefix &&
-			!e->art->key.exact && !rv_has(e, C64_BIASED) && e->guarded[op_idx] &&
-			!e->displacement[op_idx]));
+		((p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE) && rv_has(e, C64_DIRECT_VA) &&
+			!e->art->key.exact && !rv_has(e, C64_BIASED) && !e->displacement[op_idx]));
 	if (!a0_reuse)
 		e->a0_val = 0;
 	unsigned rd = p->dst && e->locations[p->dst - 1] > 0 ? (unsigned)e->locations[p->dst - 1] : R_A0;
@@ -272,6 +272,11 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 					(wd->tag == C64_IR_CONST && wd->imm < rv_aperture(e)))
 					e->checked_gpr |= UINT32_C(1) << p->reg;
 			}
+			if (p->reg == 31) {
+				uint32_t widx1 = (uint32_t)(p - e->unit->ops) + 1u;
+				if (e->sp_safe_write == widx1 || e->sp_safe_write2 == widx1)
+					e->checked_gpr |= UINT32_C(1) << 31;
+			}
 			if (r) {
 				if (const_write) {
 					uint64_t cval = e->unit->ops[e->unit->definitions[p->a - 1]].imm;
@@ -381,7 +386,51 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 			rv_extend(e, rd, result, 32, false);
 			result = rd;
 		}
-		rv_output(e, p->dst, result);
+		bool skip_spill = false;
+		if (e->chain && e->locations[p->dst - 1] < 0 && result == R_A0 &&
+			e->uses[p->dst - 1] == 1 && !e->art->key.exact) {
+			const c64_ir *u = e->unit;
+			uint32_t last_use = e->last[p->dst - 1];
+			if (last_use > op_idx && last_use < u->count) {
+				uint32_t nxt = (uint32_t)op_idx + 1u;
+				while (nxt < last_use) {
+					const c64_ir_op *q = &u->ops[nxt];
+					if (e->dead_write[nxt] || e->dead_flags[nxt] ||
+						(q->dst && e->omit[q->dst - 1]) ||
+						(q->tag == C64_IR_CONST && !e->locations[q->dst - 1])) {
+						++nxt;
+						continue;
+					}
+					break;
+				}
+				if (nxt == last_use) {
+					const c64_ir_op *q = &u->ops[nxt];
+					bool ok_tag = q->tag == C64_IR_WRITE ||
+								(q->tag >= C64_IR_ADD && q->tag <= C64_IR_XOR) ||
+								(q->tag >= C64_IR_LSL && q->tag <= C64_IR_ASR) ||
+								(q->tag == C64_IR_ROR && rv_has(e, C64_ZBB)) ||
+								(q->tag == C64_IR_EXTEND && e->locations[q->dst - 1] >= 0) ||
+								(q->tag == C64_IR_SIDE_EXIT && q->mode != 0 && !e->diamond_dst[nxt]);
+					bool store_orig = q->origin != p->origin &&
+									(c64_opcode_metadata(u->origins[p->origin].opcode)->effects &
+										C64_EFFECT_WRITE) != 0;
+					if (ok_tag && !store_orig && !e->diamond_join[q->origin]) {
+						bool barrier = false;
+						for (uint32_t o = p->origin + 1u; o <= q->origin; ++o) {
+							if (e->diamond_join[o] ||
+								(u->vector_prefix && u->origins[o].opcode == C64_OP_SIMD)) {
+								barrier = true;
+								break;
+							}
+						}
+						if (!barrier)
+							skip_spill = true;
+					}
+				}
+			}
+		}
+		if (!skip_spill)
+			rv_output(e, p->dst, result);
 		if (e->chain && e->locations[p->dst - 1] < 0 && result == R_A0)
 			e->a0_val = p->dst;
 		else if (e->art->word_count != op_start)
@@ -424,6 +473,32 @@ static void terminate(rv_emitter *e, const c64_ir *u) {
 	rv_put(e, rv_s(RV_STORE, 3, R_CTX, R_A1, offsetof(c64_guest_context, pc)));
 }
 
+
+static void emit_sp_write_guard(rv_emitter *e, uint32_t op, uint32_t origin) {
+	if (e->sp_cold_count >= 8u) {
+		e->status = C64_ERR_CAPACITY;
+		return;
+	}
+	unsigned spr = e->art->host[31];
+	if (spr) {
+		rv_shift_i(e, R_T0, spr, rv_aperture_bits(e), C64_SHIFT_LSR);
+	} else {
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, rv_ctx(e), 31 * 8));
+		rv_shift_i(e, R_T0, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
+	}
+	e->sp_cold[e->sp_cold_count++] = (typeof(e->sp_cold[0])){
+		.branch = rv_edge(e, rv_b(1, R_T0, 0, 0)),
+		.tramp = UINT32_MAX,
+		.op = op,
+		.origin = origin,
+		.q_dirty = e->q_dirty,
+		.f_dirty = e->f_dirty,
+		.f_double = e->f_double,
+		.flush_fflags = e->fflags_pending || e->loop_defers_fflags,
+		.flush_vxsat = e->vxsat_pending || e->loop_defers_vxsat};
+	if (rv_has(e, C64_GUARD))
+		e->checked_gpr |= UINT32_C(1) << 31;
+}
 
 void rv_select(rv_emitter *e, const c64_ir *u) {
 	if (e->chain) {
@@ -501,9 +576,14 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
 					rv_classify_helper(u->origins[i].word, &h)) {
-					if (rv_atomic_form(&h, e->art->key.flags))
-						has_atomic = true;
-					else if (h.count && !h.load)
+					if (rv_atomic_form(&h, e->art->key.flags)) {
+						if (h.id == C64_H_LDXR || h.id == C64_H_LDAXR || h.id == C64_H_STXR ||
+							h.id == C64_H_STLXR || h.id == C64_H_LDXP || h.id == C64_H_STXP ||
+							h.id == C64_H_CLREX)
+							has_atomic = true;
+						else if (h.effects.write_state & C64_H_MEM)
+							++store_count;
+					} else if (h.count && !h.load)
 						++store_count;
 				}
 			}
@@ -569,15 +649,42 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					e->written_gpr = ~UINT32_C(0);
 					memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				}
+				uint32_t pop_wgpr = 0;
+				if (rv_try_vector_popcnt(e, &i, &pop_wgpr)) {
+					if (pop_wgpr) {
+						e->checked_gpr &= ~pop_wgpr;
+						e->aligned_bases &= ~pop_wgpr;
+						e->written_gpr |= pop_wgpr;
+						uint32_t wm = pop_wgpr;
+						while (wm) {
+							unsigned g = (unsigned)__builtin_ctz(wm);
+							wm &= wm - 1u;
+							e->gpr_val[g] = 0;
+						}
+					}
+					continue;
+				}
 				rv_vector_emit(e, i);
 				if (!classified || (h.effects.write_state & C64_H_NZCV))
 					e->fcmp_deferred = false;
+				if (e->sp_guard_writes && (!classified || (h.effects.write_gpr & (UINT32_C(1) << 31))))
+					emit_sp_write_guard(e, op, i);
 				continue;
 			}
-			bool store = false, skipped_diamond = false;
+			bool store = false, skipped_diamond = false, wrote_sp = false;
 			while (op < u->count && u->ops[op].origin == i) {
+				uint32_t d_start = op;
 				if (rv_try_branchless_diamond(e, u, op, is_self_loop, &op, &i)) {
 					e->t0_hi_live = false;
+					memset(e->gpr_val, 0, sizeof(e->gpr_val));
+					if (e->sp_guard_writes) {
+						for (uint32_t k = d_start; k < op; ++k)
+							if (u->ops[k].tag == C64_IR_WRITE && !e->dead_write[k] &&
+								u->ops[k].reg == 31) {
+								emit_sp_write_guard(e, op, i);
+								break;
+							}
+					}
 					skipped_diamond = true;
 					break;
 				}
@@ -591,6 +698,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					rv_vector_flush(e);
 				}
 				store |= u->ops[op].tag == C64_IR_STORE;
+				wrote_sp |= u->ops[op].tag == C64_IR_WRITE && !e->dead_write[op] &&
+							u->ops[op].reg == 31;
 				operation(e, &u->ops[op++]);
 			}
 			if (skipped_diamond)
@@ -627,6 +736,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				rv_chain_return(e);
 				rv_bind(e, clean, rv_offset(e));
 			}
+			if (e->sp_guard_writes && wrote_sp)
+				emit_sp_write_guard(e, op, i);
 		}
 		if (u->vector_prefix) {
 			if (e->loop_q_pin || e->loop_q_ro || e->loop_f_pin || e->loop_f_ro ||
@@ -648,6 +759,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->t0_hi_live = false;
 		e->page_base_live = false;
 		e->loop_const_live = false;
+		memset(e->gpr_val, 0, sizeof(e->gpr_val));
 		rv_chain_tail(e, u);
 		rv_bind_diamonds(e);
 		uint32_t guard_p1 = UINT32_MAX, guard_p2 = UINT32_MAX, guard_fp = UINT32_MAX;
@@ -673,8 +785,33 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				guard_p2 = rv_edge(e, rv_j(0, 0));
 			}
 		}
+		for (unsigned k = 0; k < e->sp_cold_count; ++k) {
+			rv_bind(e, e->sp_cold[k].branch, rv_offset(e));
+			e->sp_cold[k].tramp = rv_edge(e, rv_j(0, 0));
+		}
 		rv_side_stubs(e);
 		rv_split_cold(e);
+		rv_tail_cold(e);
+		for (unsigned k = 0; k < e->sp_cold_count; ++k) {
+			rv_bind(e, e->sp_cold[k].tramp, rv_offset(e));
+			uint32_t sop = e->sp_cold[k].op, sorig = e->sp_cold[k].origin;
+			if (e->defer_mutation)
+				rv_addi(e, R_T4, R_T4, 1);
+			if (e->fused && (e->edge_flags || u->term.tag == C64_CONDITIONAL) &&
+				sop > e->flag_op)
+				rv_defer_flags(e, &u->ops[e->flag_op]);
+			rv_vector_cold_state(e, e->sp_cold[k].q_dirty, e->sp_cold[k].f_dirty,
+								e->sp_cold[k].f_double, e->sp_cold[k].flush_fflags,
+								e->sp_cold[k].flush_vxsat);
+			rv_fault_const_writes(e, sop);
+			rv_capsule_exit(e, rv_op_written_mask(e, sop));
+			if (!skip_t3)
+				rv_addi(e, R_T3, R_T3, (int)(u->instructions - sorig - 1));
+			rv_li(e, R_A1, u->origins[sorig].pc.value + 4);
+			rv_li(e, R_A2, u->entry.value);
+			rv_li(e, R_A0, C64_EXIT_BLOCK | (uint64_t)(sorig + 1) << 8);
+			rv_chain_return(e);
+		}
 		if (guards) {
 			uint32_t to_ret = UINT32_MAX;
 			if (guard_p2 != UINT32_MAX) {

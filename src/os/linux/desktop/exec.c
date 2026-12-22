@@ -354,6 +354,12 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
 	new_vm->prefer_64g_aperture = p->vm->prefer_64g_aperture;
 	new_vm->wall_clock = p->vm->wall_clock;
+	new_vm->anon_alloc = c64_desktop_gmalloc_alloc;
+	new_vm->anon_free = c64_desktop_gmalloc_free;
+	new_vm->anon_ctx = p;
+	for (size_t ei = 0; env && ei < env->count; ++ei)
+		if (env->v[ei] && !strncmp(env->v[ei], "LD_PRELOAD=", 11) && env->v[ei][11])
+			new_vm->custom_malloc = true;
 	__atomic_store_n(&new_vm->no_fault_sig, true, __ATOMIC_RELEASE);
 	unsigned old_va_flags = p->vm->direct.flags;
 	uintptr_t old_va_bias = p->vm->direct.bias;

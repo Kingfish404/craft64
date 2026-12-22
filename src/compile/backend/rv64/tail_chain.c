@@ -286,7 +286,13 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 			}
 			bool killed = c64_ir_flags_killed(u);
 			if (killed && u->vector_prefix) {
-				for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
+				uint32_t first_flag = u->ops[e->flag_op].origin;
+				for (uint32_t fi = 0; fi < u->count; ++fi)
+					if (u->ops[fi].tag == C64_IR_FLAGS || u->ops[fi].tag == C64_IR_LOGIC_FLAGS) {
+						first_flag = u->ops[fi].origin;
+						break;
+					}
+				for (uint32_t o = 0; o < first_flag; ++o)
 					if (u->origins[o].opcode == C64_OP_SIMD) {
 						c64_helper h;
 						bool pure_fast_fp =
@@ -354,8 +360,14 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 				bool loop_flags_killed = defer_after_loop && rv_has(e, C64_ASYNC_IRQ) &&
 										c64_ir_flags_killed(u) &&
 										rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN);
-				if (loop_flags_killed && u->vector_prefix)
-					for (uint32_t o = 0; o < u->ops[e->flag_op].origin; ++o)
+				if (loop_flags_killed && u->vector_prefix) {
+					uint32_t first_flag = u->ops[e->flag_op].origin;
+					for (uint32_t fi = 0; fi < u->count; ++fi)
+						if (u->ops[fi].tag == C64_IR_FLAGS || u->ops[fi].tag == C64_IR_LOGIC_FLAGS) {
+							first_flag = u->ops[fi].origin;
+							break;
+						}
+					for (uint32_t o = 0; o < first_flag; ++o)
 						if (u->origins[o].opcode == C64_OP_SIMD) {
 							c64_helper h;
 							bool pure_fast_fp =
@@ -370,6 +382,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 								break;
 							}
 						}
+				}
 				if (defer_after_loop && !loop_flags_killed)
 					rv_defer_flags(e, &u->ops[e->flag_op]);
 				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
@@ -752,6 +765,22 @@ void rv_cold_return_written(rv_emitter *e, uint64_t pc, bool is_guard, uint32_t 
 		return;
 	}
 	rv_capsule_exit(e, valid);
+	int64_t delta = (int64_t)(pc - e->unit->entry.value);
+	if (e->chain && !e->art->key.exact && e->art->cold_offset &&
+		delta >= -2048 && delta <= 2047 && e->art->reloc_count + 96u < C64_RELOCS) {
+		rv_addi(e, R_A1, 0, (int)delta);
+		if (is_guard)
+			rv_li(e, R_A0, C64_GUARD_EXIT);
+		if (e->cold_bare_ret_off) {
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), e->cold_bare_ret_off);
+			return;
+		}
+		e->cold_bare_ret_off = rv_offset(e);
+		rv_li(e, R_A2, e->unit->entry.value);
+		rv_alu(e, R_A1, 0, R_A1, R_A2, 0);
+		rv_chain_return(e);
+		return;
+	}
 	rv_li(e, R_A1, pc);
 	rv_li(e, R_A2, e->unit->entry.value);
 	if (is_guard)

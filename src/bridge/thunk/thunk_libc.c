@@ -18,8 +18,33 @@ static bool pages_readable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint
 	if (addr >= ap || n > ap - addr)
 		return false;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
+	if (first == last) {
+		uint8_t b = perm[first];
+		if (b & C64_PERM_READ) {
+			if (may_bus_out)
+				*may_bus_out = false;
+			return true;
+		}
+		if (allow_bus && (b & C64_PERM_MAY_BUS_READ)) {
+			if (may_bus_out)
+				*may_bus_out = true;
+			return true;
+		}
+		return false;
+	}
 	bool bus = false;
-	for (uint64_t p = first; p <= last; ++p) {
+	uint64_t p = first;
+	const uint64_t rmask = (uint64_t)C64_PERM_READ * UINT64_C(0x0101010101010101);
+	while (p + 7u <= last) {
+		uint64_t w;
+		memcpy(&w, perm + p, 8u);
+		if ((w & rmask) == rmask) {
+			p += 8u;
+			continue;
+		}
+		break;
+	}
+	for (; p <= last; ++p) {
 		uint8_t b = perm[p];
 		if (b & C64_PERM_READ)
 			continue;
@@ -41,11 +66,40 @@ static bool pages_writable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint
 	if (addr >= ap || n > ap - addr)
 		return false;
 	uint64_t first = addr >> 12, last = (addr + n - 1) >> 12;
+	const uint8_t rw_mask = C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC;
+	const uint8_t rw_want = C64_PERM_READ | C64_PERM_WRITE;
+	if (first == last) {
+		uint8_t b = perm[first];
+		if ((b & rw_mask) == rw_want) {
+			if (may_bus_out)
+				*may_bus_out = false;
+			return true;
+		}
+		if (allow_bus &&
+			(b & (C64_PERM_MAY_BUS_READ | C64_PERM_MAY_BUS_WRITE | C64_PERM_MAY_BUS_EXEC)) ==
+				(C64_PERM_MAY_BUS_READ | C64_PERM_MAY_BUS_WRITE)) {
+			if (may_bus_out)
+				*may_bus_out = true;
+			return true;
+		}
+		return false;
+	}
 	bool bus = false;
-	for (uint64_t p = first; p <= last; ++p) {
+	uint64_t p = first;
+	const uint64_t wmask = (uint64_t)rw_mask * UINT64_C(0x0101010101010101);
+	const uint64_t wwant = (uint64_t)rw_want * UINT64_C(0x0101010101010101);
+	while (p + 7u <= last) {
+		uint64_t w;
+		memcpy(&w, perm + p, 8u);
+		if ((w & wmask) == wwant) {
+			p += 8u;
+			continue;
+		}
+		break;
+	}
+	for (; p <= last; ++p) {
 		uint8_t b = perm[p];
-		if ((b & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC)) ==
-			(C64_PERM_READ | C64_PERM_WRITE))
+		if ((b & rw_mask) == rw_want)
 			continue;
 		if (allow_bus &&
 			(b & (C64_PERM_MAY_BUS_READ | C64_PERM_MAY_BUS_WRITE | C64_PERM_MAY_BUS_EXEC)) ==
@@ -140,8 +194,8 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 	}
 }
 
-uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, uint64_t x2,
-								uint64_t kind) {
+[[gnu::noinline]] static uint64_t thunk_libc_other(c64_native_frame *f, uint64_t x0, uint64_t x1,
+												uint64_t x2, uint64_t kind) {
 	if (kind >= C64_THUNK_HOST_BASE)
 		return c64_host_thunk_dispatch(f, (uint16_t)kind);
 	if (kind == C64_LIBC_STRCMP) {
@@ -488,4 +542,11 @@ uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, ui
 	default:
 		return c64_thunk_dispatch_string(f, vm, perm, bias, x0, x1, x2, (c64_libc_kind)kind);
 	}
+}
+
+uint64_t c64_native_libc_thunk(c64_native_frame *f, uint64_t x0, uint64_t x1, uint64_t x2,
+								uint64_t kind) {
+	if (__builtin_expect(kind >= C64_LIBC_MALLOC && kind <= C64_LIBC_OP_NEW_NOTHROW, 1))
+		return c64_thunk_dispatch_gmalloc(f, f->vm, x0, x1, x2, kind);
+	return thunk_libc_other(f, x0, x1, x2, kind);
 }

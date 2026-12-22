@@ -56,7 +56,8 @@ static void refill_pic(rv_emitter *e) {
 	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, jit)));
 	uint32_t no_jit = rv_edge(e, rv_b(0, R_T1, 0, 0));
 	rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_T1, offsetof(c64_jit_hot, pic_log_len)));
-	rv_put(e, rv_i(RV_IMM, R_A4, 3, R_A2, C64_PIC_LOG_CAP));
+	rv_li(e, R_A4, C64_PIC_LOG_CAP);
+	rv_alu(e, R_A4, 3, R_A2, R_A4, 0);
 	uint32_t full = rv_edge(e, rv_b(0, R_A4, 0, 0));
 	rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_T1, offsetof(c64_jit_hot, pic_log)));
 	uint32_t missing = rv_edge(e, rv_b(0, R_A4, 0, 0));
@@ -67,7 +68,7 @@ static void refill_pic(rv_emitter *e) {
 	uint32_t logged = rv_edge(e, rv_j(0, 0));
 	rv_bind(e, full, rv_offset(e));
 	rv_bind(e, missing, rv_offset(e));
-	rv_addi(e, R_A2, 0, C64_PIC_LOG_CAP + 1);
+	rv_li(e, R_A2, C64_PIC_LOG_CAP + 1);
 	rv_bind(e, logged, rv_offset(e));
 	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A2, offsetof(c64_jit_hot, pic_log_len)));
 	uint32_t first = rv_offset(e);
@@ -99,12 +100,134 @@ static void compact_shadow(rv_emitter *e) {
 	rv_addi(e, R_T1, R_SP, half - 16);
 	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
 	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_T1, 8));
+	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half + 8));
 	uint32_t copy = rv_offset(e);
 	rv_addi(e, R_T1, R_T1, -16);
 	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_T1, 0));
 	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_T1, 8));
+	rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, half + 8));
 	rv_bind(e, rv_edge(e, rv_b(1, R_T1, R_SP, 0)), copy);
 	rv_addi(e, R_SP, R_SP, half);
+	stub_return(e);
+}
+
+/* Leaf flag materializer: resolves deferred flag_kind/flag_left/flag_right into
+	ctx->nzcv and sets flag_kind = RV_FLAGS_PACKED.
+	Preserves all registers except t0 (return address). */
+static void resolve_flags(rv_emitter *e) {
+	rv_addi(e, R_SP, R_SP, -48);
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_T1, 0));
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_T2, 8));
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_A2, 16));
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_A3, 24));
+	rv_put(e, rv_s(RV_STORE, 3, R_SP, R_A4, 32));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
+	rv_addi(e, R_A4, R_T1, -RV_FLAGS_PACKED);
+	uint32_t already = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	uint32_t sub_w = rv_edge(e, rv_b(5, R_T1, 0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
+	rv_addi(e, R_A4, R_T1, -RV_FLAGS_SUB_X);
+	uint32_t sub_x = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_addi(e, R_A4, R_T1, -RV_FLAGS_ADD_X);
+	uint32_t add_x = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	rv_addi(e, R_A4, R_T1, -RV_FLAGS_ADD_W);
+	uint32_t add_w = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	/* RV_FLAGS_LOGIC_W or RV_FLAGS_LOGIC_X: N/Z from flag_left, C=V=0. */
+	rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+	rv_addi(e, R_A4, R_T1, -RV_FLAGS_LOGIC_W);
+	uint32_t logic_x = rv_edge(e, rv_b(1, R_A4, 0, 0));
+	rv_put(e, rv_i(RV_IMMW, R_A2, 0, R_A2, 0));
+	rv_bind(e, logic_x, rv_offset(e));
+	rv_shift_i(e, R_A3, R_A2, 63, C64_SHIFT_LSR);
+	rv_shift_i(e, R_A3, R_A3, 31, C64_SHIFT_LSL);
+	rv_put(e, rv_i(RV_IMM, R_A4, 3, R_A2, 1));
+	rv_shift_i(e, R_A4, R_A4, 30, C64_SHIFT_LSL);
+	rv_alu(e, R_A3, 6, R_A3, R_A4, 0);
+	uint32_t store_logic = rv_edge(e, rv_j(0, 0));
+	/* SUB_W: flag_kind >= 0 holds zext32(a), flag_right holds zext32(b). */
+	rv_bind(e, sub_w, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
+	rv_shift_i(e, R_T1, R_T1, 32, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T1, R_T1, 32, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T2, R_T2, 32, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_T2, 32, C64_SHIFT_LSR);
+	rv_put(e, rv_r(RV_OPW, R_A2, 0, R_T1, R_T2, 32));
+	rv_alu(e, R_A4, 3, R_T1, R_T2, 0);
+	rv_put(e, rv_i(RV_IMM, R_A4, 4, R_A4, 1));
+	rv_alu(e, R_A3, 4, R_T1, R_T2, 0);
+	rv_alu(e, R_T1, 4, R_T1, R_A2, 0);
+	rv_alu(e, R_A3, 7, R_A3, R_T1, 0);
+	rv_shift_i(e, R_A3, R_A3, 31, C64_SHIFT_LSR);
+	rv_put(e, rv_i(RV_IMM, R_A3, 7, R_A3, 1));
+	rv_shift_i(e, R_A3, R_A3, 28, C64_SHIFT_LSL);
+	uint32_t done_sub_w = rv_edge(e, rv_j(0, 0));
+	/* SUB_X */
+	rv_bind(e, sub_x, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+	rv_alu(e, R_A2, 0, R_T1, R_T2, 32);
+	rv_alu(e, R_A4, 3, R_T1, R_T2, 0);
+	rv_put(e, rv_i(RV_IMM, R_A4, 4, R_A4, 1));
+	rv_alu(e, R_A3, 4, R_T1, R_T2, 0);
+	rv_alu(e, R_T1, 4, R_T1, R_A2, 0);
+	rv_alu(e, R_A3, 7, R_A3, R_T1, 0);
+	rv_shift_i(e, R_A3, R_A3, 63, C64_SHIFT_LSR);
+	rv_shift_i(e, R_A3, R_A3, 28, C64_SHIFT_LSL);
+	uint32_t done_sub_x = rv_edge(e, rv_j(0, 0));
+	/* ADD_W */
+	rv_bind(e, add_w, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+	rv_shift_i(e, R_T1, R_T1, 32, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T1, R_T1, 32, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T2, R_T2, 32, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_T2, 32, C64_SHIFT_LSR);
+	rv_alu(e, R_A2, 0, R_T1, R_T2, 0);
+	rv_shift_i(e, R_A4, R_A2, 32, C64_SHIFT_LSR);
+	rv_put(e, rv_i(RV_IMMW, R_A2, 0, R_A2, 0));
+	rv_alu(e, R_A3, 4, R_T1, R_T2, 0);
+	rv_put(e, rv_i(RV_IMM, R_A3, 4, R_A3, -1));
+	rv_alu(e, R_T1, 4, R_T1, R_A2, 0);
+	rv_alu(e, R_A3, 7, R_A3, R_T1, 0);
+	rv_shift_i(e, R_A3, R_A3, 31, C64_SHIFT_LSR);
+	rv_put(e, rv_i(RV_IMM, R_A3, 7, R_A3, 1));
+	rv_shift_i(e, R_A3, R_A3, 28, C64_SHIFT_LSL);
+	uint32_t done_add_w = rv_edge(e, rv_j(0, 0));
+	/* ADD_X */
+	rv_bind(e, add_x, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+	rv_alu(e, R_A2, 0, R_T1, R_T2, 0);
+	rv_alu(e, R_A4, 3, R_A2, R_T1, 0);
+	rv_alu(e, R_A3, 4, R_T1, R_T2, 0);
+	rv_put(e, rv_i(RV_IMM, R_A3, 4, R_A3, -1));
+	rv_alu(e, R_T1, 4, R_T1, R_A2, 0);
+	rv_alu(e, R_A3, 7, R_A3, R_T1, 0);
+	rv_shift_i(e, R_A3, R_A3, 63, C64_SHIFT_LSR);
+	rv_shift_i(e, R_A3, R_A3, 28, C64_SHIFT_LSL);
+	/* Combine N, Z, C (a4) with V<<28 (a3) from sign-extended result in a2. */
+	uint32_t finish = rv_offset(e);
+	rv_bind(e, done_sub_w, finish);
+	rv_bind(e, done_sub_x, finish);
+	rv_bind(e, done_add_w, finish);
+	rv_shift_i(e, R_A4, R_A4, 29, C64_SHIFT_LSL);
+	rv_alu(e, R_A3, 6, R_A3, R_A4, 0);
+	rv_shift_i(e, R_A4, R_A2, 63, C64_SHIFT_LSR);
+	rv_shift_i(e, R_A4, R_A4, 31, C64_SHIFT_LSL);
+	rv_alu(e, R_A3, 6, R_A3, R_A4, 0);
+	rv_put(e, rv_i(RV_IMM, R_A4, 3, R_A2, 1));
+	rv_shift_i(e, R_A4, R_A4, 30, C64_SHIFT_LSL);
+	rv_alu(e, R_A3, 6, R_A3, R_A4, 0);
+	rv_bind(e, store_logic, rv_offset(e));
+	rv_put(e, rv_s(RV_STORE, 2, R_T6, R_A3, offsetof(c64_guest_context, nzcv)));
+	rv_addi(e, R_A4, 0, RV_FLAGS_PACKED);
+	rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A4, offsetof(c64_native_frame, flag_kind)));
+	rv_bind(e, already, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_SP, 0));
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_SP, 8));
+	rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_SP, 16));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_SP, 24));
+	rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_SP, 32));
+	rv_addi(e, R_SP, R_SP, 48);
 	stub_return(e);
 }
 
@@ -147,7 +270,10 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
 	/* Every generated block accesses the same slots via ras_exit. */
 	static_assert(RV_SHADOW_COMPACT == -12 && RV_CHAIN_REFILL == -8 && RV_CHAIN_PROBE == -4);
-	static_assert(RV_CHAIN_BOUNDED == -16 && RV_FAST_SYSCALL == -20 && RV_PIC_CALL_EMPTY == -24);
+	static_assert(RV_CHAIN_BOUNDED == -16 && RV_FAST_SYSCALL == -20 && RV_PIC_CALL_EMPTY == -24 &&
+				RV_RESOLVE_FLAGS == -28 && RV_CHAIN_LOOKUP == -32);
+	uint32_t lookup_fn = rv_edge(e, rv_j(0, 0));
+	uint32_t res_flags = rv_edge(e, rv_j(0, 0));
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0)); /* RV_PIC_CALL_EMPTY: return with a1==1 -> RAS mismatch */
 	uint32_t fast_sys = rv_edge(e, rv_j(0, 0));
 	uint32_t bounded = rv_edge(e, rv_j(0, 0));
@@ -218,7 +344,21 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_RA, 0));
 	rv_bind(e, probe, rv_offset(e));
 	rv_bind(e, other, rv_offset(e));
+	uint32_t probe_body = rv_offset(e);
 	probe_set(e, false);
+	/* Shared open/async chain lookup (RV_CHAIN_LOOKUP): a1=guest_pc, t0=ret -> t2=entry or 0. */
+	rv_bind(e, lookup_fn, rv_offset(e));
+	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
+	rv_shift_i(e, R_A4, R_A1, 64 - 2 * RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_shift_i(e, R_T2, R_A1, 64 - RV_CHAIN_SET_BITS - 2, C64_SHIFT_LSL);
+	rv_alu(e, R_T2, 4, R_T2, R_A4, 0);
+	rv_shift_i(e, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS, C64_SHIFT_LSR);
+	rv_shift_i(e, R_T2, R_T2, RV_CHAIN_SET_SHIFT, C64_SHIFT_LSL);
+	rv_alu(e, R_T1, 0, R_T1, R_T2, 0);
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, pc)));
+	rv_bind(e, rv_edge(e, rv_b(1, R_T2, R_A1, 0)), probe_body);
+	rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
+	stub_return(e);
 	rv_bind(e, refill, rv_offset(e));
 	refill_pic(e);
 	rv_bind(e, compact, rv_offset(e));
@@ -390,6 +530,8 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_move(e, R_A0, 0);
 	rv_bind(e, fast_sys_zero, rv_offset(e));
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_T0, 0));
+	rv_bind(e, res_flags, rv_offset(e));
+	resolve_flags(e);
 	c64_status st = e->status;
 	c64_host_scratch_pop(e, emark);
 	if (st != C64_OK)

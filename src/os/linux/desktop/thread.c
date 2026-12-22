@@ -319,6 +319,11 @@ static c64_report_view run_thread(c64_thread *t, c64_budget budget) {
 		}
 		__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 		c64_gate_leave_shared(t);
+		if (__atomic_load_n(&p->vm->gmalloc_grow_pending, __ATOMIC_ACQUIRE)) {
+			const c64_thunk_hooks *th = __atomic_load_n(&p->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+			if (th && th->gmalloc_grow)
+				th->gmalloc_grow(p->vm);
+		}
 		if (!valid) {
 			if (c64_desktop_trace_crash())
 				c64_crash_log("craft64-crash: pid=%d tid=%d rseq_invalid pc=0x%" PRIx64 "\n",
@@ -1104,7 +1109,12 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 	if (!t)
 		return -ENOMEM;
 	/* From now on the VM is shared by parallel guest threads. Each thread
-		keeps the Direct-VA aperture and gets its own JIT. */
+		keeps the Direct-VA aperture and gets its own JIT. Pre-initialize
+		gmalloc before publishing threaded=true so hot-path allocations
+		observe gm without per-call acquire barriers. */
+	const c64_thunk_hooks *th = __atomic_load_n(&p->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+	if (th && th->gmalloc_prepare)
+		th->gmalloc_prepare(p->vm);
 	__atomic_store_n(&p->vm->threaded, true, __ATOMIC_RELEASE);
 	struct c64_jit *pooled = nullptr;
 	pthread_mutex_lock(&p->thread_lock);

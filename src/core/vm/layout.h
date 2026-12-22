@@ -154,6 +154,15 @@ typedef enum {
 	C64_LIBC_CLOCK_GETTIME,
 	C64_LIBC_GETTIMEOFDAY,
 	C64_LIBC_CLOCK_GETRES,
+	/* Fast-path guest-aperture allocator thunks. */
+	C64_LIBC_MALLOC,
+	C64_LIBC_FREE,
+	C64_LIBC_CALLOC,
+	C64_LIBC_REALLOC,
+	C64_LIBC_REALLOCARRAY,
+	C64_LIBC_MALLOC_USABLE_SIZE,
+	C64_LIBC_OP_NEW,
+	C64_LIBC_OP_NEW_NOTHROW,
 	/* Fast-path libm thunks (read/write ctx->v[0..2], leave x0 intact). */
 	C64_LIBM_FIRST,
 	C64_LIBM_SIN = C64_LIBM_FIRST,

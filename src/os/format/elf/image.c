@@ -1,5 +1,57 @@
 #include "os/format/elf/elf.h"
+#include "core/base/endian.h"
 #include <stdlib.h>
+#include <string.h>
+
+static void elf_check_custom_malloc(c64_vm *vm, c64_byte_span file) {
+	if (!vm || !file.data || file.size < 64u || vm->custom_malloc)
+		return;
+	const uint8_t *b = file.data;
+	uint64_t shoff = c64_load_le64(b + 40);
+	unsigned shent = c64_load_le16(b + 58), shnum = c64_load_le16(b + 60);
+	if (!shoff || shent < 64u || !shnum || shnum > 4096u || shoff > file.size ||
+		(uint64_t)shent * shnum > file.size - shoff)
+		return;
+	for (unsigned i = 0; i < shnum; ++i) {
+		const uint8_t *sh = b + shoff + (size_t)i * shent;
+		if (c64_load_le32(sh + 4) != 11u) /* SHT_DYNSYM */
+			continue;
+		uint32_t link = c64_load_le32(sh + 40);
+		uint64_t soff = c64_load_le64(sh + 24), ssz = c64_load_le64(sh + 32),
+				sent = c64_load_le64(sh + 56);
+		if (link >= shnum || sent < 24u || soff > file.size || ssz > file.size - soff)
+			return;
+		const uint8_t *lsh = b + shoff + (size_t)link * shent;
+		if (c64_load_le32(lsh + 4) != 3u)
+			return;
+		uint64_t troff = c64_load_le64(lsh + 24), trsz = c64_load_le64(lsh + 32);
+		if (troff > file.size || trsz > file.size - troff)
+			return;
+		const char *strs = (const char *)(b + troff);
+		for (uint64_t off = 0; off + sent <= ssz; off += sent) {
+			const uint8_t *sym = b + soff + off;
+			uint16_t shndx = c64_load_le16(sym + 6);
+			uint8_t info = sym[4];
+			unsigned bind = info >> 4, type = info & 15u;
+			uint32_t name = c64_load_le32(sym);
+			if (!shndx || (bind != 1u && bind != 2u) || (type != 2u && type != 10u) ||
+				name >= trsz)
+				continue;
+			size_t rem = (size_t)(trsz - name);
+			const char *nm = strs + name;
+			if ((rem > 6 && !strncmp(nm, "malloc", 7)) ||
+				(rem > 4 && !strncmp(nm, "free", 5)) ||
+				(rem > 6 && !strncmp(nm, "calloc", 7)) ||
+				(rem > 7 && !strncmp(nm, "realloc", 8)) ||
+				(rem > 5 && !strncmp(nm, "_Znwm", 6)) ||
+				(rem > 6 && !strncmp(nm, "_ZdlPv", 7))) {
+				vm->custom_malloc = true;
+				return;
+			}
+		}
+		return;
+	}
+}
 
 static bool elf_seg_ro_eligible(const c64_elf *elf, size_t idx, int fd) {
 	if (fd < 0)
@@ -71,6 +123,7 @@ c64_status c64_elf_map_fd(c64_vm *vm, const c64_elf *main, int main_fd, const c6
 						int interp_fd, c64_image_info *out) {
 	if (!vm || !main || !out || !main->count)
 		return C64_ERR_ARGUMENT;
+	elf_check_custom_malloc(vm, main->file);
 	if ((main->interpreter != nullptr) != (interp != nullptr) ||
 		(main->needs_libraries && !interp) ||
 		(interp && (interp->type != 3 || interp->interpreter || !interp->count ||

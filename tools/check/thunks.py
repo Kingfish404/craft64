@@ -111,6 +111,22 @@ _LIBC_ALIAS_TO_KIND = {
 	"index": "STRCHR",
 	"rindex": "STRRCHR",
 	"strchrnul": "STRCHRNUL",
+	"libc_malloc": "MALLOC",
+	"libc_free": "FREE",
+	"cfree": "FREE",
+	"libc_calloc": "CALLOC",
+	"libc_realloc": "REALLOC",
+	"libc_reallocarray": "REALLOCARRAY",
+	"_Znwm": "OP_NEW",
+	"_Znam": "OP_NEW",
+	"_ZnwmRKSt9nothrow_t": "OP_NEW_NOTHROW",
+	"_ZnamRKSt9nothrow_t": "OP_NEW_NOTHROW",
+	"_ZdlPv": "FREE",
+	"_ZdlPvm": "FREE",
+	"_ZdaPv": "FREE",
+	"_ZdaPvm": "FREE",
+	"_ZdlPvRKSt9nothrow_t": "FREE",
+	"_ZdaPvRKSt9nothrow_t": "FREE",
 }
 
 _LIBM_ALIAS_TO_KIND = {
@@ -218,6 +234,7 @@ def check_parity(
 		read_code("src/bridge/thunk/thunk_libc.c")
 		+ read_code("src/bridge/thunk/thunk_string.c")
 		+ read_code("src/bridge/thunk/thunk_math.c")
+		+ read_code("src/bridge/thunk/guest_malloc.c")
 	)
 	for kind in libc_kinds + libm_kinds:
 		if not re.search(rf"\bcase\s+{re.escape(kind)}\s*:", dispatch_src):

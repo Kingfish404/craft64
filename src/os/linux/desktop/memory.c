@@ -478,3 +478,24 @@ bool c64_sparse_materialize_range(c64_process *p, uint64_t addr, size_t size, c6
 #endif
 	return any;
 }
+
+uint64_t c64_desktop_gmalloc_alloc(void *ctx, uint64_t hint, uint64_t limit, size_t size) {
+	c64_process *p = ctx;
+	if (!p || !p->desktop)
+		return c64_linux_gmalloc_alloc_unlocked(ctx, hint, limit, size);
+	c64_gate_exclusive(p);
+	uint64_t addr = c64_linux_gmalloc_alloc_unlocked(ctx, hint, limit, size);
+	c64_gate_release(p);
+	return addr;
+}
+
+void c64_desktop_gmalloc_free(void *ctx, uint64_t addr, size_t size) {
+	c64_process *p = ctx;
+	if (!p || !p->desktop) {
+		c64_linux_gmalloc_free_unlocked(ctx, addr, size);
+		return;
+	}
+	c64_gate_exclusive(p);
+	c64_linux_gmalloc_free_unlocked(ctx, addr, size);
+	c64_gate_release(p);
+}

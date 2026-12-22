@@ -35,7 +35,8 @@ static void atomic_stamp_write(rv_emitter *e, bool skip_gen) {
 		rv_alu(e, R_T0, 0, R_T0, R_A3, 0);
 		rv_put(e, rv_s(RV_STORE, 3, R_T0, R_T4, 0));
 	}
-	rv_addi(e, R_T4, R_T4, 1);
+	if (!e->defer_mutation)
+		rv_addi(e, R_T4, R_T4, 1);
 }
 
 static bool atomic_emit_sys_barrier(rv_emitter *e, const c64_helper *h, unsigned i) {

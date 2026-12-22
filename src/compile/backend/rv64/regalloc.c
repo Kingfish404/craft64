@@ -1,10 +1,11 @@
 #include "compile/backend/rv64/emitter.h"
+#include "core/base/arena.h"
 #include <string.h>
 
 typedef struct {
-	uint16_t next_clob[5][RV_VALUES + 1];
-	uint16_t next_simd[C64_BLOCK_INSNS + 1];
-	uint16_t t2_c_ops[RV_VALUES];
+	uint16_t *next_clob[5];
+	uint16_t *next_simd;
+	uint16_t *t2_c_ops;
 	uint32_t t2_c_count;
 } rv_scratch_info;
 
@@ -596,7 +597,26 @@ static void reuse_guest_registers(rv_emitter *e, const c64_ir *u, uint32_t *avai
 static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *until,
 									const uint8_t guest[32], const unsigned pool[RV_LOCAL_REGS],
 									unsigned size, unsigned limit) {
-	rv_scratch_info si;
+	size_t simark = 0;
+	size_t nc_stride = (size_t)u->count + 1u;
+	size_t ns_stride = (size_t)u->instructions + 1u;
+	size_t total_u16 = nc_stride * 5u + (u->vector_prefix ? ns_stride : 0u) + (size_t)u->count;
+	uint16_t *si_buf = e->chain ? c64_host_scratch_push(total_u16 * sizeof(uint16_t), &simark) : nullptr;
+	if (e->chain && !si_buf) {
+		e->status = C64_ERR_NOMEM;
+		return;
+	}
+	rv_scratch_info si = {0};
+	if (si_buf) {
+		for (unsigned k = 0; k < 5u; ++k)
+			si.next_clob[k] = si_buf + k * nc_stride;
+		uint16_t *cur = si_buf + 5u * nc_stride;
+		if (u->vector_prefix) {
+			si.next_simd = cur;
+			cur += ns_stride;
+		}
+		si.t2_c_ops = cur;
+	}
 	build_scratch_info(e, u, &si);
 	c64_value owner[RV_LOCAL_REGS] = {0};
 	bool no_evict[RV_LOCAL_REGS] = {0};
@@ -841,6 +861,8 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 	if ((e->chain && e->spills > 183) || e->frame_bytes > 2032 ||
 		(e->chain && u->instructions > 96 && e->spills > RV_FLOAT_SCRATCH))
 		e->status = C64_ERR_CAPACITY;
+	if (si_buf)
+		c64_host_scratch_pop(si_buf, simark);
 }
 
 /* Keep the primary planner's ordering (including the compressed registers).
@@ -890,16 +912,22 @@ static void allocate_scalar_fp(rv_emitter *e, const c64_ir *u) {
 }
 
 void rv_allocate(rv_emitter *e, const c64_ir *u) {
-	uint32_t until[RV_VALUES];
 	unsigned limit = u->values + RV_LOCAL_REGS;
 	if (limit > RV_VALUES)
 		limit = RV_VALUES;
+	size_t umark = 0;
+	uint32_t *until = c64_host_scratch_push(limit * sizeof(*until), &umark);
+	if (!until) {
+		e->status = C64_ERR_NOMEM;
+		return;
+	}
 	memset(until, 0, limit * sizeof(*until));
 	unsigned pool[RV_LOCAL_REGS];
 	uint8_t guest[32];
 	unsigned size = rv_regalloc_prepare(e, u, guest, pool);
 	regalloc_compute_uses_and_coalesce(e, u, guest);
 	regalloc_assign_registers(e, u, until, guest, pool, size, limit);
+	c64_host_scratch_pop(until, umark);
 	if (e->chain && e->status == C64_OK)
 		allocate_scalar_fp(e, u);
 }

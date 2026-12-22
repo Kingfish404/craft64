@@ -23,10 +23,14 @@
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
 #endif
+#ifndef MFD_HUGETLB
+#define MFD_HUGETLB 0x0004u
+#endif
 
 static _Atomic bool icache_syscall_blocked;
 static _Atomic int icache_syscall_errno;
 static _Atomic bool huge_collapse_blocked;
+static _Atomic bool hugetlb_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
 static pthread_once_t icache_patch_once = PTHREAD_ONCE_INIT;
@@ -163,13 +167,6 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 						uint8_t **out_rx, uint8_t **out_rw) {
 	const size_t huge_align = 2u << 20;
 	size_t total_bytes = link_bytes + code_bytes;
-	int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
-	if (fd < 0)
-		return false;
-	if (ftruncate(fd, (off_t)code_bytes) != 0) {
-		close(fd);
-		return false;
-	}
 	uint8_t *base = nullptr;
 	if (code_bytes >= huge_align && c64_icache_fast()) {
 		size_t alloc_bytes = total_bytes + huge_align;
@@ -190,10 +187,42 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 	if (!base) {
 		base = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
 					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-		if (base == MAP_FAILED) {
-			close(fd);
+		if (base == MAP_FAILED)
 			return false;
+	}
+	if (code_bytes >= huge_align && (code_bytes & (huge_align - 1u)) == 0 &&
+		((uintptr_t)(base + link_bytes) & (huge_align - 1u)) == 0 && c64_icache_fast() &&
+		!__atomic_load_n(&hugetlb_blocked, __ATOMIC_RELAXED)) {
+		int hfd = memfd_create("craft64-rx", MFD_CLOEXEC | MFD_HUGETLB);
+		if (hfd >= 0) {
+			uint8_t *rw = MAP_FAILED;
+			if (ftruncate(hfd, (off_t)code_bytes) == 0)
+				rw = mmap(nullptr, code_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+			if (rw != MAP_FAILED) {
+				if (mmap(base + link_bytes, code_bytes, PROT_READ | PROT_EXEC,
+						MAP_SHARED | MAP_FIXED, hfd, 0) != MAP_FAILED) {
+					close(hfd);
+					*out_base = base;
+					*out_rx = base + link_bytes;
+					*out_rw = rw;
+					return true;
+				}
+				munmap(rw, code_bytes);
+			}
+			close(hfd);
+		} else if (errno == EINVAL || errno == ENOSYS || errno == EPERM) {
+			__atomic_store_n(&hugetlb_blocked, true, __ATOMIC_RELAXED);
 		}
+	}
+	int fd = memfd_create("craft64-rx", MFD_CLOEXEC);
+	if (fd < 0) {
+		munmap(base, total_bytes);
+		return false;
+	}
+	if (ftruncate(fd, (off_t)code_bytes) != 0) {
+		close(fd);
+		munmap(base, total_bytes);
+		return false;
 	}
 	if (mmap(base + link_bytes, code_bytes, PROT_READ | PROT_EXEC,
 			MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {

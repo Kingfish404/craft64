@@ -37,4 +37,10 @@ uint64_t c64_thunk_dispatch_sincos_time(c64_native_frame *f, c64_vm *vm, const u
 uint64_t c64_thunk_dispatch_string(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
 								uintptr_t bias, uint64_t x0, uint64_t x1, uint64_t x2,
 								c64_libc_kind kind);
+uint64_t c64_thunk_dispatch_gmalloc(c64_native_frame *f, c64_vm *vm, uint64_t x0, uint64_t x1,
+									uint64_t x2, uint64_t kind);
+void c64_gmalloc_grow(c64_vm *vm);
+void c64_gmalloc_prepare(c64_vm *vm);
+void c64_gmalloc_destroy(c64_vm *vm);
+void c64_gmalloc_clone(const c64_vm *src, c64_vm *dst);
 #endif

@@ -23,17 +23,16 @@ bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile
 /* A diamond needs a conditional branch whose target lands at least two
 	instructions later inside this trace. Check raw branch targets first so
 	straight-line traces and exiting conditional branches skip the extra decode pass. */
-static bool find_intra_diamond(const c64_frozen *r, c64_guest_pc pcs[C64_BLOCK_INSNS]) {
-	bool has_cond = false;
+static bool has_cond_branch(const c64_frozen *r) {
 	for (uint32_t i = 0; i + 2 < r->key.count; ++i) {
 		uint32_t w = r->key.source[i];
-		if ((w & 0x7c000000u) == 0x34000000u || (w >> 24) == 0x54u) {
-			has_cond = true;
-			break;
-		}
+		if ((w & 0x7c000000u) == 0x34000000u || (w >> 24) == 0x54u)
+			return true;
 	}
-	if (!has_cond)
-		return false;
+	return false;
+}
+
+static bool find_intra_diamond(const c64_frozen *r, c64_guest_pc *pcs) {
 	c64_guest_pc scan_pc = r->key.pc;
 	uint64_t scan_lr = 0;
 	for (uint32_t k = 0; k < r->key.count; ++k) {
@@ -62,6 +61,10 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 							unsigned *count, bool seal) {
 	if (!r || !out || !count || !successors || !r->key.count || r->key.count > C64_BLOCK_INSNS)
 		return C64_ERR_ARGUMENT;
+	if (r->plt_target && !seal && rv_plt_fold_lower(r, out, successors, count))
+		return C64_OK;
+	if (r->baseline && !seal && rv_baseline_lower(r, out, successors, count))
+		return C64_OK;
 	uint32_t cap = 24 * r->key.count;
 	if (cap > RV_VALUES)
 		cap = RV_VALUES;
@@ -87,80 +90,94 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	c64_guest_pc pc = r->key.pc;
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and
 		reused afterward so plan_diamonds sees their definition before the branch. */
-	c64_guest_pc pcs[C64_BLOCK_INSNS];
 	if (unit.trace && !r->key.exact && (r->key.flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) &&
-		r->key.count >= 4 && find_intra_diamond(r, pcs)) {
-		uint32_t first_diamond = UINT32_MAX;
-		bool has_simd = false;
-		uint32_t written = 0, pre_read = 0, hoist_mask = 0;
-		uint8_t post_reads[32] = {0};
-		for (uint32_t k = 0; k < r->key.count; ++k) {
-			c64_decoded d;
-			c64_helper h;
-			if (!c64_jit_decode_tier(pcs[k], r->key.source[k], &r->profile, r->key.flags, &d, &h)) {
-				has_simd = true;
-				break;
-			}
-			if (d.info->opcode == C64_OP_SIMD) {
-				has_simd = true;
-				break;
-			}
-			if (first_diamond == UINT32_MAX && (d.info->effects & C64_EFFECT_FLOW) &&
-				(d.info->form == C64_FORM_CB19 || d.info->form == C64_FORM_TB14 ||
-				d.info->form == C64_FORM_COND19)) {
-				uint64_t tgt = c64_pc_target(&d).value;
-				for (uint32_t j = k + 2; j < r->key.count; ++j)
-					if (pcs[j].value == tgt) {
-						first_diamond = k;
+		r->key.count >= 4 && has_cond_branch(r)) {
+		size_t pmark = 0;
+		c64_guest_pc *pcs = c64_host_scratch_push((size_t)r->key.count * sizeof(*pcs), &pmark);
+		if (pcs && find_intra_diamond(r, pcs)) {
+			uint32_t first_diamond = UINT32_MAX;
+			bool has_simd = false;
+			uint32_t written = 0, pre_read = 0, hoist_mask = 0;
+			uint8_t post_reads[32] = {0};
+			for (uint32_t k = 0; k < r->key.count; ++k) {
+				c64_decoded d;
+				if (r->predecoded) {
+					d = r->predecoded[k];
+				} else {
+					c64_helper h;
+					if (!c64_jit_decode_tier(pcs[k], r->key.source[k], &r->profile, r->key.flags,
+											&d, &h)) {
+						has_simd = true;
 						break;
 					}
-			}
-			const c64_register rregs[3] = {d.rn, d.rm, d.ra};
-			for (unsigned ri = 0; ri < 3; ++ri) {
-				if (rregs[ri].role == C64_REG_GPR && rregs[ri].index < 31 && rregs[ri].width == 64) {
-					uint32_t bit = UINT32_C(1) << rregs[ri].index;
-					if (first_diamond == UINT32_MAX)
-						pre_read |= bit;
-					else if (!(written & bit) && !(pre_read & bit)) {
-						if (++post_reads[rregs[ri].index] >= 2)
-							hoist_mask |= bit;
+				}
+				if (d.info->opcode == C64_OP_SIMD) {
+					has_simd = true;
+					break;
+				}
+				if (first_diamond == UINT32_MAX && (d.info->effects & C64_EFFECT_FLOW) &&
+					(d.info->form == C64_FORM_CB19 || d.info->form == C64_FORM_TB14 ||
+					d.info->form == C64_FORM_COND19)) {
+					uint64_t tgt = c64_pc_target(&d).value;
+					for (uint32_t j = k + 2; j < r->key.count; ++j)
+						if (pcs[j].value == tgt) {
+							first_diamond = k;
+							break;
+						}
+				}
+				const c64_register rregs[3] = {d.rn, d.rm, d.ra};
+				for (unsigned ri = 0; ri < 3; ++ri) {
+					if (rregs[ri].role == C64_REG_GPR && rregs[ri].index < 31 && rregs[ri].width == 64) {
+						uint32_t bit = UINT32_C(1) << rregs[ri].index;
+						if (first_diamond == UINT32_MAX)
+							pre_read |= bit;
+						else if (!(written & bit) && !(pre_read & bit)) {
+							if (++post_reads[rregs[ri].index] >= 2)
+								hoist_mask |= bit;
+						}
 					}
 				}
+				bool reads_rd = (d.info->effects & C64_EFFECT_WRITE) != 0 ||
+								d.info->form == C64_FORM_CB19 || d.info->form == C64_FORM_TB14 ||
+								d.info->opcode == C64_OP_MOVK || d.info->opcode == C64_OP_BFM;
+				if (!reads_rd && !(d.info->effects & C64_EFFECT_FLOW)) {
+					if (d.rd.role == C64_REG_GPR && d.rd.index < 31)
+						written |= UINT32_C(1) << d.rd.index;
+					if (d.rt2.role == C64_REG_GPR && d.rt2.index < 31)
+						written |= UINT32_C(1) << d.rt2.index;
+				}
+				if (d.info->form == C64_FORM_SINGLE || d.info->form == C64_FORM_PAIR) {
+					if (d.address_mode == C64_ADDR_PRE || d.address_mode == C64_ADDR_POST)
+						if (d.rn.role == C64_REG_GPR && d.rn.index < 31)
+							written |= UINT32_C(1) << d.rn.index;
+				}
 			}
-			bool reads_rd = (d.info->effects & C64_EFFECT_WRITE) != 0 ||
-							d.info->form == C64_FORM_CB19 || d.info->form == C64_FORM_TB14 ||
-							d.info->opcode == C64_OP_MOVK || d.info->opcode == C64_OP_BFM;
-			if (!reads_rd && !(d.info->effects & C64_EFFECT_FLOW)) {
-				if (d.rd.role == C64_REG_GPR && d.rd.index < 31)
-					written |= UINT32_C(1) << d.rd.index;
-				if (d.rt2.role == C64_REG_GPR && d.rt2.index < 31)
-					written |= UINT32_C(1) << d.rt2.index;
-			}
-			if (d.info->form == C64_FORM_SINGLE || d.info->form == C64_FORM_PAIR) {
-				if (d.address_mode == C64_ADDR_PRE || d.address_mode == C64_ADDR_POST)
-					if (d.rn.role == C64_REG_GPR && d.rn.index < 31)
-						written |= UINT32_C(1) << d.rn.index;
+			if (!has_simd && hoist_mask) {
+				builder.origin = 0;
+				unsigned emitted = 0;
+				uint64_t hm = hoist_mask;
+				while (hm && emitted < 6) {
+					unsigned g = (unsigned)__builtin_ctzll(hm);
+					hm &= hm - 1u;
+					(void)c64_lift_read(&builder, (c64_register){C64_REG_GPR, (uint8_t)g, 64});
+					++emitted;
+				}
 			}
 		}
-		if (!has_simd && hoist_mask) {
-			builder.origin = 0;
-			unsigned emitted = 0;
-			uint64_t hm = hoist_mask;
-			while (hm && emitted < 6) {
-				unsigned g = (unsigned)__builtin_ctzll(hm);
-				hm &= hm - 1u;
-				(void)c64_lift_read(&builder, (c64_register){C64_REG_GPR, (uint8_t)g, 64});
-				++emitted;
-			}
-		}
+		if (pcs)
+			c64_host_scratch_pop(pcs, pmark);
 	}
 	uint64_t trace_lr = 0;
 	for (uint32_t i = 0; i < r->key.count; ++i) {
 		c64_decoded decoded;
-		c64_helper h;
-		if (!c64_jit_decode_tier(pc, r->key.source[i], &r->profile, r->key.flags, &decoded, &h)) {
-			c64_host_scratch_pop(storage, smark);
-			return C64_ERR_UNSUPPORTED;
+		if (r->predecoded) {
+			decoded = r->predecoded[i];
+		} else {
+			c64_helper h;
+			if (!c64_jit_decode_tier(pc, r->key.source[i], &r->profile, r->key.flags, &decoded, &h)) {
+				c64_host_scratch_pop(storage, smark);
+				return C64_ERR_UNSUPPORTED;
+			}
 		}
 		if (decoded.info->opcode == C64_OP_SIMD)
 			++unit.vector_prefix;
@@ -203,9 +220,15 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 						uint32_t wmask = 0;
 						bool pure = true;
 						for (uint32_t k = 0; k < skip; ++k) {
-							c64_helper sh;
-							if (!c64_jit_decode_tier(spc, r->key.source[i + 1 + k], &r->profile,
-													r->key.flags, &body[k], &sh) ||
+							bool dec_ok = true;
+							if (r->predecoded) {
+								body[k] = r->predecoded[i + 1 + k];
+							} else {
+								c64_helper sh;
+								dec_ok = c64_jit_decode_tier(spc, r->key.source[i + 1 + k], &r->profile,
+															r->key.flags, &body[k], &sh);
+							}
+							if (!dec_ok ||
 								body[k].info->opcode == C64_OP_SIMD ||
 								(body[k].info->effects &
 								(C64_EFFECT_FLOW | C64_EFFECT_READ | C64_EFFECT_WRITE |
@@ -284,7 +307,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 		c64_host_scratch_pop(storage, smark);
 		return st;
 	}
-#ifndef NDEBUG
+#if defined(C64_VERIFY_IR) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 	if (c64_ir_verify(&unit) != C64_VERIFY_OK) {
 		c64_host_scratch_pop(storage, smark);
 		return C64_ERR_FORMAT;
@@ -292,7 +315,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 #endif
 	c64_region_forward(&unit);
 	c64_ir_fold(&unit);
-	if (!r->key.exact) {
+	if (!r->key.exact && unit.effects >= 2u) {
 		bool store_fwd = (r->key.flags & C64_DIRECT_VA) != 0 &&
 						(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)) != 0;
 		if (c64_region_mem_forward(&unit, store_fwd))

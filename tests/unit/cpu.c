@@ -8,6 +8,8 @@
 #include "core/base/endian.h"
 #include <fenv.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include "runtime/jit/jit.h"
 #include <string.h>
 
 /* Join each input to the production classifier and its independent expected
@@ -334,6 +336,134 @@ static void corpus(void) {
 			(unsigned)C64_HELPER_COUNT, q, alias);
 }
 
+static bool observe_open_jit(const oracle_image *image, observation *out, bool *used_baseline) {
+	const observation *s = &image->initial;
+	c64_guest_profile profile = c64_profile_default();
+	profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	c64_engine *e = nullptr;
+	if (c64_engine_create(&profile, &e) != C64_OK)
+		return false;
+	bool ok = false;
+	c64_vm *vm = c64_engine_memory(e);
+	c64_guest_range code = {{ORACLE_CODE}, {4096}}, data = {{ORACLE_DATA}, {8192}},
+					guard = {{ORACLE_DATA + 4096}, {4096}};
+	if (c64_engine_set_zva(e, image->zva_bytes) || c64_vm_map(vm, code, 7) || c64_vm_map(vm, data, 3))
+		goto done;
+	uint8_t bytes[4096];
+	for (size_t i = 0; i < 4096; i += 4)
+		c64_store_le32(bytes + i, ORACLE_STOP);
+	for (size_t i = 0; i < image->count; ++i)
+		c64_store_le32(bytes + 0x400 + 4 * i, image->words[i]);
+	if (c64_vm_write(vm, ORACLE_CODE, bytes, 4096, nullptr) ||
+		c64_vm_write(vm, ORACLE_DATA, s->memory, 8192, nullptr) || c64_vm_protect(vm, guard, 1) ||
+		c64_vm_protect(vm, code, 5))
+		goto done;
+	c64_guest_context *c = c64_engine_context(e);
+	memcpy(c->x, s->x, sizeof(c->x));
+	memcpy(c->v, s->v, sizeof(c->v));
+	c->pc.value = s->pc;
+	c->sp = s->sp;
+	c->tpidr_el0 = s->tls;
+	c->nzcv = s->nzcv;
+	c->fpcr = s->fpcr;
+	c->fpsr = s->fpsr;
+	c64_run_config config = c64_run_config_default();
+	config.engine = C64_ENGINE_JIT;
+	config.va_mode = C64_VA_AUTO;
+	config.pretranslate = C64_PRETRANSLATE_OFF;
+	config.cache_mode = C64_CACHE_OFF;
+	config.compiler_workers = 1;
+	config.budget.present = false;
+	if (c64_engine_configure(e, &config) != C64_OK)
+		goto done;
+	if (e->jit) {
+		e->jit->exact = false;
+		e->jit->cold_threshold = 0;
+	}
+	*out = (observation){0};
+	for (unsigned i = 0;; ++i) {
+		uint32_t w;
+		if (!c64_vm_fetch(vm, c->pc.value, &w, nullptr) && w == ORACLE_STOP)
+			break;
+		if (i >= 64)
+			goto done;
+		c64_report_view exit = c64_engine_run(e, (c64_budget){0});
+		if (exit.kind == C64_EXIT_BRANCH || exit.kind == C64_EXIT_BLOCK)
+			continue;
+		if (exit.kind == C64_EXIT_SYSCALL && !exit.svc_immediate && c->x[8] == 63 && !c->x[0] &&
+			!c->x[2] && exit.origin_pc.value == ORACLE_ENTRY)
+			break;
+		if (exit.kind == C64_EXIT_BREAKPOINT) {
+			if (!c64_vm_fetch(vm, exit.origin_pc.value, &w, nullptr) && w == ORACLE_STOP)
+				break;
+			out->stop = OBS_BREAKPOINT;
+			out->fault_address = exit.origin_pc.value;
+		} else if (exit.kind == C64_EXIT_EXCEPTION)
+			out->stop = OBS_ILLEGAL;
+		else if (exit.kind == C64_EXIT_FAULT) {
+			out->stop = exit.fault.kind == C64_FAULT_UNMAPPED     ? OBS_UNMAPPED
+						: exit.fault.kind == C64_FAULT_PROTECTION ? OBS_PROTECTION
+																	: OBS_ALIGNMENT;
+			out->fault_address = exit.fault.address.value;
+		} else
+			goto done;
+		break;
+	}
+	if (used_baseline && e->jit) {
+		c64_jit_block *blk = c64_jit_find(e, (c64_guest_pc){ORACLE_ENTRY}, nullptr);
+		*used_baseline = blk && blk->baseline != 0;
+	}
+	memcpy(out->x, c->x, sizeof(c->x));
+	memcpy(out->v, c->v, sizeof(c->v));
+	out->sp = c->sp;
+	out->pc = c->pc.value;
+	out->tls = c->tpidr_el0;
+	out->nzcv = c->nzcv;
+	out->fpcr = c->fpcr;
+	out->fpsr = c->fpsr;
+	ok = c64_vm_read(vm, ORACLE_DATA, out->memory, 8192, nullptr) == C64_OK;
+done:
+	c64_engine_destroy(e);
+	return ok;
+}
+
+static void baseline_corpus_parity(void) {
+	if (!c64_native_available())
+		return;
+	const char *bl = getenv("CRAFT64_BASELINE");
+	if (!bl || bl[0] != '2')
+		return;
+	c64_test_begin("Tier-1 baseline JIT matches interpreter on oracle corpus");
+	FILE *file = fopen("tests/oracle/corpus.tsv", "r");
+	C64_REQUIRE(file != nullptr);
+	oracle_case test;
+	unsigned checked = 0, bl_hits = 0, fails = 0;
+	while (oracle_next(file, nullptr, &test) > 0) {
+		if (!test.layer)
+			continue;
+		oracle_image image;
+		observation expected, actual;
+		if (!oracle_initial(&test, &image) || !oracle_observe(&image, &expected))
+			continue;
+		bool used_bl = false;
+		bool ok = observe_open_jit(&image, &actual, &used_bl);
+		if (used_bl)
+			++bl_hits;
+		if (!ok || memcmp(&expected, &actual, sizeof(expected))) {
+			if (fails < 20) {
+				fprintf(stderr, "BASELINE MISMATCH %s (used_bl=%d ok=%d):\n", test.name, used_bl, ok);
+				oracle_compare(test.name, &expected, &actual);
+			}
+			++fails;
+		}
+		++checked;
+	}
+	fclose(file);
+	printf("Baseline corpus check: %u checked, %u baseline-compiled, %u mismatches\n",
+			checked, bl_hits, fails);
+	C64_CHECK(bl_hits > 0 && fails == 0);
+}
+
 void c64_test_cpu(void) {
 	budgets();
 	pair_faults();
@@ -342,6 +472,7 @@ void c64_test_cpu(void) {
 	classifier();
 	snapshots();
 	corpus();
+	baseline_corpus_parity();
 	c64_test_begin("guest FP preserves host rounding mode and exceptions");
 	fenv_t env;
 	fegetenv(&env);

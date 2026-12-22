@@ -1,4 +1,5 @@
 #include "compile/backend/rv64/emitter.h"
+#include "core/base/arena.h"
 #include <string.h>
 
 /* Guest W writes always zero the high word. On a self edge the final W
@@ -261,9 +262,15 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			}
 		}
 	}
-	uint16_t fault_cand[RV_VALUES];
+	size_t fmark = 0;
+	uint16_t *fault_cand = nullptr;
 	bool any_fault_cand = false;
-	if (e->chain && !u->vector_prefix) {
+	if (e->chain && !u->vector_prefix && u->count) {
+		fault_cand = c64_host_scratch_push(u->count * sizeof(*fault_cand), &fmark);
+		if (!fault_cand) {
+			e->status = C64_ERR_NOMEM;
+			return;
+		}
 		memset(fault_cand, 0, u->count * sizeof(*fault_cand));
 		uint16_t next_w[32] = {0};
 		uint32_t bad_imp = 0;
@@ -444,6 +451,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 	}
 	if (any_fault_cand)
 		memcpy(e->fault_zext_end, fault_cand, u->count * sizeof(*fault_cand));
+	if (fault_cand)
+		c64_host_scratch_pop(fault_cand, fmark);
 	if (e->chain && !u->vector_prefix && has_i32_cmp) {
 		/* A 32-bit load whose only uses are a fault-deferred W write and signed
 			32-bit compares can emit `lw` directly, eliminating `sext.w`. */

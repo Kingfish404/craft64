@@ -156,18 +156,34 @@ static inline bool ptr_in_range(const void *p, uintptr_t start, uintptr_t limit)
 /* Preserve live PICs targeting unrelated code (e.g. shared_rx static ELF
 	blocks) when a single dynamic slab is discarded. Caller must unlink the
 	discarded slab's own blocks first so their PIC cells carry prev_ref == 0. */
-static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+void c64_chain_clear_pics_batch(c64_jit *j, const uintptr_t *starts, const uintptr_t *limits,
+								unsigned count) {
 	uint64_t n = j->pic_log_len;
-	if (!n)
+	if (!n || !count)
 		return;
+	uintptr_t lo = starts[0], hi = limits[0];
+	for (unsigned k = 1; k < count; ++k) {
+		if (starts[k] < lo)
+			lo = starts[k];
+		if (limits[k] > hi)
+			hi = limits[k];
+	}
 	if (n <= C64_PIC_LOG_CAP && j->pic_log) {
 		uint64_t out = 0;
 		for (uint64_t i = 0; i < n; ++i) {
 			c64_bound_link *l = j->pic_log[i];
 			if (!l->prev_ref)
 				continue;
-			if (ptr_in_range(l->entry, start, limit) ||
-				ptr_in_range(l->fixed_entry, start, limit)) {
+			bool hit = false;
+			if (ptr_in_range(l->entry, lo, hi) || ptr_in_range(l->fixed_entry, lo, hi)) {
+				for (unsigned k = 0; k < count; ++k)
+					if (ptr_in_range(l->entry, starts[k], limits[k]) ||
+						ptr_in_range(l->fixed_entry, starts[k], limits[k])) {
+						hit = true;
+						break;
+					}
+			}
+			if (hit) {
 				reset_pic(j, l);
 				continue;
 			}
@@ -179,10 +195,19 @@ static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
 	for (uint32_t ref = j->pic_head; ref;) {
 		c64_bound_link *l = c64_jit_link_ptr(j, ref);
 		ref = l->next_ref;
-		if (ptr_in_range(l->entry, start, limit) ||
-			ptr_in_range(l->fixed_entry, start, limit))
-			reset_pic(j, l);
+		if (!ptr_in_range(l->entry, lo, hi) && !ptr_in_range(l->fixed_entry, lo, hi))
+			continue;
+		for (unsigned k = 0; k < count; ++k)
+			if (ptr_in_range(l->entry, starts[k], limits[k]) ||
+				ptr_in_range(l->fixed_entry, starts[k], limits[k])) {
+				reset_pic(j, l);
+				break;
+			}
 	}
+}
+
+static void clear_pics_for_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
+	c64_chain_clear_pics_batch(j, &start, &limit, 1u);
 }
 static unsigned bucket(const c64_jit *j, uint64_t pc) {
 	return (unsigned)((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) &
@@ -259,7 +284,12 @@ static void unlink_block(c64_jit *j, const c64_jit_block *b) {
 
 /* A slab occupies one contiguous address range within its arena bucket. Retire
 	all its direct-linked members together and compact only that bucket. */
-size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
+size_t c64_chain_discard_slab_defer_pic(c64_jit *j, c64_jit_block *b,
+										uintptr_t *out_start, uintptr_t *out_limit) {
+	if (out_start)
+		*out_start = 0;
+	if (out_limit)
+		*out_limit = 0;
 	if (!b->rx.base) {
 		c64_jit_clear_slot(j, b);
 		return 0;
@@ -279,7 +309,12 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		uintptr_t b_start = (uintptr_t)b->rx.base;
 		uintptr_t b_limit = b_start + b->rx.size;
 		unlink_block(j, b);
-		clear_pics_for_range(j, b_start, b_limit);
+		if (out_start && out_limit) {
+			*out_start = b_start;
+			*out_limit = b_limit;
+		} else {
+			clear_pics_for_range(j, b_start, b_limit);
+		}
 		c64_fault_map_destroy(&b->faults);
 		c64_unpublish(&b->rx);
 		c64_jit_clear_slot(j, b);
@@ -299,7 +334,12 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		uintptr_t s_limit = (uintptr_t)last_m->rx.base + last_m->rx.size;
 		for (size_t i = first; i < end; ++i)
 			unlink_block(j, c64_jit_bucket_block(j, bk->block_slots[i]));
-		clear_pics_for_range(j, s_start, s_limit);
+		if (out_start && out_limit) {
+			*out_start = s_start;
+			*out_limit = s_limit;
+		} else {
+			clear_pics_for_range(j, s_start, s_limit);
+		}
 		for (size_t i = first; i < end; ++i) {
 			c64_jit_block *member = c64_jit_bucket_block(j, bk->block_slots[i]);
 			c64_fault_map_destroy(&member->faults);
@@ -316,6 +356,10 @@ size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
 		return 0;
 	}
 	return first;
+}
+
+size_t c64_chain_discard_slab(c64_jit *j, c64_jit_block *b) {
+	return c64_chain_discard_slab_defer_pic(j, b, nullptr, nullptr);
 }
 
 void c64_chain_discard_range(c64_jit *j, uintptr_t start, uintptr_t limit) {
@@ -489,6 +533,7 @@ static void wire_links(c64_jit *j, c64_jit_block *mb) {
 				/* Non-arena PIC cells are not tracked on j->pic_head, so keep
 					them frozen at the megamorphic bypass threshold. */
 				l->count = 8;
+				l->orig_word = 1u;
 				continue;
 			}
 			link_insert_pic(j, l);
@@ -728,12 +773,18 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 
 void c64_chain_sync(c64_engine *e) {
 	c64_jit *j = e->jit;
-	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
+	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
+	if (threaded)
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	bool fast_stores = !j->exact && (j->open_budget || j->async_irq || threaded);
-	bool hi_va = !j->exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+	bool single_pic = !j->exact && j->async_irq && !threaded &&
+					!(j->keep_async_irq && !(j->flags & C64_SINGLE_PIC));
+	bool hi_va = !j->exact && (threaded ? __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE)
+										: e->vm->has_high_va);
 	bool fp_fz = false, fast_fp = false;
 	c64_jit_fp_modes(j, e->vm, e->context.fpcr, j->exact, &fast_fp, &fp_fz);
-	bool vm_no_fault_sig = __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
+	bool vm_no_fault_sig =
+		threaded ? __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) : e->vm->no_fault_sig;
 	if (j->no_fault_sig && !vm_no_fault_sig) {
 		c64_jit_reset_exec(j);
 		j->no_fault_sig = false;
@@ -741,14 +792,16 @@ void c64_chain_sync(c64_engine *e) {
 	bool mode_match =
 		((j->flags & C64_OPEN_BUDGET) != 0) == j->open_budget &&
 		((j->flags & C64_ASYNC_IRQ) != 0) == j->async_irq &&
+		((j->flags & C64_SINGLE_PIC) != 0) == single_pic &&
 		((j->flags & C64_FAST_STORES) != 0) == fast_stores &&
 		((j->flags & C64_HI_VA) != 0) == hi_va &&
 		((j->flags & C64_FP_FZ) != 0) == fp_fz &&
 		((j->flags & C64_FAST_FP) != 0) == fast_fp &&
 		j->no_fault_sig == vm_no_fault_sig &&
 		(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags;
-	uint64_t vm_code = __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE);
-	uint64_t srx_inval = c64_shared_rx_inval_epoch(j->shared);
+	uint64_t vm_code =
+		threaded ? __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE) : e->vm->code_epoch;
+	uint64_t srx_inval = j->shared ? c64_shared_rx_inval_epoch(j->shared) : 0u;
 	if (mode_match && j->mapping_epoch == e->vm->mapping_epoch && j->code_epoch == vm_code &&
 		j->shared_inval_epoch == srx_inval)
 		return;
@@ -811,9 +864,9 @@ void c64_chain_sync(c64_engine *e) {
 	if (!threaded)
 		c64_direct_open(e->vm, j->va_mode);
 	j->flags = C64_CHAIN | j->isa | e->vm->direct.flags | (j->open_budget ? C64_OPEN_BUDGET : 0u) |
-				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (fast_stores ? C64_FAST_STORES : 0u) |
-				(hi_va ? C64_HI_VA : 0u) | (fp_fz ? C64_FP_FZ : 0u) |
-				(fast_fp ? C64_FAST_FP : 0u);
+				(j->async_irq ? C64_ASYNC_IRQ : 0u) | (single_pic ? C64_SINGLE_PIC : 0u) |
+				(fast_stores ? C64_FAST_STORES : 0u) | (hi_va ? C64_HI_VA : 0u) |
+				(fp_fz ? C64_FP_FZ : 0u) | (fast_fp ? C64_FAST_FP : 0u);
 	j->mapping_epoch = e->vm->mapping_epoch;
 	j->code_epoch = vm_code;
 	j->exec_map_epoch = e->vm->exec_map_epoch;
@@ -1099,4 +1152,18 @@ c64_reactivate_status c64_chain_reactivate(c64_engine *e, c64_jit_block *b) {
 		wire_links(j, c64_jit_bucket_block(j, bk->block_slots[m]));
 	j->reactivated_blocks += (uint64_t)(end - first);
 	return C64_REACT_OK;
+}
+
+void c64_jit_patch_pic_mega(c64_engine *e, uint64_t source_pc) {
+	c64_jit *j = e->jit;
+	if (!j)
+		return;
+	c64_jit_block *b = c64_chain_source(j, source_pc);
+	if (!b || b->negative || b->shared)
+		return;
+	for (unsigned k = 0; k < b->rx.link_count; ++k) {
+		c64_bound_link *l = &b->rx.links[k];
+		if ((l->meta & C64_LINK_IS_PIC) && l->count >= 8u)
+			c64_link_patch_pic_mega(j, l);
+	}
 }

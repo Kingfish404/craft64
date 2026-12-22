@@ -8,14 +8,14 @@
 enum {
 	C64_FAULT_BATCH_MIN = 24,
 	C64_ARENA_POOL_CAP = 32,
-	C64_ARENA_LINK_BYTES = 512u << 10,
-	C64_ARENA_CODE_BYTES = 2304u << 10,
+	C64_ARENA_LINK_BYTES = 1024u << 10,
+	C64_ARENA_CODE_BYTES = 2048u << 10,
 	C64_THREAD_ARENA_LINK_BYTES = 64u << 10,
 	C64_THREAD_ARENA_CODE_BYTES = 256u << 10,
 	C64_THREAD_ARENA_LARGE_LINK_BYTES = 256u << 10,
 	C64_THREAD_ARENA_LARGE_CODE_BYTES = 1024u << 10,
-	C64_ARENA_RW_KEEP = 4,
-	C64_ARENA_RW_BATCH_LIMIT = 16,
+	C64_ARENA_RW_KEEP = 64,
+	C64_ARENA_RW_BATCH_LIMIT = 96,
 	C64_ARENA_ACTIVE = 0,
 	C64_ARENA_SEALED = 1,
 	C64_ARENA_PROBATION = 2
@@ -118,7 +118,7 @@ static inline void c64_rx_prefault_range(const uint8_t *rx, size_t len) {
 	}
 }
 
-c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links);
+c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links, bool tier1);
 c64_rx_slab *c64_slab_alloc_single(bool batch, unsigned batch_cap, size_t bytes);
 void c64_slab_release(c64_rx_slab *s);
 uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,

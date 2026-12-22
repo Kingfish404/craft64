@@ -100,8 +100,15 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 	pthread_cond_init(&p->thread_cond, nullptr);
 	p->locks_ready = true;
 	(void)c64_engine_set_zva(engine, 64u);
-	if (p->vm)
+	if (p->vm) {
 		__atomic_store_n(&p->vm->no_fault_sig, true, __ATOMIC_RELEASE);
+		const char *ldp = getenv("LD_PRELOAD");
+		if (ldp && *ldp)
+			p->vm->custom_malloc = true;
+		p->vm->anon_alloc = p->desktop ? c64_desktop_gmalloc_alloc : c64_linux_gmalloc_alloc_unlocked;
+		p->vm->anon_free = p->desktop ? c64_desktop_gmalloc_free : c64_linux_gmalloc_free_unlocked;
+		p->vm->anon_ctx = p;
+	}
 	c64_linux_register_thunk_hooks();
 	c64_graphics_register_thunks();
 	for (unsigned i = 0; i < 3; ++i) {
@@ -260,6 +267,14 @@ static c64_report_view sandbox_run(c64_process *p, c64_budget budget) {
 		total += view.instructions;
 		if (budget.present)
 			budget.instructions -= view.instructions;
+		if (view.kind == C64_EXIT_LIMIT &&
+			__atomic_load_n(&p->vm->gmalloc_grow_pending, __ATOMIC_ACQUIRE)) {
+			const c64_thunk_hooks *th = __atomic_load_n(&p->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+			if (th && th->gmalloc_grow)
+				th->gmalloc_grow(p->vm);
+			if (!budget.present || budget.instructions)
+				continue;
+		}
 		if (view.kind != C64_EXIT_SYSCALL)
 			break;
 		ctx->x[0] = (uint64_t)c64_syscall(p, view.svc_immediate, ctx->x[8], ctx->x);
