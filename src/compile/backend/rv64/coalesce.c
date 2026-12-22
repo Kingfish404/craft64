@@ -61,20 +61,38 @@ void rv_dead_writes(rv_emitter *e, const c64_ir *u) {
 	uint32_t overwritten = 0, overwritten_mem = 0, scanned = u->instructions;
 	uint32_t overwrite_op[32] = {0};
 	bool allow_const_defer = e->chain && !u->vector_prefix && rv_has(e, C64_DIRECT_VA);
+	bool direct_va = rv_has(e, C64_DIRECT_VA);
 	for (uint32_t i = u->count; i--;) {
 		const c64_ir_op *p = &u->ops[i];
 		if (u->vector_prefix) {
 			while (scanned > p->origin + 1) {
 				--scanned;
 				c64_helper h;
-				if (u->origins[scanned].opcode != C64_OP_SIMD ||
-					!c64_helper_classify(u->origins[scanned].word, &h))
+				if (u->origins[scanned].opcode != C64_OP_SIMD)
 					continue;
-				if (h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
-					(h.effects.write_state & C64_H_MEM))
+				if (!c64_helper_classify(u->origins[scanned].word, &h)) {
 					overwritten = 0;
-				else
+					overwritten_mem = 0;
+					continue;
+				}
+				if (h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+					(h.effects.write_state & C64_H_MEM) ||
+					(direct_va && (h.effects.write_gpr & (UINT32_C(1) << 31)))) {
+					overwritten = 0;
+					if (direct_va && (h.effects.write_gpr & (UINT32_C(1) << 31)))
+						overwritten_mem = 0;
+				} else {
 					overwritten &= ~h.effects.read_gpr;
+				}
+			}
+		}
+		if (direct_va && (i + 1 == u->count || u->ops[i + 1].origin != p->origin)) {
+			for (uint32_t k = i + 1; k-- && u->ops[k].origin == p->origin;) {
+				if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].reg == 31) {
+					overwritten = 0;
+					overwritten_mem = 0;
+					break;
+				}
 			}
 		}
 		if (p->tag == C64_IR_SIDE_EXIT) {
@@ -185,7 +203,8 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 			c64_ir_tag tag = u->ops[i].tag;
 			if (tag == C64_IR_SIDE_EXIT)
 				has_side = true;
-			if (tag == C64_IR_LOAD || tag == C64_IR_STORE)
+			if (tag == C64_IR_LOAD || tag == C64_IR_STORE ||
+				(rv_has(e, C64_DIRECT_VA) && tag == C64_IR_WRITE && u->ops[i].reg == 31))
 				has_mem = true;
 		}
 		if (self && !has_side) {

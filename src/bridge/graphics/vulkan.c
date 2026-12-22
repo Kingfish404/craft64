@@ -15,7 +15,7 @@ static uint64_t thunk_vk_get_proc_addr(c64_native_frame *f, void *host_sym) {
 		return 1;
 	}
 	const c64_host_sym_desc *desc = c64_graphics_find_vk_sym(name);
-	if (!desc) {
+	if (!desc || (f->bias != 0 && (desc->flags & C64_HOST_EXACT_VA) != 0)) {
 		f->ctx->x[0] = 0;
 		return 1;
 	}
@@ -264,7 +264,7 @@ static uint64_t thunk_vk_create_debug_messenger(c64_native_frame *f, void *host_
 		return 0;
 	host_vk_debug_ci hci = *gci;
 	uint64_t gcb = (uint64_t)(uintptr_t)gci->pfnUserCallback;
-	hci.pfnUserCallback = gcb ? c64_thunk_callback_alloc(f->vm, gcb) : nullptr;
+	hci.pfnUserCallback = gcb ? c64_thunk_callback_alloc_u32(f->vm, gcb) : nullptr;
 	if (gcb && !hci.pfnUserCallback)
 		return 0;
 	host_vk_alloc_cbs cbs;

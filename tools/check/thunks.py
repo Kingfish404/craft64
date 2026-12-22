@@ -306,7 +306,7 @@ def check_compact_sig(sig: str) -> str | None:
 		return f"too many arguments ({len(args)} > 16)"
 	ni = nf = nd = 0
 	for ch in args:
-		if ch in "iulpwoc":
+		if ch in "iublpwoc":
 			ni += 1
 		elif ch == "f":
 			nf += 1

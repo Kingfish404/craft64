@@ -1106,6 +1106,42 @@ static void loop_flags_and_addr_fold_exec(void) {
 	c64_engine_destroy(jit);
 }
 
+static void sp_guard_preserves_prior_write(void) {
+	c64_test_begin("Direct-VA SP write guard preserves earlier GPR writes overwritten later in block");
+	const uint32_t prog[] = {
+		0xd2800087u, /* mov x7, #4 */
+		0x30000e3au, /* adr x26, #0x1c9 */
+		0xd153d3bfu, /* sub sp, x29, #0x4f4, lsl #12 (underflows past 35-bit aperture) */
+		0x0ea41ca4u, /* orr v4.8b, v5.8b, v4.8b */
+		0xf10004e7u, /* subs x7, x7, #1 */
+		0x54ffff81u, /* b.ne 0x40004 */
+		0xd4200000u, /* brk #0 */
+	};
+	c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	ref->context.x[7] = UINT64_C(0x91edde0343cc965f);
+	ref->context.x[29] = 0x50000;
+	c64_engine *jit = nullptr;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_AUTO;
+	cfg.cache_mode = C64_CACHE_OFF;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	__atomic_store_n(&ref->vm->threaded, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&jit->vm->threaded, true, __ATOMIC_RELEASE);
+	c64_report_view a = c64_engine_run(ref, (c64_budget){true, 512});
+	c64_report_view b = c64_engine_run(jit, (c64_budget){true, 512});
+	C64_CHECK(a.kind == C64_EXIT_BREAKPOINT && b.kind == C64_EXIT_BREAKPOINT);
+	C64_CHECK(a.pc.value == 0x40018 && b.pc.value == 0x40018);
+	C64_CHECK(ref->context.x[7] == 0 && jit->context.x[7] == 0);
+	C64_CHECK(ref->context.sp == jit->context.sp);
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
+}
+
 void c64_test_non_rvv(void) {
 	non_rvv_classifier_and_purity();
 	vm_unmap_reclaim_prot_none();
@@ -1118,5 +1154,6 @@ void c64_test_non_rvv(void) {
 		loop_flags_and_addr_fold_exec();
 		strict_align_direct_va_exec();
 		fp_fz_dn_jit_exec();
+		sp_guard_preserves_prior_write();
 	}
 }

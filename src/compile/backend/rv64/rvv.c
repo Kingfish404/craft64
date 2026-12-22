@@ -495,12 +495,12 @@ static void flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) 
 				uint32_t w = e->fault_zext_ops[k];
 				if (w >= op_limit)
 					break;
-				if (e->fault_zext_end[w] > op_limit)
+				if (e->fault_zext_end[w] >= op_limit)
 					zext |= UINT64_C(1) << e->unit->ops[w].reg;
 			}
 		} else {
 			for (uint32_t w = 0; w < op_limit; ++w)
-				if (e->fault_zext_end[w] > op_limit)
+				if (e->fault_zext_end[w] >= op_limit)
 					zext |= UINT64_C(1) << e->unit->ops[w].reg;
 		}
 	}

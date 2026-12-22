@@ -34,6 +34,7 @@ enum {
 enum {
 	SIG_ARG_I = 1,
 	SIG_ARG_U,
+	SIG_ARG_B,
 	SIG_ARG_L,
 	SIG_ARG_P,
 	SIG_ARG_W,
@@ -433,6 +434,7 @@ static sig_plan compile_sig_plan(const char *sig) {
 		switch (*s) {
 		case 'i': k = SIG_ARG_I; ++p.ni; break;
 		case 'u': k = SIG_ARG_U; ++p.ni; break;
+		case 'b': k = SIG_ARG_B; ++p.ni; break;
 		case 'l': k = SIG_ARG_L; ++p.ni; break;
 		case 'p': k = SIG_ARG_P; ++p.ni; pure_int = false; break;
 		case 'w': k = SIG_ARG_W; ++p.ni; pure_int = false; break;
@@ -514,21 +516,38 @@ uint64_t c64_thunk_alloc_dynamic_stub(c64_vm *vm, void *host_sym, const c64_host
 		pthread_mutex_unlock(&arena_lock);
 		return 0;
 	}
+	uint64_t pc = st->stub_cursor;
+	st->stub_cursor += 8;
+	pthread_mutex_unlock(&arena_lock);
+
+	/* Register the thunk PC with the VM before publishing it in stub_cache so
+		concurrent callers never observe an unregistered stub PC. */
+	c64_vm_register_thunk_pc(vm, pc, id, false);
+
+	pthread_mutex_lock(&arena_lock);
+	st = vm_arena_get_locked(vm->id, true);
+	if (!st) {
+		pthread_mutex_unlock(&arena_lock);
+		return pc;
+	}
+	for (unsigned i = 0; i < st->stub_cache_count; ++i) {
+		if (st->stub_cache[i].slot_idx == idx) {
+			uint64_t cached = st->stub_cache[i].stub_pc;
+			pthread_mutex_unlock(&arena_lock);
+			return cached;
+		}
+	}
 	if (st->stub_cache_count == st->stub_cache_cap) {
 		unsigned ncap = st->stub_cache_cap ? st->stub_cache_cap * 2u : 32u;
 		stub_cache_entry *grown = realloc(st->stub_cache, ncap * sizeof(*grown));
-		if (!grown) {
-			pthread_mutex_unlock(&arena_lock);
-			return 0;
+		if (grown) {
+			st->stub_cache = grown;
+			st->stub_cache_cap = ncap;
 		}
-		st->stub_cache = grown;
-		st->stub_cache_cap = ncap;
 	}
-	uint64_t pc = st->stub_cursor;
-	st->stub_cursor += 8;
-	st->stub_cache[st->stub_cache_count++] = (stub_cache_entry){idx, pc};
+	if (st->stub_cache_count < st->stub_cache_cap)
+		st->stub_cache[st->stub_cache_count++] = (stub_cache_entry){idx, pc};
 	pthread_mutex_unlock(&arena_lock);
-	c64_vm_register_thunk_pc(vm, pc, id, false);
 	return pc;
 }
 
@@ -664,6 +683,68 @@ void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc) {
 	return nullptr;
 }
 
+enum { CB_U32_SLOT_MAX = 16 };
+static cb_slot cb_u32_slots[CB_U32_SLOT_MAX];
+
+static uint32_t cb_u32_dispatch(unsigned idx, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+	pthread_mutex_lock(&cb_lock);
+	bool in_use = cb_u32_slots[idx].in_use;
+	uint64_t vm_id = cb_u32_slots[idx].vm_id;
+	uint64_t pc = cb_u32_slots[idx].guest_pc;
+	pthread_mutex_unlock(&cb_lock);
+	if (!in_use || !pc)
+		return 0;
+	return (uint32_t)c64_thunk_invoke_guest(vm_id, pc, a0, a1, a2, a3, 0, 0, 0, 0);
+}
+
+#define DEF_CB_U32(N)                                                                              \
+	static uint32_t cb_u32_tramp_##N(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {         \
+		return cb_u32_dispatch(N, a0, a1, a2, a3);                                                 \
+	}
+DEF_CB_U32(0)  DEF_CB_U32(1)  DEF_CB_U32(2)  DEF_CB_U32(3)
+DEF_CB_U32(4)  DEF_CB_U32(5)  DEF_CB_U32(6)  DEF_CB_U32(7)
+DEF_CB_U32(8)  DEF_CB_U32(9)  DEF_CB_U32(10) DEF_CB_U32(11)
+DEF_CB_U32(12) DEF_CB_U32(13) DEF_CB_U32(14) DEF_CB_U32(15)
+#undef DEF_CB_U32
+
+typedef uint32_t (*cb_u32_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static const cb_u32_fn_t cb_u32_table[CB_U32_SLOT_MAX] = {
+	cb_u32_tramp_0,  cb_u32_tramp_1,  cb_u32_tramp_2,  cb_u32_tramp_3,
+	cb_u32_tramp_4,  cb_u32_tramp_5,  cb_u32_tramp_6,  cb_u32_tramp_7,
+	cb_u32_tramp_8,  cb_u32_tramp_9,  cb_u32_tramp_10, cb_u32_tramp_11,
+	cb_u32_tramp_12, cb_u32_tramp_13, cb_u32_tramp_14, cb_u32_tramp_15,
+};
+
+void *c64_thunk_callback_alloc_u32(c64_vm *vm, uint64_t guest_pc) {
+	if (!guest_pc)
+		return nullptr;
+	uint64_t vm_id = vm ? vm->id : 0;
+	pthread_mutex_lock(&cb_lock);
+	for (unsigned i = 0; i < CB_U32_SLOT_MAX; ++i) {
+		if (cb_u32_slots[i].in_use && cb_u32_slots[i].vm_id == vm_id &&
+			cb_u32_slots[i].guest_pc == guest_pc) {
+			void *p = nullptr;
+			cb_u32_fn_t fn = cb_u32_table[i];
+			memcpy(&p, &fn, sizeof(p));
+			pthread_mutex_unlock(&cb_lock);
+			return p;
+		}
+	}
+	for (unsigned i = 0; i < CB_U32_SLOT_MAX; ++i) {
+		if (!cb_u32_slots[i].in_use) {
+			cb_u32_slots[i] = (cb_slot){.vm_id = vm_id, .guest_pc = guest_pc, .in_use = true};
+			void *p = nullptr;
+			cb_u32_fn_t fn = cb_u32_table[i];
+			memcpy(&p, &fn, sizeof(p));
+			pthread_mutex_unlock(&cb_lock);
+			return p;
+		}
+	}
+	pthread_mutex_unlock(&cb_lock);
+	return nullptr;
+}
+
 typedef struct {
 	uint64_t vm_id;
 	uint64_t xsync_pc;
@@ -720,6 +801,9 @@ void c64_host_thunk_vm_cleanup(c64_vm *vm) {
 	for (unsigned i = 0; i < CB_SLOT_MAX; ++i)
 		if (cb_slots[i].in_use && cb_slots[i].vm_id == vm_id)
 			cb_slots[i] = (cb_slot){0};
+	for (unsigned i = 0; i < CB_U32_SLOT_MAX; ++i)
+		if (cb_u32_slots[i].in_use && cb_u32_slots[i].vm_id == vm_id)
+			cb_u32_slots[i] = (cb_slot){0};
 	for (unsigned i = 0; i < C64_GUEST_X11_SYNC_MAX; ++i)
 		if (guest_x11_syncs[i].vm_id == vm_id)
 			guest_x11_syncs[i] = (guest_x11_sync_slot){0};
@@ -825,6 +909,8 @@ static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const s
 				a[k] = (uint64_t)(int64_t)(int32_t)x[k];
 			else if (ak == SIG_ARG_U)
 				a[k] = thunk_marshal_u32(x[k]);
+			else if (ak == SIG_ARG_B)
+				a[k] = x[k] & 0xffu;
 			else
 				a[k] = x[k];
 		}
@@ -858,6 +944,9 @@ static uint64_t c64_thunk_call_plan(c64_native_frame *f, void *host_sym, const s
 			break;
 		case SIG_ARG_U:
 			iargs[ni++] = thunk_marshal_u32(raw);
+			break;
+		case SIG_ARG_B:
+			iargs[ni++] = raw & 0xffu;
 			break;
 		case SIG_ARG_L:
 			iargs[ni++] = raw;

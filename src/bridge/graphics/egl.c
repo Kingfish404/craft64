@@ -1050,19 +1050,32 @@ uint64_t c64_thunk_egl_get_proc_addr(c64_native_frame *f, void *host_sym) {
 	void *(*fn)(const char *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	void *resolved = fn(name);
+	const c64_host_sym_desc *gl_desc = c64_graphics_find_gl_sym(name);
+	if (gl_desc && (gl_desc->flags & C64_HOST_OBSERVER))
+		gl_desc = nullptr;
+	const c64_host_sym_desc *egl_desc = gl_desc ? nullptr : c64_graphics_find_egl_sym(name);
+	if (egl_desc && (egl_desc->flags & C64_HOST_OBSERVER))
+		egl_desc = nullptr;
+	const c64_host_sym_desc *desc = gl_desc ? gl_desc : egl_desc;
 	if (!resolved) {
 		if (!strcmp(name, "eglSwapBuffersWithDamageKHR") ||
 			!strcmp(name, "eglSwapBuffersWithDamageEXT") ||
-			!strcmp(name, "eglSetDamageRegionKHR"))
+			!strcmp(name, "eglSetDamageRegionKHR")) {
 			resolved = (void *)(uintptr_t)1;
-		else {
-			f->ctx->x[0] = 0;
-			return 1;
+		} else if (desc) {
+			/* EGL 1.4 drivers without EGL_KHR_get_all_proc_addresses (e.g. PowerVR)
+				return NULL from eglGetProcAddress for core GLES/EGL functions such as
+				glShaderBinary; fall back to host library dlsym. */
+			pthread_mutex_lock(&c64_gfx_lock);
+			c64_gfx_api_init_locked();
+			resolved = gl_desc ? c64_gfx_gles_dlsym(name) : c64_gfx_egl_dlsym(name);
+			pthread_mutex_unlock(&c64_gfx_lock);
 		}
 	}
-	const c64_host_sym_desc *desc = c64_graphics_find_gl_sym(name);
-	if (!desc)
-		desc = c64_graphics_find_egl_sym(name);
+	if (!resolved) {
+		f->ctx->x[0] = 0;
+		return 1;
+	}
 	if (!desc) {
 		if (c64_gfx_trace_enabled())
 			fprintf(stderr, "[c64-gfx] UNMAPPED_PROC %s\n", name);

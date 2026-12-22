@@ -76,6 +76,7 @@ c64_status c64_thunk_vm_unmap_host(c64_vm *vm, uint64_t guest_va, size_t mapped_
 	host C function pointer that re-entrantly executes guest code on the calling
 	thread's engine. */
 void *c64_thunk_callback_alloc(c64_vm *vm, uint64_t guest_pc);
+void *c64_thunk_callback_alloc_u32(c64_vm *vm, uint64_t guest_pc);
 uint64_t c64_thunk_invoke_guest(uint64_t expected_vm_id, uint64_t guest_pc, uint64_t a0,
 								uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 								uint64_t a5, uint64_t a6, uint64_t a7);

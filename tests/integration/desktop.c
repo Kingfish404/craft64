@@ -1067,7 +1067,35 @@ int main(int argc, char **argv) {
 			}
 		}
 		assert(found_lo);
+		/* SIOCSIF* ioctls must be forwarded to the kernel rather than rejected with ENOTTY. */
+		struct ifreq bad;
+		memset(&bad, 0, sizeof(bad));
+		strcpy(bad.ifr_name, "c64_nosuchif0");
+		bad.ifr_mtu = 1500;
+		errno = 0;
+		assert(ioctl(s, SIOCSIFMTU, &bad) == -1 && errno != ENOTTY);
+		errno = 0;
+		assert(ioctl(s, SIOCSIFFLAGS, &bad) == -1 && errno != ENOTTY);
 		close(s);
+		int s6 = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (s6 >= 0) {
+			/* AF_INET6 SIOCSIFADDR takes 24-byte struct in6_ifreq; must not read 40 bytes. */
+			char *pg = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			assert(pg != MAP_FAILED);
+			assert(mprotect(pg + 4096, 4096, PROT_NONE) == 0);
+			char *in6_req = pg + 4096 - 24;
+			memset(in6_req, 0, 24);
+			errno = 0;
+			assert(ioctl(s6, SIOCSIFADDR, in6_req) == -1 && errno != EFAULT && errno != ENOTTY);
+			assert(munmap(pg, 8192) == 0);
+			close(s6);
+		}
+		int tun_fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+		if (tun_fd >= 0) {
+			unsigned int features = 0;
+			assert(ioctl(tun_fd, _IOR('T', 207, unsigned int), &features) == 0);
+			close(tun_fd);
+		}
 	}
 	{
 		/* rt_sigsuspend must deliver signals unblocked by the temporary mask

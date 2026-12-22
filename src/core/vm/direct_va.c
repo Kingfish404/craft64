@@ -13,6 +13,7 @@
 #include <stdio.h>
 #if defined(__riscv) && __has_include(<asm/hwprobe.h>)
 #include <asm/hwprobe.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #endif
 #ifdef __GLIBC__
@@ -28,20 +29,85 @@ static bool wide_va_supported_cached;
 static pthread_once_t misalign_once = PTHREAD_ONCE_INIT;
 static bool misalign_traps_cached;
 
+static bool hwprobe_pair_strict(const struct riscv_hwprobe *p, size_t n, bool *ambiguous) {
+	bool strict = false;
+	bool amb = false;
+	if (p[0].key >= 0) {
+		uint64_t mode = p[0].value & RISCV_HWPROBE_MISALIGNED_MASK;
+		if (mode == RISCV_HWPROBE_MISALIGNED_EMULATED ||
+			mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED)
+			strict = true;
+		else if (mode == RISCV_HWPROBE_MISALIGNED_UNKNOWN)
+			amb = true;
+	}
+#if defined(RISCV_HWPROBE_KEY_IMA_EXT_0)
+	if (n >= 3u) {
+#ifdef RISCV_HWPROBE_IMA_V
+		const uint64_t ima_v = RISCV_HWPROBE_IMA_V;
+#else
+		const uint64_t ima_v = UINT64_C(1) << 2;
+#endif
+		bool has_v = p[2].key >= 0 && (p[2].value & ima_v) != 0u;
+		if (has_v && p[1].key >= 0) {
+			if (p[1].value == 4u /* RISCV_HWPROBE_MISALIGNED_VECTOR_UNSUPPORTED */)
+				strict = true;
+			else if (p[1].value == 0u /* RISCV_HWPROBE_MISALIGNED_VECTOR_UNKNOWN */)
+				amb = true;
+		}
+	}
+#else
+	(void)n;
+#endif
+	if (ambiguous)
+		*ambiguous = amb;
+	return strict;
+}
+
 static void probe_misalign_traps(void) {
-	struct riscv_hwprobe p[2] = {
+#if defined(RISCV_HWPROBE_KEY_IMA_EXT_0)
+	struct riscv_hwprobe p[3] = {
 		{.key = RISCV_HWPROBE_KEY_CPUPERF_0},
 		{.key = 10 /* RISCV_HWPROBE_KEY_MISALIGNED_VECTOR_PERF */},
+		{.key = RISCV_HWPROBE_KEY_IMA_EXT_0},
 	};
-	if (syscall(SYS_riscv_hwprobe, p, 2u, 0u, nullptr, 0u) == 0) {
-		if (p[0].key >= 0) {
-			uint64_t mode = p[0].value & RISCV_HWPROBE_MISALIGNED_MASK;
-			misalign_traps_cached = mode == RISCV_HWPROBE_MISALIGNED_EMULATED ||
-									mode == RISCV_HWPROBE_MISALIGNED_SLOW ||
-									mode == RISCV_HWPROBE_MISALIGNED_UNSUPPORTED;
-		}
-		if (p[1].key >= 0 && p[1].value != 3u /* RISCV_HWPROBE_MISALIGNED_VECTOR_FAST */)
+	const size_t n = 3u;
+#else
+	struct riscv_hwprobe p[1] = {{.key = RISCV_HWPROBE_KEY_CPUPERF_0}};
+	const size_t n = 1u;
+#endif
+	if (syscall(SYS_riscv_hwprobe, p, n, 0u, nullptr, 0u) != 0)
+		return;
+	bool ambiguous = false;
+	if (hwprobe_pair_strict(p, n, &ambiguous)) {
+		misalign_traps_cached = true;
+		return;
+	}
+	if (!ambiguous)
+		return;
+	/* Heterogeneous CPUs aggregate disagreeing cores to UNKNOWN; check each allowed CPU. */
+	cpu_set_t allowed;
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+		return;
+	for (size_t cpu = 0; cpu < (size_t)CPU_SETSIZE; ++cpu) {
+		if (!CPU_ISSET(cpu, &allowed))
+			continue;
+		cpu_set_t one;
+		CPU_ZERO(&one);
+		CPU_SET(cpu, &one);
+		struct riscv_hwprobe cp[3] = {
+			{.key = RISCV_HWPROBE_KEY_CPUPERF_0},
+			{.key = 10 /* RISCV_HWPROBE_KEY_MISALIGNED_VECTOR_PERF */},
+#if defined(RISCV_HWPROBE_KEY_IMA_EXT_0)
+			{.key = RISCV_HWPROBE_KEY_IMA_EXT_0},
+#else
+			{.key = -1},
+#endif
+		};
+		if (syscall(SYS_riscv_hwprobe, cp, n, sizeof(one), &one, 0u) == 0 &&
+			hwprobe_pair_strict(cp, n, nullptr)) {
 			misalign_traps_cached = true;
+			return;
+		}
 	}
 }
 

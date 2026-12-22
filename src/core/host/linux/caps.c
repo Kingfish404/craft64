@@ -43,12 +43,27 @@ c64_host_caps c64_host_capabilities(void) {
 	unsigned isa = 0, ext = 0, vlenb = 0;
 	bool fast_lui_mem = false, zvfh = false;
 #if defined(__riscv)
-	bool vector = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
+	bool hwcap_v = (getauxval(AT_HWCAP) & (1ul << ('V' - 'A'))) != 0;
+	bool vector = hwcap_v;
 #endif
 #if defined(SYS_riscv_hwprobe) && defined(RISCV_HWPROBE_KEY_IMA_EXT_0)
+#ifndef RISCV_HWPROBE_IMA_V
+#define RISCV_HWPROBE_IMA_V (UINT64_C(1) << 2)
+#endif
+#ifndef RISCV_HWPROBE_EXT_ZBA
+#define RISCV_HWPROBE_EXT_ZBA (UINT64_C(1) << 3)
+#endif
+#ifndef RISCV_HWPROBE_EXT_ZBB
+#define RISCV_HWPROBE_EXT_ZBB (UINT64_C(1) << 4)
+#endif
+#ifndef RISCV_HWPROBE_EXT_ZBS
+#define RISCV_HWPROBE_EXT_ZBS (UINT64_C(1) << 5)
+#endif
 	struct riscv_hwprobe p = {.key = RISCV_HWPROBE_KEY_IMA_EXT_0};
 	if (!syscall(SYS_riscv_hwprobe, &p, 1u, 0u, nullptr, 0u) && p.key >= 0) {
-		vector &= (p.value & RISCV_HWPROBE_IMA_V) != 0;
+		/* Under abi.riscv_v_default_allow=0, Linux clears HWCAP_V until this thread
+			opts in via PR_RISCV_V_SET_CONTROL; trust hwprobe IMA_V for hardware presence. */
+		vector = (p.value & RISCV_HWPROBE_IMA_V) != 0;
 		if (p.value & RISCV_HWPROBE_EXT_ZBA)
 			isa |= C64_ZBA;
 		if (p.value & RISCV_HWPROBE_EXT_ZBB)
@@ -102,7 +117,7 @@ c64_host_caps c64_host_capabilities(void) {
 		}
 		if ((control >= 0 &&
 			(control & PR_RISCV_V_VSTATE_CTRL_CUR_MASK) == PR_RISCV_V_VSTATE_CTRL_ON) ||
-			(control < 0 && (errno == EINVAL || errno == ENOSYS))) {
+			(control < 0 && (errno == EINVAL || errno == ENOSYS) && hwcap_v)) {
 			unsigned long bytes;
 			__asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
 			if (bytes >= C64_RVV_MIN_VLENB && bytes <= C64_RVV_MAX_VLENB &&

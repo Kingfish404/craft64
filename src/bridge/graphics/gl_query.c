@@ -95,14 +95,41 @@ uint64_t c64_thunk_gl_invalidate_sub_fb(c64_native_frame *f, void *host_sym) {
 	return 1;
 }
 
+static size_t gl_varlen_query_count(uint32_t pname) {
+	if (pname == 0x86A3u /* GL_COMPRESSED_TEXTURE_FORMATS */) {
+		int32_t n = c64_gfx_host_gl_get_int(0x86A2u /* GL_NUM_COMPRESSED_TEXTURE_FORMATS */, 0);
+		return n > 0 && n <= 4096 ? (size_t)n : 0u;
+	}
+	if (pname == 0x8DF8u /* GL_SHADER_BINARY_FORMATS */) {
+		int32_t n = c64_gfx_host_gl_get_int(0x8DF9u /* GL_NUM_SHADER_BINARY_FORMATS */, 0);
+		return n > 0 && n <= 4096 ? (size_t)n : 0u;
+	}
+	if (pname == 0x87FFu /* GL_PROGRAM_BINARY_FORMATS */) {
+		int32_t n = c64_gfx_host_gl_get_int(0x87FEu /* GL_NUM_PROGRAM_BINARY_FORMATS */, 0);
+		return n > 0 && n <= 4096 ? (size_t)n : 0u;
+	}
+	return 0u;
+}
+
 uint64_t c64_thunk_gl_get_i32_16(c64_native_frame *f, void *host_sym) {
 	uint32_t pname = (uint32_t)f->ctx->x[0];
 	uint64_t dst_g = f->ctx->x[1];
 	if (!dst_g)
 		return 1;
-	void *direct = c64_thunk_g2h(f, dst_g, 64, true);
 	void (*fn)(uint32_t, int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
+	size_t var_n = gl_varlen_query_count(pname);
+	if (var_n > 16u) {
+		size_t bytes = var_n * sizeof(int32_t);
+		void *owned = nullptr;
+		int32_t *buf = c64_gfx_write_begin(f, dst_g, bytes, &owned);
+		if (!buf)
+			return 0;
+		fn(pname, buf);
+		c64_gfx_write_commit(f, dst_g, bytes, owned);
+		return 1;
+	}
+	void *direct = c64_thunk_g2h(f, dst_g, 64, true);
 	if (direct) {
 		fn(pname, direct);
 		return 1;
@@ -112,6 +139,39 @@ uint64_t c64_thunk_gl_get_i32_16(c64_native_frame *f, void *host_sym) {
 	while (readable > 4 && c64_vm_read(f->vm, dst_g, tmp, readable, nullptr) != C64_OK)
 		readable /= 2;
 	if (readable == 4 && c64_vm_read(f->vm, dst_g, tmp, 4, nullptr) != C64_OK)
+		return 0;
+	fn(pname, tmp);
+	(void)c64_vm_write(f->vm, dst_g, tmp, readable, nullptr);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_get_u8_16(c64_native_frame *f, void *host_sym) {
+	uint32_t pname = (uint32_t)f->ctx->x[0];
+	uint64_t dst_g = f->ctx->x[1];
+	if (!dst_g)
+		return 1;
+	void (*fn)(uint32_t, uint8_t *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	size_t var_n = gl_varlen_query_count(pname);
+	if (var_n > 16u) {
+		void *owned = nullptr;
+		uint8_t *buf = c64_gfx_write_begin(f, dst_g, var_n, &owned);
+		if (!buf)
+			return 0;
+		fn(pname, buf);
+		c64_gfx_write_commit(f, dst_g, var_n, owned);
+		return 1;
+	}
+	void *direct = c64_thunk_g2h(f, dst_g, 16, true);
+	if (direct) {
+		fn(pname, direct);
+		return 1;
+	}
+	uint8_t tmp[16] = {0};
+	size_t readable = 16;
+	while (readable > 1 && c64_vm_read(f->vm, dst_g, tmp, readable, nullptr) != C64_OK)
+		readable /= 2;
+	if (readable == 1 && c64_vm_read(f->vm, dst_g, tmp, 1, nullptr) != C64_OK)
 		return 0;
 	fn(pname, tmp);
 	(void)c64_vm_write(f->vm, dst_g, tmp, readable, nullptr);
@@ -128,7 +188,27 @@ uint64_t c64_thunk_gl_get_obj_iv(c64_native_frame *f, void *host_sym) {
 	void (*fn)(uint32_t, uint32_t, int32_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
 	fn(a0, a1, tmp);
-	(void)c64_vm_write(f->vm, dst_g, tmp, sizeof(int32_t), nullptr);
+	size_t count = (a1 == 0x8626u /* GL_CURRENT_VERTEX_ATTRIB */ ||
+					a1 == 0x1004u /* GL_TEXTURE_BORDER_COLOR */)
+						? 4u
+					: (a1 == 0x8267u /* GL_COMPUTE_WORK_GROUP_SIZE */) ? 3u
+																		: 1u;
+	(void)c64_vm_write(f->vm, dst_g, tmp, count * sizeof(int32_t), nullptr);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_get_2u_i32(c64_native_frame *f, void *host_sym) {
+	uint32_t pname = (uint32_t)f->ctx->x[0];
+	uint32_t idx = (uint32_t)f->ctx->x[1];
+	uint64_t dst_g = f->ctx->x[2];
+	if (!dst_g)
+		return 1;
+	int32_t tmp[4] = {0};
+	void (*fn)(uint32_t, uint32_t, int32_t *);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(pname, idx, tmp);
+	size_t count = pname == 0x0C23u /* GL_COLOR_WRITEMASK */ ? 4u : 1u;
+	(void)c64_vm_write(f->vm, dst_g, tmp, count * sizeof(int32_t), nullptr);
 	return 1;
 }
 
@@ -137,9 +217,20 @@ uint64_t c64_thunk_gl_get_i64_4(c64_native_frame *f, void *host_sym) {
 	uint64_t dst_g = f->ctx->x[1];
 	if (!dst_g)
 		return 1;
-	void *direct = c64_thunk_g2h(f, dst_g, 32, true);
 	void (*fn)(uint32_t, int64_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
+	size_t var_n = gl_varlen_query_count(pname);
+	if (var_n > 4u) {
+		size_t bytes = var_n * sizeof(int64_t);
+		void *owned = nullptr;
+		int64_t *buf = c64_gfx_write_begin(f, dst_g, bytes, &owned);
+		if (!buf)
+			return 0;
+		fn(pname, buf);
+		c64_gfx_write_commit(f, dst_g, bytes, owned);
+		return 1;
+	}
+	void *direct = c64_thunk_g2h(f, dst_g, 32, true);
 	if (direct) {
 		fn(pname, direct);
 		return 1;
@@ -161,11 +252,12 @@ uint64_t c64_thunk_gl_get_2u_i64(c64_native_frame *f, void *host_sym) {
 	uint64_t dst_g = f->ctx->x[2];
 	if (!dst_g)
 		return 1;
-	int64_t val = 0;
+	int64_t tmp[4] = {0};
 	void (*fn)(uint32_t, uint32_t, int64_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(a0, a1, &val);
-	(void)c64_vm_write(f->vm, dst_g, &val, sizeof(val), nullptr);
+	fn(a0, a1, tmp);
+	size_t count = a0 == 0x0C23u /* GL_COLOR_WRITEMASK */ ? 4u : 1u;
+	(void)c64_vm_write(f->vm, dst_g, tmp, count * sizeof(int64_t), nullptr);
 	return 1;
 }
 
@@ -175,11 +267,12 @@ uint64_t c64_thunk_gl_get_2u_u8(c64_native_frame *f, void *host_sym) {
 	uint64_t dst_g = f->ctx->x[2];
 	if (!dst_g)
 		return 1;
-	uint8_t val = 0;
+	uint8_t tmp[4] = {0};
 	void (*fn)(uint32_t, uint32_t, uint8_t *);
 	memcpy(&fn, &host_sym, sizeof(fn));
-	fn(a0, a1, &val);
-	(void)c64_vm_write(f->vm, dst_g, &val, sizeof(val), nullptr);
+	fn(a0, a1, tmp);
+	size_t count = a0 == 0x0C23u /* GL_COLOR_WRITEMASK */ ? 4u : 1u;
+	(void)c64_vm_write(f->vm, dst_g, tmp, count, nullptr);
 	return 1;
 }
 
@@ -743,6 +836,67 @@ fail:
 	free(gptrs_owned);
 	free(lens_owned);
 	return 0;
+}
+
+uint64_t c64_thunk_gl_tf_varyings(c64_native_frame *f, void *host_sym) {
+	uint32_t prog = (uint32_t)f->ctx->x[0];
+	int32_t count = (int32_t)f->ctx->x[1];
+	uint64_t arr_g = f->ctx->x[2];
+	uint32_t mode = (uint32_t)f->ctx->x[3];
+	if (count < 0 || count > 256)
+		return 0;
+	const char *ptrs[256] = {nullptr};
+	char pool[8192];
+	size_t pos = 0;
+	for (int32_t i = 0; i < count; ++i) {
+		uint64_t sp = 0;
+		if (!arr_g ||
+			c64_vm_read(f->vm, arr_g + (uint64_t)i * sizeof(uint64_t), &sp, sizeof(sp), nullptr) !=
+				C64_OK)
+			return 0;
+		if (!sp) {
+			ptrs[i] = nullptr;
+			continue;
+		}
+		ptrs[i] = pool + pos;
+		for (;;) {
+			if (pos >= sizeof(pool))
+				return 0;
+			uint8_t b = 0;
+			if (c64_vm_read(f->vm, sp++, &b, 1, nullptr) != C64_OK)
+				return 0;
+			pool[pos++] = (char)b;
+			if (!b)
+				break;
+		}
+	}
+	void (*fn)(uint32_t, int32_t, const char *const *, uint32_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(prog, count, count > 0 ? ptrs : nullptr, mode);
+	return 1;
+}
+
+uint64_t c64_thunk_gl_debug_message_control(c64_native_frame *f, void *host_sym) {
+	uint32_t src = (uint32_t)f->ctx->x[0];
+	uint32_t type = (uint32_t)f->ctx->x[1];
+	uint32_t sev = (uint32_t)f->ctx->x[2];
+	int32_t count = (int32_t)f->ctx->x[3];
+	uint64_t ids_g = f->ctx->x[4];
+	uint8_t enabled = (uint8_t)f->ctx->x[5];
+	if (count < 0 || count > 65536)
+		return 0;
+	void *owned = nullptr;
+	const uint32_t *ids =
+		(ids_g && count > 0)
+			? c64_gfx_read_buf(f, ids_g, (size_t)count * sizeof(uint32_t), &owned)
+			: nullptr;
+	if (ids_g && count > 0 && !ids)
+		return 0;
+	void (*fn)(uint32_t, uint32_t, uint32_t, int32_t, const uint32_t *, uint8_t);
+	memcpy(&fn, &host_sym, sizeof(fn));
+	fn(src, type, sev, count, ids, enabled);
+	free(owned);
+	return 1;
 }
 
 uint64_t c64_thunk_gl_get_debug_message_log(c64_native_frame *f, void *host_sym) {

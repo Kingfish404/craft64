@@ -720,12 +720,11 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					trace whose remaining frozen instructions may be stale. */
 				rv_put(e, rv_i(RV_LOAD, R_A0, 3, R_FRAME, offsetof(c64_native_frame, stop)));
 				uint32_t clean = rv_edge(e, rv_b(0, R_A0, 0, 0));
-				if (e->fused && (e->edge_flags || u->term.tag == C64_CONDITIONAL) &&
-					op > e->flag_op)
-					rv_defer_flags(e, &u->ops[e->flag_op]);
 				rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
 									e->fflags_pending || e->loop_defers_fflags,
 									e->vxsat_pending || e->loop_defers_vxsat);
+				rv_fault_zext(e, op);
+				rv_fault_defer_flags(e, op);
 				rv_fault_const_writes(e, op);
 				rv_capsule_exit(e, rv_op_written_mask(e, op));
 				if (!skip_t3)
@@ -797,12 +796,11 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			uint32_t sop = e->sp_cold[k].op, sorig = e->sp_cold[k].origin;
 			if (e->defer_mutation)
 				rv_addi(e, R_T4, R_T4, 1);
-			if (e->fused && (e->edge_flags || u->term.tag == C64_CONDITIONAL) &&
-				sop > e->flag_op)
-				rv_defer_flags(e, &u->ops[e->flag_op]);
 			rv_vector_cold_state(e, e->sp_cold[k].q_dirty, e->sp_cold[k].f_dirty,
 								e->sp_cold[k].f_double, e->sp_cold[k].flush_fflags,
 								e->sp_cold[k].flush_vxsat);
+			rv_fault_zext(e, sop);
+			rv_fault_defer_flags(e, sop);
 			rv_fault_const_writes(e, sop);
 			rv_capsule_exit(e, rv_op_written_mask(e, sop));
 			if (!skip_t3)

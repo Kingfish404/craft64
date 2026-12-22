@@ -247,6 +247,7 @@ bool c64_gfx_read_cstr(c64_native_frame *f, uint64_t gaddr, char *buf, size_t ca
 						const char **out);
 int32_t c64_gfx_host_gl_get_int(uint32_t pname, int32_t fallback);
 void c64_gfx_api_init_locked(void);
+void *c64_gfx_egl_dlsym(const char *name);
 void *c64_gfx_gles_dlsym(const char *name);
 bool c64_gfx_trace_enabled(void);
 bool c64_gfx_trace_all(void);
@@ -285,7 +286,9 @@ uint64_t c64_thunk_gl_del_buffers(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_u_i_u32p(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_invalidate_sub_fb(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_i32_16(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_u8_16(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_obj_iv(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_get_2u_i32(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_i64_4(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_2u_i64(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_2u_u8(c64_native_frame *f, void *host_sym);
@@ -321,6 +324,8 @@ uint64_t c64_thunk_gl_umat16(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_clear_buffer_v(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_shader_source(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_shader_binary(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_tf_varyings(c64_native_frame *f, void *host_sym);
+uint64_t c64_thunk_gl_debug_message_control(c64_native_frame *f, void *host_sym);
 uint64_t c64_thunk_gl_get_debug_message_log(c64_native_frame *f, void *host_sym);
 
 extern pthread_mutex_t c64_gfx_lock;

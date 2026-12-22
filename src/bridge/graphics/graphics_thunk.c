@@ -241,6 +241,8 @@ void c64_gfx_api_init_locked(void) {
 	c64_gfx_api.egl_handle = c64_dlopen("libEGL.so.1");
 	if (!c64_gfx_api.egl_handle)
 		c64_gfx_api.egl_handle = c64_dlopen("libEGL_pvr.so.0");
+	if (!c64_gfx_api.egl_handle)
+		c64_gfx_api.egl_handle = c64_dlopen("libEGL.so");
 	if (c64_gfx_api.egl_handle) {
 		void *s;
 		s = c64_dlsym(c64_gfx_api.egl_handle, "eglGetError");
@@ -311,6 +313,10 @@ static const char *const libegl_names[] = {"libEGL.so.1", "libEGL_pvr.so.0", "li
 static const char *const libgles2_names[] = {"libGLESv2.so.2", "libGLESv2.so", nullptr};
 static const char *const libvulkan_names[] = {"libvulkan.so.1", "libvulkan.so", nullptr};
 static const char *const libgbm_names[] = {"libgbm.so.1", "libgbm.so", nullptr};
+
+void *c64_gfx_egl_dlsym(const char *name) {
+	return c64_gfx_api.egl_handle ? c64_dlsym(c64_gfx_api.egl_handle, name) : nullptr;
+}
 
 void *c64_gfx_gles_dlsym(const char *name) {
 	return c64_gfx_api.gles_handle ? c64_dlsym(c64_gfx_api.gles_handle, name) : nullptr;

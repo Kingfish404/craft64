@@ -632,12 +632,12 @@ void rv_fault_zext(rv_emitter *e, uint32_t fop) {
 				uint32_t w = e->fault_zext_ops[k];
 				if (w >= fop)
 					break;
-				if (e->fault_zext_end[w] > fop)
+				if (e->fault_zext_end[w] >= fop)
 					zext |= UINT64_C(1) << u->ops[w].reg;
 			}
 		} else {
 			for (uint32_t w = 0; w < fop; ++w)
-				if (e->fault_zext_end[w] > fop)
+				if (e->fault_zext_end[w] >= fop)
 					zext |= UINT64_C(1) << u->ops[w].reg;
 		}
 	}
@@ -696,13 +696,13 @@ void rv_fault_const_writes(rv_emitter *e, uint32_t fop) {
 			uint32_t w = e->dead_const_ops[k];
 			if (w >= fop)
 				break;
-			if (e->dead_const_end[w] > fop)
+			if (e->dead_const_end[w] >= fop)
 				emit_fault_const_write(e, w);
 		}
 		return;
 	}
 	for (uint32_t w = 0; w < fop; ++w)
-		if (e->dead_const_end[w] > fop)
+		if (e->dead_const_end[w] >= fop)
 			emit_fault_const_write(e, w);
 }
 
@@ -753,7 +753,7 @@ uint32_t rv_op_written_mask(const rv_emitter *e, uint32_t op_limit) {
 	uint32_t mask = e->local_load_mask;
 	const c64_ir *u = e->unit;
 	for (uint32_t i = 0; i < op_limit && i < u->count; ++i)
-		if (u->ops[i].tag == C64_IR_WRITE && (!e->dead_write[i] || e->dead_const_end[i] > op_limit))
+		if (u->ops[i].tag == C64_IR_WRITE && (!e->dead_write[i] || e->dead_const_end[i] >= op_limit))
 			mask |= UINT32_C(1) << u->ops[i].reg;
 	return mask;
 }

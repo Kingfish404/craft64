@@ -3,12 +3,14 @@
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <linux/if_tun.h>
 #include <linux/random.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <termios.h>
@@ -441,7 +443,11 @@ int64_t c64_desktop_ioctl(c64_desktop_call *c, int fd, const uint64_t a[6]) {
 	if (op == SIOCGIFNAME || op == SIOCGIFINDEX || op == SIOCGIFFLAGS || op == SIOCGIFMTU ||
 		op == SIOCGIFADDR || op == SIOCGIFDSTADDR || op == SIOCGIFBRDADDR ||
 		op == SIOCGIFNETMASK || op == SIOCGIFHWADDR || op == SIOCGIFMETRIC ||
-		op == SIOCGIFTXQLEN) {
+		op == SIOCGIFTXQLEN || op == SIOCSIFNAME
+#ifdef SIOCGIFPFLAGS
+		|| op == SIOCGIFPFLAGS
+#endif
+		|| op == TUNSETIFF) {
 		struct ifreq req;
 		static_assert(sizeof(req) == 40);
 		if (!c64_desktop_read(p, a[2], &req, sizeof(req)))
@@ -450,9 +456,60 @@ int64_t c64_desktop_ioctl(c64_desktop_call *c, int fd, const uint64_t a[6]) {
 			return -errno;
 		return c64_copyout(p, a[2], &req, sizeof(req));
 	}
+	if (op == TUNGETIFF) {
+		struct ifreq req = {0};
+		static_assert(sizeof(req) == 40);
+		if (ioctl(fd, op, &req) < 0)
+			return -errno;
+		return c64_copyout(p, a[2], &req, sizeof(req));
+	}
+	if (op == SIOCSIFFLAGS || op == SIOCSIFMTU || op == SIOCSIFADDR || op == SIOCSIFDSTADDR ||
+		op == SIOCSIFBRDADDR || op == SIOCSIFNETMASK || op == SIOCSIFHWADDR ||
+		op == SIOCSIFMETRIC || op == SIOCSIFTXQLEN
+#ifdef SIOCDIFADDR
+		|| op == SIOCDIFADDR
+#endif
+#ifdef SIOCSIFPFLAGS
+		|| op == SIOCSIFPFLAGS
+#endif
+#ifdef TUNSETQUEUE
+		|| op == TUNSETQUEUE
+#endif
+		) {
+		/* On AF_INET6 sockets, SIOCSIFADDR/SIOCDIFADDR/SIOCSIFDSTADDR take 24-byte
+			struct in6_ifreq rather than 40-byte struct ifreq. */
+		size_t req_sz = sizeof(struct ifreq);
+		static_assert(sizeof(struct ifreq) == 40);
+		if (op == SIOCSIFADDR || op == SIOCSIFDSTADDR
+#ifdef SIOCDIFADDR
+			|| op == SIOCDIFADDR
+#endif
+		) {
+			int domain = 0;
+			socklen_t dlen = sizeof(domain);
+			if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) == 0 && domain == AF_INET6)
+				req_sz = 24u;
+		}
+		alignas(8) unsigned char req[sizeof(struct ifreq)] = {0};
+		if (!c64_desktop_read(p, a[2], req, req_sz))
+			return -EFAULT;
+		return c64_host_result(ioctl(fd, op, req));
+	}
+	if (op == TUNSETNOCSUM || op == TUNSETDEBUG || op == TUNSETPERSIST || op == TUNSETOWNER ||
+		op == TUNSETLINK || op == TUNSETGROUP || op == TUNSETOFFLOAD)
+		return c64_host_result(ioctl(fd, op, (unsigned long)a[2]));
+#ifdef TUNGETDEVNETNS
+	if (op == TUNGETDEVNETNS) {
+		int nfd = ioctl(fd, op);
+		if (nfd < 0)
+			return -errno;
+		return c64_desktop_install(p, nfd, true, 0);
+	}
+#endif
 	if (op == FIOCLEX || op == FIONCLEX) {
+		uint32_t gfd = (uint32_t)a[0];
 		pthread_mutex_lock(&p->fd_lock);
-		c64_fd_slot *slot = a[0] < C64_FD_LIMIT ? &c64_fd_slots(p)[a[0]] : nullptr;
+		c64_fd_slot *slot = gfd < C64_FD_LIMIT ? &c64_fd_slots(p)[gfd] : nullptr;
 		int64_t ret = -EBADF;
 		if (slot && slot->file) {
 			slot->cloexec = op == FIOCLEX;
@@ -544,7 +601,19 @@ int64_t c64_desktop_ioctl(c64_desktop_call *c, int fd, const uint64_t a[6]) {
 					op == TIOCSPGRP || op == TIOCSWINSZ || op == TIOCSPTLCK ||
 					op == TIOCPKT || op == TIOCSETD || op == TIOCMSET || op == TIOCMBIC ||
 					op == TIOCMBIS || op == TIOCSSOFTCAR || op == TIOCSTI ||
-					op == C64_DMA_BUF_SYNC
+					op == C64_DMA_BUF_SYNC || op == TUNSETSNDBUF || op == TUNSETVNETHDRSZ
+#ifdef TUNSETIFINDEX
+					|| op == TUNSETIFINDEX
+#endif
+#ifdef TUNSETVNETLE
+					|| op == TUNSETVNETLE
+#endif
+#ifdef TUNSETVNETBE
+					|| op == TUNSETVNETBE
+#endif
+#ifdef TUNSETCARRIER
+					|| op == TUNSETCARRIER
+#endif
 #ifdef FS_IOC_SETFLAGS
 					|| op == FS_IOC_SETFLAGS
 #endif
@@ -566,7 +635,27 @@ int64_t c64_desktop_ioctl(c64_desktop_call *c, int fd, const uint64_t a[6]) {
 		op != TIOCMBIC && op != TIOCMBIS && op != TIOCGSOFTCAR && op != TIOCSSOFTCAR &&
 		op != TIOCSTI && op != BLKGETSIZE64 && op != BLKGETSIZE && op != BLKSSZGET &&
 		op != BLKBSZGET && op != BLKPBSZGET && op != BLKIOMIN && op != BLKIOOPT &&
-		op != FIGETBSZ && op != RNDGETENTCNT && op != C64_SIOCGSTAMP && op != C64_DMA_BUF_SYNC
+		op != FIGETBSZ && op != RNDGETENTCNT && op != C64_SIOCGSTAMP && op != C64_DMA_BUF_SYNC &&
+		op != TUNGETFEATURES && op != TUNGETSNDBUF && op != TUNSETSNDBUF &&
+		op != TUNGETVNETHDRSZ && op != TUNSETVNETHDRSZ
+#ifdef TUNSETIFINDEX
+		&& op != TUNSETIFINDEX
+#endif
+#ifdef TUNSETVNETLE
+		&& op != TUNSETVNETLE
+#endif
+#ifdef TUNGETVNETLE
+		&& op != TUNGETVNETLE
+#endif
+#ifdef TUNSETVNETBE
+		&& op != TUNSETVNETBE
+#endif
+#ifdef TUNGETVNETBE
+		&& op != TUNGETVNETBE
+#endif
+#ifdef TUNSETCARRIER
+		&& op != TUNSETCARRIER
+#endif
 #ifdef TIOCGPKT
 		&& op != TIOCGPKT
 #endif

@@ -799,12 +799,310 @@ static void test_skia_gles_ext_thunks(void) {
 	c64_vm_destroy(vm);
 }
 
+static uint64_t mock_bool_args[5];
+static float mock_bool_f0;
+
+static void mock_gl_depth_mask(uint64_t flag) {
+	mock_bool_args[0] = flag;
+}
+
+static void mock_gl_color_mask(uint64_t r, uint64_t g, uint64_t b, uint64_t a) {
+	mock_bool_args[0] = r;
+	mock_bool_args[1] = g;
+	mock_bool_args[2] = b;
+	mock_bool_args[3] = a;
+}
+
+static void mock_gl_sample_coverage(uint64_t invert, float value) {
+	mock_bool_f0 = value;
+	mock_bool_args[0] = invert;
+}
+
+static void mock_gl_vattrib_fmt(uint64_t idx, uint64_t size, uint64_t type, uint64_t norm,
+								uint64_t off) {
+	mock_bool_args[0] = idx;
+	mock_bool_args[1] = size;
+	mock_bool_args[2] = type;
+	mock_bool_args[3] = norm;
+	mock_bool_args[4] = off;
+}
+
+static void *mock_egl_get_proc_null(const char *name) {
+	(void)name;
+	return nullptr;
+}
+
+static void *mock_egl_get_proc_nonnull(const char *name) {
+	(void)name;
+	return (void *)(uintptr_t)0x1234;
+}
+
+static void *mock_vk_get_proc_nonnull(void *handle, const char *name) {
+	(void)handle;
+	(void)name;
+	return (void *)(uintptr_t)0x5678;
+}
+
+static void mock_gl_get_u8_one(uint32_t pname, uint8_t *out) {
+	(void)pname;
+	out[0] = 1u;
+}
+
+static void mock_gl_get_2u_u8_mask(uint32_t pname, uint32_t idx, uint8_t *out) {
+	(void)pname;
+	(void)idx;
+	out[0] = 1;
+	out[1] = 0;
+	out[2] = 1;
+	out[3] = 0;
+}
+
+static void mock_gl_get_2u_i32_mask(uint32_t pname, uint32_t idx, int32_t *out) {
+	(void)pname;
+	(void)idx;
+	out[0] = 11;
+	out[1] = 22;
+	out[2] = 33;
+	out[3] = 44;
+}
+
+static void mock_gl_get_2u_i64_mask(uint32_t pname, uint32_t idx, int64_t *out) {
+	(void)pname;
+	(void)idx;
+	out[0] = 101;
+	out[1] = 202;
+	out[2] = 303;
+	out[3] = 404;
+}
+
+static void mock_gl_get_prog_wg(uint32_t prog, uint32_t pname, int32_t *out) {
+	(void)prog;
+	(void)pname;
+	out[0] = 8;
+	out[1] = 16;
+	out[2] = 4;
+}
+
+static uint32_t mock_dmc_id0;
+static uint8_t mock_dmc_enabled;
+
+static void mock_gl_debug_msg_ctrl(uint32_t src, uint32_t type, uint32_t sev, int32_t count,
+									const uint32_t *ids, uint8_t enabled) {
+	(void)src;
+	(void)type;
+	(void)sev;
+	mock_dmc_id0 = (count > 0 && ids) ? ids[0] : 0u;
+	mock_dmc_enabled = enabled;
+}
+
+static void test_gl_bool_and_proc_fallback(void) {
+	c64_test_begin("GLboolean 8-bit zero-ext, multi-elem GL queries, and GPA edge cases");
+	const c64_host_sym_desc *dm = c64_graphics_find_gl_sym("glDepthMask");
+	const c64_host_sym_desc *cm = c64_graphics_find_gl_sym("glColorMask");
+	const c64_host_sym_desc *cmi = c64_graphics_find_gl_sym("glColorMaski");
+	const c64_host_sym_desc *sc = c64_graphics_find_gl_sym("glSampleCoverage");
+	const c64_host_sym_desc *vaf = c64_graphics_find_gl_sym("glVertexAttribFormat");
+	const c64_host_sym_desc *tsm = c64_graphics_find_gl_sym("glTexStorage2DMultisample");
+	const c64_host_sym_desc *bit = c64_graphics_find_gl_sym("glBindImageTexture");
+	const c64_host_sym_desc *dmc = c64_graphics_find_gl_sym("glDebugMessageControl");
+	const c64_host_sym_desc *sb = c64_graphics_find_gl_sym("glShaderBinary");
+	const c64_host_sym_desc *gfdl = c64_graphics_find_gl_sym("glGetFragDataLocation");
+	const c64_host_sym_desc *tfv = c64_graphics_find_gl_sym("glTransformFeedbackVaryings");
+	C64_REQUIRE(dm && cm && cmi && sc && vaf && tsm && bit && dmc && sb && gfdl && tfv);
+	C64_CHECK(dm->sig && strcmp(dm->sig, "v:b") == 0);
+	C64_CHECK(cm->sig && strcmp(cm->sig, "v:bbbb") == 0);
+	C64_CHECK(cmi->sig && strcmp(cmi->sig, "v:ubbbb") == 0);
+	C64_CHECK(sc->sig && strcmp(sc->sig, "v:fb") == 0);
+	C64_CHECK(vaf->sig && strcmp(vaf->sig, "v:uiubu") == 0);
+	C64_CHECK(tsm->sig && strcmp(tsm->sig, "v:uiuiib") == 0);
+	C64_CHECK(bit->sig && strcmp(bit->sig, "v:uuibiuu") == 0);
+	C64_CHECK(dmc->custom == c64_thunk_gl_debug_message_control);
+
+	c64_vm *vm;
+	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{4096}, {4096}}, 3) == C64_OK);
+	c64_guest_context ctx = {0};
+	c64_native_frame f = {.ctx = &ctx, .vm = vm};
+
+	void *sym = nullptr;
+	void (*dm_fn)(uint64_t) = mock_gl_depth_mask;
+	memcpy(&sym, &dm_fn, sizeof(sym));
+	uint64_t pc = c64_thunk_alloc_dynamic_stub(vm, sym, dm);
+	uint16_t kind = c64_vm_lookup_libc_thunk(vm, pc, nullptr);
+	C64_REQUIRE(pc && kind);
+	ctx.x[0] = UINT64_C(0xffffffff00000100);
+	mock_bool_args[0] = 99;
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1 && mock_bool_args[0] == 0);
+	ctx.x[0] = UINT64_C(0x101);
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1 && mock_bool_args[0] == 1);
+
+	void (*cm_fn)(uint64_t, uint64_t, uint64_t, uint64_t) = mock_gl_color_mask;
+	memcpy(&sym, &cm_fn, sizeof(sym));
+	pc = c64_thunk_alloc_dynamic_stub(vm, sym, cm);
+	kind = c64_vm_lookup_libc_thunk(vm, pc, nullptr);
+	C64_REQUIRE(pc && kind);
+	ctx.x[0] = 0x100u;
+	ctx.x[1] = 0x201u;
+	ctx.x[2] = 0xff00u;
+	ctx.x[3] = 0xdead0001u;
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1);
+	C64_CHECK(mock_bool_args[0] == 0 && mock_bool_args[1] == 1 && mock_bool_args[2] == 0 &&
+				mock_bool_args[3] == 1);
+
+	void (*sc_fn)(uint64_t, float) = mock_gl_sample_coverage;
+	memcpy(&sym, &sc_fn, sizeof(sym));
+	pc = c64_thunk_alloc_dynamic_stub(vm, sym, sc);
+	kind = c64_vm_lookup_libc_thunk(vm, pc, nullptr);
+	C64_REQUIRE(pc && kind);
+	float half = 0.5f;
+	memset(&ctx.v[0], 0, sizeof(ctx.v[0]));
+	memcpy(&ctx.v[0], &half, sizeof(half));
+	ctx.x[0] = 0x100u;
+	mock_bool_args[0] = 99;
+	mock_bool_f0 = 0.0f;
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1 && mock_bool_f0 == 0.5f &&
+				mock_bool_args[0] == 0);
+	ctx.x[0] = 0x101u;
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1 && mock_bool_args[0] == 1);
+
+	void (*vaf_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = mock_gl_vattrib_fmt;
+	memcpy(&sym, &vaf_fn, sizeof(sym));
+	pc = c64_thunk_alloc_dynamic_stub(vm, sym, vaf);
+	kind = c64_vm_lookup_libc_thunk(vm, pc, nullptr);
+	C64_REQUIRE(pc && kind);
+	ctx.x[0] = 2u;
+	ctx.x[1] = 4u;
+	ctx.x[2] = 0x1406u; /* GL_FLOAT must not be masked to 8 bits */
+	ctx.x[3] = 0x100u;  /* GL_FALSE with dirty high bits must mask to 0 */
+	ctx.x[4] = 16u;
+	C64_CHECK(c64_host_thunk_dispatch(&f, kind) == 1);
+	C64_CHECK(mock_bool_args[0] == 2u && mock_bool_args[1] == 4u &&
+				mock_bool_args[2] == 0x1406u && mock_bool_args[3] == 0u &&
+				mock_bool_args[4] == 16u);
+
+	/* When host eglGetProcAddress returns NULL (EGL 1.4 drivers), unknown symbols stay 0,
+		while known core GLES symbols fall back to host libGLESv2 dlsym when available. */
+	void *(*null_gpa)(const char *) = mock_egl_get_proc_null;
+	memcpy(&sym, &null_gpa, sizeof(sym));
+	const char *unk = "glNonExistentCoreFuncXYZ";
+	C64_REQUIRE(c64_vm_write(vm, 4096, unk, strlen(unk) + 1u, nullptr) == C64_OK);
+	ctx.x[0] = 4096;
+	C64_CHECK(c64_thunk_egl_get_proc_addr(&f, sym) == 1 && ctx.x[0] == 0);
+
+	const char *sb_name = "glShaderBinary";
+	C64_REQUIRE(c64_vm_write(vm, 4096, sb_name, strlen(sb_name) + 1u, nullptr) == C64_OK);
+	pthread_mutex_lock(&c64_gfx_lock);
+	c64_gfx_api_init_locked();
+	bool host_has_sb = c64_gfx_gles_dlsym(sb_name) != nullptr;
+	pthread_mutex_unlock(&c64_gfx_lock);
+	ctx.x[0] = 4096;
+	C64_CHECK(c64_thunk_egl_get_proc_addr(&f, sym) == 1);
+	if (host_has_sb)
+		C64_CHECK(ctx.x[0] != 0);
+
+	/* Observer entries like glXMakeCurrent must not be returned as dynamic stubs via eglGPA. */
+	void *(*nn_gpa)(const char *) = mock_egl_get_proc_nonnull;
+	memcpy(&sym, &nn_gpa, sizeof(sym));
+	const char *glx_mc = "glXMakeCurrent";
+	C64_REQUIRE(c64_vm_write(vm, 4096, glx_mc, strlen(glx_mc) + 1u, nullptr) == C64_OK);
+	ctx.x[0] = 4096;
+	C64_CHECK(c64_thunk_egl_get_proc_addr(&f, sym) == 1 && ctx.x[0] == 0);
+
+	/* Vulkan exact-VA entries must return 0 from vkGetInstanceProcAddr when Direct-VA is biased. */
+	const c64_host_sym_desc *vk_gpa = c64_graphics_find_vk_sym("vkGetInstanceProcAddr");
+	C64_REQUIRE(vk_gpa && vk_gpa->custom);
+	void *(*vk_nn)(void *, const char *) = mock_vk_get_proc_nonnull;
+	memcpy(&sym, &vk_nn, sizeof(sym));
+	const char *vk_ci = "vkCreateInstance";
+	C64_REQUIRE(c64_vm_write(vm, 4096, vk_ci, strlen(vk_ci) + 1u, nullptr) == C64_OK);
+	c64_native_frame biased_f = {.ctx = &ctx, .vm = vm, .bias = 0x10000u};
+	ctx.x[0] = 0;
+	ctx.x[1] = 4096;
+	C64_CHECK(vk_gpa->custom(&biased_f, sym) == 1 && ctx.x[0] == 0);
+
+	/* glGetBooleanv must succeed on a 1-byte destination at the very end of a mapped page. */
+	void (*gu8_fn)(uint32_t, uint8_t *) = mock_gl_get_u8_one;
+	memcpy(&sym, &gu8_fn, sizeof(sym));
+	uint8_t zero_b = 0;
+	C64_REQUIRE(c64_vm_write(vm, 4096 + 4095, &zero_b, 1, nullptr) == C64_OK);
+	ctx.x[0] = 0x0B71u; /* GL_DEPTH_TEST */
+	ctx.x[1] = 4096 + 4095;
+	C64_CHECK(c64_thunk_gl_get_u8_16(&f, sym) == 1);
+	uint8_t out_b = 0;
+	C64_REQUIRE(c64_vm_read(vm, 4096 + 4095, &out_b, 1, nullptr) == C64_OK && out_b == 1u);
+
+	/* Indexed GL_COLOR_WRITEMASK (4 components) and GL_COMPUTE_WORK_GROUP_SIZE (3 components). */
+	void (*g2u8)(uint32_t, uint32_t, uint8_t *) = mock_gl_get_2u_u8_mask;
+	memcpy(&sym, &g2u8, sizeof(sym));
+	ctx.x[0] = 0x0C23u;
+	ctx.x[1] = 0;
+	ctx.x[2] = 4096;
+	C64_CHECK(c64_thunk_gl_get_2u_u8(&f, sym) == 1);
+	uint8_t cmask_u8[4] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4096, cmask_u8, sizeof(cmask_u8), nullptr) == C64_OK);
+	C64_CHECK(cmask_u8[0] == 1 && cmask_u8[1] == 0 && cmask_u8[2] == 1 && cmask_u8[3] == 0);
+
+	void (*g2i32)(uint32_t, uint32_t, int32_t *) = mock_gl_get_2u_i32_mask;
+	memcpy(&sym, &g2i32, sizeof(sym));
+	ctx.x[0] = 0x0C23u;
+	ctx.x[1] = 0;
+	ctx.x[2] = 4096;
+	C64_CHECK(c64_thunk_gl_get_2u_i32(&f, sym) == 1);
+	int32_t cmask_i32[4] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4096, cmask_i32, sizeof(cmask_i32), nullptr) == C64_OK);
+	C64_CHECK(cmask_i32[0] == 11 && cmask_i32[1] == 22 && cmask_i32[2] == 33 && cmask_i32[3] == 44);
+
+	void (*g2i64)(uint32_t, uint32_t, int64_t *) = mock_gl_get_2u_i64_mask;
+	memcpy(&sym, &g2i64, sizeof(sym));
+	ctx.x[0] = 0x0C23u;
+	ctx.x[1] = 0;
+	ctx.x[2] = 4096;
+	C64_CHECK(c64_thunk_gl_get_2u_i64(&f, sym) == 1);
+	int64_t cmask_i64[4] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4096, cmask_i64, sizeof(cmask_i64), nullptr) == C64_OK);
+	C64_CHECK(cmask_i64[0] == 101 && cmask_i64[1] == 202 && cmask_i64[2] == 303 &&
+				cmask_i64[3] == 404);
+
+	void (*gwg)(uint32_t, uint32_t, int32_t *) = mock_gl_get_prog_wg;
+	memcpy(&sym, &gwg, sizeof(sym));
+	ctx.x[0] = 7;
+	ctx.x[1] = 0x8267u; /* GL_COMPUTE_WORK_GROUP_SIZE */
+	ctx.x[2] = 4096;
+	C64_CHECK(c64_thunk_gl_get_obj_iv(&f, sym) == 1);
+	int32_t wg[3] = {0};
+	C64_REQUIRE(c64_vm_read(vm, 4096, wg, sizeof(wg), nullptr) == C64_OK);
+	C64_CHECK(wg[0] == 8 && wg[1] == 16 && wg[2] == 4);
+
+	/* glDebugMessageControl handles high-VA ids array and masks enabled to uint8_t. */
+	uint64_t hi_va = UINT64_C(1) << 43;
+	C64_REQUIRE(c64_vm_map(vm, (c64_guest_range){{hi_va}, {4096}}, 3) == C64_OK);
+	uint32_t id_val = 0x1337u;
+	C64_REQUIRE(c64_vm_write(vm, hi_va, &id_val, sizeof(id_val), nullptr) == C64_OK);
+	void (*dmc_fn)(uint32_t, uint32_t, uint32_t, int32_t, const uint32_t *, uint8_t) =
+		mock_gl_debug_msg_ctrl;
+	memcpy(&sym, &dmc_fn, sizeof(sym));
+	ctx.x[0] = 0x1100u;
+	ctx.x[1] = 0x1100u;
+	ctx.x[2] = 0x1100u;
+	ctx.x[3] = 1;
+	ctx.x[4] = hi_va;
+	ctx.x[5] = 0x100u; /* GL_FALSE with dirty high bit */
+	mock_dmc_id0 = 0;
+	mock_dmc_enabled = 99;
+	C64_CHECK(c64_thunk_gl_debug_message_control(&f, sym) == 1 && mock_dmc_id0 == 0x1337u &&
+				mock_dmc_enabled == 0u);
+
+	c64_host_thunk_vm_cleanup(vm);
+	c64_vm_destroy(vm);
+}
+
 void c64_test_graphics(void) {
 	test_fence_export();
 	test_dmabuf_and_fence_import();
 	test_gbm_thunks();
 	test_wayland_surfaceless_and_gl_domain();
 	test_skia_gles_ext_thunks();
+	test_gl_bool_and_proc_fallback();
 	c64_test_begin("ARGB config matching, bridge damage, exposure, flip, alpha and resize polling");
 	c64_vm *vm;
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);
