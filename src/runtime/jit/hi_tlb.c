@@ -19,7 +19,7 @@ void c64_hi_tlb_reset(c64_jit *j, uint64_t epoch, bool fast_stores) {
 }
 
 void c64_hi_tlb_fill(c64_jit *j, const c64_vm *vm, c64_page *p, bool fast_stores, unsigned flags) {
-	c64_hi_tlb_sync(j, vm->mapping_epoch, fast_stores);
+	c64_hi_tlb_sync(j, vm->hi_tlb_epoch, fast_stores);
 	if (!j->hi_tlb) {
 		j->hi_tlb = calloc(C64_HI_TLB_SIZE, sizeof(*j->hi_tlb));
 		if (!j->hi_tlb)

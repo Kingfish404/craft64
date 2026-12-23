@@ -132,11 +132,13 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 			}
 		} else {
 			c->slow[c->count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
+			c->may_be_high = true;
 		}
 		if (p->size > 1 && !rv_has(e, C64_GUARD)) {
 			rv_addi(e, R_A4, effective, p->size - 1);
 			rv_shift_i(e, R_A4, R_A4, rv_aperture_bits(e), C64_SHIFT_LSR);
 			c->slow[c->count++] = rv_edge(e, rv_b(1, R_A4, 0, 0));
+			c->may_be_high = true;
 		}
 	}
 	if (explicit_align) {
@@ -419,7 +421,8 @@ void rv_memory_cold(rv_emitter *e) {
 		if (save_a4)
 			store64(e, R_A4, R_FRAME, offsetof(c64_native_frame, slots) + 183 * 8);
 		bool store = p->tag == C64_IR_STORE;
-		(void)emit_inline_hi_tlb(e, c, save_a4);
+		if (c->may_be_high)
+			(void)emit_inline_hi_tlb(e, c, save_a4);
 		uint32_t out_of_aperture = UINT32_MAX;
 		if (e->stride_proven) {
 			c64_value base = e->address_base[c->op];

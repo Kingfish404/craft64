@@ -179,7 +179,7 @@ typedef struct {
 		unsigned count;
 		uint8_t q_size, vxrm_mode;
 		uint32_t vset_word;
-		bool flush_fflags, flush_vxsat;
+		bool flush_fflags, flush_vxsat, may_be_high;
 	} cold[C64_FAULTS];
 } rv_emitter;
 

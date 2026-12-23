@@ -20,8 +20,8 @@ static thread_local c64_local_tlb_entry local_tlb[C64_LOCAL_TLB_SIZE];
 	while the execution gate is held exclusively and the epoch advances at the
 	same time. */
 c64_page *c64_translate_page(c64_vm *vm, uint64_t number) {
-	uint64_t epoch = vm->mapping_epoch;
 	if (vm->direct.mapping) {
+		uint64_t epoch = vm->page_free_epoch;
 		c64_local_tlb_entry *slot = &local_tlb[(number ^ (number >> 11)) & (C64_LOCAL_TLB_SIZE - 1)];
 		if (slot->number == number && slot->epoch == epoch && slot->vm_id == vm->id)
 			return slot->page;
@@ -37,6 +37,7 @@ c64_page *c64_translate_page(c64_vm *vm, uint64_t number) {
 		}
 		return page;
 	}
+	uint64_t epoch = vm->mapping_epoch;
 	c64_tlb_entry *entry = &vm->tlb[number % (sizeof(vm->tlb) / sizeof(vm->tlb[0]))];
 	if (__atomic_load_n(&entry->epoch, __ATOMIC_ACQUIRE) == epoch) {
 		c64_page *cached = __atomic_load_n(&entry->page, __ATOMIC_RELAXED);

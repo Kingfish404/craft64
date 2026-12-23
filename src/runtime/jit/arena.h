@@ -41,7 +41,7 @@ struct c64_rx_arena {
 	uint16_t id;
 	uint8_t state;
 	bool recycled;
-	bool huge_tried;
+	uint8_t huge_state;
 };
 
 struct c64_rx_slab {

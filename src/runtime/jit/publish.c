@@ -219,14 +219,20 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 	return cur;
 }
 static bool relocate_split_word(uint32_t word, uint32_t kind, intptr_t delta, uint32_t *out) {
-	rv_decoded d;
-	if (!rv_decode(word, &d) || d.imm || delta < INT32_MIN || delta > INT32_MAX)
+	if (delta < INT32_MIN || delta > INT32_MAX)
 		return false;
+	unsigned op = word & 127u;
 	uint32_t patched = 0;
-	if (kind == C64_RELOC_BRANCH && d.opcode == RV_BRANCH)
-		patched = rv_b(d.f3, d.rs1, d.rs2, (int)delta);
-	if (kind == C64_RELOC_JAL && d.opcode == RV_JAL)
-		patched = rv_j(d.rd, (int)delta);
+	if (kind == C64_RELOC_BRANCH && op == RV_BRANCH) {
+		unsigned f3 = (word >> 12) & 7u;
+		if ((word & UINT32_C(0xfe000f80)) != 0u || f3 == 2u || f3 == 3u)
+			return false;
+		patched = rv_b(f3, (word >> 15) & 31u, (word >> 20) & 31u, (int)delta);
+	} else if (kind == C64_RELOC_JAL && op == RV_JAL) {
+		if ((word >> 12) != 0u)
+			return false;
+		patched = rv_j((word >> 7) & 31u, (int)delta);
+	}
 	if (!patched)
 		return false;
 	*out = patched;
@@ -438,7 +444,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
 		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
-	bool use_rvc = off_map != nullptr && rv_rvc_enabled();
+	bool use_rvc = off_map != nullptr && !a->is_baseline && rv_rvc_enabled();
 	size_t cmark = 0;
 	uint16_t *comp = use_rvc ? c64_host_scratch_push((size_t)a->word_count * sizeof(*comp), &cmark) : nullptr;
 	if (use_rvc && !comp)
@@ -495,7 +501,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	} else
 		padding = 0;
 	bool split = st == C64_OK && ar && a->cold_offset && a->cold_offset < raw_n &&
-				!(a->cold_offset & 3) && !(a->key.flags & C64_HI_VA);
+				!(a->cold_offset & 3);
 	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
 	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;

@@ -449,6 +449,7 @@ c64_status c64_install_result(c64_engine *e, const c64_frozen *r, const c64_arti
 c64_status c64_jit_compile_local(c64_engine *e, const c64_frozen *request, c64_artifact *a,
 								c64_jit_block *block);
 typedef enum { C64_MISS_COLD, C64_MISS_SOURCE, C64_MISS_EPOCH } c64_miss_reason;
+uint64_t c64_jit_page_generation(c64_vm *vm, uint64_t address);
 c64_jit_block *c64_jit_find(c64_engine *e, c64_guest_pc pc, c64_miss_reason *reason);
 c64_jit_block *c64_jit_install_slot(c64_engine *e, c64_jit_block *fresh);
 c64_jit_block *c64_jit_install_slot_defer_pic(c64_engine *e, c64_jit_block *fresh,

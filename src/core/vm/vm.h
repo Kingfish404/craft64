@@ -33,6 +33,8 @@ struct c64_vm {
 	c64_direct_va direct;
 	uint64_t code_epoch;
 	uint64_t exec_map_epoch;
+	uint64_t page_free_epoch;
+	uint64_t hi_tlb_epoch;
 	size_t capacity;
 	struct c64_remote *remote;
 	c64_rwlock lock;
@@ -55,7 +57,10 @@ struct c64_vm {
 	bool prefer_wide_aperture;
 	bool prefer_64g_aperture;
 	bool mid_aperture_tried;
-	uint32_t shared_ino_counts[2048] C64_MEMBER_GUARDED_BY(lock);
+	c64_page **shared_index C64_MEMBER_GUARDED_BY(lock);
+	size_t shared_index_cap C64_MEMBER_GUARDED_BY(lock);
+	size_t shared_index_count C64_MEMBER_GUARDED_BY(lock);
+	size_t shared_index_used C64_MEMBER_GUARDED_BY(lock);
 	uint64_t id;
 	void (*before_direct_unmap)(void *ctx, uintptr_t start, uintptr_t end);
 	void *before_direct_unmap_ctx;
@@ -213,10 +218,8 @@ uint8_t *c64_vm_host_ptr(c64_vm *vm, uint64_t address, size_t size, c64_access a
 /* The caller holds the VM lock while using this pointer or retaining its page. */
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access)
 		C64_REQUIRES_SHARED(vm->lock);
-static inline unsigned c64_shared_ino_slot(uint64_t device, uint64_t inode) {
-	uint64_t h = inode * UINT64_C(0x9e3779b97f4a7c15) ^ device * UINT64_C(0xbf58476d1ce4e5b9);
-	return (unsigned)((h ^ (h >> 32)) & 2047u);
-}
+bool c64_vm_shared_index_ensure(c64_vm *vm, size_t extra) C64_REQUIRES(vm->lock);
+void c64_vm_shared_index_link(c64_vm *vm, c64_page *p) C64_REQUIRES(vm->lock);
 void c64_page_free(c64_page *p);
 void c64_pages_free(c64_page *const *pages, size_t count);
 void c64_page_unlink(c64_vm *vm, c64_page *p) C64_REQUIRES(vm->lock);

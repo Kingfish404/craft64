@@ -477,6 +477,8 @@ void c64_direct_close(c64_vm *vm, bool preserve) {
 	*d = (c64_direct_va){.fd = -1};
 	vm->direct_has_memfd = false;
 	++vm->mapping_epoch;
+	++vm->page_free_epoch;
+	++vm->hi_tlb_epoch;
 }
 
 int c64_direct_host_protection(unsigned permissions) {
@@ -960,6 +962,7 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, unsigned tier) {
 	__atomic_store_n(&vm->has_high_va,
 					vm->count > 0 && !c64_vm_in_aperture(vm, vm->pages[vm->count - 1]->number),
 					__ATOMIC_RELEASE);
+	++vm->hi_tlb_epoch;
 	return true;
 fail:
 	c64_direct_evacuate_all_borrowed(vm);

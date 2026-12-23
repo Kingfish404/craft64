@@ -102,8 +102,11 @@ void c64_chain_table_clear_dirty(c64_chain_entry *table, uint64_t table_pages[RV
 		dirty += (unsigned)__builtin_popcountll(table_pages[w]);
 	if (!dirty)
 		return;
-	if (dirty > 128u) {
-		c64_chain_table_reset(table);
+	if (dirty > 384u) {
+		/* Clear in-place via memset instead of MADV_DONTNEED so live threads
+			avoid unmap_page_range + SMP TLB shootdowns + hundreds of immediate
+			minor page faults when repopulating the active chain table. */
+		memset(table, 0, RV_CHAIN_TOTAL_BYTES);
 		memset(table_pages, 0, RV_CHAIN_PAGE_WORDS * sizeof(*table_pages));
 		return;
 	}
@@ -206,7 +209,7 @@ static bool arena_pool_push(c64_rx_arena *a) {
 	a->references = 0;
 	a->last_seen_epoch = 0;
 	a->state = C64_ARENA_ACTIVE;
-	a->huge_tried = false;
+	a->huge_state = 0;
 #ifdef MADV_REMOVE
 	/* Drop physical shmem pages from idle pooled arenas in place while keeping
 		the dual VA mapping intact to preserve stale-TLB immunity without holding
@@ -316,17 +319,17 @@ static void evict_arenas(c64_jit *j) {
 		}
 	} else {
 		if (avail >= (UINT64_C(8) << 30)) {
-			soft_cap = 768u;
-			hard_limit = j->arena_limit;
-		} else if (avail >= (UINT64_C(4) << 30)) {
-			soft_cap = 512u;
-			hard_limit = j->arena_limit;
-		} else if (avail >= (UINT64_C(2) << 30)) {
-			soft_cap = 256u;
+			soft_cap = 384u;
 			hard_limit = 512u;
+		} else if (avail >= (UINT64_C(4) << 30)) {
+			soft_cap = 256u;
+			hard_limit = 384u;
+		} else if (avail >= (UINT64_C(2) << 30)) {
+			soft_cap = 192u;
+			hard_limit = 256u;
 		} else {
 			soft_cap = 128u;
-			hard_limit = 256u;
+			hard_limit = 192u;
 		}
 	}
 	if (hard_limit > j->arena_limit)
@@ -517,6 +520,11 @@ c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_link
 	if (a && (c64_arena_hot_avail(a) < need_code ||
 				(a->hot_off && c64_arena_cold_avail(a) < 16384u) ||
 				a->max_cells - a->cells < need_links)) {
+		if (a->huge_state < 2u && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
+			a->huge_state = 2u;
+			if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes))
+				j->icache_dirty = true;
+		}
 		a->state = C64_ARENA_SEALED;
 		a->last_seen_epoch = j->gc_epoch;
 		release_arena(a);
@@ -527,10 +535,13 @@ c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_link
 		if (!a)
 			return nullptr;
 		*slot = a;
-	} else if (!a->huge_tried && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
-		a->huge_tried = true;
-		if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes))
+	} else if (a->huge_state == 0 && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
+		if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes)) {
+			a->huge_state = 2u;
 			j->icache_dirty = true;
+		} else {
+			a->huge_state = 1u;
+		}
 	}
 	c64_rx_slab *s = calloc(1, sizeof(*s));
 	if (!s)

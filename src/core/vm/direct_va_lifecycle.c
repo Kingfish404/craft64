@@ -149,6 +149,7 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 		}
 		d->alias = nullptr;
 		++vm->mapping_epoch;
+		++vm->hi_tlb_epoch;
 		return true;
 	}
 	if (d->fd < 0 || !d->alias)
@@ -261,6 +262,7 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 	d->alias = new_alias;
 	d->fd = new_fd;
 	++vm->mapping_epoch;
+	++vm->hi_tlb_epoch;
 	return true;
 }
 

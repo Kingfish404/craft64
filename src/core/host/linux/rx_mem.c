@@ -29,7 +29,8 @@
 
 static _Atomic bool icache_syscall_blocked;
 static _Atomic int icache_syscall_errno;
-static _Atomic bool huge_collapse_blocked;
+static int huge_collapse_state;
+static unsigned huge_collapse_backoff;
 static _Atomic bool hugetlb_blocked;
 static pthread_once_t icache_ctx_once = PTHREAD_ONCE_INIT;
 static _Atomic int icache_sw_fencei;
@@ -247,6 +248,50 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 }
 
 static bool rx_mem_available_for_huge(void) {
+	/* Check buddy allocator order-9/order-10 (2 MiB / 4 MiB) free blocks first
+		so MADV_COLLAPSE never triggers synchronous direct memory compaction
+		stalls when contiguous 2 MiB frames are exhausted. */
+	int bfd = open("/proc/buddyinfo", O_RDONLY | O_CLOEXEC);
+	if (bfd >= 0) {
+		char bbuf[2048];
+		ssize_t bn = read(bfd, bbuf, sizeof(bbuf) - 1u);
+		close(bfd);
+		if (bn > 0) {
+			bbuf[bn] = '\0';
+			uint64_t huge_blocks = 0;
+			const char *line = bbuf;
+			while (*line) {
+				const char *eol = strchr(line, '\n');
+				const char *end = eol ? eol : line + strlen(line);
+				const char *z = strstr(line, "zone");
+				if (z && z < end) {
+					z += 4;
+					while (z < end && (*z == ' ' || *z == '\t'))
+						++z;
+					while (z < end && *z != ' ' && *z != '\t')
+						++z;
+					unsigned order = 0;
+					while (z < end) {
+						while (z < end && (*z == ' ' || *z == '\t'))
+							++z;
+						if (z >= end || *z < '0' || *z > '9')
+							break;
+						uint64_t val = 0;
+						while (z < end && *z >= '0' && *z <= '9')
+							val = val * 10u + (uint64_t)(*z++ - '0');
+						if (order == 9u)
+							huge_blocks += val;
+						else if (order >= 10u)
+							huge_blocks += val << (order - 9u);
+						++order;
+					}
+				}
+				line = eol ? eol + 1 : end;
+			}
+			if (huge_blocks < 32u)
+				return false;
+		}
+	}
 	int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return true;
@@ -271,15 +316,44 @@ static bool rx_mem_available_for_huge(void) {
 bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes) {
 	const size_t huge_align = 2u << 20;
 	if (!rx || code_bytes < huge_align || ((uintptr_t)rx & (huge_align - 1u)) != 0 ||
-		!c64_icache_fast() ||
-		__atomic_load_n(&huge_collapse_blocked, __ATOMIC_RELAXED) ||
-		c64_icache_syscall_blocked() || !rx_mem_available_for_huge())
+		!c64_icache_fast() || c64_icache_syscall_blocked())
 		return false;
+	unsigned bo = __atomic_load_n(&huge_collapse_backoff, __ATOMIC_RELAXED);
+	if (bo) {
+		__atomic_compare_exchange_n(&huge_collapse_backoff, &bo, bo - 1u, true,
+									__ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		return false;
+	}
+	int state = __atomic_load_n(&huge_collapse_state, __ATOMIC_RELAXED);
+	if (state < 0)
+		return false;
+	if (state == 0) {
+		/* Zero-length madvise(NULL, 0, MADV_COLLAPSE) validates advice support
+			without touching any VMA (returns 0 on Linux 6.1+, -EINVAL on older
+			kernels). Distinguish unsupported kernels from transient per-VMA
+			EINVAL rejections (e.g. SCAN_EXCEED_SHARED_PTE / SCAN_FAIL). */
+		if (madvise(nullptr, 0, MADV_COLLAPSE) == 0) {
+			state = 1;
+		} else {
+			int perr = errno;
+			state = (perr == EINVAL || perr == ENOSYS || perr == EPERM) ? -1 : 1;
+		}
+		__atomic_store_n(&huge_collapse_state, state, __ATOMIC_RELAXED);
+		if (state < 0)
+			return false;
+	}
+	if (!rx_mem_available_for_huge()) {
+		__atomic_store_n(&huge_collapse_backoff, 8u, __ATOMIC_RELAXED);
+		return false;
+	}
 	size_t len = code_bytes & ~(huge_align - 1u);
 	if (madvise(rx, len, MADV_COLLAPSE) == 0)
 		return true;
-	if (errno == EINVAL || errno == ENOSYS || errno == EPERM)
-		__atomic_store_n(&huge_collapse_blocked, true, __ATOMIC_RELAXED);
+	int err = errno;
+	if (err == ENOSYS || err == EPERM)
+		__atomic_store_n(&huge_collapse_state, -1, __ATOMIC_RELAXED);
+	else if (err == ENOMEM || err == EAGAIN || err == EBUSY)
+		__atomic_store_n(&huge_collapse_backoff, 16u, __ATOMIC_RELAXED);
 	return false;
 }
 

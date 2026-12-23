@@ -9,20 +9,115 @@ thread_local bool c64_vm_gate_held;
 #include <unistd.h>
 #endif
 
+static c64_page *const C64_SHARED_TOMB = (c64_page *)(uintptr_t)1;
+
+static inline size_t shared_page_hash(uint64_t device, uint64_t inode, uint64_t file_page) {
+	uint64_t h = file_page * UINT64_C(0x9e3779b97f4a7c15) ^
+				inode * UINT64_C(0xbf58476d1ce4e5b9) ^
+				device * UINT64_C(0x94d049bb133111eb);
+	h ^= h >> 30;
+	h *= UINT64_C(0xbf58476d1ce4e5b9);
+	h ^= h >> 27;
+	return (size_t)h;
+}
+
+bool c64_vm_shared_index_ensure(c64_vm *vm, size_t extra) {
+	size_t need_used = vm->shared_index_used + extra;
+	if (need_used < extra)
+		return false;
+	if (vm->shared_index && vm->shared_index_cap && need_used <= vm->shared_index_cap / 2u)
+		return true;
+	size_t target_live = vm->shared_index_count + extra;
+	if (target_live < extra)
+		return false;
+	size_t cap = vm->shared_index_cap ? vm->shared_index_cap : 256u;
+	while (cap / 2u < target_live) {
+		if (cap > SIZE_MAX / 2u)
+			return false;
+		cap *= 2u;
+	}
+	c64_page **fresh = calloc(cap, sizeof(*fresh));
+	if (!fresh)
+		return false;
+	size_t mask = cap - 1u;
+	for (size_t i = 0; i < vm->shared_index_cap; ++i) {
+		c64_page *p = vm->shared_index[i];
+		if (!p || p == C64_SHARED_TOMB)
+			continue;
+		size_t pos = shared_page_hash(p->device, p->inode, p->file_page) & mask;
+		while (fresh[pos])
+			pos = (pos + 1u) & mask;
+		fresh[pos] = p;
+	}
+	free(vm->shared_index);
+	vm->shared_index = fresh;
+	vm->shared_index_cap = cap;
+	vm->shared_index_used = vm->shared_index_count;
+	return true;
+}
+
+void c64_vm_shared_index_link(c64_vm *vm, c64_page *p) {
+	size_t mask = vm->shared_index_cap - 1u;
+	size_t pos = shared_page_hash(p->device, p->inode, p->file_page) & mask;
+	size_t first_tomb = SIZE_MAX;
+	for (;;) {
+		c64_page *cur = vm->shared_index[pos];
+		if (!cur) {
+			p->alias_next = p;
+			if (first_tomb != SIZE_MAX) {
+				vm->shared_index[first_tomb] = p;
+			} else {
+				vm->shared_index[pos] = p;
+				++vm->shared_index_used;
+			}
+			++vm->shared_index_count;
+			return;
+		}
+		if (cur == C64_SHARED_TOMB) {
+			if (first_tomb == SIZE_MAX)
+				first_tomb = pos;
+		} else if (cur->device == p->device && cur->inode == p->inode &&
+				cur->file_page == p->file_page) {
+			p->alias_next = cur->alias_next;
+			cur->alias_next = p;
+			vm->has_aliased = true;
+			return;
+		}
+		pos = (pos + 1u) & mask;
+	}
+}
+
 /* Only mapped descriptors participate in alias rings. Futex pins can retain
 	an unlinked descriptor after the guest mapping disappears. */
 void c64_page_unlink(c64_vm *vm, c64_page *p) {
 	if (p->alias_next) {
-		if (vm) {
-			unsigned slot = c64_shared_ino_slot(p->device, p->inode);
-			if (vm->shared_ino_counts[slot])
-				--vm->shared_ino_counts[slot];
-		}
-		if (p->alias_next != p) {
-			c64_page *prev = p->alias_next;
+		c64_page *next = p->alias_next;
+		if (next != p) {
+			c64_page *prev = next;
 			while (prev->alias_next != p)
 				prev = prev->alias_next;
-			prev->alias_next = p->alias_next;
+			prev->alias_next = next;
+		}
+		if (vm && vm->shared_index && vm->shared_index_cap) {
+			size_t mask = vm->shared_index_cap - 1u;
+			size_t pos = shared_page_hash(p->device, p->inode, p->file_page) & mask;
+			for (;;) {
+				c64_page *cur = vm->shared_index[pos];
+				if (!cur)
+					break;
+				if (cur != C64_SHARED_TOMB && cur->device == p->device &&
+					cur->inode == p->inode && cur->file_page == p->file_page) {
+					if (next == p) {
+						vm->shared_index[pos] = C64_SHARED_TOMB;
+						if (vm->shared_index_count)
+							--vm->shared_index_count;
+					} else if (cur == p) {
+						vm->shared_index[pos] = next;
+					}
+					break;
+				}
+				pos = (pos + 1u) & mask;
+			}
 		}
 	}
 	p->alias_next = nullptr;
@@ -222,7 +317,8 @@ c64_status c64_vm_create(uint8_t va_bits, c64_vm **out) {
 	if (!vm)
 		return C64_ERR_NOMEM;
 	vm->limit = UINT64_C(1) << va_bits;
-	vm->mapping_epoch = vm->mutation = vm->code_epoch = vm->exec_map_epoch = 1;
+	vm->mapping_epoch = vm->mutation = vm->code_epoch = vm->exec_map_epoch = vm->page_free_epoch =
+		vm->hi_tlb_epoch = 1;
 	vm->id = __atomic_fetch_add(&next_vm_id, 1, __ATOMIC_RELAXED) + 1;
 	pthread_rwlock_init(&vm->lock, nullptr);
 	*out = vm;
@@ -238,6 +334,7 @@ void c64_vm_destroy(c64_vm *vm) {
 	c64_direct_close(vm, false);
 	c64_pages_free(vm->pages, vm->count);
 	free(vm->pages);
+	free(vm->shared_index);
 	free(vm->libc_thunks);
 	pthread_rwlock_destroy(&vm->lock);
 	free(vm);
@@ -256,6 +353,8 @@ c64_status c64_vm_clone(const c64_vm *source, c64_vm **out) {
 	copy->mutation = source->mutation;
 	copy->code_epoch = source->code_epoch;
 	copy->exec_map_epoch = source->exec_map_epoch;
+	copy->page_free_epoch = 1;
+	copy->hi_tlb_epoch = source->hi_tlb_epoch;
 	copy->has_high_va = __atomic_load_n(&source->has_high_va, __ATOMIC_ACQUIRE);
 	copy->prefer_wide_aperture = source->prefer_wide_aperture;
 	copy->prefer_64g_aperture = source->prefer_64g_aperture;

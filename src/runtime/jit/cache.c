@@ -210,6 +210,10 @@ static inline uint64_t fast_page_generation(c64_vm *vm, uint64_t address) {
 	return c64_vm_page_generation(vm, address);
 }
 
+uint64_t c64_jit_page_generation(c64_vm *vm, uint64_t address) {
+	return fast_page_generation(vm, address);
+}
+
 c64_jit_block *c64_jit_find(c64_engine *e, c64_guest_pc pc, c64_miss_reason *reason) {
 	if (reason)
 		*reason = C64_MISS_COLD;

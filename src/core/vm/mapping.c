@@ -169,6 +169,8 @@ static c64_status map_range_impl(c64_vm *vm, c64_guest_range range, unsigned per
 	vm->count = total;
 	c64_vm_note_page_num(vm, r.number + r.pages - 1);
 	++vm->mapping_epoch;
+	if (r.first < r.end && !c64_vm_in_aperture(vm, r.number + r.pages - 1))
+		++vm->hi_tlb_epoch;
 	if (perm & C64_PERM_EXEC)
 		++vm->exec_map_epoch;
 	c64_vm_mutated(vm);
@@ -243,7 +245,7 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 		c64_vm_unlock(vm);
 		return C64_ERR_OVERFLOW;
 	}
-	if (!ensure_pages_cap(vm, total)) {
+	if (!ensure_pages_cap(vm, total) || !c64_vm_shared_index_ensure(vm, r.pages)) {
 		munmap(host, range.size.value);
 		c64_vm_unlock(vm);
 		return C64_ERR_NOMEM;
@@ -295,42 +297,25 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 		}
 		c64_page_unlink(vm, vm->pages[i]);
 	}
+	if (r.first < r.end)
+		++vm->page_free_epoch;
 	c64_pages_free(vm->pages + r.first, r.end - r.first);
-	/* One scan of the old mappings joins all overlapping file offsets. Skip the
-		scan in O(1) when the refcounted (device, inode) table proves no other
-		live shared mapping exists for this inode. */
-	unsigned ino_slot = c64_shared_ino_slot((uint64_t)sb.st_dev, (uint64_t)sb.st_ino);
-	bool maybe_aliased = vm->shared_ino_counts[ino_slot] != 0;
-	for (size_t i = 0; maybe_aliased && i < vm->count; ++i) {
-		if (i >= r.first && i < r.end)
-			continue;
-		c64_page *old = vm->pages[i];
-		uint64_t index = old->file_page - offset / C64_PAGE_SIZE;
-		if (!old->alias_next || old->device != (uint64_t)sb.st_dev ||
-			old->inode != (uint64_t)sb.st_ino || index >= r.pages)
-			continue;
-		c64_page *p = added[index];
-		if (!p->alias_next) {
-			p->alias_next = old->alias_next;
-			old->alias_next = p;
-			vm->has_aliased = true;
-		}
-	}
-	for (size_t i = 0; i < r.pages; ++i) {
-		c64_page *p = added[i];
-		if (!p->alias_next)
-			p->alias_next = p;
-	}
-	vm->shared_ino_counts[ino_slot] += (uint32_t)r.pages;
+	/* Link each mapped file page into its (device, inode, file_page) alias
+		ring in O(1) via vm->shared_index, avoiding an O(vm->count) page scan. */
+	for (size_t i = 0; i < r.pages; ++i)
+		c64_vm_shared_index_link(vm, added[i]);
 	/* Generated code must not write an aliased page directly: the checked
 		path publishes each write to every guest mapping of the file page. */
-	for (size_t i = 0; vm->direct.mapping && i < r.pages; ++i) {
+	bool hi_aliased = false;
+	for (size_t i = 0; i < r.pages; ++i) {
 		c64_page *p = added[i];
 		if (!c64_page_aliased(p))
 			continue;
 		c64_page *q = p;
 		do {
-			if (q->permissions & C64_PERM_WRITE) {
+			if (!c64_vm_in_aperture(vm, q->number))
+				hi_aliased = true;
+			if (vm->direct.mapping && (q->permissions & C64_PERM_WRITE)) {
 				c64_direct_protect(vm, (c64_guest_range){{q->number * C64_PAGE_SIZE}, {C64_PAGE_SIZE}},
 									q->permissions & ~(unsigned)C64_PERM_WRITE);
 				if (vm->direct.permissions && c64_vm_in_aperture(vm, q->number))
@@ -338,7 +323,7 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 						c64_direct_perm_bits(q->permissions, true, q->may_bus);
 			}
 			q = q->alias_next;
-		} while (q != p && vm->direct.mapping);
+		} while (q != p);
 	}
 	if (vm->count > r.end)
 		memmove(vm->pages + r.first + r.pages, vm->pages + r.end,
@@ -348,6 +333,8 @@ c64_status c64_vm_map_shared(c64_vm *vm, c64_guest_range range, unsigned perm, i
 	vm->count = total;
 	c64_vm_note_page_num(vm, r.number + r.pages - 1);
 	++vm->mapping_epoch;
+	if (hi_aliased || (r.first < r.end && !c64_vm_in_aperture(vm, r.number + r.pages - 1)))
+		++vm->hi_tlb_epoch;
 	if (perm & C64_PERM_EXEC)
 		++vm->exec_map_epoch;
 	c64_vm_mutated(vm);
@@ -479,6 +466,8 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 		}
 		c64_page_unlink(vm, vm->pages[i]);
 	}
+	if (r.first < r.end)
+		++vm->page_free_epoch;
 	c64_pages_free(vm->pages + r.first, r.end - r.first);
 	if (vm->count > r.end)
 		memmove(vm->pages + r.first + r.pages, vm->pages + r.end,
@@ -487,6 +476,8 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 	free(added);
 	vm->count = total;
 	++vm->mapping_epoch;
+	if (r.first < r.end && !c64_vm_in_aperture(vm, r.number + r.pages - 1))
+		++vm->hi_tlb_epoch;
 	if (perm & C64_PERM_EXEC)
 		++vm->exec_map_epoch;
 	c64_vm_mutated(vm);
@@ -603,6 +594,8 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 		}
 	}
 	++vm->mapping_epoch;
+	if (!c64_vm_in_aperture(vm, r.number + r.pages - 1))
+		++vm->hi_tlb_epoch;
 	if (perm & C64_PERM_EXEC)
 		++vm->exec_map_epoch;
 	c64_vm_mutated(vm);
@@ -690,6 +683,9 @@ c64_status c64_vm_unmap(c64_vm *vm, c64_guest_range range) {
 				exec_last = vm->pages[i]->number;
 		}
 	++vm->mapping_epoch;
+	++vm->page_free_epoch;
+	if (!c64_vm_in_aperture(vm, r.number + r.pages - 1))
+		++vm->hi_tlb_epoch;
 	c64_vm_mutated(vm);
 	for (size_t i = r.first; i < r.end; ++i) {
 		c64_page *p = vm->pages[i];
@@ -833,6 +829,8 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 			}
 			c64_page_unlink(vm, vm->pages[i]);
 		}
+		if (cfirst < cend)
+			++vm->page_free_epoch;
 		c64_pages_free(vm->pages + cfirst, cend - cfirst);
 		size_t total = vm->count - (cend - cfirst) + staged->count;
 		if (vm->count > cend)
@@ -863,6 +861,7 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 						exec_last = vm->pages[old]->number;
 				}
 				c64_page_unlink(vm, vm->pages[old]);
+				++vm->page_free_epoch;
 				c64_page_free(vm->pages[old++]); /* With replacement, no fallible work remains. */
 			}
 			merged[n++] = p;
@@ -874,6 +873,8 @@ c64_status c64_vm_install(c64_vm *vm, c64_vm *staged, bool replace) {
 		vm->capacity = capacity;
 	}
 	++vm->mapping_epoch;
+	if (staged->count && !c64_vm_in_aperture(vm, last_num))
+		++vm->hi_tlb_epoch;
 	c64_vm_note_page_num(vm, last_num);
 	c64_vm_mutated(vm);
 	bool any_exec = false;

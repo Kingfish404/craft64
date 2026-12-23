@@ -144,7 +144,9 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	}
 	j->instance_id = next_jit_instance_id();
 	uint64_t avail = c64_host_memory_available();
-	j->max_sets = avail >= (UINT64_C(4) << 30) ? C64_CACHE_SETS * 2u : C64_CACHE_SETS;
+	j->max_sets = avail >= (UINT64_C(12) << 30) ? C64_CACHE_SETS * 4u
+				: avail >= (UINT64_C(4) << 30)  ? C64_CACHE_SETS * 2u
+												: C64_CACHE_SETS;
 	j->is_worker = false;
 	j->exact = run->jit_stats;
 	j->arena_limit = C64_ARENA_LIMIT;
@@ -576,6 +578,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 	int prof = helper_profile_enabled();
 	c64_native_frame f;
 	bool frame_ready = false;
+	const c64_libm_fn *cached_libm = nullptr;
+	bool libm_checked = false;
 	uint64_t total_retired = 0;
 	bool came_from_rx = false;
 
@@ -635,7 +639,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			unsigned flags;
 			c64_helper h;
 		} neg_cache[512];
-		if (!exact &&
+		uint64_t vm_map_epoch = e->vm->mapping_epoch;
+		bool fast_synced =
+			!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
 			((j->flags & C64_ASYNC_IRQ) != 0) == async_irq &&
 			((j->flags & C64_SINGLE_PIC) != 0) == single_pic &&
@@ -645,11 +651,18 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			((j->flags & C64_FAST_FP) != 0) == fast_fp &&
 			j->no_fault_sig == __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) &&
 			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
-			j->mapping_epoch == e->vm->mapping_epoch &&
-			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)) {
+			(j->mapping_epoch == vm_map_epoch ||
+			(j->mapping_epoch != 0 &&
+			!(j->has_suspended && j->exec_map_epoch != e->vm->exec_map_epoch) &&
+			(j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded))) &&
+			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE) &&
+			j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared);
+		if (fast_synced) {
+			if (j->mapping_epoch != vm_map_epoch)
+				j->mapping_epoch = vm_map_epoch;
 			uint64_t pc = e->context.pc.value;
 			const c64_chain_entry *ce = c64_jit_table_find(j, pc);
-			if (ce && j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared)) {
+			if (ce) {
 				unsigned bcount = rv_chain_meta_const(j->table)[ce - j->table].count;
 				if (admitted >= C64_BLOCK_INSNS || admitted >= bcount) {
 					entry = ce->entry;
@@ -673,8 +686,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 						return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
 					continue;
 				}
-			} else if (!ce && !prof &&
-						j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared)) {
+			} else if (!ce && !prof) {
 				unsigned nslot = (unsigned)((pc >> 2) & 511u);
 				if (neg_cache[nslot].jit_id == j->instance_id && neg_cache[nslot].pc == pc &&
 					neg_cache[nslot].mapping_epoch == j->mapping_epoch &&
@@ -737,11 +749,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		}
 		if (!entry && !exact && !j->exact &&
 			(j->fork_cold_filter || (j->cold_threshold > 0 && e->vm->direct.mapping))) {
-			c64_chain_sync(e);
+			if (!fast_synced)
+				c64_chain_sync(e);
 			c64_jit_block *hit = c64_jit_find(e, e->context.pc, nullptr);
 			if (!hit && j->shared && __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE)) {
 				uint64_t fpc = e->context.pc.value;
-				uint64_t gen = c64_vm_page_generation(e->vm, fpc);
+				uint64_t gen = c64_jit_page_generation(e->vm, fpc);
 				unsigned flags = c64_jit_pc_flags(e, fpc);
 				c64_jit_block shared_blk = {0};
 				if (gen && c64_shared_rx_lookup(e, e->context.pc, gen, flags, &shared_blk))
@@ -749,6 +762,10 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			}
 			if (hit && !hit->negative && hit->rx.base &&
 				(admitted >= C64_BLOCK_INSNS || admitted >= hit->key.count)) {
+				/* Re-insert into j->table and re-patch incoming links after table
+					eviction, probation, or c64_chain_sync so hot blocks stay chained
+					in native code instead of repeatedly exiting to c64_jit_dispatch. */
+				c64_chain_publish(e, hit);
 				b = hit;
 				entry = hit->rx.base;
 			} else if (!hit) {
@@ -954,22 +971,28 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		if (exact || !frame_ready) {
 			init_native_frame(&f, e, j, exact, real_open, async_irq);
 			frame_ready = true;
+			cached_libm = f.libm_table;
+			libm_checked = (f.libc_thunk != nullptr && sfp == 0u);
 		} else {
 			f.exact = (uint64_t)(exact ? 1u : 0u) | (real_open ? 0u : (async_irq ? 4u : 2u));
 			f.status = C64_OK;
 			f.replay_exit = 0;
 			f.stop = 0;
 			f.flag_kind = 0;
-			const c64_thunk_hooks *th =
-				__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
-			if (th) {
-				if (!f.libc_thunk)
-					f.libc_thunk = th->native_libc;
-				f.libm_table = (!c64_vm_strict_fp(e->vm) && th->native_libm_table)
-									? th->native_libm_table()
-									: nullptr;
+			if (__builtin_expect(!f.libc_thunk || sfp != 0u || (!cached_libm && !libm_checked), 0)) {
+				const c64_thunk_hooks *th =
+					__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+				if (th) {
+					if (!f.libc_thunk)
+						f.libc_thunk = th->native_libc;
+					if (!sfp && th->native_libm_table && !c64_vm_strict_fp(e->vm))
+						cached_libm = th->native_libm_table();
+					if (!sfp)
+						libm_checked = true;
+				}
+				f.libm_table = (!sfp && !c64_vm_strict_fp(e->vm)) ? cached_libm : nullptr;
 			} else {
-				f.libm_table = nullptr;
+				f.libm_table = cached_libm;
 			}
 			j->fast_syscall = (!exact && e->fast_syscall) ? c64_native_fast_syscall : nullptr;
 		}
@@ -980,7 +1003,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.mutation = __atomic_load_n(&e->vm->mutation, __ATOMIC_RELAXED);
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
-		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->mapping_epoch, fast_stores);
+		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->hi_tlb_epoch, fast_stores);
 		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
 		uintptr_t gm_slot = 0u;
 		if (!exact && e->vm->direct.bias == 0) {

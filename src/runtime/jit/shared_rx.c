@@ -14,7 +14,7 @@
 
 #if C64_NATIVE
 enum {
-	C64_SHARED_ARENA_MAX = 256,
+	C64_SHARED_ARENA_MAX = 384,
 	C64_SHARED_ARENA_MAX_BLOCKS = 16384,
 	C64_SHARED_PC_BITS = 18,
 	C64_SHARED_PC_BUCKETS = 1u << C64_SHARED_PC_BITS,
@@ -24,7 +24,9 @@ enum {
 	C64_SHARED_PENDING_POLLS = 2048,
 	C64_SHARED_BLOCK_CHUNK = 512,
 	C64_SHARED_LINK_BYTES = 512u << 10,
-	C64_SHARED_CODE_BYTES = 2048u << 10
+	C64_SHARED_CODE_BYTES = 2048u << 10,
+	C64_SHARED_ISLAND_CACHE = 64,
+	C64_SHARED_DEFER_CAP = 128
 };
 
 typedef struct c64_shared_block {
@@ -57,13 +59,15 @@ typedef struct c64_shared_arena {
 	size_t used, cold_used, cold_hi_used;
 	unsigned cells, max_cells;
 	uint16_t arena_id;
-	bool huge_tried;
+	uint8_t huge_state;
 	c64_fault_chunk *faults;
 	c64_shared_block **blocks;
 	size_t block_count;
 	uint64_t low_min_page, low_max_page;
 	uint64_t hi_min_page, hi_max_page;
 	uint64_t page_bloom[16];
+	uintptr_t island_target[C64_SHARED_ISLAND_CACHE];
+	uint32_t island_off[C64_SHARED_ISLAND_CACHE];
 } c64_shared_arena;
 
 struct c64_shared_rx {
@@ -83,6 +87,7 @@ struct c64_shared_rx {
 	c64_shared_block *pending[C64_SHARED_PENDING_FLUSH] C64_MEMBER_GUARDED_BY(lock);
 	unsigned pending_count;
 	unsigned pending_polls;
+	bool full;
 	bool unpatch_dirty C64_MEMBER_GUARDED_BY(lock);
 	size_t total_blocks C64_MEMBER_GUARDED_BY(lock);
 	size_t total_bytes;
@@ -130,14 +135,20 @@ static size_t shared_loop_padding(const c64_artifact *a, const uint16_t *off_map
 }
 
 static bool shared_relocate_split(uint32_t word, uint32_t kind, intptr_t delta, uint32_t *out) {
-	rv_decoded d;
-	if (!rv_decode(word, &d) || d.imm || delta < INT32_MIN || delta > INT32_MAX)
+	if (delta < INT32_MIN || delta > INT32_MAX)
 		return false;
+	unsigned op = word & 127u;
 	uint32_t patched = 0;
-	if (kind == C64_RELOC_BRANCH && d.opcode == RV_BRANCH)
-		patched = rv_b(d.f3, d.rs1, d.rs2, (int)delta);
-	if (kind == C64_RELOC_JAL && d.opcode == RV_JAL)
-		patched = rv_j(d.rd, (int)delta);
+	if (kind == C64_RELOC_BRANCH && op == RV_BRANCH) {
+		unsigned f3 = (word >> 12) & 7u;
+		if ((word & UINT32_C(0xfe000f80)) != 0u || f3 == 2u || f3 == 3u)
+			return false;
+		patched = rv_b(f3, (word >> 15) & 31u, (word >> 20) & 31u, (int)delta);
+	} else if (kind == C64_RELOC_JAL && op == RV_JAL) {
+		if ((word >> 12) != 0u)
+			return false;
+		patched = rv_j((word >> 7) & 31u, (int)delta);
+	}
 	if (!patched)
 		return false;
 	*out = patched;
@@ -280,9 +291,110 @@ static inline unsigned shared_mode_mask(bool unguarded) {
 	return unguarded ? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD)) : C64_MODE_MASK;
 }
 
+typedef struct c64_shared_defer {
+	uint32_t *jump_rw;
+	c64_bound_link *link;
+	uint32_t word;
+} c64_shared_defer;
+
+typedef struct c64_shared_defer_buf {
+	c64_shared_defer items[C64_SHARED_DEFER_CAP];
+	unsigned count;
+} c64_shared_defer_buf;
+
+static bool shared_fits_auipc_jalr(intptr_t delta) {
+	return !(delta & 1) && delta >= -(INT64_C(1) << 31) + 4096 &&
+		delta <= (INT64_C(1) << 31) - 4096;
+}
+
+static void shared_commit_deferred_locked(c64_shared_defer_buf *defer, bool *patched_any) {
+	if (!defer || !defer->count)
+		return;
+	if (c64_icache_flush_global(nullptr, nullptr) == 0) {
+		for (unsigned i = 0; i < defer->count; ++i) {
+			c64_shared_defer *d = &defer->items[i];
+			__atomic_store_n(d->jump_rw, d->word, __ATOMIC_RELEASE);
+			d->link->meta |= C64_LINK_PATCHED;
+		}
+		if (patched_any)
+			*patched_any = true;
+	}
+	defer->count = 0;
+}
+
+static bool shared_alloc_island_locked(c64_shared_arena *sa, uintptr_t jump_rx, void *target,
+										uint8_t **out_rx) {
+	uintptr_t tgt = (uintptr_t)target;
+	size_t slot = (size_t)(((tgt >> 2) * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
+	if (sa->island_target[slot] == tgt) {
+		uint8_t *cand_rx = sa->rx + sa->island_off[slot];
+		intptr_t idelta = (intptr_t)((uintptr_t)cand_rx - jump_rx);
+		if (idelta >= -1048576 && idelta <= 1048574 && !(idelta & 1)) {
+			*out_rx = cand_rx;
+			return true;
+		}
+	}
+	if (!sa->hot_off)
+		return false;
+	size_t lo_used = (sa->cold_used + 3u) & ~(size_t)3u;
+	size_t hi_used = (sa->cold_hi_used + 3u) & ~(size_t)3u;
+	bool lo_ok = lo_used + 8u <= sa->hot_off;
+	size_t lo_off = lo_ok ? sa->hot_off - lo_used - 8u : 0;
+	if (lo_ok) {
+		intptr_t d = (intptr_t)((uintptr_t)(sa->rx + lo_off) - jump_rx);
+		if (d < -1048576 || d > 1048574 || (d & 1))
+			lo_ok = false;
+	}
+	bool hi_ok = sa->hot_limit + hi_used + 8u <= sa->code_bytes;
+	size_t hi_off = hi_ok ? sa->hot_limit + hi_used : 0;
+	if (hi_ok) {
+		intptr_t d = (intptr_t)((uintptr_t)(sa->rx + hi_off) - jump_rx);
+		if (d < -1048576 || d > 1048574 || (d & 1))
+			hi_ok = false;
+	}
+	size_t off = SIZE_MAX;
+	bool use_hi = false;
+	if (lo_ok && hi_ok) {
+		size_t joff = (size_t)(jump_rx - (uintptr_t)sa->rx);
+		size_t dlo = joff > lo_off ? joff - lo_off : lo_off - joff;
+		size_t dhi = joff > hi_off ? joff - hi_off : hi_off - joff;
+		use_hi = dhi < dlo;
+		off = use_hi ? hi_off : lo_off;
+	} else if (lo_ok) {
+		off = lo_off;
+	} else if (hi_ok) {
+		use_hi = true;
+		off = hi_off;
+	}
+	if (off == SIZE_MAX)
+		return false;
+	uint8_t *island_rx = sa->rx + off;
+	intptr_t tdelta = (intptr_t)(tgt - (uintptr_t)island_rx);
+	if (!shared_fits_auipc_jalr(tdelta))
+		return false;
+	int lo = (int)((tdelta + 2048) & 4095) - 2048;
+	unsigned hi = (unsigned)((tdelta - lo) / 4096) & 0xfffffu;
+	uint32_t *island_rw = (uint32_t *)(void *)(sa->rw + off);
+	__atomic_store_n(&island_rw[0], rv_u(RV_AUIPC, R_T1, hi), __ATOMIC_RELEASE);
+	__atomic_store_n(&island_rw[1], rv_i(RV_JALR, 0, 0, R_T1, lo), __ATOMIC_RELEASE);
+	c64_rx_prefault_range(island_rx, 8u);
+	if (use_hi)
+		sa->cold_hi_used = hi_used + 8u;
+	else
+		sa->cold_used = lo_used + 8u;
+	sa->island_target[slot] = tgt;
+	sa->island_off[slot] = (uint32_t)off;
+	*out_rx = island_rx;
+	return true;
+}
+
 static void shared_patch_link_locked(const c64_shared_rx *srx, c64_bound_link *l, void *target,
-									bool kills_flags, bool *patched_any) C64_REQUIRES(srx->lock) {
+									bool kills_flags, bool *patched_any,
+									c64_shared_defer_buf *defer) C64_REQUIRES(srx->lock) {
+	void *old_entry = __atomic_load_n(&l->entry, __ATOMIC_RELAXED);
 	__atomic_store_n(&l->entry, target, __ATOMIC_RELEASE);
+	if ((l->meta & C64_LINK_PATCHED) && old_entry == target)
+		return;
 	if ((l->meta & C64_LINK_NEEDS_FLAGS) && !kills_flags)
 		return;
 	if (!(l->meta & C64_LINK_HAS_RW) || l->arena_id == C64_LINK_NO_ARENA ||
@@ -293,17 +405,39 @@ static void shared_patch_link_locked(const c64_shared_rx *srx, c64_bound_link *l
 		return;
 	uint32_t *jump_rx = (uint32_t *)(void *)(sa->rx + l->jump_off);
 	uint32_t *jump_rw = (uint32_t *)(void *)(sa->rw + l->jump_off);
-	intptr_t delta = (intptr_t)((uintptr_t)target - (uintptr_t)jump_rx);
-	if (delta < -1048576 || delta > 1048574 || (delta & 1))
-		return;
 	unsigned rd = (l->orig_word & 127u) == RV_JAL ? ((l->orig_word >> 7) & 31u) : 0u;
-	uint32_t w = rv_j(rd, (int)delta);
+	intptr_t delta = (intptr_t)((uintptr_t)target - (uintptr_t)jump_rx);
+	if (delta >= -1048576 && delta <= 1048574 && !(delta & 1)) {
+		uint32_t w = rv_j(rd, (int)delta);
+		if (!w)
+			return;
+		__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
+		l->meta |= C64_LINK_PATCHED;
+		if (patched_any)
+			*patched_any = true;
+		return;
+	}
+	uint8_t *island_rx = nullptr;
+	if (!shared_alloc_island_locked(sa, (uintptr_t)jump_rx, target, &island_rx))
+		return;
+	intptr_t idelta = (intptr_t)((uintptr_t)island_rx - (uintptr_t)jump_rx);
+	uint32_t w = rv_j(rd, (int)idelta);
 	if (!w)
 		return;
-	__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
-	l->meta |= C64_LINK_PATCHED;
-	if (patched_any)
-		*patched_any = true;
+	if (!defer) {
+		__atomic_store_n(jump_rw, w, __ATOMIC_RELEASE);
+		l->meta |= C64_LINK_PATCHED;
+		if (patched_any)
+			*patched_any = true;
+		return;
+	}
+	if (defer->count >= C64_SHARED_DEFER_CAP)
+		shared_commit_deferred_locked(defer, patched_any);
+	defer->items[defer->count++] = (c64_shared_defer){
+		.jump_rw = jump_rw,
+		.link = l,
+		.word = w,
+	};
 }
 
 static void shared_unpatch_link_locked(const c64_shared_rx *srx, c64_bound_link *l,
@@ -337,7 +471,8 @@ static c64_shared_block *shared_find_pc_locked(const c64_shared_rx *srx, uint64_
 }
 
 static void shared_link_target_locked(c64_shared_rx *srx, c64_shared_block *target,
-									bool *patched_any) C64_REQUIRES(srx->lock) {
+									bool *patched_any, c64_shared_defer_buf *defer)
+		C64_REQUIRES(srx->lock) {
 	if (!target || target->dead || target->epoch > srx->flushed_epoch || !srx->incoming)
 		return;
 	uint64_t pc = target->key.pc.value;
@@ -350,7 +485,7 @@ static void shared_link_target_locked(c64_shared_rx *srx, c64_shared_block *targ
 			continue;
 		if ((c64_link_unpack_mode(l->meta) & mask) != target_mode)
 			continue;
-		shared_patch_link_locked(srx, l, target->rx.base, target->kills_flags, patched_any);
+		shared_patch_link_locked(srx, l, target->rx.base, target->kills_flags, patched_any, defer);
 	}
 }
 
@@ -368,7 +503,8 @@ static void shared_unlink_target_locked(c64_shared_rx *srx, uint64_t pc, bool *u
 }
 
 static void shared_resolve_outgoing_locked(c64_shared_rx *srx, c64_shared_block *sb,
-											bool *patched_any) C64_REQUIRES(srx->lock) {
+											bool *patched_any, c64_shared_defer_buf *defer)
+		C64_REQUIRES(srx->lock) {
 	if (!sb || sb->dead)
 		return;
 	unsigned mode = sb->link_mode;
@@ -376,7 +512,7 @@ static void shared_resolve_outgoing_locked(c64_shared_rx *srx, c64_shared_block 
 		c64_bound_link *l = &sb->rx.links[i];
 		c64_shared_block *dst = shared_find_pc_locked(srx, l->pc, mode, true);
 		if (dst && dst->epoch <= srx->flushed_epoch)
-			shared_patch_link_locked(srx, l, dst->rx.base, dst->kills_flags, patched_any);
+			shared_patch_link_locked(srx, l, dst->rx.base, dst->kills_flags, patched_any, defer);
 	}
 }
 
@@ -386,23 +522,23 @@ static void shared_flush_pending_locked(c64_shared_rx *srx) C64_REQUIRES(srx->lo
 	if (c64_icache_syscall_blocked())
 		return;
 	c64_shared_arena *active = srx->active_arena;
-	if (active && !active->huge_tried && active->used >= (256u << 10)) {
-		active->huge_tried = true;
-		(void)c64_rx_mem_collapse_huge(active->rx, active->code_bytes);
-	}
+	if (active && active->huge_state == 0 && active->used >= (256u << 10))
+		active->huge_state = c64_rx_mem_collapse_huge(active->rx, active->code_bytes) ? 2u : 1u;
 	if (c64_icache_flush_global(nullptr, nullptr) != 0)
 		return;
 	srx->unpatch_dirty = false;
 	srx->flushed_epoch = srx->publish_epoch;
 	bool patched_any = false;
+	c64_shared_defer_buf defer = {0};
 	unsigned n = __atomic_load_n(&srx->pending_count, __ATOMIC_RELAXED);
 	for (unsigned i = 0; i < n; ++i) {
 		c64_shared_block *sb = srx->pending[i];
 		if (!sb || sb->dead)
 			continue;
-		shared_link_target_locked(srx, sb, &patched_any);
-		shared_resolve_outgoing_locked(srx, sb, &patched_any);
+		shared_link_target_locked(srx, sb, &patched_any, &defer);
+		shared_resolve_outgoing_locked(srx, sb, &patched_any, &defer);
 	}
+	shared_commit_deferred_locked(&defer, &patched_any);
 	if (patched_any)
 		(void)c64_icache_flush_global(nullptr, nullptr);
 	__atomic_store_n(&srx->pending_polls, 0u, __ATOMIC_RELAXED);
@@ -571,6 +707,8 @@ bool c64_shared_rx_eligible(const c64_engine *e, const c64_frozen *r, const c64_
 #if C64_NATIVE
 	if (!e || !e->jit || !e->jit->shared || e->jit->exact || !r || !a)
 		return false;
+	if (__atomic_load_n(&e->jit->shared->full, __ATOMIC_RELAXED))
+		return false;
 	if (!r->static_code)
 		return false;
 	if (!__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE))
@@ -713,10 +851,17 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	c64_shared_arena *sa = srx->active_arena;
 	if (!sa || shared_hot_avail(sa) < n || sa->max_cells - sa->cells < a->link_count ||
 		__atomic_load_n(&sa->block_count, __ATOMIC_RELAXED) >= C64_SHARED_ARENA_MAX_BLOCKS) {
+		if (sa && sa->huge_state < 2u && sa->used >= (256u << 10)) {
+			sa->huge_state = 2u;
+			if (c64_rx_mem_collapse_huge(sa->rx, sa->code_bytes))
+				srx->unpatch_dirty = true;
+		}
 		shared_flush_pending_locked(srx);
 		shared_seal_active_locked(srx);
 		sa = shared_new_arena(srx);
 		if (!sa) {
+			if (__atomic_load_n(&srx->arena_count, __ATOMIC_RELAXED) >= C64_SHARED_ARENA_MAX)
+				__atomic_store_n(&srx->full, true, __ATOMIC_RELAXED);
 			c64_mutex_unlock(&srx->lock);
 			if (comp)
 				c64_host_scratch_pop(comp, smark);
@@ -742,8 +887,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	} else
 		padding = 0;
 
-	bool split = a->cold_offset && a->cold_offset < raw_n && !(a->cold_offset & 3u) &&
-				!(a->key.flags & C64_HI_VA);
+	bool split = a->cold_offset && a->cold_offset < raw_n && !(a->cold_offset & 3u);
 	uint32_t cold_word = split ? a->cold_offset / 4u : a->word_count;
 	size_t mapped_cold_off = split ? (use_rvc ? (size_t)off_map[cold_word] : (size_t)a->cold_offset) : n;
 	bool use_cold_hi = false;
@@ -933,7 +1077,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 			shared_link_ptr(srx, old)->prev_ref = ref;
 		srx->incoming[bi] = ref;
 	}
-	shared_resolve_outgoing_locked(srx, sb, nullptr);
+	shared_resolve_outgoing_locked(srx, sb, nullptr, nullptr);
 
 	/* Ensure all written code bytes reach memory before publishing the block pointer. */
 	__atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1208,7 +1352,10 @@ void c64_shared_rx_flush_pending(c64_shared_rx *srx) {
 #if C64_NATIVE
 	if (!srx || __atomic_load_n(&srx->pending_count, __ATOMIC_ACQUIRE) == 0)
 		return;
-	if (__atomic_add_fetch(&srx->pending_polls, 1u, __ATOMIC_RELAXED) < C64_SHARED_PENDING_POLLS)
+	static thread_local unsigned local_polls;
+	if ((++local_polls & 63u) != 0u)
+		return;
+	if (__atomic_add_fetch(&srx->pending_polls, 64u, __ATOMIC_RELAXED) < C64_SHARED_PENDING_POLLS)
 		return;
 	c64_mutex_lock(&srx->lock);
 	if (__atomic_load_n(&srx->pending_count, __ATOMIC_RELAXED) != 0 &&
@@ -1294,6 +1441,7 @@ bool c64_shared_rx_reset_if_empty(c64_shared_rx *srx) {
 		srx->publish_epoch = 0;
 		srx->flushed_epoch = 0;
 		srx->unpatch_dirty = false;
+		__atomic_store_n(&srx->full, false, __ATOMIC_RELAXED);
 		__atomic_store_n(&srx->code_epoch, 0, __ATOMIC_RELEASE);
 		__atomic_store_n(&srx->inval_epoch, 0, __ATOMIC_RELEASE);
 	}

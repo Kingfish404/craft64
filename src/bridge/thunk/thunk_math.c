@@ -337,8 +337,16 @@ static void init_libm_fast_table(void) {
 	libm_fast_table[C64_LIBM_TABLE_SINCOSF] = resolve_libm_direct("sincosf", (c64_libm_fn)sincosf);
 }
 
+static bool libm_fast_ready;
+
+static void init_libm_fast_table_ready(void) {
+	init_libm_fast_table();
+	__atomic_store_n(&libm_fast_ready, true, __ATOMIC_RELEASE);
+}
+
 const c64_libm_fn *c64_native_libm_fast_table(void) {
-	pthread_once(&libm_fast_once, init_libm_fast_table);
+	if (__builtin_expect(!__atomic_load_n(&libm_fast_ready, __ATOMIC_ACQUIRE), 0))
+		pthread_once(&libm_fast_once, init_libm_fast_table_ready);
 	return libm_fast_table;
 }
 
