@@ -75,7 +75,9 @@ void rv_dead_writes(rv_emitter *e, const c64_ir *u) {
 					overwritten_mem = 0;
 					continue;
 				}
-				if (h.count || (h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
+				if (h.count || h.id == C64_H_ISB || h.id == C64_H_SVE_INT ||
+					rv_atomic_form(&h, e->art->key.flags) ||
+					(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
 					(h.effects.write_state & C64_H_MEM) ||
 					(direct_va && (h.effects.write_gpr & (UINT32_C(1) << 31)))) {
 					overwritten = 0;

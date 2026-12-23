@@ -24,7 +24,9 @@ typedef struct {
 	c64_guest_pc pc;
 	uint64_t mapping_epoch, generation;
 	uint64_t source_hash;
-	uint32_t count, flags;
+	uint32_t flags;
+	uint16_t count;
+	int16_t page2_delta;
 } c64_block_meta;
 static inline uint64_t c64_source_hash_words(const uint32_t *words, uint32_t count) {
 	uint64_t h = UINT64_C(14695981039346656037);
@@ -40,8 +42,9 @@ static inline c64_block_meta c64_block_meta_from_key(const c64_block_key *k) {
 		.mapping_epoch = k->mapping_epoch,
 		.generation = k->generation,
 		.source_hash = c64_source_hash_words(k->source, k->count),
-		.count = k->count,
 		.flags = k->flags,
+		.count = (uint16_t)k->count,
+		.page2_delta = 0,
 	};
 }
 typedef struct {
@@ -51,7 +54,7 @@ typedef struct {
 	uint32_t incoming_epoch;
 	uint16_t libc_thunk : 15;
 	uint16_t baseline : 1;
-	int8_t page2_delta;
+	uint8_t pad_meta;
 	uint8_t guard_fails : 2;
 	bool negative : 1;
 	bool helper : 1;
@@ -192,6 +195,8 @@ typedef struct c64_jit {
 	uint64_t *tier2_bits;
 	unsigned cold_threshold;
 	bool cold_threshold_fixed;
+	c64_gm_fast_cache gm_cache;
+	void *gm_owner;
 	uint64_t unguarded_pcs[1u << C64_UNGUARD_SET_BITS][C64_UNGUARD_WAYS];
 } c64_jit;
 static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
@@ -387,6 +392,7 @@ void c64_jit_rebind_exec_preserved(c64_engine *e, c64_jit *j, bool cold_filter,
 									const c64_exec_preserve *preserved);
 void c64_jit_destroy(c64_jit *jit);
 void c64_jit_destroy_detached(c64_jit *jit);
+void c64_jit_drain_gmalloc(c64_jit *jit, c64_vm *vm);
 enum { C64_CFG_LIMIT = 32 };
 typedef struct c64_cfg_node {
 	c64_guest_pc pc, successor[2], side_targets[14];

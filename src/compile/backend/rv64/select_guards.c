@@ -129,14 +129,26 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO))
 		return 0;
 	uint64_t stride[32] = {0};
-	uint32_t update[32] = {0}, seen = 0, word_updates = 0;
+	uint32_t update[32] = {0}, seen = 0, word_updates = 0, mem_bases = 0;
 	bool uniform = fp64;
 	for (uint32_t j = 0; j < u->count; ++j) {
 		const c64_ir_op *p = &u->ops[j];
 		if (p->tag == C64_IR_SIDE_EXIT)
 			return 0;
-		if (p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE)
+		if (p->tag == C64_IR_LOAD || p->tag == C64_IR_STORE) {
 			uniform = false;
+			if (p->a) {
+				const c64_ir_op *ao = &u->ops[u->definitions[p->a - 1]];
+				if (ao->tag == C64_IR_IMPORT && ao->type == C64_I64 && ao->reg < 31u)
+					mem_bases |= rv_v_bit(ao->reg);
+				else if ((ao->tag == C64_IR_ADD || ao->tag == C64_IR_SUB) && ao->type == C64_I64 &&
+						ao->a) {
+					const c64_ir_op *ba = &u->ops[u->definitions[ao->a - 1]];
+					if (ba->tag == C64_IR_IMPORT && ba->type == C64_I64 && ba->reg < 31u)
+						mem_bases |= rv_v_bit(ba->reg);
+				}
+			}
+		}
 		if (p->tag != C64_IR_WRITE)
 			continue;
 		uint32_t bit = rv_v_bit(p->reg);
@@ -183,6 +195,12 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		}
 		uint32_t base = rv_v_bit(h.rn), index = rv_v_bit(h.rm);
 		uint64_t mag = stride[h.rm];
+		/* Avoid speculative base < aperture guards when rm is itself a pointer base
+			(GCC IV strength reduction produces negative base = table - ptr * scale). */
+		if (!word && h.shift && (mem_bases & index)) {
+			uniform = false;
+			continue;
+		}
 		if ((word && (!h.load || !(word_updates & index) || (ext == C64_SXTW && !(bounded & index)))) ||
 			(!word && (word_updates & index)) ||
 			((written & index) && (!mag || mag > (4096u >> h.shift) || update[h.rm] <= i))) {
@@ -492,10 +510,22 @@ static unsigned vector_q_range_guards(rv_emitter *e, const c64_ir *u, bool self,
 	}
 	if (!cand)
 		return 0;
-	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+	uint32_t read_cand = 0, store_cand = 0;
+	for (unsigned g = 0; g < 31; ++g) {
+		if (!(cand & rv_v_bit(g)))
+			continue;
+		if (stores[g])
+			store_cand |= rv_v_bit(g);
+		else
+			read_cand |= rv_v_bit(g);
+	}
+	unsigned need_exits = 1u + (read_cand != 0) + (store_cand != 0);
+	if (max_exits < need_exits)
+		return 0;
 	unsigned emitted = 0;
-	uint32_t proven = 0;
-	for (unsigned g = 0; g < 31 && emitted + 2u <= max_exits; ++g) {
+	/* Combined aperture check across all candidate bases. */
+	bool ap_started = false;
+	for (unsigned g = 0; g < 31; ++g) {
 		if (!(cand & rv_v_bit(g)))
 			continue;
 		unsigned r = e->art->host[g];
@@ -507,29 +537,82 @@ static unsigned vector_q_range_guards(rv_emitter *e, const c64_ir *u, bool self,
 		if (min_lo[g])
 			rv_addi(e, R_T0, r, (int)min_lo[g]);
 		rv_addi(e, R_T1, r, (int)max_hi[g]);
-		rv_alu(e, R_A0, 6, lo_r, R_T1, 0); /* or a0, lo_r, t1 */
-		rv_shift_i(e, R_A0, R_A0, rv_aperture_bits(e), C64_SHIFT_LSR);
-		exits[emitted++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
-		rv_shift_i(e, R_T0, lo_r, 12, C64_SHIFT_LSR);
-		rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
-		rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, 0)); /* lbu t0, perm[lo >> 12] */
-		rv_shift_i(e, R_T1, R_T1, 12, C64_SHIFT_LSR);
-		rv_alu(e, R_T1, 0, R_A3, R_T1, 0);
-		rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T1, 0)); /* lbu t1, perm[hi >> 12] */
-		if (stores[g]) {
+		if (!ap_started) {
+			rv_alu(e, R_A0, 6, lo_r, R_T1, 0); /* or a0, lo_r, t1 */
+			ap_started = true;
+		} else {
+			rv_alu(e, R_A0, 6, R_A0, lo_r, 0);
+			rv_alu(e, R_A0, 6, R_A0, R_T1, 0);
+		}
+	}
+	rv_shift_i(e, R_A0, R_A0, rv_aperture_bits(e), C64_SHIFT_LSR);
+	exits[emitted++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+	if (read_cand) {
+		bool rd_started = false;
+		for (unsigned g = 0; g < 31; ++g) {
+			if (!(read_cand & rv_v_bit(g)))
+				continue;
+			unsigned r = e->art->host[g];
+			if (!r) {
+				rv_put(e, rv_i(RV_LOAD, R_A1, 3, rv_ctx(e), (int)g * 8));
+				r = R_A1;
+			}
+			unsigned lo_r = min_lo[g] ? R_T0 : r;
+			if (min_lo[g])
+				rv_addi(e, R_T0, r, (int)min_lo[g]);
+			rv_addi(e, R_T1, r, (int)max_hi[g]);
+			rv_shift_i(e, R_T0, lo_r, 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));
+			rv_shift_i(e, R_T1, R_T1, 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T1, 0, R_A3, R_T1, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T1, 0));
+			if (!rd_started) {
+				rv_alu(e, R_A0, 7, R_T0, R_T1, 0); /* and a0, t0, t1 */
+				rd_started = true;
+			} else {
+				rv_alu(e, R_A0, 7, R_A0, R_T0, 0);
+				rv_alu(e, R_A0, 7, R_A0, R_T1, 0);
+			}
+		}
+		rv_put(e, rv_i(RV_IMM, R_A0, 7, R_A0, C64_PERM_READ));
+		exits[emitted++] = rv_edge(e, rv_b(0, R_A0, 0, 0));
+	}
+	if (store_cand) {
+		bool wr_started = false;
+		for (unsigned g = 0; g < 31; ++g) {
+			if (!(store_cand & rv_v_bit(g)))
+				continue;
+			unsigned r = e->art->host[g];
+			if (!r) {
+				rv_put(e, rv_i(RV_LOAD, R_A1, 3, rv_ctx(e), (int)g * 8));
+				r = R_A1;
+			}
+			unsigned lo_r = min_lo[g] ? R_T0 : r;
+			if (min_lo[g])
+				rv_addi(e, R_T0, r, (int)min_lo[g]);
+			rv_addi(e, R_T1, r, (int)max_hi[g]);
+			rv_shift_i(e, R_T0, lo_r, 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T0, 0, R_A3, R_T0, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));
+			rv_shift_i(e, R_T1, R_T1, 12, C64_SHIFT_LSR);
+			rv_alu(e, R_T1, 0, R_A3, R_T1, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T1, 0));
 			rv_put(e, rv_i(RV_IMM, R_T0, 4, R_T0, C64_PERM_READ | C64_PERM_WRITE));
 			rv_put(e, rv_i(RV_IMM, R_T1, 4, R_T1, C64_PERM_READ | C64_PERM_WRITE));
-			rv_alu(e, R_T0, 6, R_T0, R_T1, 0); /* or t0, t0, t1 */
-			exits[emitted++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-		} else {
-			rv_alu(e, R_T0, 7, R_T0, R_T1, 0); /* and t0, t0, t1 */
-			rv_put(e, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_READ));
-			exits[emitted++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+			if (!wr_started) {
+				rv_alu(e, R_A0, 6, R_T0, R_T1, 0); /* or a0, t0, t1 */
+				wr_started = true;
+			} else {
+				rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
+				rv_alu(e, R_A0, 6, R_A0, R_T1, 0);
+			}
 		}
-		proven |= rv_v_bit(g);
+		exits[emitted++] = rv_edge(e, rv_b(1, R_A0, 0, 0));
 	}
 	for (uint32_t i = 0; i < limit_orig; ++i)
-		if (op_base[i] < 31u && (proven & rv_v_bit(op_base[i])))
+		if (op_base[i] < 31u && (cand & rv_v_bit(op_base[i])))
 			e->q_range_ok[i] = true;
 	return emitted;
 }

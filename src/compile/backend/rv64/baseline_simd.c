@@ -10,22 +10,33 @@ bool rv_base_simd_supported(const c64_helper *h) {
 	case C64_H_LDR_LITERAL:
 	case C64_H_LDAR:
 	case C64_H_STLR:
-		return true;
 	case C64_H_MOVI_D:
 	case C64_H_MOVI_BYTE:
-		return c64_modified_immediate(h->word, 1) == 0;
 	case C64_H_MOVI_WORD:
-		return !(h->word & (1u << 29)) && c64_modified_immediate(h->word, 1) == 0;
-	case C64_H_VORR:
-		return h->rn == h->rm && (h->length == 8u || h->length == 16u);
+	case C64_H_S_TO_W:
+	case C64_H_W_TO_S:
+	case C64_H_D_TO_X:
+	case C64_H_X_TO_D:
+	case C64_H_HIGH_TO_X:
+	case C64_H_X_TO_HIGH:
+		return true;
+	case C64_H_FIMM:
 	case C64_H_FMOV:
 		return h->size == 4u || h->size == 8u;
+	case C64_H_VORR:
+		return h->rn == h->rm && (h->length == 8u || h->length == 16u);
 	case C64_H_DUP:
-		return h->size == 8u && h->length == 16u;
+		return (h->size == 4u || h->size == 8u) && (h->length == 8u || h->length == 16u);
+	case C64_H_INS_GPR:
+	case C64_H_UMOV:
+		return h->size == 1u || h->size == 2u || h->size == 4u || h->size == 8u;
 	case C64_H_V_SCALED:
 	case C64_H_V_UNSCALED:
+	case C64_H_V_INDEXED:
+		return !h->lane && !h->register_post && h->count == 1u &&
+			(h->size == 1u || h->size == 2u || h->size == 4u || h->size == 8u || h->size == 16u);
 	case C64_H_V_PAIR:
-		return !h->lane && !h->register_post && (h->count == 1u || h->count == 2u) &&
+		return !h->lane && !h->register_post && h->count == 2u &&
 			(h->size == 4u || h->size == 8u || h->size == 16u);
 	default:
 		return false;
@@ -68,14 +79,22 @@ static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *
 	int load_disp = 0;
 	bool guard_win = b_has(b, C64_GUARD);
 	bool can_skip_guard = false;
-	int64_t max_disp = disp + (int64_t)(cnt * sz) - (sz == 16u ? 8 : (int64_t)sz);
-	if (disp >= -2048 && max_disp <= 2047) {
-		load_disp = (int)disp;
-		can_skip_guard = guard_win && (*checked_gpr & (UINT32_C(1) << base_idx)) != 0;
-	} else {
-		rv_base_li(b, R_T1, (uint64_t)disp);
-		b_alu(b, R_A0, 0, base_r, R_T1, 0);
+	if (h->address_mode == C64_ADDR_REGISTER) {
+		unsigned idx_r = b_read_gpr_idx(b, h->rm, R_T1, false);
+		c64_extend ext = (c64_extend)((h->word >> 13) & 7u);
+		idx_r = rv_base_apply_extend(b, idx_r, R_T1, ext, h->shift);
+		b_alu(b, R_A0, 0, base_r, idx_r, 0);
 		ea_r = R_A0;
+	} else {
+		int64_t max_disp = disp + (int64_t)(cnt * sz) - (sz == 16u ? 8 : (int64_t)sz);
+		if (disp >= -2048 && max_disp <= 2047) {
+			load_disp = (int)disp;
+			can_skip_guard = guard_win && (*checked_gpr & (UINT32_C(1) << base_idx)) != 0;
+		} else {
+			rv_base_li(b, R_T1, (uint64_t)disp);
+			b_alu(b, R_A0, 0, base_r, R_T1, 0);
+			ea_r = R_A0;
+		}
 	}
 	unsigned abits = b_aperture_bits(b);
 	bool sp_wb_keep = b_sp_guarded(b) && base_idx == 31u;
@@ -164,7 +183,7 @@ static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *
 					*has_store = true;
 				}
 			} else {
-				unsigned f3 = sz == 8u ? 3u : 2u;
+				unsigned f3 = sz == 8u ? 3u : sz == 4u ? 2u : sz == 2u ? 1u : 0u;
 				b_put(b, rv_i(RV_LOAD, R_T2, f3, R_T6, voff));
 				unsigned di = a->deopt_count++;
 				b->deopt_had_store[di] = *has_store;
@@ -203,7 +222,7 @@ static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *
 					b_put(b, rv_i(RV_LOAD, tmps[ti++], 3, mem_r, toff + (int)(w * 8u)));
 				}
 			} else {
-				unsigned lf3 = sz == 8u ? 3u : 6u; /* ld or lwu */
+				unsigned lf3 = sz == 8u ? 3u : sz == 4u ? 6u : sz == 2u ? 5u : 4u; /* ld/lwu/lhu/lbu */
 				unsigned di = a->deopt_count++;
 				b->deopt_had_store[di] = *has_store;
 				a->deopts[di] = (c64_deopt){
@@ -278,9 +297,95 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 	case C64_H_MOVI_D:
 	case C64_H_MOVI_BYTE:
 	case C64_H_MOVI_WORD: {
+		uint64_t lo = 0;
+		if (h.id == C64_H_MOVI_D) {
+			uint32_t imm = c64_modified_immediate(h.word, 1);
+			for (unsigned k = 0; k < 8u; ++k)
+				if (imm & (1u << k))
+					lo |= UINT64_C(0xff) << (8u * k);
+		} else if (h.id == C64_H_MOVI_BYTE) {
+			uint64_t bv = c64_modified_immediate(h.word, 1) & 0xffu;
+			lo = bv * UINT64_C(0x0101010101010101);
+		} else {
+			uint32_t wv = c64_modified_immediate(h.word, 4);
+			if (h.word & (1u << 29))
+				wv = ~wv;
+			lo = (uint64_t)wv | ((uint64_t)wv << 32);
+		}
 		int voff = (int)offsetof(c64_guest_context, v) + (int)(h.rd * 16u);
-		b_put(b, rv_s(RV_STORE, 3, R_T6, 0, voff));
+		unsigned vr = 0;
+		if (lo) {
+			rv_base_li(b, R_T0, lo);
+			vr = R_T0;
+		}
+		b_put(b, rv_s(RV_STORE, 3, R_T6, vr, voff));
+		b_put(b, rv_s(RV_STORE, 3, R_T6, h.length == 16u ? vr : 0u, voff + 8));
+		break;
+	}
+	case C64_H_FIMM: {
+		unsigned imm = (h.word >> 13) & 255u;
+		unsigned exp = (imm & 64u) ? (h.size == 4u ? 124u : 1020u) : (h.size == 4u ? 128u : 1024u);
+		unsigned frac = h.size == 4u ? 23u : 52u;
+		uint64_t sbit = h.size == 4u ? (UINT64_C(1) << 31) : (UINT64_C(1) << 63);
+		uint64_t val = ((imm & 128u) ? sbit : 0u) | ((uint64_t)(exp + ((imm >> 4) & 3u)) << frac) |
+						((uint64_t)(imm & 15u) << (frac - 4u));
+		int voff = (int)offsetof(c64_guest_context, v) + (int)(h.rd * 16u);
+		rv_base_li(b, R_T0, val);
+		b_put(b, rv_s(RV_STORE, 3, R_T6, R_T0, voff));
 		b_put(b, rv_s(RV_STORE, 3, R_T6, 0, voff + 8));
+		break;
+	}
+	case C64_H_S_TO_W:
+	case C64_H_D_TO_X:
+	case C64_H_HIGH_TO_X: {
+		int soff = (int)offsetof(c64_guest_context, v) + (int)(h.rn * 16u) +
+					(h.id == C64_H_HIGH_TO_X ? 8 : 0);
+		unsigned lf3 = h.id == C64_H_S_TO_W ? 6u : 3u;
+		unsigned dst = (h.rd < 31u && rv_core[h.rd]) ? rv_core[h.rd] : R_T0;
+		b_put(b, rv_i(RV_LOAD, dst, lf3, R_T6, soff));
+		b_write_gpr_idx(b, h.rd, dst);
+		if (h.rd < 31u)
+			*checked_gpr &= ~(UINT32_C(1) << h.rd);
+		break;
+	}
+	case C64_H_W_TO_S:
+	case C64_H_X_TO_D:
+	case C64_H_X_TO_HIGH: {
+		unsigned sr = b_read_gpr_idx(b, h.rn, R_T0, false);
+		int doff = (int)offsetof(c64_guest_context, v) + (int)(h.rd * 16u);
+		if (h.id == C64_H_X_TO_HIGH) {
+			b_put(b, rv_s(RV_STORE, 3, R_T6, sr, doff + 8));
+		} else {
+			if (h.id == C64_H_W_TO_S && sr) {
+				b_zext32(b, R_T0, sr);
+				sr = R_T0;
+			}
+			b_put(b, rv_s(RV_STORE, 3, R_T6, sr, doff));
+			b_put(b, rv_s(RV_STORE, 3, R_T6, 0, doff + 8));
+		}
+		break;
+	}
+	case C64_H_INS_GPR: {
+		unsigned sr = b_read_gpr_idx(b, h.rn, R_T0, false);
+		int doff = (int)offsetof(c64_guest_context, v) + (int)(h.rd * 16u) +
+					(int)(h.lane_index * h.size);
+		unsigned f3 = h.size == 8u ? 3u : h.size == 4u ? 2u : h.size == 2u ? 1u : 0u;
+		b_put(b, rv_s(RV_STORE, f3, R_T6, sr, doff));
+		break;
+	}
+	case C64_H_UMOV: {
+		int soff = (int)offsetof(c64_guest_context, v) + (int)(h.rn * 16u) +
+					(int)(h.lane_index * h.size);
+		bool is_unsigned = (h.word & (1u << 12)) != 0;
+		unsigned f3 = h.size == 8u ? 3u : h.size == 4u ? 2u : h.size == 2u ? 1u : 0u;
+		unsigned lf3 = (h.size == 8u || !is_unsigned) ? f3 : (f3 + 4u);
+		unsigned dst = (h.rd < 31u && rv_core[h.rd]) ? rv_core[h.rd] : R_T0;
+		b_put(b, rv_i(RV_LOAD, dst, lf3, R_T6, soff));
+		if (!is_unsigned && h.length == 8u)
+			b_zext32(b, dst, dst);
+		b_write_gpr_idx(b, h.rd, dst);
+		if (h.rd < 31u)
+			*checked_gpr &= ~(UINT32_C(1) << h.rd);
 		break;
 	}
 	case C64_H_VORR: {
@@ -308,8 +413,16 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 	case C64_H_DUP: {
 		unsigned sr = b_read_gpr_idx(b, h.rn, R_T0, false);
 		int doff = (int)offsetof(c64_guest_context, v) + (int)(h.rd * 16u);
+		if (h.size == 4u) {
+			if (sr) {
+				b_zext32(b, R_T0, sr);
+				b_shli(b, R_T1, R_T0, 32);
+				b_alu(b, R_T0, 6, R_T0, R_T1, 0);
+				sr = R_T0;
+			}
+		}
 		b_put(b, rv_s(RV_STORE, 3, R_T6, sr, doff));
-		b_put(b, rv_s(RV_STORE, 3, R_T6, sr, doff + 8));
+		b_put(b, rv_s(RV_STORE, 3, R_T6, h.length == 16u ? sr : 0u, doff + 8));
 		break;
 	}
 	case C64_H_LDR_LITERAL: {
@@ -351,6 +464,7 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 	}
 	case C64_H_V_SCALED:
 	case C64_H_V_UNSCALED:
+	case C64_H_V_INDEXED:
 	case C64_H_V_PAIR:
 		b_emit_v_mem(b, &h, i, checked_gpr, has_store);
 		break;

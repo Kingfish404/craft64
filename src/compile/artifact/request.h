@@ -18,7 +18,7 @@ typedef struct {
 	bool baseline;
 	uint8_t tier_up_mode;
 	bool page2_known;
-	int8_t page2_delta;
+	int16_t page2_delta;
 	uint8_t plt_reg_a;
 	uint8_t plt_reg_b;
 	uint64_t plt_target;

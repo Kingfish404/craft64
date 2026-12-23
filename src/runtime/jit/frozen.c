@@ -51,14 +51,16 @@ static bool writes_x30(const c64_decoded *d, const c64_helper *h) {
 }
 
 static bool same_or_adj_static_page(c64_engine *e, const c64_frozen *r, uint64_t base_page,
-									uint64_t addr, uint64_t *second_page, bool mark) {
+									uint64_t addr, uint64_t *second_page, bool mark,
+									bool allow_leaf_far) {
 	uint64_t pg = addr / C64_PAGE_SIZE;
 	if (pg == base_page)
 		return true;
 	if (!r->static_code || r->key.exact || !(r->key.flags & C64_CHAIN) ||
 		!(r->key.flags & (C64_OPEN_BUDGET | C64_FAST_STORES)))
 		return false;
-	if (pg != base_page + 1u && pg + 1u != base_page)
+	int64_t delta = (int64_t)pg - (int64_t)base_page;
+	if (allow_leaf_far ? (delta < -32767 || delta > 32767) : (delta != 1 && delta != -1))
 		return false;
 	if (*second_page && pg != *second_page)
 		return false;
@@ -82,9 +84,27 @@ static bool same_or_adj_static_page(c64_engine *e, const c64_frozen *r, uint64_t
 static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc block_pc,
 								uint64_t target, uint64_t second_page, const c64_guest_pc *visited,
 								unsigned vcount, unsigned side_exits, unsigned ext_exits) {
+	const bool direct_fast = !e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions;
+	const bool vm_threaded = direct_fast && __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
+	const uint8_t *direct_perms = direct_fast ? e->vm->direct.permissions : nullptr;
+	const uint64_t direct_ap = direct_fast ? c64_vm_aperture(e->vm) : 0u;
+	const uintptr_t direct_bias = direct_fast ? e->vm->direct.bias : 0u;
+	/* Fast-reject non-leaf prologues (stp x29, x30, [sp, ...] / sub sp, sp, ...) before locking. */
+	if (direct_fast && !(target & 3u) && target < direct_ap) {
+		uint64_t tpg = target >> 12;
+		uint8_t perm = vm_threaded ? __atomic_load_n(&direct_perms[tpg], __ATOMIC_ACQUIRE)
+									: direct_perms[tpg];
+		if ((perm & (C64_PERM_EXEC | C64_PERM_READ | C64_PERM_WRITE | C64_PERM_MAY_BUS)) !=
+			(C64_PERM_EXEC | C64_PERM_READ))
+			return false;
+		uint32_t w0;
+		memcpy(&w0, (const void *)(direct_bias + target), sizeof(w0));
+		if ((w0 & 0x3bc07fffu) == 0x29007bfdu || (w0 & 0x7fc003ffu) == 0x510003ffu)
+			return false;
+	}
 	uint64_t base_page = block_pc.value / C64_PAGE_SIZE;
 	uint64_t tmp_second = second_page;
-	if (!same_or_adj_static_page(e, r, base_page, target, &tmp_second, false))
+	if (!same_or_adj_static_page(e, r, base_page, target, &tmp_second, false, true))
 		return false;
 	bool is_ifunc = false;
 	if (c64_thunk_lookup(__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, target, &is_ifunc))
@@ -92,11 +112,12 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 	for (unsigned j = 0; j < vcount; ++j)
 		if (visited[j].value == target)
 			return false;
-	c64_guest_pc cur = {target}, seen[16];
+	c64_guest_pc cur = {target}, seen[24];
 	unsigned leaf_sides = 0, leaf_ext = 0;
-	for (unsigned step = 0; step < 16; ++step) {
+	uint64_t cached_pg = UINT64_MAX;
+	for (unsigned step = 0; step < 24; ++step) {
 		if (vcount + 1 + step >= C64_BLOCK_INSNS ||
-			!same_or_adj_static_page(e, r, base_page, cur.value, &tmp_second, false))
+			!same_or_adj_static_page(e, r, base_page, cur.value, &tmp_second, false, true))
 			return false;
 		for (unsigned j = 0; j < vcount; ++j)
 			if (visited[j].value == cur.value)
@@ -106,7 +127,18 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 				return false;
 		seen[step] = cur;
 		uint32_t word;
-		if (c64_vm_fetch(e->vm, cur.value, &word, nullptr) != C64_OK)
+		if (direct_fast && !(cur.value & 3u) && cur.value < direct_ap) {
+			uint64_t pg = cur.value >> 12;
+			if (pg != cached_pg) {
+				uint8_t perm = vm_threaded ? __atomic_load_n(&direct_perms[pg], __ATOMIC_ACQUIRE)
+											: direct_perms[pg];
+				if ((perm & (C64_PERM_EXEC | C64_PERM_READ | C64_PERM_MAY_BUS)) !=
+					(C64_PERM_EXEC | C64_PERM_READ))
+					return false;
+				cached_pg = pg;
+			}
+			memcpy(&word, (const void *)(direct_bias + cur.value), sizeof(word));
+		} else if (c64_vm_fetch(e->vm, cur.value, &word, nullptr) != C64_OK)
 			return false;
 		c64_decoded ld;
 		c64_helper lh;
@@ -213,7 +245,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	for (unsigned i = 0; i < C64_BLOCK_INSNS; ++i) {
 		if (here.value / C64_PAGE_SIZE != base_page &&
 			((!inline_lr && side_exits > 2u) ||
-			!same_or_adj_static_page(e, r, base_page, here.value, &second_page, true)))
+			!same_or_adj_static_page(e, r, base_page, here.value, &second_page, true, inline_lr != 0)))
 			break;
 		visited[i] = here;
 		uint32_t word;
@@ -268,15 +300,20 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			bool bl_simd =
 				h.id == C64_H_HINT || h.id == C64_H_DMB || h.id == C64_H_DSB ||
 				h.id == C64_H_ISB || h.id == C64_H_READ_TLS || h.id == C64_H_LDR_LITERAL ||
-				h.id == C64_H_LDAR || h.id == C64_H_STLR ||
-				((h.id == C64_H_MOVI_D || h.id == C64_H_MOVI_BYTE ||
-				(h.id == C64_H_MOVI_WORD && !(h.word & (1u << 29)))) &&
-				c64_modified_immediate(h.word, 1) == 0) ||
+				h.id == C64_H_LDAR || h.id == C64_H_STLR || h.id == C64_H_MOVI_D ||
+				h.id == C64_H_MOVI_BYTE || h.id == C64_H_MOVI_WORD ||
+				h.id == C64_H_S_TO_W || h.id == C64_H_W_TO_S || h.id == C64_H_D_TO_X ||
+				h.id == C64_H_X_TO_D || h.id == C64_H_HIGH_TO_X || h.id == C64_H_X_TO_HIGH ||
+				((h.id == C64_H_FIMM || h.id == C64_H_FMOV) && (h.size == 4u || h.size == 8u)) ||
 				(h.id == C64_H_VORR && h.rn == h.rm && (h.length == 8u || h.length == 16u)) ||
-				(h.id == C64_H_FMOV && (h.size == 4u || h.size == 8u)) ||
-				(h.id == C64_H_DUP && h.size == 8u && h.length == 16u) ||
-				((h.id == C64_H_V_SCALED || h.id == C64_H_V_UNSCALED || h.id == C64_H_V_PAIR) &&
-				!h.lane && !h.register_post && (h.count == 1u || h.count == 2u) &&
+				(h.id == C64_H_DUP && (h.size == 4u || h.size == 8u) &&
+				(h.length == 8u || h.length == 16u)) ||
+				((h.id == C64_H_INS_GPR || h.id == C64_H_UMOV) &&
+				(h.size == 1u || h.size == 2u || h.size == 4u || h.size == 8u)) ||
+				((h.id == C64_H_V_SCALED || h.id == C64_H_V_UNSCALED || h.id == C64_H_V_INDEXED) &&
+				!h.lane && !h.register_post && h.count == 1u &&
+				(h.size == 1u || h.size == 2u || h.size == 4u || h.size == 8u || h.size == 16u)) ||
+				(h.id == C64_H_V_PAIR && !h.lane && !h.register_post && h.count == 2u &&
 				(h.size == 4u || h.size == 8u || h.size == 16u));
 			if (!bl_simd)
 				single_block = false;
@@ -295,10 +332,17 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 				bool tight_loop = d.info->opcode != C64_OP_BL &&
 								(cond || d.info->opcode == C64_OP_B) &&
 								tgt <= pc.value && pc.value - tgt <= 64u;
+				bool fall_res = false;
+				if (!tight_loop && cond && open_chain && e->jit && e->jit->set_tags && !k->exact &&
+					!e->jit->region_diagnostics && !e->jit->mesh_diagnostics &&
+					here.value + 4u != pc.value) {
+					c64_jit_block *res = c64_jit_resident(e->jit, here.value + 4u);
+					fall_res = res && !res->negative;
+				}
 				if (tight_loop) {
 					single_block = false;
-				} else if (cond && open_chain && side_exits < 8u && tgt > here.value &&
-						((tgt - here.value <= 64u) || ext_exits < 4u)) {
+				} else if (cond && open_chain && !fall_res && side_exits < 4u && tgt > here.value &&
+						((tgt - here.value <= 64u) || ext_exits < 2u)) {
 					if (tgt - here.value > 64u)
 						++ext_exits;
 					++side_exits;
@@ -349,10 +393,18 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 							last_target / C64_PAGE_SIZE == pc.value / C64_PAGE_SIZE &&
 							c64_vm_fetch(e->vm, last_target, &next_word, nullptr) == C64_OK &&
 							next_word == k->source[0];
-			unsigned side_cap = ends_join ? 2u : 12u;
-			unsigned ext_cap = 6u;
+			unsigned side_cap = ends_join ? 2u : (single_block ? 3u : 12u);
+			unsigned ext_cap = single_block ? 2u : 6u;
 			bool side = open_chain && cond && !internal_target && !far_back &&
 						side_exits < side_cap && (short_fwd || ext_exits < ext_cap);
+			bool can_stop_res = e->jit && e->jit->set_tags && !k->exact && !inline_lr &&
+								!e->jit->region_diagnostics && !e->jit->mesh_diagnostics;
+			if (side && can_stop_res && here.value + 4u != pc.value) {
+				c64_jit_block *res = c64_jit_resident(e->jit, here.value + 4u);
+				if (res && !res->negative &&
+					(single_block || (!res->baseline && !short_fwd && e->jit->host_count >= 8192u)))
+					side = false;
+			}
 			if (side) {
 				shared_join |= short_fwd && tgt == last_target;
 				last_target = tgt;
@@ -361,7 +413,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 					++ext_exits;
 				if (n && n->side_count < 12)
 					n->side_targets[n->side_count++] = (c64_guest_pc){tgt};
-			} else if (open_chain && !k->exact && !inline_lr && !r->libc_thunk &&
+			} else if (open_chain && !single_block && !k->exact && !inline_lr && !r->libc_thunk &&
 						d.info->opcode == C64_OP_BL &&
 						can_inline_leaf_bl(e, r, pc, c64_pc_target(&d).value, second_page,
 											visited, i + 1, side_exits, ext_exits)) {
@@ -372,14 +424,27 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			} else {
 				if (!(k->flags & C64_CHAIN) || d.info->opcode != C64_OP_B)
 					break;
+				if (can_stop_res && tgt != pc.value) {
+					c64_jit_block *res = c64_jit_resident(e->jit, tgt);
+					if (res && !res->negative &&
+						(single_block || (!res->baseline && e->jit->host_count >= 8192u)))
+						break;
+				}
 			}
 		}
-		if (single_block && k->count >= 64u) {
-			if (used_single)
-				*used_single = true;
-			break;
+		if (single_block && k->count >= 48u) {
+			single_block = false;
 		}
 		here = c64_trace_step(here, word, &inline_lr);
+		if (single_block && e->jit && e->jit->set_tags && !k->exact && !inline_lr &&
+			!e->jit->region_diagnostics && !e->jit->mesh_diagnostics && here.value != pc.value) {
+			c64_jit_block *res = c64_jit_resident(e->jit, here.value);
+			if (res && !res->negative) {
+				if (used_single)
+					*used_single = true;
+				break;
+			}
+		}
 		if (here.value == pc.value) {
 			if (n) {
 				cfg_finish_node(n, &last_d);
@@ -423,7 +488,7 @@ done:
 		r->page2_known = true;
 		if (second_page && second_page != base_page) {
 			int64_t pd = (int64_t)second_page - (int64_t)base_page;
-			r->page2_delta = (pd == 1 || pd == -1) ? (int8_t)pd : 0;
+			r->page2_delta = (pd >= -32767 && pd <= 32767) ? (int16_t)pd : 0;
 		} else {
 			r->page2_delta = 0;
 		}

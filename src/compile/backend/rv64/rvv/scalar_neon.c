@@ -136,7 +136,7 @@ static void emit_uminmax32(rv_emitter *e, unsigned dst, unsigned a, unsigned b, 
 
 static void emit_drain_prior_fflags(rv_emitter *e) {
 	if (!e->fflags_pending && !e->loop_defers_fflags) {
-		if (e->scalar_fp_pending) {
+		if (e->scalar_fp_pending && !rv_has(e, C64_FAST_FP)) {
 			rv_put(e, rv_csr(0, 2, 0, 1));
 			e->scalar_fp_pending = false;
 			e->rvv_fp_pending = false;
@@ -235,6 +235,11 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	if (!vc)
 		return;
 	vc->flush_fflags = clean_nx_only;
+	if (clean_nx_only) {
+		rv_put(e, rv_csr(R_A3, 2, 0, 1)); /* frflags a3 (preserve incoming NX on cold bail) */
+		vc->saved_nx = true;
+		e->loop_reads_fflags = true;
+	}
 	if (!e->fpcr_checked) {
 		vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 		e->fpcr_checked = true;
@@ -248,12 +253,12 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 	if (needs_tiny) {
 		rv_addi(e, R_A4, 0, 0);
 		if (!dbl)
-			rv_li(e, R_A3, UINT64_C(1) << 24);
+			rv_li(e, R_A2, UINT64_C(1) << 24);
 		else if (rv_has(e, C64_ZBS))
-			rv_put(e, rv_scalar(RV_BSETI, R_A3, 0, 53));
+			rv_put(e, rv_scalar(RV_BSETI, R_A2, 0, 53));
 		else {
-			rv_addi(e, R_A3, 0, 1);
-			rv_shift_i(e, R_A3, R_A3, 53, C64_SHIFT_LSL);
+			rv_addi(e, R_A2, 0, 1);
+			rv_shift_i(e, R_A2, R_A2, 53, C64_SHIFT_LSL);
 		}
 	}
 
@@ -316,7 +321,7 @@ static void emit_scalar_neon_fp(rv_emitter *e, const c64_helper *h, unsigned i) 
 		if (needs_tiny) {
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SN_F0, 0));
 			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
-			rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
+			rv_alu(e, R_T0, 4, R_T0, R_A2, 0);
 			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1)); /* sltiu t0, t0, 1 */
 			rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 		}

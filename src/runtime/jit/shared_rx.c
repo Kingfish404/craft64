@@ -35,7 +35,7 @@ typedef struct c64_shared_block {
 	uint64_t page2_gen;
 	struct c64_shared_block *pc_next;
 	uint32_t link_mode;
-	int8_t page2_delta;
+	int16_t page2_delta;
 	bool kills_flags;
 	bool unguarded;
 	bool dead;
@@ -419,11 +419,11 @@ static void fill_local_handle(c64_engine *e, const c64_shared_rx *srx, const c64
 				.cold_size = sb->rx.cold_size},
 		.faults = sb->faults,
 		.incoming_epoch = (uint32_t)__atomic_load_n(&srx->inval_epoch, __ATOMIC_ACQUIRE),
-		.page2_delta = sb->page2_delta,
 		.kills_flags = sb->kills_flags,
 		.unguarded = sb->unguarded,
 		.shared = true,
 	};
+	out->key.page2_delta = sb->page2_delta;
 	out->key.mapping_epoch = e->vm->mapping_epoch;
 	if (sb->epoch > e->jit->shared_icache_epoch) {
 		e->jit->icache_dirty = true;
@@ -647,7 +647,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 
 	c64_guest_pc pc = r->key.pc;
 	uint64_t p0 = pc.value / C64_PAGE_SIZE;
-	int8_t page2_delta = 0;
+	int16_t page2_delta = 0;
 	uint64_t lr = 0;
 	for (uint32_t i = 0; i < r->key.count; ++i) {
 		uint32_t word = r->key.source[i];
@@ -659,8 +659,8 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		uint64_t pg = pc.value / C64_PAGE_SIZE;
 		if (pg != p0) {
 			int64_t delta = (int64_t)pg - (int64_t)p0;
-			if (delta == 1 || delta == -1)
-				page2_delta = (int8_t)delta;
+			if (delta >= -32767 && delta <= 32767)
+				page2_delta = (int16_t)delta;
 		}
 		pc = c64_trace_step(pc, word, &lr);
 	}
@@ -849,9 +849,9 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;
 		c64_store_le32(anchor_rw, rv_u(RV_AUIPC, R_T1, high));
 		c64_store_le32(anchor_rw + 4, rv_i(RV_LOAD, R_T2, 3, R_T1, low));
-		bool is_call = !in_place && (c64_load_le32(jump_rw) & 0xfffu) == 0x0efu;
+		bool is_jal = !in_place && (c64_load_le32(jump_rw) & 127u) == RV_JAL;
 		if (c64_icache_patch_coherent() &&
-			(in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
+			(in_place || is_jal || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
 			cell->meta |= C64_LINK_HAS_RW;
 			cell->orig_word = c64_load_le32(jump_rw);
 		}
@@ -991,11 +991,11 @@ bool c64_shared_rx_source(c64_shared_rx *srx, uint64_t pc, unsigned flags, c64_j
 					.size = sb->rx.size,
 					.cold_size = sb->rx.cold_size},
 			.faults = sb->faults,
-			.page2_delta = sb->page2_delta,
 			.kills_flags = sb->kills_flags,
 			.unguarded = sb->unguarded,
 			.shared = true,
 		};
+		out->key.page2_delta = sb->page2_delta;
 		c64_mutex_unlock(&srx->lock);
 		return true;
 	}

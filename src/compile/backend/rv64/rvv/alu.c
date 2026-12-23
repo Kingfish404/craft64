@@ -1011,8 +1011,21 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	while (reads) {
 		unsigned rq = (unsigned)__builtin_ctzll(reads);
 		if (e->f_dirty & rv_v_bit(rq)) {
-			rv_v_flush_scalar_one(e, rq);
-			e->q_loaded &= ~rv_v_bit(rq);
+			if (rv_has(e, C64_RVV) && e->f_reg[rq]) {
+				bool dbl = (e->f_double & rv_v_bit(rq)) != 0;
+				rv_v_config(e, dbl ? 8u : 4u);
+				rv_v_op(e, 23, VI, rq, 0, 0); /* vmv.v.i rq, 0 */
+				rv_put(e, rv_vop(16, FVF, rq, 0, e->f_reg[rq])); /* vfmv.s.f rq, f_reg[rq] */
+				e->f_dirty &= ~rv_v_bit(rq);
+				e->q_loaded |= rv_v_bit(rq);
+				e->q_dirty |= rv_v_bit(rq);
+				rv_v_bcast_inv(e, rv_v_bit(rq));
+				if (!defer_vset)
+					rv_v_config(e, size);
+			} else {
+				rv_v_flush_scalar_one(e, rq);
+				e->q_loaded &= ~rv_v_bit(rq);
+			}
 		}
 		rv_v_load(e, rq);
 		reads &= reads - 1u;

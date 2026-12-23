@@ -18,12 +18,22 @@ static bool unmodified_import(const c64_ir *u, const c64_ir_op *p) {
 	return p->type == C64_I64 && unmodified_import_any(u, p);
 }
 
+static bool side_exit_joins_before(const c64_ir *u, uint32_t side_idx, uint32_t use_idx) {
+	uint64_t target = u->ops[side_idx].imm;
+	uint32_t from = u->ops[side_idx].origin + 1u;
+	uint32_t to = u->ops[use_idx].origin;
+	for (uint32_t k = from; k <= to && k < u->instructions; ++k)
+		if (u->origins[k].pc.value == target)
+			return true;
+	return false;
+}
+
 static const c64_ir_op *resolve_same_block_write(const c64_ir *u, const c64_ir_op *p) {
 	if (u->vector_prefix || p->tag != C64_IR_IMPORT || unmodified_import_any(u, p))
 		return p;
 	uint32_t idx = u->definitions[p->dst - 1];
 	for (uint32_t j = idx; j--;) {
-		if (u->ops[j].tag == C64_IR_SIDE_EXIT)
+		if (u->ops[j].tag == C64_IR_SIDE_EXIT && side_exit_joins_before(u, j, idx))
 			break;
 		if (u->ops[j].tag == C64_IR_WRITE && u->ops[j].reg == p->reg)
 			return def(u, u->ops[j].a);
@@ -43,7 +53,7 @@ static uint64_t value_bound(const c64_ir *u, const c64_ir_op *p, unsigned depth)
 			return UINT64_MAX;
 		uint32_t idx = u->definitions[p->dst - 1];
 		for (uint32_t j = idx; j--;) {
-			if (u->ops[j].tag == C64_IR_SIDE_EXIT)
+			if (u->ops[j].tag == C64_IR_SIDE_EXIT && side_exit_joins_before(u, j, idx))
 				break;
 			if (u->ops[j].tag == C64_IR_WRITE && u->ops[j].reg == p->reg)
 				return value_bound(u, def(u, u->ops[j].a), depth + 1);

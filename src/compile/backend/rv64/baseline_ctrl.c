@@ -72,10 +72,14 @@ void rv_base_defer_flags(rv_base *b, bool is_logic, bool is_sub, bool word, unsi
 						bool skip_store) {
 	if (!is_logic && is_sub && word) {
 		b_zext32(b, R_A3, a);
-		b_zext32(b, R_A4, c);
+		unsigned cz = 0u;
+		if (c) {
+			b_zext32(b, R_A4, c);
+			cz = R_A4;
+		}
 		if (!skip_store) {
 			b_put(b, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
-			b_put(b, rv_s(RV_STORE, 3, R_FRAME, R_A4, offsetof(c64_native_frame, flag_right)));
+			b_put(b, rv_s(RV_STORE, 3, R_FRAME, cz, offsetof(c64_native_frame, flag_right)));
 		}
 		return;
 	}
@@ -697,14 +701,17 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 		if (l->target.value == UINT64_MAX)
 			continue;
 		bool is_call = b->links[i].is_call;
-		if (is_call) {
+		bool is_compact = !is_call && !rv_link_inline(a, *l);
+		if (is_call || is_compact) {
 			b_bind(b, b->links[i].dispatch, b_off(b));
 			l->check = b_off(b);
 			b_put(b, rv_u(RV_AUIPC, R_T1, 0));
 			b_put(b, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
 			b_put(b, rv_i(RV_JALR, 0, 0, R_T2, 0));
-			b_put(b, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
-			b_addi(b, R_SP, R_SP, 16);
+			if (is_call) {
+				b_put(b, rv_i(RV_LOAD, R_RA, 3, R_SP, 0));
+				b_addi(b, R_SP, R_SP, 16);
+			}
 		} else {
 			l->check = b_off(b);
 		}
@@ -718,7 +725,7 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 			rv_base_li(b, R_A2, k->pc.value);
 		rv_base_li(b, R_A0, b->links[i].kind | ((uint64_t)b->links[i].retired << 8));
 		b_chain_ret(b);
-		if (!is_call)
+		if (!is_call && !is_compact)
 			b_put(b, rv_i(RV_IMM, 0, 0, 0, 0));
 	}
 	for (unsigned di = 0; di < a->deopt_count && b->ok; ++di) {
@@ -881,7 +888,7 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 	bool flags_live_ctx = true;
 	if (!(last->info->effects & C64_EFFECT_FLOW)) {
 		flags_live_ctx = (fl & C64_DEAD_NEXT) == 0;
-	} else if (lop == C64_OP_B) {
+	} else if (lop == C64_OP_B || lop == C64_OP_BL) {
 		flags_live_ctx = (fl & C64_DEAD_TAKEN) == 0;
 	} else if (b_ctrl_is_cond_branch(lop)) {
 		if (lop == C64_OP_B_COND && last->condition >= C64_AL)
@@ -890,6 +897,11 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			flags_live_ctx =
 				(fl & (C64_DEAD_TAKEN | C64_DEAD_NEXT)) != (C64_DEAD_TAKEN | C64_DEAD_NEXT);
 	}
+	unsigned side_total = 0;
+	for (uint32_t j = 0; j < body_n; ++j)
+		if (b_ctrl_is_cond_branch(insns[j].info->opcode))
+			++side_total;
+	unsigned side_pos = side_total;
 	int single_reader = -1;
 	if (lop == C64_OP_B_COND && last->condition < C64_AL) {
 		if (!flags_live_ctx && last->condition != C64_VS && last->condition != C64_VC)
@@ -905,8 +917,15 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			continue;
 		if (op == C64_OP_SIMD) {
 			c64_helper h = {0};
-			if (c64_helper_classify(d->word, &h) && h.id == C64_H_HINT)
-				continue;
+			if (c64_helper_classify(d->word, &h)) {
+				if (h.id == C64_H_HINT)
+					continue;
+				if (!h.count && !((h.effects.read_state | h.effects.write_state) &
+								(C64_H_MEM | C64_H_NZCV))) {
+					single_reader = -1;
+					continue;
+				}
+			}
 			single_reader = -1;
 			flags_live_ctx = true;
 			continue;
@@ -921,8 +940,27 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			}
 			continue;
 		}
-		if (b_ctrl_is_cond_branch(op) ||
-			(d->info->effects & (C64_EFFECT_READ | C64_EFFECT_WRITE)) != 0 ||
+		if (b_ctrl_is_cond_branch(op)) {
+			unsigned sidx = --side_pos;
+			bool side_dead = sidx < C64_DEAD_SIDE_MAX &&
+							(fl & (UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + sidx))) != 0;
+			if (op == C64_OP_B_COND) {
+				if (side_dead && !flags_live_ctx && single_reader == -1 &&
+					d->condition < C64_AL && d->condition != C64_VS && d->condition != C64_VC) {
+					single_reader = (int)idx;
+				} else {
+					single_reader = -1;
+					flags_live_ctx = true;
+				}
+			} else {
+				/* CBZ/CBNZ/TBZ/TBNZ do not read NZCV; keep flags dead if side exit kills them. */
+				single_reader = -1;
+				if (!side_dead)
+					flags_live_ctx = true;
+			}
+			continue;
+		}
+		if ((d->info->effects & (C64_EFFECT_READ | C64_EFFECT_WRITE)) != 0 ||
 			op == C64_OP_CCMP) {
 			single_reader = -1;
 			flags_live_ctx = true;

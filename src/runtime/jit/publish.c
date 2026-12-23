@@ -285,9 +285,10 @@ void c64_link_patch(c64_jit *j, c64_bound_link *l, void *target) {
 	uint32_t *jump_rx = (uint32_t *)(void *)(ar->rx + l->jump_off);
 	uint32_t *jump_rw = (uint32_t *)(void *)(ar->rw + l->jump_off);
 	bool is_in_place = (l->orig_word & 127u) == RV_AUIPC;
-	bool is_call = (l->orig_word & 127u) == RV_JAL && ((l->orig_word >> 7) & 31u) == R_RA;
+	bool is_jal = (l->orig_word & 127u) == RV_JAL;
+	bool is_call = is_jal && ((l->orig_word >> 7) & 31u) == R_RA;
 	uint32_t *stub_rx = nullptr, *stub_rw = nullptr;
-	if (is_call && l->miss && (uintptr_t)l->miss >= (uintptr_t)ar->rx + 12u &&
+	if (is_jal && l->miss && (uintptr_t)l->miss >= (uintptr_t)ar->rx + 12u &&
 		(uintptr_t)l->miss <= (uintptr_t)(ar->rx + ar->code_bytes)) {
 		uintptr_t srx = (uintptr_t)l->miss - 12u;
 		if (!(srx & 3u) && (c64_load_le32((const uint8_t *)srx) & 127u) == RV_AUIPC) {
@@ -628,9 +629,9 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		c64_store_le32(anchor_rw, rv_u(RV_AUIPC, R_T1, high));
 		c64_store_le32(anchor_rw + 4, compact ? rv_i(RV_LOAD, R_T2, 3, R_T1, low) :
 												rv_i(RV_IMM, R_T1, 0, R_T1, low));
-		bool is_call = compact && !in_place && (c64_load_le32(jump_rw) & 0xfffu) == 0x0efu;
+		bool is_jal = compact && !in_place && (c64_load_le32(jump_rw) & 127u) == RV_JAL;
 		if (compact && ar && c64_icache_patch_coherent() &&
-			(in_place || is_call || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
+			(in_place || is_jal || (cell->meta & C64_LINK_NEEDS_FLAGS))) {
 			cell->meta |= C64_LINK_HAS_RW;
 			cell->orig_word = c64_load_le32(jump_rw);
 		}

@@ -734,10 +734,64 @@ bool rv_v_ins_element_emit(rv_emitter *e, const c64_helper *h) {
 		e->f_dirty &= ~rv_v_bit(rd);
 		return true;
 	}
+	/* In-register RVV lane insert from scalar FP register (e.g. mov vD.s[1..3], vN.s[0]):
+		avoids flushing vD to ctx->v[] and eliminates the fsw->vle store-to-load stall. */
+	bool src_in_f = h->second == 0 && e->f_reg[rn] && (e->f_loaded & rv_v_bit(rn)) &&
+					(bool)(e->f_double & rv_v_bit(rn)) == (size == 8);
+	bool src_in_q = h->second == 0 && (e->q_loaded & rv_v_bit(rn)) && !(e->f_dirty & rv_v_bit(rn));
+	if (rv_has(e, C64_RVV) && (src_in_f || src_in_q)) {
+		if (e->f_dirty & rv_v_bit(rd)) {
+			if (e->f_reg[rd] && (bool)(e->f_double & rv_v_bit(rd)) == (size == 8)) {
+				rv_v_config(e, size);
+				rv_v_op(e, 23, VI, rd, 0, 0); /* vmv.v.i rd, 0 */
+				rv_put(e, rv_vop(16, FVF, rd, 0, e->f_reg[rd])); /* vfmv.s.f rd, f_reg[rd] */
+				e->f_dirty &= ~rv_v_bit(rd);
+				e->q_loaded |= rv_v_bit(rd);
+			} else {
+				rv_v_flush_scalar_one(e, rd);
+				e->q_loaded &= ~rv_v_bit(rd);
+				rv_v_load(e, rd);
+			}
+		} else {
+			rv_v_load(e, rd);
+		}
+		if (h->lane_index == 0) {
+			rv_v_set_word(e, rv_v_one_config(size), 0);
+			if (src_in_f) {
+				rv_put(e, rv_vop(16, FVF, rd, 0, e->f_reg[rn])); /* vfmv.s.f rd, f_reg[rn] */
+			} else if (rn != rd) {
+				rv_v_op(e, 23, VV, rd, 0, rn); /* vmv.v.v rd, rn (vl=1, tu) */
+			}
+		} else {
+			unsigned src;
+			if (src_in_f) {
+				uint32_t reserved = rv_v_bit(rd);
+				src = rv_v_scratch(e, &reserved);
+				rv_v_set_word(e, rv_v_vl_config(size, h->lane_index + 1u),
+							(h->lane_index + 1u == lanes) ? size : 0u);
+				rv_put(e, rv_vop(16, FVF, src, 0, e->f_reg[rn])); /* vfmv.s.f src, f_reg[rn] */
+			} else {
+				rv_v_set_word(e, rv_v_vl_config(size, h->lane_index + 1u),
+							(h->lane_index + 1u == lanes) ? size : 0u);
+				src = rn;
+				if (rn == rd) {
+					uint32_t reserved = rv_v_bit(rd);
+					src = rv_v_scratch(e, &reserved);
+					rv_v_op(e, 23, VV, src, 0, rn);
+				}
+			}
+			rv_v_op(e, 14, VI, rd, src, h->lane_index); /* vslideup.vi rd, src, lane_index (tu) */
+		}
+		rv_v_bcast_inv(e, rv_v_bit(rd));
+		e->q_loaded |= rv_v_bit(rd);
+		e->q_dirty |= rv_v_bit(rd);
+		e->f_loaded &= ~rv_v_bit(rd);
+		e->f_dirty &= ~rv_v_bit(rd);
+		return true;
+	}
 	/* Direct scalar-FP store into ctx->v[rd][lane_index]: avoids flushing rn
 		and eliminates the fsw->lw store-to-load forwarding stall. */
-	if (h->second == 0 && e->f_reg[rn] && (e->f_loaded & rv_v_bit(rn)) &&
-		(bool)(e->f_double & rv_v_bit(rn)) == (size == 8)) {
+	if (src_in_f) {
 		rv_v_flush_scalar_one(e, rd);
 		rv_v_flush_one(e, rd);
 		rv_put(e, rv_s(RV_FSTORE, size == 8 ? 3u : 2u, rv_ctx(e), e->f_reg[rn],

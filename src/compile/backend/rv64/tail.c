@@ -538,9 +538,11 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 		return;
 	}
 	uint32_t op = (uint32_t)(p - e->unit->ops);
-	if (e->diamond_dst[op] && e->unit->vector_prefix) {
+	bool diamond_sync = e->diamond_dst[op] && e->unit->vector_prefix;
+	if (diamond_sync) {
 		rv_vector_loop_sync(e);
 		e->a0_val = 0;
+		e->t0_hi_live = false;
 		e->nx_in_a0_at = 0;
 		e->nx_in_a3_at = 0;
 		e->diamond_fpcr[e->diamond_dst[op]] &= e->fpcr_checked;
@@ -683,9 +685,10 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 						p->condition != C64_MI && p->condition != C64_PL &&
 						e->locations[fp->a - 1] > 0 && !e->locations[fp->b - 1] &&
 						!(e->fused && flag_op == e->flag_op && e->edge_flags);
-		bool need_load = !(e->flag_mode[flag_op] == 1 && flag_op + 1 == op &&
+		bool need_load = diamond_sync || e->diamond_join[p->origin] ||
+						(!(e->flag_mode[flag_op] == 1 && flag_op + 1 == op &&
 							e->unit->ops[flag_op].origin + 1 == p->origin) &&
-						!prev_same;
+						!prev_same);
 		f = rv_tail_compare_branch(e, flag_op, p->condition, need_load, &value, &right);
 	} else if (e->fcmp_fused && e->fcmp_origin + 1u == p->origin) {
 		value = rv_bool(e);

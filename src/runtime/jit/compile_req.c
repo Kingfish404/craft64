@@ -335,6 +335,99 @@ static bool peek_kills_flags(c64_engine *e, c64_guest_pc pc) {
 	return false;
 }
 
+static bool peek_kills_flags_fast(c64_engine *e, c64_guest_pc pc) {
+	if (e->jit->exact || (pc.value & 3u))
+		return false;
+	c64_jit_block *kb = find(e, pc);
+	if (kb && !kb->negative)
+		return kb->kills_flags;
+	const c64_vm *vm = e->vm;
+	if (!c64_vm_gate_held || vm->remote || !vm->direct.mapping || !vm->direct.permissions)
+		return false;
+	uint64_t ap = c64_vm_aperture(vm);
+	uint64_t cur = pc.value;
+	if (cur >= ap)
+		return false;
+	if (__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_RELAXED) > 0) {
+		uint64_t bh1 = (cur >> 2) ^ (cur >> 14) ^ (cur >> 26);
+		uint64_t bh2 = (cur >> 5) ^ (cur >> 17) ^ (cur >> 29);
+		unsigned bt1 = (unsigned)(bh1 & 511u), bt2 = (unsigned)(bh2 & 511u);
+		if (((__atomic_load_n(&vm->thunk_bloom[bt1 >> 6], __ATOMIC_RELAXED) >> (bt1 & 63u)) & 1u) &&
+			((__atomic_load_n(&vm->thunk_bloom[bt2 >> 6], __ATOMIC_RELAXED) >> (bt2 & 63u)) & 1u)) {
+			bool is_ifunc = false;
+			if (c64_thunk_lookup(__atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE), vm, cur,
+								&is_ifunc))
+				return false;
+		}
+	}
+	uint64_t pnum = cur >> 12;
+	if (!(vm->direct.permissions[pnum] & C64_PERM_EXEC))
+		return false;
+	bool allow_mem = __atomic_load_n(&vm->no_fault_sig, __ATOMIC_RELAXED);
+	uintptr_t bias = vm->direct.bias;
+	for (unsigned step = 0; step < 12u; ++step) {
+		if ((cur >> 12) != pnum)
+			return false;
+		uint32_t w;
+		memcpy(&w, (const void *)(bias + cur), sizeof(w));
+		/* Unconditional NZCV writers (no NZCV read, no memory access). */
+		if ((w & 0x3f800000u) == 0x31000000u) /* ADDS/SUBS imm */
+			return true;
+		if ((w & 0x3f200000u) == 0x2b000000u && ((w >> 22) & 3u) != 3u &&
+			((w & (1u << 31)) || !((w >> 15) & 1u))) /* ADDS/SUBS shifted */
+			return true;
+		if ((w & 0x3fe00000u) == 0x2b200000u && ((w >> 10) & 7u) <= 4u) /* ADDS/SUBS ext */
+			return true;
+		if ((w & 0x7f000000u) == 0x6a000000u &&
+			((w & (1u << 31)) || !((w >> 15) & 1u))) /* ANDS/BICS shifted */
+			return true;
+		if ((w & 0x7f800000u) == 0x72000000u && ((w & (1u << 31)) || !((w >> 22) & 1u)) &&
+			((w >> 10) & 0x3fu) < 62u) /* ANDS imm (conservative) */
+			return true;
+		/* Safe pass-through instructions that neither read nor write NZCV. */
+		if ((w & 0xfffff01fu) == 0xd503201fu ||         /* NOP / BTI / HINT */
+			(w & 0x3f800000u) == 0x11000000u ||         /* ADD/SUB imm */
+			(w & 0x1f000000u) == 0x10000000u) {         /* ADR/ADRP */
+			cur += 4u;
+			continue;
+		}
+		if (((w & 0x7f800000u) == 0x52800000u || (w & 0x7f800000u) == 0x72800000u ||
+			(w & 0x7f800000u) == 0x12800000u) &&
+			((w & (1u << 31)) || !((w >> 22) & 1u))) { /* MOVZ/MOVK/MOVN */
+			cur += 4u;
+			continue;
+		}
+		if (((w & 0x3f200000u) == 0x0b000000u && ((w >> 22) & 3u) != 3u &&
+			((w & (1u << 31)) || !((w >> 15) & 1u))) || /* ADD/SUB shifted */
+			(((w & 0x7f000000u) == 0x0a000000u || (w & 0x7f000000u) == 0x2a000000u ||
+			(w & 0x7f000000u) == 0x4a000000u) &&
+			((w & (1u << 31)) || !((w >> 15) & 1u))) || /* AND/ORR/EOR/BIC/ORN/EON */
+			(((w & 0x7f800000u) == 0x13000000u || (w & 0x7f800000u) == 0x33000000u ||
+			(w & 0x7f800000u) == 0x53000000u) &&
+			(((w >> 31) & 1u) == ((w >> 22) & 1u)))) { /* SBFM/BFM/UBFM */
+			cur += 4u;
+			continue;
+		}
+		if (allow_mem &&
+			(((w & 0x3b000000u) == 0x39000000u && ((w >> 22) & 3u) != 3u) || /* LDR/STR uimm */
+			((w & 0x3e000000u) == 0x28000000u && ((w >> 23) & 3u) != 0u &&
+			((w >> 30) & 3u) != 3u))) { /* LDP/STP */
+			cur += 4u;
+			continue;
+		}
+		if ((w & 0xfc000000u) == 0x14000000u) { /* B imm26 */
+			int64_t off = ((int64_t)((int32_t)(w << 6)) >> 6) * 4;
+			uint64_t nxt = (uint64_t)((int64_t)cur + off);
+			if (nxt < ap && (nxt >> 12) == pnum && nxt != cur) {
+				cur = nxt;
+				continue;
+			}
+		}
+		return false;
+	}
+	return false;
+}
+
 static uint32_t compute_dead_flags(c64_engine *e, c64_cfg_node *node, const c64_frozen *req,
 									const c64_cfg_node *nodes, unsigned count) {
 	bool need_dead = e->jit->mesh_diagnostics || node->has_wflags;
@@ -476,7 +569,7 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 	bool want_baseline =
 		!seed && limit == 1u && use_predec && !e->jit->exact && !threaded &&
 		!e->jit->region_diagnostics && !e->jit->mesh_diagnostics && bl_mode != 0 &&
-		(bl_mode == 2 || e->jit->host_count >= 16384u) &&
+		(bl_mode == 2 || e->jit->host_count >= 256u) &&
 		!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0 &&
 		(e->jit->flags & (C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD)) ==
 			(C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD) &&
@@ -534,7 +627,7 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 				!requests[i].plt_target) {
 				requests[i].baseline = true;
 				requests[i].tier_up_mode =
-					!e->jit->tier_counts ? 0u : (e->jit->host_count < 24576u ? 3u : 1u);
+					!e->jit->tier_counts ? 0u : (e->jit->host_count < 4096u ? 2u : 1u);
 			}
 		} else {
 			status[i] = c64_jit_freeze_discover_decoded(e, node->pc, &requests[i], node, pd);
@@ -597,8 +690,27 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 	uint32_t dead_sides[C64_CFG_LIMIT];
 	for (unsigned i = 0; i < count; ++i) {
 		dead_sides[i] = 0;
-		if (cached[i] || requests[i].baseline)
+		if (cached[i])
 			continue;
+		if (requests[i].baseline) {
+			if (nodes[i].has_wflags) {
+				unsigned succ_lim = nodes[i].is_call ? (nodes[i].count ? 1u : 0u) : nodes[i].count;
+				for (unsigned s = 0; s < succ_lim; ++s) {
+					if (peek_kills_flags_fast(e, nodes[i].successor[s]))
+						nodes[i].dead_edges |= (uint8_t)(1u << s);
+				}
+				if ((!nodes[i].is_call || (nodes[i].dead_edges & 1u)) && nodes[i].side_count) {
+					unsigned nside = nodes[i].side_count < C64_DEAD_SIDE_MAX
+										? nodes[i].side_count
+										: C64_DEAD_SIDE_MAX;
+					for (unsigned s = 0; s < nside; ++s) {
+						if (peek_kills_flags_fast(e, nodes[i].side_targets[s]))
+							dead_sides[i] |= UINT32_C(1) << (C64_DEAD_SIDE_SHIFT + s);
+					}
+				}
+			}
+			continue;
+		}
 		dead_sides[i] = compute_dead_flags(e, &nodes[i], &requests[i], nodes, count);
 	}
 	memset(fresh, 0, count * sizeof(fresh[0]));
@@ -742,7 +854,7 @@ bool c64_jit_unguard(c64_engine *e, uint64_t pc) {
 
 bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 	c64_chain_sync(e);
-	enum { PROMOTE_CAP = 8 };
+	enum { PROMOTE_CAP = 12 };
 	uint64_t queue[PROMOTE_CAP];
 	unsigned qhead = 0, qtail = 0;
 	queue[qtail++] = pc;
@@ -752,7 +864,7 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 		uint64_t cur_pc = queue[qhead++];
 		c64_jit_mark_tier2(e->jit, cur_pc);
 		c64_jit_block *b = find(e, (c64_guest_pc){cur_pc});
-		if (!b || b->negative || !b->baseline)
+		if (!b || b->negative)
 			continue;
 		if (qtail < PROMOTE_CAP) {
 			for (unsigned k = 0; k < b->rx.link_count && qtail < PROMOTE_CAP; ++k) {
@@ -768,7 +880,7 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 				} else {
 					uint64_t d0 = tgt >= pc ? tgt - pc : pc - tgt;
 					uint64_t d1 = tgt >= anchor ? tgt - anchor : anchor - tgt;
-					allow = d0 <= 4096u || d1 <= 4096u;
+					allow = d0 <= 8192u || d1 <= 8192u;
 				}
 				if (!allow)
 					continue;
@@ -778,7 +890,7 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 						seen = true;
 				if (!seen) {
 					c64_jit_block *tb = find(e, (c64_guest_pc){tgt});
-					if (tb && !tb->negative && tb->baseline)
+					if (tb && !tb->negative)
 						queue[qtail++] = tgt;
 				}
 			}

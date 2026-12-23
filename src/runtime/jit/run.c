@@ -762,7 +762,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 						else if (comp < 6144u)
 							eff_thresh = 96u;
 						else
-							eff_thresh = 4u;
+							eff_thresh = 0u;
 					}
 					if (eff_thresh > 0u) {
 						if (!j->cold_counts)
@@ -982,10 +982,21 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.permissions = e->vm->direct.permissions;
 		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->mapping_epoch, fast_stores);
 		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
-		f.slots[RV_GM_FAST_SLOT] =
-			(!exact && !threaded && e->vm->direct.bias == 0)
-				? (uintptr_t)__atomic_load_n(&e->vm->gmalloc, __ATOMIC_RELAXED)
-				: 0u;
+		uintptr_t gm_slot = 0u;
+		if (!exact && e->vm->direct.bias == 0) {
+			void *gm = __atomic_load_n(&e->vm->gmalloc, __ATOMIC_ACQUIRE);
+			if (gm) {
+				if (__builtin_expect(j->gm_owner != gm, 0)) {
+					const c64_gm_fast_cache *proto = (const c64_gm_fast_cache *)gm;
+					memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+					j->gm_cache.magic = proto->magic;
+					j->gm_cache.slab_bits = proto->slab_bits;
+					j->gm_owner = gm;
+				}
+				gm_slot = (uintptr_t)&j->gm_cache;
+			}
+		}
+		f.slots[RV_GM_FAST_SLOT] = gm_slot;
 		/* An interrupt that arrived before the frame became visible to the signal
 			handler could not shorten the budget. Leave before entering native code. */
 		c64_signal_frame(&f);

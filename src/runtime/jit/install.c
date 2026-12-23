@@ -40,7 +40,7 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 				: (c64_block_identity(&r->key, &expected) != C64_OK ||
 				memcmp(a->identity.bytes, expected.bytes, 32) != 0))))
 		return C64_ERR_FORMAT;
-	int8_t page2_delta = 0;
+	int16_t page2_delta = 0;
 	if (!check_source && r->page2_known) {
 		page2_delta = r->page2_delta;
 	} else {
@@ -57,8 +57,8 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 			uint64_t pg = pc.value / C64_PAGE_SIZE;
 			if (pg != p0) {
 				int64_t delta = (int64_t)pg - (int64_t)p0;
-				if (delta == 1 || delta == -1)
-					page2_delta = (int8_t)delta;
+				if (delta >= -32767 && delta <= 32767)
+					page2_delta = (int16_t)delta;
 			}
 			pc = c64_trace_step(pc, word, &lr);
 		}
@@ -87,7 +87,7 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 			block->kills_flags = kills;
 			block->libc_thunk = r->libc_thunk & 0x7fffu;
 			block->baseline = a->is_baseline ? 1u : 0u;
-			block->page2_delta = page2_delta;
+			block->key.page2_delta = page2_delta;
 		} else
 			c64_unpublish(&block->rx);
 	}

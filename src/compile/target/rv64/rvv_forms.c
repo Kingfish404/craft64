@@ -696,7 +696,8 @@ bool rv_vector_word(uint32_t w) {
 				w == rv_v_half_config(1) || w == rv_v_half_config(2) || w == rv_v_half_config(4) ||
 				w == rv_v_m1_half_config(1) || w == rv_v_m1_half_config(2) || w == rv_v_m1_half_config(4) ||
 				w == rv_v_one_config(1) || w == rv_v_one_config(2) || w == rv_v_one_config(4) ||
-				w == rv_v_one_config(8) || ((w >> 31) == 0 && ((w >> 20) & 0x7ffu) == 0xc2u);
+				w == rv_v_one_config(8) || w == rv_v_vl_config(4, 3) ||
+				((w >> 31) == 0 && ((w >> 20) & 0x7ffu) == 0xc2u);
 	if (!(w & rv_v_bit(25))) {
 		if (mode == FVV && fn == 18 && (w & (31u << 7))) {
 			unsigned vs1 = (w >> 15) & 31u;
@@ -723,6 +724,8 @@ bool rv_vector_word(uint32_t w) {
 				(fn >= 48 && fn <= 56) || fn == 58 || fn == 59 || fn == 60 || fn == 61;
 	case MVX:
 		return fn == 16;
+	case FVF:
+		return fn == 16 && ((w >> 20) & 31u) == 0 && (w & rv_v_bit(25)) != 0; /* vfmv.s.f */
 	case FVV:
 		if (fn == 16)
 			return ((w >> 15) & 31u) == 0 && (w & rv_v_bit(25)) != 0; /* vfmv.f.s */

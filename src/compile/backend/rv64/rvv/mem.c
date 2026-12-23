@@ -54,14 +54,23 @@ static void indexed_address(rv_emitter *e, const c64_helper *h, unsigned dst) {
 	}
 }
 
-static void guard_page(rv_emitter *e, struct rv_vec_cold *vc, unsigned addr, unsigned total) {
+static void guard_page(rv_emitter *e, struct rv_vec_cold *vc, unsigned addr, unsigned total,
+					bool cold_page2) {
 	rv_addi(e, R_T0, addr, (int)total - 1);
 	rv_alu(e, R_T0, 4, R_T0, addr, 0);
 	if (rv_has(e, C64_ZBS))
 		rv_put(e, rv_scalar(RV_BEXTI, R_T0, R_T0, 12));
 	else
 		rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
-	vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	if (cold_page2 && total > 1u && total <= 64u) {
+		vc->replay_fail = true;
+		vc->page2_br = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		vc->page2_reg = (uint8_t)addr;
+		vc->page2_span = (uint8_t)(total - 1u);
+		vc->page2_resume = rv_offset(e);
+	} else {
+		vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+	}
 }
 
 static void address_to(rv_emitter *e, const c64_helper *h, unsigned dst) {
@@ -348,7 +357,7 @@ void rv_vector_cold(rv_emitter *e) {
 		const struct rv_vec_cold *vc = &e->vec_cold[c];
 		if (vc->fp_resume)
 			rv_v_fp_dispatch(e, vc, stub);
-		bool emit_replay = vc->replay_fail && (vc->fail_count || vc->fp_resume);
+		bool emit_replay = vc->replay_fail && (vc->fail_count || vc->fp_resume || vc->page2_span);
 		uint32_t replay_off = rv_offset(e);
 		replay[c] = replay_off;
 		if (emit_replay) {
@@ -461,6 +470,22 @@ void rv_vector_cold(rv_emitter *e) {
 			rv_put(e, rv_i(RV_LOAD, R_A2, 3, r_tbl, offsetof(c64_hi_tlb_entry, host)));
 			rv_alu(e, R_A2, 0, R_A2, R_A1, 0);
 			rv_bind(e, rv_edge(e, rv_j(0, 0)), vc->hi_tlb_resume);
+		}
+		if (vc->page2_span) {
+			uint32_t page2_fail = emit_replay ? replay_off : slow_off;
+			rv_bind(e, vc->page2_br, rv_offset(e));
+			rv_addi(e, R_T0, vc->page2_reg, (int)vc->page2_span);
+			rv_shift_i(e, R_T1, R_T0, rv_aperture_bits(e), C64_SHIFT_LSR);
+			rv_bind(e, rv_edge(e, rv_b(1, R_T1, 0, 0)), page2_fail);
+			rv_shift_i(e, R_T0, R_T0, 12, C64_SHIFT_LSR);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+			rv_alu(e, R_T1, 0, R_T1, R_T0, 0);
+			rv_put(e, rv_i(RV_LOAD, R_T1, 4, R_T1, 0));
+			rv_put(e, rv_i(RV_IMM, R_T1, 7, R_T1,
+							C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS));
+			rv_addi(e, R_T1, R_T1, -(int)C64_PERM_WRITE);
+			rv_bind(e, rv_edge(e, rv_b(1, R_T1, 0, 0)), page2_fail);
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), vc->page2_resume);
 		}
 	}
 }
@@ -649,15 +674,23 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			indexed_address(e, h, q_addr);
 			if (!h->load && h->size == 16) {
 				/* Never commit half a vector before a second-page fault.
-					At 8-byte alignment only offset 4088 can straddle. Replay
-					transient page crossings without demoting the whole loop. */
+					At 8-byte alignment only offset 4088 can straddle. Verify the
+					second page is writable in an inline cold stub before replaying. */
+				bool cold_p2 = !rv_has(e, C64_BIASED) && !e->art->key.exact && skip_gen;
 				vc->replay_fail = true;
 				if (q_elem == 8) {
 					rv_addi(e, R_T0, q_addr, 8);
 					rv_shift_i(e, R_T0, R_T0, 52, C64_SHIFT_LSL);
-					vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+					if (cold_p2 && total > 1u && total <= 64u) {
+						vc->page2_br = rv_edge(e, rv_b(0, R_T0, 0, 0));
+						vc->page2_reg = (uint8_t)q_addr;
+						vc->page2_span = (uint8_t)(total - 1u);
+						vc->page2_resume = rv_offset(e);
+					} else {
+						vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T0, 0, 0));
+					}
 				} else
-					guard_page(e, vc, q_addr, total);
+					guard_page(e, vc, q_addr, total, cold_p2);
 			}
 		} else if (gpr_checked && direct_off) {
 			unsigned base = direct_base
@@ -749,21 +782,90 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 					e->checked_val[e->gpr_val[h->rn] - 1] = true;
 				address_to(e, h, addr_r);
 			} else {
+				bool can_hoist_idx_base = false;
+				if (!gpr_checked && !e->vec_indexed[i] && h->id == C64_H_V_INDEXED &&
+					!rv_has(e, C64_BIASED) && !e->art->key.exact && h->rn < 31 && h->rm < 31 &&
+					rv_has(e, C64_INDEX_GUARD) && h->shift <= 3 &&
+					!(e->checked_gpr & rv_v_bit(h->rn)) &&
+					!(e->deferred_zext & rv_v_bit(h->rm))) {
+					unsigned ext = (h->word >> 13) & 7u;
+					bool zero32_idx = ext == C64_UXTW ||
+									(ext == C64_UXTX &&
+									((e->zero32_gpr & rv_v_bit(h->rm)) ||
+										(e->gpr_val[h->rm] && rv_is_zero32(e, e->gpr_val[h->rm]))));
+					if (zero32_idx) {
+						for (uint32_t j = i + 1u; j < e->unit->instructions; ++j) {
+							if (e->diamond_join[j])
+								break;
+							if (e->unit->origins[j].opcode != C64_OP_SIMD)
+								continue;
+							c64_helper nh;
+							if (rv_classify_helper(e->unit->origins[j].word, &nh) &&
+								nh.id == C64_H_V_INDEXED && nh.rn == h->rn) {
+								can_hoist_idx_base = true;
+								break;
+							}
+						}
+					}
+				}
+				if (can_hoist_idx_base) {
+					unsigned base = rv_v_gpr(e, h->rn, R_T1, true);
+					rv_shift_i(e, R_T0, base, rv_aperture_bits(e), C64_SHIFT_LSR);
+					vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+					e->checked_gpr |= rv_v_bit(h->rn);
+					if (e->gpr_val[h->rn])
+						e->checked_val[e->gpr_val[h->rn] - 1] = true;
+				}
 				address_to(e, h, addr_r);
 				if (!gpr_checked && !e->vec_indexed[i]) {
-					rv_shift_i(e, R_T0, addr_r, rv_aperture_bits(e), C64_SHIFT_LSR);
-					vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
-					if (simple_off && !writeback(h) && h->offset == 0) {
-						e->checked_gpr |= rv_v_bit(h->rn);
-						if (e->gpr_val[h->rn])
-							e->checked_val[e->gpr_val[h->rn] - 1] = true;
+					bool idx_guarded = false;
+					uint32_t idx_key = 0;
+					bool can_dedup = h->id == C64_H_V_INDEXED && !rv_has(e, C64_BIASED) &&
+									!e->art->key.exact && h->rn < 32 && h->rm < 31;
+					if (can_dedup) {
+						unsigned ext = (h->word >> 13) & 7u;
+						bool zero32_idx = ext == C64_UXTW ||
+										(ext == C64_UXTX &&
+										((e->zero32_gpr & rv_v_bit(h->rm)) ||
+										(e->gpr_val[h->rm] && rv_is_zero32(e, e->gpr_val[h->rm]))));
+						if (zero32_idx && rv_has(e, C64_INDEX_GUARD) && h->shift <= 3 &&
+							(e->checked_gpr & rv_v_bit(h->rn)) &&
+							!(e->deferred_zext & rv_v_bit(h->rm))) {
+							idx_guarded = true;
+						} else {
+							idx_key = (uint32_t)h->rn | ((uint32_t)h->rm << 5) |
+									((uint32_t)ext << 10) | ((uint32_t)h->shift << 13) |
+									UINT32_C(1) << 16;
+							for (unsigned vk = 0; vk < e->vec_idx_count; ++vk) {
+								if (e->vec_idx_key[vk] == idx_key) {
+									idx_guarded = true;
+									break;
+								}
+							}
+						}
+					}
+					if (!idx_guarded) {
+						rv_shift_i(e, R_T0, addr_r, rv_aperture_bits(e), C64_SHIFT_LSR);
+						vc->fail[vc->fail_count++] = rv_edge(e, rv_b(1, R_T0, 0, 0));
+						if (can_dedup && idx_key) {
+							if (e->vec_idx_count < 4u)
+								e->vec_idx_key[e->vec_idx_count++] = idx_key;
+							else
+								e->vec_idx_key[0] = idx_key;
+						}
+						if (simple_off && !writeback(h) && h->offset == 0) {
+							e->checked_gpr |= rv_v_bit(h->rn);
+							if (e->gpr_val[h->rn])
+								e->checked_val[e->gpr_val[h->rn] - 1] = true;
+						}
 					}
 				} else {
 					vc->replay_fail = true;
 				}
 			}
 			if (!page_safe || (!h->load && h->size == 16 && h->address_mode == C64_ADDR_REGISTER))
-				guard_page(e, vc, addr_r, total);
+				guard_page(e, vc, addr_r, total,
+							!h->load && skip_gen && !rv_has(e, C64_BIASED) && !e->art->key.exact);
 			if (!h->load && !skip_gen) {
 				rv_shift_i(e, R_A3, addr_r, 12, C64_SHIFT_LSR);
 				vc->fail[vc->fail_count++] = rv_edge(e, rv_b(0, R_T4, 0, 0));

@@ -1,3 +1,4 @@
+#include "core/abi/thunk_hooks.h"
 #include "core/base/arena.h"
 #include "core/host/linux/rx_mem.h"
 #include "runtime/jit/arena.h"
@@ -7,9 +8,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+void c64_jit_drain_gmalloc(c64_jit *j, c64_vm *vm) {
+	if (!j || !j->gm_owner)
+		return;
+	if (vm) {
+		const c64_thunk_hooks *th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
+		if (th && th->gmalloc_drain)
+			th->gmalloc_drain(vm, &j->gm_cache);
+	}
+	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+	j->gm_owner = nullptr;
+}
+
 void c64_jit_destroy(c64_jit *j) {
 	if (!j)
 		return;
+	c64_jit_drain_gmalloc(j, j->engine ? j->engine->vm : nullptr);
 	for (size_t bi = 0; bi < j->bucket_count; ++bi) {
 		for (size_t i = 0; i < j->buckets[bi].count; ++i) {
 			c64_jit_block *b = c64_jit_bucket_block(j, j->buckets[bi].block_slots[i]);
@@ -112,6 +126,7 @@ static void jit_reset_common(c64_jit *j, bool fork_child) {
 void c64_jit_prefork(c64_jit *j) {
 	if (!j)
 		return;
+	c64_jit_drain_gmalloc(j, j->engine ? j->engine->vm : nullptr);
 	c64_jit_arena_prefork(j);
 	c64_shared_rx_prefork(j->shared);
 }
@@ -119,6 +134,8 @@ void c64_jit_prefork(c64_jit *j) {
 void c64_jit_fork_child(c64_jit *j) {
 	jit_reset_common(j, true);
 	if (j) {
+		memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+		j->gm_owner = nullptr;
 		c64_shared_rx_release(j->shared);
 		j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
 		j->shared_icache_epoch = 0;
@@ -136,6 +153,8 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 		return false;
 	if ((j->flags & C64_DIRECT_FLAGS) != vm->direct.flags)
 		return false;
+	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+	j->gm_owner = nullptr;
 	c64_shared_rx_fork_child_keep(j->shared);
 	j->mapping_epoch = vm->mapping_epoch;
 	j->use_memo = false;
@@ -152,6 +171,8 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 void c64_jit_reset_exec(c64_jit *j) {
 	if (!j)
 		return;
+	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+	j->gm_owner = nullptr;
 	jit_reset_common(j, false);
 	c64_shared_rx_release(j->shared);
 	j->shared = !j->exact ? c64_shared_rx_create() : nullptr;

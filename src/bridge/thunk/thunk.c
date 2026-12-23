@@ -407,6 +407,7 @@ static const c64_thunk_hooks default_thunk_hooks = {
 	.clone_thunks = c64_vm_clone_libc_thunks,
 	.gmalloc_grow = c64_gmalloc_grow,
 	.gmalloc_prepare = c64_gmalloc_prepare,
+	.gmalloc_drain = c64_gmalloc_drain,
 };
 
 static void register_slot(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc) {

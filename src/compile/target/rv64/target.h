@@ -52,7 +52,7 @@ enum {
 	R_T5 = 30,
 	R_T6 = 31
 };
-enum { VV = 0, FVV = 1, MVV = 2, VI = 3, VX = 4, MVX = 6 };
+enum { VV = 0, FVV = 1, MVV = 2, VI = 3, VX = 4, FVF = 5, MVX = 6 };
 /* Unary vs1 selectors for OPFVV funct6 = 010010. */
 enum { RV_VFWCVT_F_F = 12, RV_VFNCVT_F_F = 20 };
 
@@ -255,6 +255,9 @@ static inline uint32_t rv_v_m1_half_config(unsigned size) {
 }
 static inline uint32_t rv_v_one_config(unsigned size) {
 	return (rv_vset(size) & ~(31u << 15)) | (1u << 15);
+}
+static inline uint32_t rv_v_vl_config(unsigned size, unsigned vl) {
+	return (rv_vset(size) & ~(31u << 15)) | ((vl & 31u) << 15);
 }
 static inline uint32_t rv_v_two_s_config(void) { return rv_v_m1_half_config(4); }
 

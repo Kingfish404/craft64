@@ -298,7 +298,8 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 					written_in_skip &= ~(UINT32_C(1) << d.rt2.index);
 			}
 		}
-		if (bad)
+		if (bad || (written_in_skip &
+					(e->word_guards | e->nonneg32_guards | e->deferred_zext | e->deferred_zext_iter1)))
 			continue;
 		for (uint32_t m = op + 1; !skipped_flag && m < first_dst; ++m) {
 			c64_ir_tag tg = u->ops[m].tag;
@@ -447,6 +448,7 @@ bool rv_try_branchless_diamond(rv_emitter *e, const c64_ir *u, uint32_t op, bool
 		}
 		e->checked_gpr &= ~(UINT32_C(1) << upd[j].g);
 		e->aligned_bases &= ~(UINT32_C(1) << upd[j].g);
+		e->vec_idx_count = 0;
 		e->written_gpr |= UINT32_C(1) << upd[j].g;
 	}
 	*next_op = first_dst;

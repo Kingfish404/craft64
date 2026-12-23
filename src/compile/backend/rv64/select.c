@@ -265,7 +265,27 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 			e->written_gpr |= UINT32_C(1) << p->reg;
 			e->checked_gpr &= ~(UINT32_C(1) << p->reg);
 			e->aligned_bases &= ~(UINT32_C(1) << p->reg);
+			for (unsigned vk = 0; vk < e->vec_idx_count;) {
+				unsigned rn = e->vec_idx_key[vk] & 31u;
+				unsigned rm = (e->vec_idx_key[vk] >> 5) & 31u;
+				if (rn == p->reg || rm == p->reg)
+					e->vec_idx_key[vk] = e->vec_idx_key[--e->vec_idx_count];
+				else
+					++vk;
+			}
 			e->gpr_val[p->reg] = p->type == C64_I64 ? p->a : 0;
+			uint32_t wbit = UINT32_C(1) << p->reg;
+			if (p->type == C64_I32) {
+				uint32_t widx = (uint32_t)(p - e->unit->ops);
+				if (!e->word_store[widx] && !e->dead_write[widx] && !(e->deferred_zext & wbit))
+					e->zero32_gpr |= wbit;
+				else
+					e->zero32_gpr &= ~wbit;
+			} else if (rv_is_zero32(e, p->a)) {
+				e->zero32_gpr |= wbit;
+			} else {
+				e->zero32_gpr &= ~wbit;
+			}
 			if (p->type == C64_I64) {
 				const c64_ir_op *wd = &e->unit->ops[e->unit->definitions[p->a - 1]];
 				if (e->checked_val[p->a - 1] ||
@@ -607,6 +627,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				}
 				e->origin_pc[i] = rv_offset(e);
 				e->checked_gpr &= e->diamond_checked[i];
+				e->zero32_gpr = 0;
+				e->vec_idx_count = 0;
 				e->pred_flag_op = 0;
 				e->fcmp_fused = false;
 				e->fcmp_deferred = false;
@@ -636,7 +658,18 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				if (classified) {
 					e->checked_gpr &= ~h.effects.write_gpr;
 					e->aligned_bases &= ~h.effects.write_gpr;
+					if (h.effects.write_gpr) {
+						for (unsigned vk = 0; vk < e->vec_idx_count;) {
+							unsigned rn = e->vec_idx_key[vk] & 31u;
+							unsigned rm = (e->vec_idx_key[vk] >> 5) & 31u;
+							if (h.effects.write_gpr & ((UINT32_C(1) << rn) | (UINT32_C(1) << rm)))
+								e->vec_idx_key[vk] = e->vec_idx_key[--e->vec_idx_count];
+							else
+								++vk;
+						}
+					}
 					e->written_gpr |= h.effects.write_gpr;
+					e->zero32_gpr &= ~h.effects.write_gpr;
 					uint32_t wm = h.effects.write_gpr;
 					while (wm) {
 						unsigned g = (unsigned)__builtin_ctz(wm);
@@ -646,6 +679,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				} else {
 					e->checked_gpr = 0;
 					e->aligned_bases = 0;
+					e->zero32_gpr = 0;
+					e->vec_idx_count = 0;
 					e->written_gpr = ~UINT32_C(0);
 					memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				}
@@ -654,6 +689,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					if (pop_wgpr) {
 						e->checked_gpr &= ~pop_wgpr;
 						e->aligned_bases &= ~pop_wgpr;
+						e->zero32_gpr &= ~pop_wgpr;
+						e->vec_idx_count = 0;
 						e->written_gpr |= pop_wgpr;
 						uint32_t wm = pop_wgpr;
 						while (wm) {
@@ -676,6 +713,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				uint32_t d_start = op;
 				if (rv_try_branchless_diamond(e, u, op, is_self_loop, &op, &i)) {
 					e->t0_hi_live = false;
+					e->zero32_gpr = 0;
 					memset(e->gpr_val, 0, sizeof(e->gpr_val));
 					if (e->sp_guard_writes) {
 						for (uint32_t k = d_start; k < op; ++k)
@@ -758,6 +796,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 		e->t0_hi_live = false;
 		e->page_base_live = false;
 		e->loop_const_live = false;
+		e->zero32_gpr = 0;
 		memset(e->gpr_val, 0, sizeof(e->gpr_val));
 		rv_chain_tail(e, u);
 		rv_bind_diamonds(e);

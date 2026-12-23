@@ -19,6 +19,7 @@ typedef struct c64_thunk_hooks {
 	void (*clone_thunks)(const struct c64_vm *src, struct c64_vm *dst);
 	void (*gmalloc_grow)(struct c64_vm *vm);
 	void (*gmalloc_prepare)(struct c64_vm *vm);
+	void (*gmalloc_drain)(struct c64_vm *vm, c64_gm_fast_cache *cache);
 } c64_thunk_hooks;
 
 static inline uint16_t c64_thunk_lookup(const c64_thunk_hooks *h, const struct c64_vm *vm,

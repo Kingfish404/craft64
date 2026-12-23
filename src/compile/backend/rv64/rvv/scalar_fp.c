@@ -426,8 +426,6 @@ static bool fcmp_kills_nzcv(const rv_emitter *e, uint32_t start, bool allow_mem,
 	while (op < u->count && u->ops[op].origin < start)
 		++op;
 	for (uint32_t o = start; o < u->instructions; ++o) {
-		if (!allow_mem && e->diamond_join[o])
-			return false;
 		if (u->origins[o].opcode == C64_OP_SIMD) {
 			c64_helper nh;
 			if (!rv_classify_helper(u->origins[o].word, &nh) || (nh.effects.read_state & C64_H_NZCV))
@@ -511,26 +509,60 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 			(h->id == C64_H_FCMP || h->id == C64_H_FCMP_ZERO) &&
 			i + 1u < e->unit->instructions && !e->diamond_join[i + 1u]) {
 			const c64_ir *u = e->unit;
+			uint32_t b_orig = i + 1u;
+			uint32_t inter_writes = 0;
+			while (b_orig < u->instructions && b_orig - i <= 16u && !e->diamond_join[b_orig]) {
+				if (u->origins[b_orig].opcode == C64_OP_B_COND)
+					break;
+				if (u->origins[b_orig].opcode != C64_OP_SIMD) {
+					b_orig = u->instructions;
+					break;
+				}
+				c64_helper ih;
+				if (!rv_classify_helper(u->origins[b_orig].word, &ih) || ih.count ||
+					((ih.effects.read_state | ih.effects.write_state) &
+					(C64_H_NZCV | C64_H_MEM | C64_H_FPCR))) {
+					b_orig = u->instructions;
+					break;
+				}
+				bool safe_inter =
+					(ih.size == 4 || ih.size == 8) &&
+					((ih.id == C64_H_DUP_SCALAR && e->f_reg[ih.rd]) ||
+					ih.id == C64_H_FADD || ih.id == C64_H_FSUB || ih.id == C64_H_FMUL ||
+					ih.id == C64_H_FNMUL ||
+					(ih.id >= C64_H_FMADD && ih.id <= C64_H_FNMSUB) ||
+					ih.id == C64_H_FABS || ih.id == C64_H_FNEG || ih.id == C64_H_FMOV ||
+					(rv_has(e, C64_RVV) && ih.length == 16 &&
+					(ih.id >= C64_H_VFADD && ih.id <= C64_H_VFMLS)));
+				if (!safe_inter) {
+					b_orig = u->instructions;
+					break;
+				}
+				inter_writes |= ih.effects.write_vec;
+				++b_orig;
+			}
 			unsigned cmp_f3 = 0;
 			bool swap_ops = false, invert = false, can_fuse = false;
-			if (i + 2u == u->instructions && u->term.tag == C64_CONDITIONAL &&
+			if (b_orig + 1u == u->instructions && u->term.tag == C64_CONDITIONAL &&
 				fcmp_branch_spec(u->term.condition, &cmp_f3, &swap_ops, &invert)) {
 				bool self = u->entry.value == u->term.target.value ||
 							u->entry.value == u->term.next.value;
 				can_fuse = (rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) &&
 							rv_has(e, C64_DEAD_TAKEN) && rv_has(e, C64_DEAD_NEXT)) ||
 							(self && fcmp_kills_nzcv(e, 0, true, 0));
-			} else if (i + 2u < u->instructions && u->origins[i + 1u].opcode == C64_OP_B_COND) {
+			} else if (b_orig + 1u < u->instructions && u->origins[b_orig].opcode == C64_OP_B_COND) {
 				uint32_t src_mask =
 					rv_v_bit(h->rn) | (h->id == C64_H_FCMP ? rv_v_bit(h->rm) : 0u);
 				for (uint32_t k = 0; k < u->count; ++k) {
-					if (u->ops[k].origin == i + 1u && u->ops[k].tag == C64_IR_SIDE_EXIT &&
+					if (u->ops[k].origin == b_orig && u->ops[k].tag == C64_IR_SIDE_EXIT &&
 						!u->ops[k].mode) {
-						if (fcmp_branch_spec(u->ops[k].condition, &cmp_f3, &swap_ops, &invert) &&
-							fcmp_kills_nzcv(e, i + 2u, false,
-											e->diamond_dst[k] ? UINT32_MAX : src_mask) &&
+						bool src_ok = e->diamond_dst[k] != 0 || !(inter_writes & src_mask);
+						if (src_ok &&
+							fcmp_branch_spec(u->ops[k].condition, &cmp_f3, &swap_ops, &invert) &&
+							fcmp_kills_nzcv(e, b_orig + 1u, false,
+											e->diamond_dst[k] ? 0u : src_mask) &&
 							(!e->diamond_dst[k] ||
-							fcmp_kills_nzcv(e, e->diamond_dst[k], false, UINT32_MAX)))
+							fcmp_kills_nzcv(e, e->diamond_dst[k], false, 0u)))
 							can_fuse = true;
 						break;
 					}
@@ -548,7 +580,7 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 									swap_ops ? fm : fn, swap_ops ? fn : fm));
 				e->scalar_fp_pending = true;
 				e->incoming_compare = false;
-				e->fcmp_fused = true; e->fcmp_invert = invert; e->fcmp_origin = i;
+				e->fcmp_fused = true; e->fcmp_invert = invert; e->fcmp_origin = b_orig - 1u;
 				e->fcmp_rn = (uint8_t)h->rn; e->fcmp_rm = (uint8_t)h->rm;
 				e->fcmp_fmt = (uint8_t)fmt; e->fcmp_zero = h->id == C64_H_FCMP_ZERO;
 				return true;

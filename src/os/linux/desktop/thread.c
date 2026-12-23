@@ -604,6 +604,8 @@ static void *worker(void *opaque) {
 	}
 	pthread_mutex_unlock(&p->thread_lock);
 	futex_thread_detach(p, t);
+	if (t->engine && t->engine->jit)
+		c64_jit_drain_gmalloc(t->engine->jit, p->vm);
 	pthread_mutex_lock(&p->thread_lock);
 	pthread_mutex_lock(&p->fd_lock);
 	c64_thread **link = &p->threads;

@@ -25,7 +25,7 @@ static unsigned load_int_f3(unsigned size, bool sign) {
 
 static void emit_drain_fflags(rv_emitter *e) {
 	if (!e->fflags_pending && !e->loop_defers_fflags) {
-		if (e->scalar_fp_pending) {
+		if (e->scalar_fp_pending && !rv_has(e, C64_FAST_FP)) {
 			rv_put(e, rv_csr(0, 2, 0, 1));
 			e->scalar_fp_pending = false;
 			e->rvv_fp_pending = false;
@@ -59,6 +59,11 @@ static bool begin_scalar_fp(rv_emitter *e, unsigned i, struct rv_vec_cold **vc_o
 	if (!vc)
 		return clean_nx_only;
 	vc->flush_fflags = clean_nx_only;
+	if (clean_nx_only) {
+		rv_put(e, rv_csr(R_A3, 2, 0, 1)); /* frflags a3 (preserve incoming NX on cold bail) */
+		vc->saved_nx = true;
+		e->loop_reads_fflags = true;
+	}
 	if (!e->fpcr_checked) {
 		vc->fail[vc->fail_count++] = rv_v_fpcr_guard(e, R_T0, R_T1);
 		e->fpcr_checked = true;
@@ -168,12 +173,12 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			rv_addi(e, R_A1, 0, 0);
 		rv_addi(e, R_A4, 0, 0);
 		if (!dbl)
-			rv_li(e, R_A3, UINT64_C(1) << 24);
+			rv_li(e, R_A2, UINT64_C(1) << 24);
 		else if (rv_has(e, C64_ZBS))
-			rv_put(e, rv_scalar(RV_BSETI, R_A3, 0, 53));
+			rv_put(e, rv_scalar(RV_BSETI, R_A2, 0, 53));
 		else {
-			rv_addi(e, R_A3, 0, 1);
-			rv_shift_i(e, R_A3, R_A3, 53, C64_SHIFT_LSL);
+			rv_addi(e, R_A2, 0, 1);
+			rv_shift_i(e, R_A2, R_A2, 53, C64_SHIFT_LSL);
 		}
 		if (!is_div) {
 			rv_put(e, rv_i(RV_FLOAD, SNF_F1, fwidth, rv_ctx(e),
@@ -206,7 +211,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 				fz_accum(e, fmt, SNF_F0);
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SNF_F0, 0));
 			rv_put(e, rv_i(dbl ? RV_IMM : RV_IMMW, R_T0, 1, R_T0, 1));
-			rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
+			rv_alu(e, R_T0, 4, R_T0, R_A2, 0);
 			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 			rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 		}
@@ -265,7 +270,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			emit_fp_check_and_commit(e, vc, d, 2u, 8u, false, false, fz, clean_nx);
 		} else {
 			rv_addi(e, R_A4, 0, 0);
-			rv_li(e, R_A3, UINT64_C(1) << 24);
+			rv_li(e, R_A2, UINT64_C(1) << 24);
 			for (unsigned k = 0; k < 2u; ++k) {
 				rv_put(e, rv_i(RV_FLOAD, SNF_F0, 3, rv_ctx(e), voff_n + (int)(k * 8u)));
 				if (fz)
@@ -277,7 +282,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 					fz_accum(e, 0u, SNF_F0);
 				rv_put(e, rv_float(RV_FMOVE_TO_INT, 0, 0, R_T0, SNF_F0, 0));
 				rv_put(e, rv_i(RV_IMMW, R_T0, 1, R_T0, 1));
-				rv_alu(e, R_T0, 4, R_T0, R_A3, 0);
+				rv_alu(e, R_T0, 4, R_T0, R_A2, 0);
 				rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T0, 1));
 				rv_alu(e, R_A4, 6, R_A4, R_T0, 0);
 			}
@@ -401,14 +406,13 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			return true;
 		}
 		struct rv_vec_cold *vc = nullptr;
-		(void)begin_scalar_fp(e, i, &vc);
+		bool clean_nx = begin_scalar_fp(e, i, &vc);
 		if (!vc)
 			return true;
 		bool fz = rv_has(e, C64_FP_FZ);
-		rv_put(e, rv_csr(R_A2, 2, 0, 1)); /* frflags a2 (preserve incoming NX when mode != 5) */
 		e->loop_reads_fflags = true;
 		rv_li(e, R_A0, thresh);
-		rv_li(e, R_A3, abs_mask);
+		rv_li(e, R_A2, abs_mask);
 		if (fz)
 			rv_addi(e, R_A1, 0, 0);
 		for (unsigned k = 0; k < lanes; ++k) {
@@ -419,7 +423,7 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			/* Quiet self-compare signals NV on sNaN; signaling compare under FZ catches qNaN too. */
 			rv_put(e, rv_float(RV_FCOMPARE, fmt, fz ? 1u : 2u, 0, SNF_F0, SNF_F0));
 			rv_put(e, rv_float(RV_FMOVE_TO_INT, fmt, 0, R_T0, SNF_F0, 0));
-			rv_alu(e, R_T0, 7, R_T0, R_A3, 0);
+			rv_alu(e, R_T0, 7, R_T0, R_A2, 0);
 			uint32_t keep = rv_edge(e, rv_b(7, R_T0, R_A0, 0));
 			rv_put(e, rv_float(RV_FCVT_TO_INT, fmt, rm, R_T0, SNF_F0, 2));
 			rv_put(e, rv_float(RV_FCVT_FROM_INT, fmt, 0, SNF_F1, R_T0, 2));
@@ -454,8 +458,10 @@ bool rv_v_scalar_neon_fp_ext_emit(rv_emitter *e, const c64_helper *h, unsigned i
 			e->fflags_pending = true;
 			e->scalar_fp_pending = true;
 			e->loop_has_scalar_fp = true;
+		} else if (clean_nx) {
+			rv_put(e, rv_csr(0, 1, R_A3, 1)); /* fsflags a3 */
 		} else {
-			rv_put(e, rv_csr(0, 1, R_A2, 1)); /* fsflags a2 */
+			rv_put(e, rv_csr(0, 5, 0, 1)); /* fsflagsi 0 */
 		}
 		return true;
 	}

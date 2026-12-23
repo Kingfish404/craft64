@@ -82,7 +82,7 @@ void rv_v_op(rv_emitter *e, unsigned fn, unsigned mode, unsigned d, unsigned n, 
 	/* On X100 a scalar FP writer can mask flags raised by a following vector FP
 		operation (and vice versa). Serialize at the transition, once per group. */
 	if (mode == FVV) {
-		if (e->scalar_fp_pending) {
+		if (e->scalar_fp_pending && !rv_has(e, C64_FAST_FP)) {
 			rv_put(e, rv_csr(0, 2, 0, 1));
 			e->scalar_fp_pending = false;
 		}
@@ -108,7 +108,7 @@ void rv_v_flush_scalar_one(rv_emitter *e, unsigned q) {
 }
 void rv_v_flush_fflags_nx(rv_emitter *e) {
 	if (!e->fflags_pending) {
-		if (e->scalar_fp_pending) {
+		if (e->scalar_fp_pending && !rv_has(e, C64_FAST_FP)) {
 			rv_put(e, rv_csr(0, 2, 0, 1));
 			e->scalar_fp_pending = false;
 			e->rvv_fp_pending = false;

@@ -101,8 +101,8 @@ static bool bucket_insert(const c64_jit *j, c64_host_bucket *bk, c64_jit_block *
 	bk->block_slots[i] = bslot;
 	++bk->count;
 	bucket_track_page(bk, pg);
-	if (b->page2_delta)
-		bucket_track_page(bk, (uint64_t)((int64_t)pg + b->page2_delta));
+	if (b->key.page2_delta)
+		bucket_track_page(bk, (uint64_t)((int64_t)pg + b->key.page2_delta));
 	return true;
 }
 
@@ -485,8 +485,8 @@ void c64_chain_suspend_unpreserved(c64_jit *j, const c64_page_span *ranges, unsi
 				any_live = true;
 				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
 				if (!page_in_spans(ranges, count, bpg) ||
-					(b->page2_delta &&
-					!page_in_spans(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta)))) {
+					(b->key.page2_delta &&
+					!page_in_spans(ranges, count, (uint64_t)((int64_t)bpg + b->key.page2_delta)))) {
 					all_preserved = false;
 					break;
 				}
@@ -715,8 +715,8 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 				c64_jit_block *b = c64_jit_bucket_block(j, bk->block_slots[i]);
 				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
 				if (page_in_ranges(ranges, count, bpg, sorted) ||
-					(b->page2_delta &&
-					page_in_ranges(ranges, count, (uint64_t)((int64_t)bpg + b->page2_delta),
+					(b->key.page2_delta &&
+					page_in_ranges(ranges, count, (uint64_t)((int64_t)bpg + b->key.page2_delta),
 									sorted))) {
 					hit = true;
 					break;
@@ -762,8 +762,8 @@ static bool invalidate_ranges(c64_jit *j, const c64_vm *vm, unsigned count) {
 				c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[i]);
 				uint64_t pg = mb->key.pc.value / C64_PAGE_SIZE;
 				bucket_track_page(bk, pg);
-				if (mb->page2_delta)
-					bucket_track_page(bk, (uint64_t)((int64_t)pg + mb->page2_delta));
+				if (mb->key.page2_delta)
+					bucket_track_page(bk, (uint64_t)((int64_t)pg + mb->key.page2_delta));
 			}
 		}
 		++bi;

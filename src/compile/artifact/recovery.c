@@ -56,17 +56,21 @@ bool c64_deopts_valid(const c64_artifact *a) {
 	c64_guest_pc visited[C64_BLOCK_INSNS];
 	c64_guest_pc cur_pc = a->key.pc;
 	uint64_t lr = 0;
+	uint64_t p0 = a->key.pc.value / C64_PAGE_SIZE, p2 = p0;
 	for (uint32_t i = 0; i < a->key.count; ++i) {
 		if (i && !(a->key.flags & C64_CHAIN) && !control_point(a, cursor++, i, true))
 			return false;
 		c64_decoded source;
 		c64_guest_pc pc = cur_pc;
 		visited[i] = pc;
-		uint64_t p0 = a->key.pc.value / C64_PAGE_SIZE;
 		uint64_t p1 = pc.value / C64_PAGE_SIZE;
-		if (p1 != p0 && (a->key.exact || !(a->key.flags & C64_CHAIN) ||
-						(p1 != p0 + 1u && p1 + 1u != p0)))
-			return false;
+		if (p1 != p0) {
+			int64_t delta = (int64_t)p1 - (int64_t)p0;
+			bool ok_delta = lr ? (delta >= -32767 && delta <= 32767) : (delta == 1 || delta == -1);
+			if (a->key.exact || !(a->key.flags & C64_CHAIN) || !ok_delta || (p2 != p0 && p1 != p2))
+				return false;
+			p2 = p1;
+		}
 		c64_helper h;
 		if (c64_helper_classify(a->key.source[i], &h)) {
 			c64_helper nh;

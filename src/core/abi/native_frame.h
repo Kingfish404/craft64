@@ -170,11 +170,11 @@ static_assert(RV_NEON_SCRATCH_OFF + (size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint6
 static_assert(RV_TIER_COUNTS_OFF < 2048);
 static_assert(RV_GM_FAST_OFF < 2048);
 
-/* Shared fixed layout of the inline single-thread gmalloc fast cache (offset 0 of c64_gmalloc). */
+/* Shared fixed layout of the inline per-thread gmalloc fast cache (and offset 0 prototype of c64_gmalloc). */
 enum {
-	C64_GM_FAST_CLASSES = 12u, /* 16..128 (step 16), 160..256 (step 32) */
-	C64_GM_FAST_MAX = 256u,
-	C64_GM_FAST_CAP = 128u,
+	C64_GM_FAST_CLASSES = 16u, /* 16..128 (step 16), 160..256 (step 32), 320..512 (step 64) */
+	C64_GM_FAST_MAX = 512u,
+	C64_GM_FAST_CAP = 512u,
 	C64_GM_BASE_HI32 = 6u,     /* C64_GM_BASE == 0x600000000 (4 GiB window) */
 	C64_GM_SLAB_MAGIC_OFF = 0u,
 	C64_GM_SLAB_CLASS_OFF = 40u,
@@ -186,9 +186,9 @@ typedef struct c64_gm_fast_cache {
 	const uint64_t *slab_bits;
 } c64_gm_fast_cache;
 static_assert(offsetof(c64_gm_fast_cache, head) == 0);
-static_assert(offsetof(c64_gm_fast_cache, count) == 96);
-static_assert(offsetof(c64_gm_fast_cache, magic) == 120);
-static_assert(offsetof(c64_gm_fast_cache, slab_bits) == 128);
+static_assert(offsetof(c64_gm_fast_cache, count) == 128);
+static_assert(offsetof(c64_gm_fast_cache, magic) == 160);
+static_assert(offsetof(c64_gm_fast_cache, slab_bits) == 168);
 /* LP64D callee-saved fs0..fs11 (0..11) and caller-saved ft0..ft8 (12..20)
 	keep raw 64-bit SSA values without touching L1D slots. */
 static inline unsigned rv_float_scratch(unsigned slot) {

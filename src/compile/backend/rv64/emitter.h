@@ -65,7 +65,9 @@ typedef struct {
 	bool fcmp_fused, fcmp_invert, fcmp_zero, fcmp_deferred, fcmp_def_zero;
 	uint32_t sfp_batch_end, sfp_batch_cold, sfp_batch_tiny, nx_in_a0_at, nx_in_a3_at;
 	bool has_fp_flags;
-	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr;
+	uint32_t cold_count, vec_cold_count, side_count, deferred_zext, deferred_zext_iter1, checked_gpr, written_gpr, zero32_gpr;
+	uint32_t vec_idx_key[4];
+	uint8_t vec_idx_count;
 	uint32_t cold_ret_off, cold_guard_off, cold_bare_ret_off;
 	uint32_t loop_flag_write_op;
 	unsigned loop_flag_sreg, loop_flag_ra, loop_flag_rb, page_base_reg, loop_const_count;
@@ -121,6 +123,8 @@ typedef struct {
 		unsigned fp_rewind; /* One-based index of the FP guard preceding this load. */
 		uint8_t fp_acc, fp_backup; /* Distinct only for an in-place speculative FMA. */
 		uint32_t hi_tlb_br, hi_tlb_resume;
+		uint32_t page2_br, page2_resume;
+		uint8_t page2_reg, page2_span;
 		uint32_t f_dirty, f_double;
 		uint8_t fcmp_rn, fcmp_rm, fcmp_fmt;
 		bool sync_exit, flush_fflags, flush_vxsat, defer_flag, saved_nx, replay_fail;

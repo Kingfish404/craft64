@@ -7,7 +7,7 @@ static int baseline_tier_step(void) {
 	static int cached = -1;
 	int s = __atomic_load_n(&cached, __ATOMIC_RELAXED);
 	if (s < 0) {
-		s = 4; /* 16384 runs per 16-bit signed wrap to 0 */
+		s = 2; /* 32768 runs per 16-bit unsigned wrap */
 		const char *env = getenv("CRAFT64_TIER_STEP");
 		if (env && env[0]) {
 			long v = strtol(env, nullptr, 10);
@@ -271,25 +271,35 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	memset(b->dyn_reg, 0, sizeof(b->dyn_reg));
 
 	c64_opcode lop = last->info->opcode;
-	bool hot_edge = (last->info->form == C64_FORM_B26 || last->info->form == C64_FORM_CB19 ||
-					last->info->form == C64_FORM_TB14 || last->info->form == C64_FORM_COND19) &&
-					lop != C64_OP_BL && c64_pc_target(last).value < k->pc.value;
+	bool hot_edge =
+		((last->info->form == C64_FORM_B26 || last->info->form == C64_FORM_CB19 ||
+		last->info->form == C64_FORM_TB14 || last->info->form == C64_FORM_COND19) &&
+		lop != C64_OP_BL && c64_pc_target(last).value <= k->pc.value) ||
+		(lop == C64_OP_BL && c64_pc_target(last).value <= k->pc.value &&
+		k->pc.value - c64_pc_target(last).value <= 4096u);
+	int base_step = baseline_tier_step();
 	int tier_step = 0;
-	if (r->tier_up_mode == 2u) {
-		tier_step = baseline_tier_step();
-	} else if ((r->tier_up_mode == 1u || r->tier_up_mode == 3u) && hot_edge) {
-		tier_step = baseline_tier_step();
+	if (base_step) {
+		int half_step = base_step >= 2 ? (base_step / 2) : base_step;
+		if (r->tier_up_mode == 2u) {
+			tier_step = hot_edge ? base_step : half_step;
+		} else if (r->tier_up_mode == 1u && hot_edge) {
+			tier_step = half_step;
+		} else if (r->tier_up_mode == 3u && hot_edge) {
+			tier_step = base_step;
+		}
 	}
 	if (tier_step) {
 		unsigned slot =
 			(unsigned)(((k->pc.value >> 2) ^ (k->pc.value >> 12) ^ (k->pc.value >> 19)) & 2047u);
 		int off = (int)(slot * 2u) - 2048;
 		b_put(b, rv_i(RV_LOAD, R_T0, 3, R_FRAME, RV_TIER_COUNTS_OFF));
-		b_put(b, rv_i(RV_LOAD, R_T1, 1, R_T0, off));
+		b_put(b, rv_i(RV_LOAD, R_T1, 5, R_T0, off));
 		b_addi(b, R_T1, R_T1, tier_step);
 		b_put(b, rv_s(RV_STORE, 1, R_T0, R_T1, off));
+		b_srli(b, R_T1, R_T1, 16);
 		b->has_tier_up = true;
-		b->tier_up_br = b_edge(b, rv_b(0, R_T1, 0, 0));
+		b->tier_up_br = b_edge(b, rv_b(1, R_T1, 0, 0));
 	}
 
 	uint32_t body_n = (last->info->effects & C64_EFFECT_FLOW) ? n - 1u : n;
@@ -495,13 +505,18 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				unsigned w = word ? 32u : 64u;
 				uint64_t uimm = d->imm.value & c64_low_mask(w);
 				bool as_sub = sub || (uimm && uimm != (UINT64_C(1) << (w - 1u)));
-				rv_base_li(b, R_T1, (!sub && as_sub) ? (uint64_t)(0 - uimm) : d->imm.value);
-				rv_base_defer_flags(b, false, as_sub, word, a_r, R_T1, dead_fl);
+				uint64_t cmp_imm = (!sub && as_sub) ? (uint64_t)(0 - uimm) : d->imm.value;
+				unsigned fb = 0u;
+				if (cmp_imm) {
+					rv_base_li(b, R_T1, cmp_imm);
+					fb = R_T1;
+				}
+				rv_base_defer_flags(b, false, as_sub, word, a_r, fb, dead_fl);
 				fs = (rv_base_flags){.valid = true, .is_sub = as_sub, .word = word};
 				if (as_sub && word) {
 					fs.in_regs = true;
 					fs.reg_a = R_A3;
-					fs.reg_b = R_A4;
+					fs.reg_b = (uint8_t)(fb ? R_A4 : 0u);
 				} else {
 					unsigned fa = a_r;
 					if (!dead_rd && dst == a_r) {
@@ -510,7 +525,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					}
 					fs.in_regs = true;
 					fs.reg_a = (uint8_t)fa;
-					fs.reg_b = R_T1;
+					fs.reg_b = (uint8_t)fb;
 				}
 			}
 			rv_base_write_reg(b, d->rd, res_r, true);
