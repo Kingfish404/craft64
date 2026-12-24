@@ -13,8 +13,10 @@ typedef struct {
 	alignas(c64_ir_op) uint8_t storage[24 * (sizeof(c64_ir_op) + sizeof(uint32_t)) + 64];
 } c64_cached_instruction;
 
+enum { C64_INTERP_CACHE_SLOTS = 1024 };
+
 struct c64_interp_cache {
-	c64_cached_instruction slots[64];
+	c64_cached_instruction slots[C64_INTERP_CACHE_SLOTS];
 };
 
 void c64_interp_cache_destroy(struct c64_interp_cache *cache) {
@@ -24,7 +26,7 @@ void c64_interp_cache_destroy(struct c64_interp_cache *cache) {
 void c64_interp_cache_reset(struct c64_interp_cache *cache) {
 	if (!cache)
 		return;
-	for (unsigned i = 0; i < 64u; ++i)
+	for (unsigned i = 0; i < C64_INTERP_CACHE_SLOTS; ++i)
 		cache->slots[i].generation = 0;
 }
 
@@ -205,7 +207,7 @@ c64_report_view c64_interp_step(c64_engine *e) {
 	if (e->exited)
 		return c64_boundary(e, C64_EXIT_PROCESS, 0);
 	c64_guest_pc pc = e->context.pc;
-	if (e->vm->wall_clock && e->vm->libc_thunk_count > 0) {
+	if (e->vm->wall_clock && __atomic_load_n(&e->vm->libc_thunk_count, __ATOMIC_ACQUIRE) > 0) {
 		bool is_ifunc = false;
 		const c64_thunk_hooks *th = __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
 		uint16_t tk = c64_thunk_lookup(th, e->vm, pc.value, &is_ifunc);
@@ -246,7 +248,10 @@ c64_report_view c64_interp_step(c64_engine *e) {
 		(pc.value & 3u) == 0 && pc.value < c64_vm_aperture(vm) &&
 		(__atomic_load_n(&vm->direct.permissions[pc.value >> 12], __ATOMIC_ACQUIRE) &
 		(C64_PERM_EXEC | C64_PERM_READ | C64_PERM_MAY_BUS)) == (C64_PERM_EXEC | C64_PERM_READ)) {
-		memcpy(&word, (const void *)(vm->direct.bias + pc.value), sizeof(word));
+		if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE), 0))
+			word = __atomic_load_n((const uint32_t *)(vm->direct.bias + pc.value), __ATOMIC_RELAXED);
+		else
+			memcpy(&word, (const void *)(vm->direct.bias + pc.value), sizeof(word));
 		c64_exit_kind fkind = C64_EXIT_BLOCK;
 		if (c64_interp_fast_scalar(e, pc.value, word, &fkind))
 			return c64_instruction_exit(c64_boundary(e, fkind, 1u), pc, word);
@@ -265,8 +270,217 @@ c64_report_view c64_interp_step(c64_engine *e) {
 		if (!e->interp_cache)
 			return c64_boundary(e, C64_EXIT_INTERNAL, 0);
 	}
-	c64_cached_instruction *slot = &e->interp_cache->slots[(pc.value >> 2) & 63u];
+	c64_cached_instruction *slot =
+		&e->interp_cache->slots[(pc.value >> 2) & (C64_INTERP_CACHE_SLOTS - 1u)];
 	return interp_step_with_slot(e, pc, word, generation, slot);
+}
+
+c64_report_view c64_interp_run(c64_engine *e, uint64_t limit) {
+	if (!e)
+		return (c64_report_view){.kind = C64_EXIT_INTERNAL};
+	if (e->exited)
+		return c64_boundary(e, C64_EXIT_PROCESS, 0);
+	if (!limit)
+		return c64_boundary(e, C64_EXIT_LIMIT, 0);
+	c64_vm *vm = e->vm;
+	if (limit == 1u || !vm->direct.mapping || !vm->direct.permissions)
+		return c64_interp_step(e);
+	const c64_thunk_hooks *th = nullptr;
+	bool check_thunks = vm->wall_clock && __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) > 0;
+	if (check_thunks)
+		th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
+	uint64_t ap = c64_vm_aperture(vm);
+	const uint8_t *perms = vm->direct.permissions;
+	const uint64_t *gens = vm->direct.generations;
+	uintptr_t bias = vm->direct.bias;
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+	uint64_t map_epoch = __atomic_load_n(&vm->mapping_epoch, __ATOMIC_ACQUIRE);
+	uint64_t cached_pg = UINT64_MAX;
+	uint64_t retired = 0;
+	bool check_entry_thunk = check_thunks;
+
+	while (retired < limit) {
+		if (retired && (retired & 63u) == 0) {
+			if (c64_interrupt_pending())
+				return c64_boundary(e, C64_EXIT_LIMIT, retired);
+			if (threaded) {
+				uint64_t cur_epoch = __atomic_load_n(&vm->mapping_epoch, __ATOMIC_ACQUIRE);
+				if (cur_epoch != map_epoch) {
+					if (!vm->direct.mapping || !vm->direct.permissions)
+						return c64_boundary(e, C64_EXIT_BLOCK, retired);
+					map_epoch = cur_epoch;
+					ap = c64_vm_aperture(vm);
+					perms = vm->direct.permissions;
+					gens = vm->direct.generations;
+					bias = vm->direct.bias;
+					cached_pg = UINT64_MAX;
+				}
+			}
+			uint32_t sfp = __atomic_load_n(&vm->strict_fp_budget, __ATOMIC_RELAXED);
+			if (sfp) {
+				uint32_t next = sfp > 64u ? sfp - 64u : 0u;
+				__atomic_compare_exchange_n(&vm->strict_fp_budget, &sfp, next, true,
+											__ATOMIC_RELAXED, __ATOMIC_RELAXED);
+			}
+		}
+		uint64_t pc = e->context.pc.value;
+		if (check_entry_thunk) {
+			check_entry_thunk = false;
+			uint64_t bh1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
+			uint64_t bh2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
+			unsigned bt1 = (unsigned)(bh1 & 511u), bt2 = (unsigned)(bh2 & 511u);
+			bool maybe_thunk =
+				((__atomic_load_n(&vm->thunk_bloom[bt1 >> 6], __ATOMIC_RELAXED) >> (bt1 & 63u)) & 1u) &&
+				((__atomic_load_n(&vm->thunk_bloom[bt2 >> 6], __ATOMIC_RELAXED) >> (bt2 & 63u)) & 1u);
+			bool is_ifunc = false;
+			uint16_t tk = maybe_thunk ? c64_thunk_lookup(th, vm, pc, &is_ifunc) : 0u;
+			if (tk && is_ifunc && th) {
+				uint64_t ret_pc = e->context.x[30];
+				uint64_t rem = limit - retired;
+				unsigned cap = rem < 4096u ? (unsigned)rem : 4096u;
+				c64_report_view iv = c64_interp_run_until(e, ret_pc, cap);
+				retired += iv.instructions;
+				if (iv.kind != C64_EXIT_BLOCK && iv.kind != C64_EXIT_BRANCH) {
+					iv.instructions = retired;
+					return iv;
+				}
+				if (e->context.pc.value == ret_pc)
+					c64_thunk_resolve_ifunc(th, vm, pc, e->context.x[0]);
+				else if (cap == 4096u)
+					c64_thunk_resolve_ifunc(th, vm, pc, 0);
+				if (e->exited)
+					return c64_boundary(e, C64_EXIT_PROCESS, retired);
+				if (!vm->direct.mapping || !vm->direct.permissions)
+					return c64_boundary(e, C64_EXIT_BLOCK, retired);
+				cached_pg = UINT64_MAX;
+				continue;
+			}
+			if (tk && !is_ifunc && th) {
+				bool host = tk >= C64_THUNK_HOST_BASE;
+				bool libc_str = tk < C64_LIBM_FIRST;
+				bool math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
+							(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
+				bool can_run = host ||
+								(th->native_libc &&
+								(libc_str ||
+								(math && (e->context.fpcr & ~UINT32_C(0x03000000)) == 0 &&
+									!c64_vm_strict_fp(vm))));
+				if (can_run) {
+					c64_native_frame nf = {
+						.ctx = &e->context,
+						.vm = vm,
+						.bias = bias,
+						.reservation = &e->reservation,
+						.thunk_ret = e->context.x[0],
+					};
+					const uint64_t *x = e->context.x;
+					uint64_t hit = host ? c64_thunk_dispatch_host(th, &nf, tk)
+										: th->native_libc(&nf, x[0], x[1], x[2], tk);
+					if (hit == 2u)
+						return c64_boundary(e, C64_EXIT_LIMIT, retired);
+					if (hit) {
+						if (!host && !(tk >= C64_LIBM_FIRST && tk <= C64_LIBM_LAST))
+							e->context.x[0] = nf.thunk_ret;
+						if (host || tk < C64_LIBM_FIRST ||
+							(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R))
+							c64_vm_mutated(vm);
+						e->context.pc.value = e->context.x[30];
+						++retired;
+						if (e->exited)
+							return c64_boundary(e, C64_EXIT_PROCESS, retired);
+						if (host) {
+							uint64_t cur_epoch = __atomic_load_n(&vm->mapping_epoch, __ATOMIC_ACQUIRE);
+							if (cur_epoch != map_epoch || !vm->direct.mapping ||
+								!vm->direct.permissions) {
+								if (!vm->direct.mapping || !vm->direct.permissions)
+									return c64_boundary(e, C64_EXIT_BRANCH, retired);
+								map_epoch = cur_epoch;
+								ap = c64_vm_aperture(vm);
+								perms = vm->direct.permissions;
+								gens = vm->direct.generations;
+								bias = vm->direct.bias;
+								cached_pg = UINT64_MAX;
+							}
+						}
+						continue;
+					}
+				}
+			}
+		}
+		if ((pc & 3u) != 0 || pc >= ap) {
+			if (retired)
+				return c64_boundary(e, C64_EXIT_BLOCK, retired);
+			return c64_interp_step(e);
+		}
+		uint64_t pg = pc >> 12;
+		if (pg != cached_pg) {
+			uint8_t perm = threaded ? __atomic_load_n(&perms[pg], __ATOMIC_ACQUIRE) : perms[pg];
+			if ((perm & (C64_PERM_EXEC | C64_PERM_READ | C64_PERM_MAY_BUS)) !=
+				(C64_PERM_EXEC | C64_PERM_READ)) {
+				if (retired)
+					return c64_boundary(e, C64_EXIT_BLOCK, retired);
+				return c64_interp_step(e);
+			}
+			cached_pg = pg;
+		}
+		uint32_t word;
+		if (__builtin_expect(threaded, 0))
+			word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
+		else
+			memcpy(&word, (const void *)(bias + pc), sizeof(word));
+		if ((word & 0xffe0001fu) == 0xd4000001u) { /* SVC #imm16 */
+			e->context.pc.value = pc + 4u;
+			c64_report_view exit = c64_boundary(e, C64_EXIT_SYSCALL, retired + 1u);
+			exit.svc_immediate = (uint16_t)((word >> 5) & 0xffffu);
+			return c64_instruction_exit(exit, (c64_guest_pc){pc}, word);
+		}
+		c64_exit_kind kind = C64_EXIT_BLOCK;
+		if (c64_interp_fast_scalar(e, pc, word, &kind) ||
+			c64_interp_fast_fp(e, pc, word, &kind)) {
+			++retired;
+		} else {
+			if (!e->interp_cache) {
+				static_assert(alignof(struct c64_interp_cache) <= alignof(max_align_t));
+				e->interp_cache = calloc(1, sizeof(struct c64_interp_cache));
+				if (!e->interp_cache)
+					return c64_boundary(e, C64_EXIT_INTERNAL, retired);
+			}
+			uint64_t gen = gens ? (threaded ? __atomic_load_n(&gens[pg], __ATOMIC_ACQUIRE)
+											: gens[pg])
+								: c64_vm_page_generation(vm, pc);
+			c64_cached_instruction *slot =
+				&e->interp_cache->slots[(pc >> 2) & (C64_INTERP_CACHE_SLOTS - 1u)];
+			c64_report_view v = interp_step_with_slot(e, (c64_guest_pc){pc}, word, gen, slot);
+			retired += v.instructions;
+			if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+				v.instructions = retired;
+				return v;
+			}
+			kind = v.kind;
+			if (e->exited)
+				return c64_boundary(e, C64_EXIT_PROCESS, retired);
+			if (!vm->direct.mapping || !vm->direct.permissions)
+				return c64_boundary(e, kind, retired);
+			uint64_t cur_epoch = __atomic_load_n(&vm->mapping_epoch, __ATOMIC_ACQUIRE);
+			if (cur_epoch != map_epoch) {
+				map_epoch = cur_epoch;
+				ap = c64_vm_aperture(vm);
+				perms = vm->direct.permissions;
+				gens = vm->direct.generations;
+				bias = vm->direct.bias;
+				cached_pg = UINT64_MAX;
+			}
+			if (!check_thunks && vm->wall_clock &&
+				__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) > 0) {
+				check_thunks = true;
+				th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
+			}
+		}
+		if (kind == C64_EXIT_BRANCH && check_thunks &&
+			((word & 0x7c000000u) == 0x14000000u || (word & 0xff9ffc1fu) == 0xd61f0000u))
+			check_entry_thunk = true;
+	}
+	return c64_boundary(e, C64_EXIT_LIMIT, retired);
 }
 
 static bool interp_table_hit(const c64_chain_entry *table, uint64_t pc) {
@@ -299,7 +513,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 	uint64_t ap = c64_vm_aperture(vm);
 	const uint8_t *perms = vm->direct.permissions;
 	uintptr_t bias = vm->direct.bias;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	uint64_t entry_pc = e->context.pc.value;
 	uint64_t cached_pg = UINT64_MAX;
 	uint64_t retired = 0;
@@ -377,7 +591,10 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			cached_pg = pg;
 		}
 		uint32_t word;
-		memcpy(&word, (const void *)(bias + pc), sizeof(word));
+		if (__builtin_expect(threaded, 0))
+			word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
+		else
+			memcpy(&word, (const void *)(bias + pc), sizeof(word));
 		if ((word & 0xffe0001fu) == 0xd4000001u) { /* SVC #imm16 */
 			e->context.pc.value = pc + 4u;
 			c64_report_view exit = c64_boundary(e, C64_EXIT_SYSCALL, retired + 1u);
@@ -501,8 +718,7 @@ c64_report_view c64_interp_run_until(c64_engine *e, uint64_t stop_pc, unsigned m
 			}
 			cached_pg = pg;
 		}
-		uint32_t word;
-		memcpy(&word, (const void *)(bias + pc), sizeof(word));
+		uint32_t word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
 		c64_exit_kind kind = C64_EXIT_BLOCK;
 		if (!c64_interp_fast_scalar(e, pc, word, &kind)) {
 			c64_report_view v = e->interp_cache ? c64_interp_step(e)

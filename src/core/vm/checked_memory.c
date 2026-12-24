@@ -321,10 +321,20 @@ c64_status c64_vm_fetch(c64_vm *vm, uint64_t address, uint32_t *word, c64_fault 
 		as read_bytes without the variable-length probe and lock round trip. */
 	const unsigned mask = C64_PERM_READ | C64_PERM_EXEC;
 	if (vm && c64_vm_gate_held && !vm->remote && vm->direct.mapping && vm->direct.permissions &&
-		!(address & 3u) && address < c64_vm_aperture(vm) &&
-		(vm->direct.permissions[address / C64_PAGE_SIZE] & mask) == mask) {
-		*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
-		return C64_OK;
+		!(address & 3u) && address < c64_vm_aperture(vm)) {
+		bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
+		uint8_t perm = threaded
+							? __atomic_load_n(&vm->direct.permissions[address / C64_PAGE_SIZE],
+											__ATOMIC_ACQUIRE)
+							: vm->direct.permissions[address / C64_PAGE_SIZE];
+		if ((perm & mask) == mask) {
+			if (threaded)
+				*word = __atomic_load_n((const uint32_t *)(vm->direct.bias + address),
+										__ATOMIC_RELAXED);
+			else
+				*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
+			return C64_OK;
+		}
 	}
 	uint8_t bytes[4];
 	c64_status st = read_bytes(vm, address, bytes, sizeof(bytes), C64_ACCESS_FETCH, 4, fault);

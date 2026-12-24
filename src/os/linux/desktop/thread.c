@@ -878,7 +878,9 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 			key. Snapshot and detach the shared memfd in the child before
 			unblocking the parent via a close-on-exec sync pipe. */
 		bool direct = p->vm->direct.mapping != nullptr;
-		c64_va_mode va_mode = cur->engine->jit ? cur->engine->jit->va_mode : C64_VA_PORTABLE;
+		c64_va_mode va_mode = cur->engine->jit
+								? cur->engine->jit->va_mode
+								: (!c64_native_available() ? p->run.va_mode : C64_VA_PORTABLE);
 		uint64_t vfork_base_mut = __atomic_load_n(&p->vm->mutation, __ATOMIC_ACQUIRE);
 		if (direct && vfork_share_vm && !c64_direct_materialize_memfd(p->vm))
 			c64_direct_close(p->vm, true);

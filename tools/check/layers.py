@@ -172,7 +172,7 @@ def check_allowed_graph(rules):
 def main():
 	parser = argparse.ArgumentParser(description="CRaft64 architecture layer & SCC checker")
 	parser.add_argument("--build-dir", required=True, help="Build directory containing src/**/*.o")
-	parser.add_argument("--label", required=True, choices=("host", "rv64"))
+	parser.add_argument("--label", required=True, choices=("host", "rv64", "aarch64"))
 	parser.add_argument("--nm", default="nm", help="nm binary to inspect object files")
 	parser.add_argument("--report", type=Path, help="Optional JSON report output path")
 	parser.add_argument("--update-ratchet", action="store_true", help="Record current violations into arch-rules.json")

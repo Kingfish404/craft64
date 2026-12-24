@@ -817,7 +817,7 @@ static inline bool fast_ldst(c64_engine *e, c64_guest_context *c, uint64_t pc, u
 		*kind_out = C64_EXIT_BLOCK;
 		return true;
 	}
-	if (!__atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED)) {
+	if (!__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE)) {
 		if ((w & 0x3fbffc00u) == 0x089ffc00u) { /* LDAR / STLR */
 			unsigned size = w >> 30;
 			bool is_load = ((w >> 22) & 1u) != 0;

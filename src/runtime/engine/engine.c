@@ -186,7 +186,9 @@ c64_report_view c64_engine_run(c64_engine *e, c64_budget budget) {
 			break;
 		uint64_t remaining = budget.present ? budget.instructions - retired : UINT64_MAX;
 		c64_report_view exit =
-			e->jit && !e->exited ? c64_jit_dispatch(e, remaining, !budget.present) : c64_interp_step(e);
+			e->jit && !e->exited ? c64_jit_dispatch(e, remaining, !budget.present)
+			: !e->exited ? c64_interp_run(e, remaining)
+			: c64_interp_step(e);
 		retired += exit.instructions;
 		if (exit.kind != C64_EXIT_BLOCK && exit.kind != C64_EXIT_BRANCH) {
 			exit.instructions = retired;

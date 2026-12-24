@@ -470,7 +470,14 @@ void c64_test_vm(void) {
 	C64_CHECK(c64_aperture_bits_from_flags(C64_DIRECT_VA | C64_BIASED | C64_WIDE_APERTURE) == 36u);
 	C64_CHECK(c64_aperture_from_flags(C64_DIRECT_VA | C64_BIASED | C64_WIDE_APERTURE) ==
 				C64_MID_APERTURE_SIZE);
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define C64_VM_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define C64_VM_TEST_SANITIZED 1
+#endif
+#endif
+#if defined(__linux__) && !defined(C64_VM_TEST_SANITIZED)
 	{
 		const char *saved_env = getenv("CRAFT64_TEST_WIDE_VA");
 		char saved_buf[32] = {0};

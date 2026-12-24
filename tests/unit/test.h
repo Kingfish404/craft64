@@ -36,6 +36,7 @@ void c64_test_graphics(void);
 void c64_test_video(void);
 void c64_test_linux(void);
 void c64_test_interp_resolve(void);
+void c64_test_interp_fast(void);
 void c64_test_darwin(void);
 void c64_test_binfmt(void);
 void c64_test_elf_header(uint8_t *file, uint16_t type, uint64_t entry, uint16_t phnum);

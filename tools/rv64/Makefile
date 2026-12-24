@@ -22,7 +22,7 @@ run:
 	@"$(CRAFT64_BIN)" $(CRAFT64_ARGS) $(CRAFT64_INSTRUCTION_LIMIT_ARG) --rootfs "$(PACKAGE_ROOT)/rootfs" -- "$(GUEST)" $(GUEST_ARGS)
 install:
 	@install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBEXECDIR)" "$(DESTDIR)$(LIBDIR)" \
-		"$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)" "$(DESTDIR)$(BINFMTDIR)" \
+		"$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)" \
 		"$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(FISHCOMPDIR)"
 	@install -m755 "$(PACKAGE_ROOT)/bin/craft64" "$(PACKAGE_ROOT)/bin/craft64-static" \
 		"$(PACKAGE_ROOT)/bin/craft64-compiler-worker" "$(DESTDIR)$(BINDIR)/"
@@ -35,9 +35,12 @@ install:
 	@install -m644 "$(PACKAGE_ROOT)/share/zsh/site-functions/_craft64" "$(DESTDIR)$(ZSHCOMPDIR)/_craft64"
 	@install -m644 "$(PACKAGE_ROOT)/share/fish/completions/craft64.fish" "$(DESTDIR)$(FISHCOMPDIR)/craft64.fish"
 	@rm -rf "$(DESTDIR)$(DATADIR)/rootfs" && cp -a "$(PACKAGE_ROOT)/rootfs" "$(DESTDIR)$(DATADIR)/rootfs"
-	@sed 's|/usr/bin/craft64|$(BINDIR)/craft64|g' "$(PACKAGE_ROOT)/share/binfmt.d/craft64-aarch64.conf" \
-		> "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
-	@chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
+	@if [ -f "$(PACKAGE_ROOT)/share/binfmt.d/craft64-aarch64.conf" ] && [ "$$(uname -m)" != "aarch64" ]; then \
+		install -d "$(DESTDIR)$(BINFMTDIR)"; \
+		sed 's|/usr/bin/craft64|$(BINDIR)/craft64|g' "$(PACKAGE_ROOT)/share/binfmt.d/craft64-aarch64.conf" \
+			> "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"; \
+		chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"; \
+	fi
 	@echo "Installed craft64 to $(DESTDIR)$(PREFIX)"
 uninstall:
 	@rm -f "$(DESTDIR)$(BINDIR)/craft64" "$(DESTDIR)$(BINDIR)/craft64-static" \
@@ -49,6 +52,10 @@ uninstall:
 		"$(DESTDIR)$(LIBDIR)/libcraft64.a" "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
 	@rm -rf "$(DESTDIR)$(INCLUDEDIR)/craft64" "$(DESTDIR)$(DATADIR)/rootfs"
 install-binfmt:
+	@if [ "$$(uname -m)" = "aarch64" ] && [ "$${FORCE_BINFMT:-0}" != "1" ]; then \
+		echo "Refusing to register AArch64 ELF binfmt_misc on an AArch64 host (set FORCE_BINFMT=1 to override)." >&2; \
+		exit 1; \
+	fi
 	@"$(PACKAGE_ROOT)/bin/craft64" binfmt register --interpreter "$(BINDIR)/craft64" --flags POCF --systemd
 uninstall-binfmt:
 	@"$(PACKAGE_ROOT)/bin/craft64" binfmt unregister --systemd

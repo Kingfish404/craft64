@@ -56,10 +56,11 @@ static bool copy_fd_range(int src_fd, int dst_fd, uint64_t off, size_t len) {
 }
 
 static void restore_parent_alias(c64_direct_va *d, uint64_t ap) {
-	if (!d->alias || d->fd < 0)
+	d->alias = nullptr;
+	if (d->fd < 0)
 		return;
-	void *p = mmap(d->alias, (size_t)ap, PROT_READ | PROT_WRITE,
-					MAP_SHARED | MAP_NORESERVE | MAP_FIXED, d->fd, 0);
+	void *p = mmap(nullptr, (size_t)ap, PROT_READ | PROT_WRITE,
+					MAP_SHARED | MAP_NORESERVE, d->fd, 0);
 	if (p != MAP_FAILED) {
 #ifdef MADV_DONTDUMP
 		(void)madvise(p, (size_t)ap, MADV_DONTDUMP);
@@ -67,6 +68,7 @@ static void restore_parent_alias(c64_direct_va *d, uint64_t ap) {
 #ifdef MADV_DONTFORK
 		(void)madvise(p, (size_t)ap, MADV_DONTFORK);
 #endif
+		d->alias = p;
 	}
 }
 
@@ -121,11 +123,17 @@ bool c64_direct_materialize_memfd(c64_vm *vm) {
 
 bool c64_direct_vfork_child(c64_vm *vm) {
 	c64_direct_va *d = &vm->direct;
-	if (!d->mapping || d->fd < 0 || !d->alias)
+	if (!d->mapping || d->fd < 0 || !d->alias) {
+		d->alias = nullptr;
 		return false;
+	}
 	const uint64_t ap = c64_vm_aperture(vm);
-	void *p = mmap(d->alias, (size_t)ap, PROT_READ | PROT_WRITE,
-					MAP_SHARED | MAP_NORESERVE | MAP_FIXED, d->fd, 0);
+	/* d->alias was MADV_DONTFORK in the parent, so the kernel unmapped that
+		range across fork() and post-fork handlers (e.g. TSan BackgroundThread)
+		may place new VMAs inside it. Map at a fresh address without MAP_FIXED. */
+	d->alias = nullptr;
+	void *p = mmap(nullptr, (size_t)ap, PROT_READ | PROT_WRITE,
+					MAP_SHARED | MAP_NORESERVE, d->fd, 0);
 	if (p == MAP_FAILED)
 		return false;
 #ifdef MADV_DONTDUMP
@@ -152,10 +160,16 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 		++vm->hi_tlb_epoch;
 		return true;
 	}
-	if (d->fd < 0 || !d->alias)
+	if (d->fd < 0 || !d->alias) {
+		d->alias = nullptr;
 		return false;
+	}
 	const uint64_t ap = c64_vm_aperture(vm);
 	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
+	/* d->alias was MADV_DONTFORK in the parent; clear the stale pointer before
+		any failure path and allocate the child alias without MAP_FIXED so we
+		never clobber VMAs created by post-fork runtime handlers. */
+	d->alias = nullptr;
 	int new_fd = memfd_create("craft64-data", MFD_CLOEXEC);
 	if (new_fd < 0) {
 		restore_parent_alias(d, ap);
@@ -166,8 +180,8 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 		restore_parent_alias(d, ap);
 		return false;
 	}
-	void *new_alias = mmap(d->alias, (size_t)ap, PROT_READ | PROT_WRITE,
-							MAP_SHARED | MAP_NORESERVE | MAP_FIXED, new_fd, 0);
+	void *new_alias = mmap(nullptr, (size_t)ap, PROT_READ | PROT_WRITE,
+							MAP_SHARED | MAP_NORESERVE, new_fd, 0);
 	if (new_alias == MAP_FAILED) {
 		close(new_fd);
 		restore_parent_alias(d, ap);
@@ -207,6 +221,7 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 					memcpy((uint8_t *)new_alias + pos, (const void *)(d->bias + pos),
 							(size_t)(run_end - pos));
 				} else if (!copy_fd_range(d->fd, new_fd, pos, (size_t)(run_end - pos))) {
+					munmap(new_alias, (size_t)ap);
 					close(new_fd);
 					restore_parent_alias(d, ap);
 					return false;
@@ -239,6 +254,7 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 					memcpy((uint8_t *)new_alias + chunk_start,
 							(const void *)(d->bias + chunk_start), clen);
 				} else if (!copy_fd_range(d->fd, new_fd, chunk_start, clen)) {
+					munmap(new_alias, (size_t)ap);
 					close(new_fd);
 					restore_parent_alias(d, ap);
 					return false;
@@ -250,6 +266,7 @@ bool c64_direct_fork_child(c64_vm *vm, c64_fork_copy *copy) {
 		}
 		if (mmap((void *)(d->bias + addr), run_bytes, prot, MAP_SHARED | MAP_FIXED, new_fd,
 				(off_t)addr) == MAP_FAILED) {
+			munmap(new_alias, (size_t)ap);
 			close(new_fd);
 			restore_parent_alias(d, ap);
 			return false;

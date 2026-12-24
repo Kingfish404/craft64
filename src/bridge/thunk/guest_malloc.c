@@ -764,7 +764,7 @@ static inline uint64_t gm_dispatch_unlocked(c64_native_frame *f, c64_vm *vm, c64
 [[gnu::noinline]] uint64_t c64_thunk_dispatch_gmalloc(c64_native_frame *f, c64_vm *vm,
 													uint64_t x0, uint64_t x1, uint64_t x2,
 													uint64_t kind) {
-	c64_gmalloc *gm = __atomic_load_n(&vm->gmalloc, __ATOMIC_RELAXED);
+	c64_gmalloc *gm = __atomic_load_n(&vm->gmalloc, __ATOMIC_ACQUIRE);
 	if (__builtin_expect(!gm, 0))
 		return gm_ensure_and_dispatch(f, vm, x0, x1, x2, kind);
 	if (__builtin_expect(f->bias != 0, 0))
@@ -792,7 +792,7 @@ static inline uint64_t gm_dispatch_unlocked(c64_native_frame *f, c64_vm *vm, c64
 			}
 		}
 	}
-	if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_RELAXED), 0))
+	if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE), 0))
 		return gm_dispatch_threaded(f, vm, gm, cache, x0, x1, x2, kind);
 	return gm_dispatch_unlocked(f, vm, gm, cache, x0, x1, x2, kind);
 }

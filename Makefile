@@ -29,6 +29,33 @@ RV64_AR ?= $(CROSS_COMPILE)ar
 RV64_NM ?= $(CROSS_COMPILE)nm
 RV64_LTO_AR := $(shell command -v $(CROSS_COMPILE)gcc-ar >/dev/null 2>&1 && echo $(CROSS_COMPILE)gcc-ar || echo $(RV64_AR))
 RV64_CFLAGS ?= -march=rv64gc -mabi=lp64d
+AARCH64_CROSS_COMPILE ?= aarch64-linux-gnu-
+ifeq ($(origin AARCH64_HOST_CC),undefined)
+ifeq ($(shell uname -m),aarch64)
+AARCH64_HOST_CC := $(CC)
+else
+AARCH64_HOST_CC := $(call c23_compiler,$(AARCH64_CROSS_COMPILE)gcc $(AARCH64_CROSS_COMPILE)gcc-16 $(AARCH64_CROSS_COMPILE)gcc-15 $(AARCH64_CROSS_COMPILE)gcc-14)
+endif
+endif
+AARCH64_HOST_AR ?= $(if $(filter aarch64,$(shell uname -m)),$(AR),$(AARCH64_CROSS_COMPILE)ar)
+AARCH64_HOST_NM ?= $(if $(filter aarch64,$(shell uname -m)),nm,$(AARCH64_CROSS_COMPILE)nm)
+aarch64_host_is_clang := $(findstring clang,$(shell $(AARCH64_HOST_CC) --version 2>/dev/null))
+AARCH64_HOST_LTO_AR := $(if $(aarch64_host_is_clang),$(shell $(AARCH64_HOST_CC) -print-prog-name=llvm-ar),$(shell command -v $(if $(filter aarch64,$(shell uname -m)),gcc-ar,$(AARCH64_CROSS_COMPILE)gcc-ar) >/dev/null 2>&1 && echo $(if $(filter aarch64,$(shell uname -m)),gcc-ar,$(AARCH64_CROSS_COMPILE)gcc-ar) || echo $(AARCH64_HOST_AR)))
+AARCH64_HOST_CFLAGS ?= -march=armv8-a
+AARCH64_RUN = $(QEMU_AARCH64) -L $(AARCH64_SYSROOT)
+X86_64_CROSS_COMPILE ?= x86_64-linux-gnu-
+ifeq ($(origin X86_64_CC),undefined)
+ifeq ($(shell uname -m),x86_64)
+X86_64_CC := $(CC)
+else
+X86_64_CC := $(call c23_compiler,$(X86_64_CROSS_COMPILE)gcc $(X86_64_CROSS_COMPILE)gcc-16 $(X86_64_CROSS_COMPILE)gcc-15 $(X86_64_CROSS_COMPILE)gcc-14)
+endif
+endif
+X86_64_AR ?= $(if $(filter x86_64,$(shell uname -m)),$(AR),$(X86_64_CROSS_COMPILE)ar)
+X86_64_NM ?= $(if $(filter x86_64,$(shell uname -m)),nm,$(X86_64_CROSS_COMPILE)nm)
+x86_64_is_clang := $(findstring clang,$(shell $(X86_64_CC) --version 2>/dev/null))
+X86_64_LTO_AR := $(if $(x86_64_is_clang),$(shell $(X86_64_CC) -print-prog-name=llvm-ar),$(shell command -v $(if $(filter x86_64,$(shell uname -m)),gcc-ar,$(X86_64_CROSS_COMPILE)gcc-ar) >/dev/null 2>&1 && echo $(if $(filter x86_64,$(shell uname -m)),gcc-ar,$(X86_64_CROSS_COMPILE)gcc-ar) || echo $(X86_64_AR)))
+X86_64_CFLAGS ?= -march=x86-64
 QEMU_RISCV64 ?= qemu-riscv64
 QEMU_CPU ?= sifive-u54
 QEMU_RVA22_CPU ?= rv64,zba=true,zbb=true,zbs=true
@@ -126,7 +153,7 @@ LDLIBS += -lm -ldl $(THREAD_FLAGS)
 
 $(BUILD_DIR)/src/isa/aarch64/exec/fp.o: COMMON += -fno-fast-math -frounding-math -ffp-contract=off
 
-.PHONY: all check unit run-tests sanitize release tsan cross-build rv64-test clean doc-check rv64-install rv64-pgo install install-files uninstall install-binfmt uninstall-binfmt arch-check-host arch-check-rv64
+.PHONY: all check unit run-tests sanitize release tsan cross-build aarch64-build rv64-test aarch64-test clean doc-check rv64-install rv64-pgo install install-files uninstall install-binfmt uninstall-binfmt arch-check-host arch-check-rv64 arch-check-aarch64
 
 ##@ Build
 all: $(LIB) $(CLI) $(WORKER) ## Build the library, launcher and compiler worker
@@ -168,6 +195,10 @@ cross-build: ## Cross-compile RV64GC library, CLI, worker and unit tests
 	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/rv64 CC="$(RV64_CC)" AR="$(RV64_AR)" \
 		ARCH_FLAGS="$(RV64_CFLAGS)" all unit
 
+aarch64-build: ## Cross-compile AArch64 host library, CLI, worker and unit tests
+	@$(MAKE) --no-print-directory BUILD_DIR=$(BUILD_ROOT)/aarch64 CC="$(AARCH64_HOST_CC)" AR="$(AARCH64_HOST_AR)" \
+		ARCH_FLAGS="$(AARCH64_HOST_CFLAGS)" all unit
+
 ##@ Test & Verification
 arch-check-host: all ## Check host architecture layers, SCCs and worker symbol closure
 	@python3 -B tools/check/layers.py --build-dir "$(BUILD_DIR)" --label host --check-physical-zero
@@ -176,6 +207,10 @@ arch-check-host: all ## Check host architecture layers, SCCs and worker symbol c
 arch-check-rv64: cross-build ## Check RV64 architecture layers, SCCs and worker symbol closure
 	@python3 -B tools/check/layers.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)" --check-physical-zero
 	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/rv64" --label rv64 --nm "$(RV64_NM)"
+
+arch-check-aarch64: aarch64-build ## Check AArch64 host architecture layers, SCCs and worker symbol closure
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_ROOT)/aarch64" --label aarch64 --nm "$(AARCH64_HOST_NM)" --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/aarch64" --label aarch64 --nm "$(AARCH64_HOST_NM)"
 
 check: run-tests ## Run host unit, CLI, transport, corpus and name checks
 	@./tests/oracle/check-corpus.sh
@@ -240,6 +275,17 @@ rv64-desktop-test: cross-build ## Verify --desktop runtime under RV64GC and RVA2
 			sh tests/integration/desktop.sh "$(BUILD_ROOT)/rv64/craft64" \
 			$(QEMU_RISCV64) -L $(QEMU_LD_PREFIX) -cpu $(QEMU_VECTOR_CPU),vlen=$$vl; done
 
+aarch64-test: aarch64-build $(TEST) ## Execute AArch64 host unit/CLI suites and architecture checks
+	@echo "Testing AArch64 host build via $(AARCH64_RUN)"
+	@$(AARCH64_RUN) $(BUILD_ROOT)/aarch64/unit-tests
+	@sh tests/cli.sh $(BUILD_ROOT)/aarch64/craft64 $(AARCH64_RUN)
+	@$(TEST) --registry > $(BUILD_DIR)/registry.tsv
+	@$(AARCH64_RUN) $(BUILD_ROOT)/aarch64/unit-tests --registry > $(BUILD_ROOT)/aarch64/registry.tsv
+	@cmp $(BUILD_DIR)/registry.tsv $(BUILD_ROOT)/aarch64/registry.tsv
+	@echo "Host and AArch64 registry observations match (73 scalar IDs)"
+	@python3 -B tools/check/layers.py --build-dir "$(BUILD_ROOT)/aarch64" --label aarch64 --nm "$(AARCH64_HOST_NM)" --check-physical-zero
+	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/aarch64" --label aarch64 --nm "$(AARCH64_HOST_NM)"
+
 doc-check: all unit cross-build package ## Check local links and execute documented examples
 	@python3 -B tools/check/apps.py
 	@BUILD_ROOT="$(abspath $(BUILD_ROOT))" HOST_CLI="$(abspath $(CLI))" \
@@ -284,9 +330,12 @@ install-files: all
 		-e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' -e 's|@VERSION@|$(CRAFT64_VERSION)|g' \
 		packaging/craft64.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
 	@chmod 644 "$(DESTDIR)$(PKGCONFIGDIR)/craft64.pc"
-	@sed 's|/usr/bin/craft64|$(BINDIR)/craft64|g' packaging/binfmt/craft64-aarch64.conf \
-		> "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
-	@chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"
+	@if [ "$$(uname -m)" != "aarch64" ]; then \
+		install -d "$(DESTDIR)$(BINFMTDIR)"; \
+		sed 's|/usr/bin/craft64|$(BINDIR)/craft64|g' packaging/binfmt/craft64-aarch64.conf \
+			> "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"; \
+		chmod 644 "$(DESTDIR)$(BINFMTDIR)/craft64-aarch64.conf"; \
+	fi
 	@echo "Installed craft64 $(CRAFT64_VERSION) to $(DESTDIR)$(PREFIX)"
 
 uninstall: ## Remove installed binaries, headers, pkg-config and binfmt.d

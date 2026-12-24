@@ -1143,6 +1143,14 @@ c64_status c64_vm_madvise_fast(c64_vm *vm, c64_guest_range range, bool advisory_
 	return C64_OK;
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define C64_TSAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define C64_TSAN_ENABLED 1
+#endif
+#endif
+
 c64_status c64_vm_protect_fast(c64_vm *vm, c64_guest_range range, unsigned perm) {
 #ifdef C64_TSAN_ENABLED
 	(void)vm;

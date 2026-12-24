@@ -386,6 +386,13 @@
 			"max_domain_scc": 0,
 			"allowed_logical_violations": [],
 			"strict_worker": true
+		},
+		"aarch64": {
+			"max_physical_scc": 0,
+			"max_logical_scc": 0,
+			"max_domain_scc": 0,
+			"allowed_logical_violations": [],
+			"strict_worker": true
 		}
 	}
 }

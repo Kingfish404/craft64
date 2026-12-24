@@ -31,7 +31,7 @@ def map_logical(rel_path, rules):
 def main():
 	parser = argparse.ArgumentParser(description="Verify worker object closure and symbol boundaries")
 	parser.add_argument("--build-dir", required=True, help="Build directory containing src/**/*.o")
-	parser.add_argument("--label", required=True, choices=("host", "rv64"))
+	parser.add_argument("--label", required=True, choices=("host", "rv64", "aarch64"))
 	parser.add_argument("--nm", default="nm", help="nm binary to inspect objects")
 	parser.add_argument("--worker-objs", nargs="*", help="Explicit worker object list when checking standalone link")
 	parser.add_argument("--strict-worker", action="store_true", help="Fail if any forbidden module appears in worker closure")

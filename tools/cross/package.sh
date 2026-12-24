@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Assemble end-user RV64 Linux release archives (default) or developer offline
-# qualification/benchmark kits (--devkit / PACKAGE_KIND=devkit).
+# Assemble end-user multi-arch Linux release archives (rv64gc, rva22, rva23, x86_64, aarch64)
+# or developer offline RV64 qualification/benchmark kits (--devkit / PACKAGE_KIND=devkit).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$PWD
@@ -11,17 +11,25 @@ if [[ ${1:-} == --devkit ]]; then
 fi
 build=${BUILD_ROOT:?}
 out=${PACKAGE_DIR:?}
+if [[ $kind == devkit ]]; then
+	tiers=${PACKAGE_TIERS:-rv64gc rva22 rva23}
+else
+	tiers=${PACKAGE_TIERS:-rv64gc rva22 rva23 x86_64 aarch64}
+fi
+has_rv64=0
+for tier in $tiers; do
+	case "$tier" in
+		rv64gc|rva22|rva23) has_rv64=1 ;;
+	esac
+done
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 common="$stage/common"
 
-install -d "$common"/{rootfs,host/lib,tools/rv64,lib,include/craft64,share/binfmt.d,share/binfmts,share/craft64,share/bash-completion/completions,share/zsh/site-functions,share/fish/completions,notices}
+install -d "$common"/{rootfs,lib,include/craft64,share/craft64,share/bash-completion/completions,share/zsh/site-functions,share/fish/completions,notices}
 install -m644 LICENSE "$common"
-install tools/rv64/detect-isa.sh "$common/tools/rv64"
 install -m644 include/craft64/*.h "$common/include/craft64/"
-install -m644 packaging/binfmt/craft64-aarch64.conf "$common/share/binfmt.d/"
-install -m644 packaging/binfmt/craft64-aarch64.binfmt "$common/share/binfmts/craft64-aarch64"
 install -m644 app/schema.json "$common/share/craft64/app-schema.json"
 install -m644 tools/app/craft64_app_pkg.py "$common/share/craft64/craft64_app_pkg.py"
 install -m644 tools/completions/craft64.bash "$common/share/bash-completion/completions/craft64"
@@ -35,18 +43,25 @@ else
 	tools/cross/rootfs.sh --release "$rootfs_src" "$common/rootfs"
 fi
 
-for soname in ld-linux-riscv64-lp64d.so.1 libc.so.6 libm.so.6; do
-	install "$RV64_SYSROOT/lib/$soname" "$common/host/lib/"
-done
-
-for spec in arm64 riscv64; do
-	cp "/usr/share/doc/libc6-$spec-cross/copyright" "$common/notices/glibc-$spec"
-	dpkg-query -W -f='${Package}\t${Version}\n' "libc6-$spec-cross" >> "$common/SYSROOT-PACKAGES"
-done
-dpkg-query -W -f='${Package}\t${Version}\n' libgcc-s1-arm64-cross libstdc++6-arm64-cross >> "$common/SYSROOT-PACKAGES"
+cp /usr/share/doc/libc6-arm64-cross/copyright "$common/notices/glibc-arm64"
+dpkg-query -W -f='${Package}\t${Version}\n' libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross >> "$common/SYSROOT-PACKAGES"
 install -m644 /usr/share/common-licenses/{LGPL-2.1,GPL-2,GPL-3} "$common/notices"
+gcc_copyright=/usr/share/doc/libgcc-s1-arm64-cross/copyright
+if [[ $has_rv64 == 1 && -f /usr/share/doc/libgcc-s1-riscv64-cross/copyright ]]; then
+	gcc_copyright=/usr/share/doc/libgcc-s1-riscv64-cross/copyright
+fi
 awk '/^GCC RUNTIME LIBRARY EXCEPTION$/{p=1} /^libquadmath\//{p=0} p' \
-	/usr/share/doc/libgcc-s1-riscv64-cross/copyright > "$common/notices/GCC-runtime"
+	"$gcc_copyright" > "$common/notices/GCC-runtime"
+
+if [[ $has_rv64 == 1 ]]; then
+	rv64_extra="$stage/rv64-extra"
+	install -d "$rv64_extra"/{host/lib,tools/rv64,notices}
+	install tools/rv64/detect-isa.sh "$rv64_extra/tools/rv64"
+	for soname in ld-linux-riscv64-lp64d.so.1 libc.so.6 libm.so.6; do
+		install "$RV64_SYSROOT/lib/$soname" "$rv64_extra/host/lib/"
+	done
+	cp /usr/share/doc/libc6-riscv64-cross/copyright "$rv64_extra/notices/glibc-riscv64"
+fi
 
 if [[ $kind == devkit ]]; then
 	install -d "$common"/{fixtures,neon,tests/integration,tests/bench,source/craft64}
@@ -119,7 +134,74 @@ digests and source locations are in SOURCES.tsv.
 GUIDE
 else
 	install -m644 tools/rv64/Makefile "$common/Makefile"
-	cat > "$common/README.txt" <<'GUIDE'
+fi
+
+version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
+calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
+abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/core/abi/versions.h)
+source_id=$(find include src mk Makefile -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+for tier in $tiers; do
+	case "$tier" in
+		rv64gc)
+			obj="$build/release-rv64gc"
+			flags=$RV64_CFLAGS
+			host_arch=riscv64
+			tier_cc=$RV64_CC
+			with_binfmt=1
+			;;
+		rva22)
+			obj="$build/release-rva22"
+			flags=$RVA22_CFLAGS
+			host_arch=riscv64
+			tier_cc=$RV64_CC
+			with_binfmt=1
+			;;
+		rva23)
+			obj="$build/release-rva23"
+			flags=$RVA23_CFLAGS
+			host_arch=riscv64
+			tier_cc=$RV64_CC
+			with_binfmt=1
+			;;
+		x86_64)
+			obj="$build/release-x86_64"
+			flags=${X86_64_CFLAGS:-}
+			host_arch=x86_64
+			tier_cc=${X86_64_CC:-cc}
+			with_binfmt=1
+			;;
+		aarch64)
+			obj="$build/release-aarch64"
+			flags=${AARCH64_HOST_CFLAGS:-}
+			host_arch=aarch64
+			tier_cc=${AARCH64_HOST_CC:-aarch64-linux-gnu-gcc}
+			with_binfmt=0
+			;;
+		*)
+			printf 'Unknown package tier: %s\n' "$tier" >&2
+			exit 2
+			;;
+	esac
+	if [[ $kind == devkit ]]; then
+		name="craft64-$version-devkit-$tier"
+	else
+		name="craft64-$version-$tier"
+	fi
+	pkg="$stage/$name"
+	cp -a "$common" "$pkg"
+	if [[ $host_arch == riscv64 ]]; then
+		cp -a "$rv64_extra"/. "$pkg/"
+		dpkg-query -W -f='${Package}\t${Version}\n' libc6-riscv64-cross >> "$pkg/SYSROOT-PACKAGES"
+	fi
+	if [[ $with_binfmt == 1 ]]; then
+		install -d "$pkg/share/binfmt.d" "$pkg/share/binfmts"
+		install -m644 packaging/binfmt/craft64-aarch64.conf "$pkg/share/binfmt.d/"
+		install -m644 packaging/binfmt/craft64-aarch64.binfmt "$pkg/share/binfmts/craft64-aarch64"
+	fi
+	if [[ $kind != devkit ]]; then
+		case "$host_arch" in
+			riscv64)
+				cat > "$pkg/README.txt" <<'GUIDE'
 craft64 runtime release for RV64 Linux
 
 Run make verify from this directory to validate SHA256SUMS, then install with:
@@ -134,39 +216,65 @@ handles out-of-process compilation. lib/ and include/craft64/ contain the static
 library and public C headers. Developer test suites and benchmarks are distributed
 separately from end-user runtime releases.
 GUIDE
-fi
+				;;
+			x86_64)
+				cat > "$pkg/README.txt" <<'GUIDE'
+craft64 runtime release for x86-64 Linux
 
-version=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
-calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' include/craft64/version.h)
-abi=$(awk '/C64_NATIVE_ABI =/ {gsub(/,/,"",$3); print $3}' src/core/abi/versions.h)
-source_id=$(find include src mk Makefile -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
-for tier in rv64gc rva22 rva23; do
-	case "$tier" in
-		rv64gc) obj="$build/release-rv64gc"; flags=$RV64_CFLAGS ;;
-		rva22)  obj="$build/release-rva22";  flags=$RVA22_CFLAGS ;;
-		rva23)  obj="$build/release-rva23";  flags=$RVA23_CFLAGS ;;
-	esac
-	if [[ $kind == devkit ]]; then
-		name="craft64-$version-devkit-$tier"
-	else
-		name="craft64-$version-$tier"
+Run make verify from this directory to validate SHA256SUMS, then install with:
+  sudo make install PREFIX=/usr
+  sudo make install-binfmt PREFIX=/usr
+
+Or run a dynamic AArch64 binary directly with the bundled runtime rootfs:
+  bin/craft64 --rootfs rootfs -- /path/to/aarch64-binary
+
+bin/craft64-static provides a statically linked launcher; bin/craft64-compiler-worker
+handles out-of-process compilation. lib/ and include/craft64/ contain the static SDK
+library and public C headers.
+GUIDE
+				;;
+			aarch64)
+				cat > "$pkg/README.txt" <<'GUIDE'
+craft64 runtime release for AArch64 Linux
+
+Run make verify from this directory to validate SHA256SUMS, then install with:
+  sudo make install PREFIX=/usr
+
+Run an AArch64 Linux, Android, or Darwin binary under craft64 directly:
+  bin/craft64 --rootfs rootfs -- /path/to/aarch64-binary
+
+Note: binfmt_misc auto-registration is intentionally omitted on AArch64 hosts so
+native host AArch64 binaries are not intercepted. bin/craft64-static provides a
+statically linked launcher; lib/ and include/craft64/ contain the static SDK
+library and public C headers.
+GUIDE
+				;;
+		esac
 	fi
-	pkg="$stage/$name"
-	cp -a "$common" "$pkg"
 	mkdir -p "$pkg/bin" "$pkg/libexec/craft64"
 	install "$obj"/{craft64,craft64-static,craft64-compiler-worker} "$pkg/bin/"
 	install -m755 tools/app/craft64-app "$pkg/libexec/craft64/craft64-app"
 	install -m644 "$obj/libcraft64.a" "$obj"/src/cli/{main,options,paths,subcmd,binfmt_cmd,shell_cmd,profile_ini}.o "$pkg/lib/"
 	{
-		printf 'version=%s\ncalver=%s\nkind=%s\ntier=%s\ncodegen_abi=%s\nflags=%s %s\n' "$version" "$calver" "$kind" "$tier" "$abi" "$RELEASE_FLAGS" "$flags"
+		printf 'version=%s\ncalver=%s\nkind=%s\ntier=%s\nhost_arch=%s\ncodegen_abi=%s\nflags=%s %s\n' \
+			"$version" "$calver" "$kind" "$tier" "$host_arch" "$abi" "$RELEASE_FLAGS" "$flags"
 		if [[ $kind == devkit ]]; then
 			printf 'embench_gsf=%s\n' "$EMBENCH_GSF"
 			printf 'aarch64_cc=%s\n' "$($AARCH64_CC --version | sed -n '1p')"
 		fi
-		printf 'rv64_cc=%s\n' "$($RV64_CC --version | sed -n '1p')"
+		case "$host_arch" in
+			riscv64) printf 'rv64_cc=%s\n' "$($tier_cc --version | sed -n '1p')" ;;
+			x86_64)  printf 'x86_64_cc=%s\n' "$($tier_cc --version | sed -n '1p')" ;;
+			aarch64) printf 'aarch64_host_cc=%s\n' "$($tier_cc --version | sed -n '1p')" ;;
+		esac
 		printf 'source_sha256=%s\n' "${source_id%% *}"
-		(cd "$pkg" && sha256sum host/lib/* rootfs/usr/aarch64-linux-gnu/lib/*)
-		readelf -A "$pkg/bin/craft64" | sed -n 's/^ *Tag_RISCV_arch: /elf_arch=/p'
+		if [[ $host_arch == riscv64 ]]; then
+			(cd "$pkg" && sha256sum host/lib/* rootfs/usr/aarch64-linux-gnu/lib/*)
+			readelf -A "$pkg/bin/craft64" | sed -n 's/^ *Tag_RISCV_arch: /elf_arch=/p'
+		else
+			(cd "$pkg" && sha256sum rootfs/usr/aarch64-linux-gnu/lib/*)
+			readelf -h "$pkg/bin/craft64" | sed -n 's/^ *Machine: */elf_machine=/p'
+		fi
 	} > "$pkg/BUILD-INFO"
 	(cd "$pkg" && find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 	tar --sort=name --format=gnu --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" |

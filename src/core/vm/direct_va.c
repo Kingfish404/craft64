@@ -143,8 +143,16 @@ static bool low_hole(void) {
 	return low_hole_cached;
 }
 
-static void probe_wide_va(void) {
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define C64_DIRECT_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define C64_DIRECT_SANITIZED 1
+#endif
+#endif
+
+static void probe_wide_va(void) {
+#ifdef C64_DIRECT_SANITIZED
 	wide_va_supported_cached = false;
 #else
 	/* Probe whether user VA reaches at least 47-bit (sv48 / x86_64) without
@@ -185,7 +193,7 @@ static bool want_wide_aperture(const c64_vm *vm) {
 }
 
 static bool want_mid_aperture(const c64_vm *vm) {
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#ifdef C64_DIRECT_SANITIZED
 	(void)vm;
 	return false;
 #else

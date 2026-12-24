@@ -101,8 +101,8 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
-      - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 cross-test
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
+      - run: make -j4 oracle && make -j4 cross-build && make -j4 rv64-test && make -j4 aarch64-test && make -j4 cross-test
       - run: |
           make -j4 desktop-test && make -j4 rv64-desktop-test
           make -j4 concurrency-test

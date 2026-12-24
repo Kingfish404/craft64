@@ -134,7 +134,13 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	if (run->engine == C64_ENGINE_INTERP || !c64_native_available()) {
 		c64_jit_destroy(e->jit);
 		e->jit = nullptr;
-		c64_direct_close(e->vm, true);
+		if (!c64_native_available() && run->va_mode != C64_VA_PORTABLE && !e->vm->remote) {
+			if (run->desktop)
+				e->vm->prefer_wide_aperture = true;
+			c64_direct_open(e->vm, run->va_mode);
+		} else {
+			c64_direct_close(e->vm, true);
+		}
 		return C64_OK;
 	}
 	c64_jit *j = calloc(1, sizeof(*j));

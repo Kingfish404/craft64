@@ -406,6 +406,10 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 		} else {
 			c64_chain_sync(cur->engine);
 		}
+	} else if (!c64_native_available() && p->run.va_mode != C64_VA_PORTABLE && !new_vm->remote) {
+		if (p->desktop)
+			new_vm->prefer_wide_aperture = true;
+		c64_direct_open(new_vm, p->run.va_mode);
 	}
 	if (timing) {
 		uint64_t ready = c64_monotonic_ns();

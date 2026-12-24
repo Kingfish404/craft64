@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
 #endif
 		c64_test_linux();
 		c64_test_interp_resolve();
+		c64_test_interp_fast();
 #if !defined(C64_ENABLE_DARWIN) || C64_ENABLE_DARWIN
 		c64_test_darwin();
 #endif

@@ -792,17 +792,26 @@ static void rootfs_cross_host_symlink_discovery(void) {
 	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
 	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
 
+	/* On x86-64/RV64 hosts '/' has no AArch64 system loader so binfmt must pick desktop-rootfs;
+		on native AArch64 Linux (or an AArch64 sysroot/container) '/' legitimately provides it. */
+	int host_root_fd = c64_root_open("/");
+	bool host_has_aarch64_ld =
+		(host_root_fd >= 0 && c64_root_has_aarch64_dyn(host_root_fd, "/lib/ld-linux-aarch64.so.1", true));
+	if (host_root_fd >= 0)
+		close(host_root_fd);
+	const char *expected_binfmt_rfs = host_has_aarch64_ld ? "/" : rfs;
+
 	/* 3. binfmt default mode (desktop=true): picks desktop-rootfs (never bogus '/'). */
 	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
 	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
-	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, expected_binfmt_rfs) == 0);
 
-	/* 4. Homebrew standalone host AArch64 loader: must pick desktop-rootfs (valid system loader), NOT '/'. */
+	/* 4. Homebrew standalone host AArch64 loader: must pick desktop-rootfs (valid system loader), NOT bogus '/'. */
 	C64_REQUIRE(unlink(brew_ld) == 0);
 	write_minimal_elf_dyn(brew_ld, 183u);
 	opts = (c64_cli_options){.binfmt_active = true, .run = {.desktop = true}};
 	C64_CHECK(c64_cli_default_rootfs_for(&opts, "/nonexistent/craft64", &probe));
-	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, rfs) == 0);
+	C64_CHECK(opts.image.rootfs != nullptr && strcmp(opts.image.rootfs, expected_binfmt_rfs) == 0);
 
 	/* 5. Homebrew standalone wrong-arch (RISC-V) host loader: must fail with ENOEXEC. */
 	write_minimal_elf_dyn(brew_ld, 243u);

@@ -10,6 +10,7 @@ void c64_interp_set_fp_caps(bool rvv, bool zvfh);
 void c64_interp_cache_destroy(struct c64_interp_cache *cache);
 void c64_interp_cache_reset(struct c64_interp_cache *cache);
 c64_report_view c64_interp_step(c64_engine *e);
+c64_report_view c64_interp_run(c64_engine *e, uint64_t limit);
 c64_report_view c64_interp_run_cold(c64_engine *e, unsigned max_steps);
 c64_report_view c64_interp_run_cold_ex(c64_engine *e, unsigned max_steps,
 									const c64_chain_entry *table);

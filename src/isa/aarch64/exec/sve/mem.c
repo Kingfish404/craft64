@@ -85,6 +85,8 @@ static bool sve_write_fast(c64_vm *vm, uint64_t addr, const uint8_t *src, size_t
 }
 
 static uint64_t sve_load_elem(const uint8_t *buf, unsigned msz, bool sign_ext) {
+	if (msz > 8u)
+		msz = 8u;
 	uint64_t v = 0;
 	for (unsigned b = 0; b < msz; ++b)
 		v |= (uint64_t)buf[b] << (b * 8u);
@@ -94,6 +96,8 @@ static uint64_t sve_load_elem(const uint8_t *buf, unsigned msz, bool sign_ext) {
 }
 
 static void sve_store_elem(uint8_t *buf, uint64_t v, unsigned msz) {
+	if (msz > 8u)
+		msz = 8u;
 	for (unsigned b = 0; b < msz; ++b)
 		buf[b] = (uint8_t)((v >> (b * 8u)) & 0xffu);
 }

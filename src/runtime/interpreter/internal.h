@@ -9,12 +9,36 @@ static inline bool c64_interp_direct_load(const c64_vm *vm, uint64_t addr, size_
 	uint64_t ap = c64_vm_aperture(vm);
 	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
 		return false;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	uint8_t perm = threaded ? __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE)
 							: vm->direct.permissions[addr >> 12];
 	if ((perm & (C64_PERM_READ | C64_PERM_MAY_BUS)) != C64_PERM_READ)
 		return false;
-	memcpy(out, (const void *)(vm->direct.bias + addr), size);
+	const void *src = (const void *)(vm->direct.bias + addr);
+	if (__builtin_expect(threaded, 0)) {
+		uintptr_t p = (uintptr_t)src;
+		if (size == 1u) {
+			uint8_t v = __atomic_load_n((const uint8_t *)p, __ATOMIC_RELAXED);
+			memcpy(out, &v, 1u);
+		} else if (size == 2u && (p & 1u) == 0) {
+			uint16_t v = __atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED);
+			memcpy(out, &v, 2u);
+		} else if (size == 4u && (p & 3u) == 0) {
+			uint32_t v = __atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED);
+			memcpy(out, &v, 4u);
+		} else if ((size & 7u) == 0 && (p & 7u) == 0) {
+			uint8_t *dst8 = (uint8_t *)out;
+			for (size_t i = 0; i < size; i += 8u) {
+				uint64_t v = __atomic_load_n((const uint64_t *)(p + i), __ATOMIC_RELAXED);
+				memcpy(dst8 + i, &v, 8u);
+			}
+		} else {
+			for (size_t i = 0; i < size; ++i)
+				((uint8_t *)out)[i] = __atomic_load_n((const uint8_t *)(p + i), __ATOMIC_RELAXED);
+		}
+		return true;
+	}
+	memcpy(out, src, size);
 	return true;
 }
 
@@ -26,12 +50,40 @@ static inline bool c64_interp_direct_store(c64_engine *e, uint64_t addr, size_t 
 	uint64_t ap = c64_vm_aperture(vm);
 	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
 		return false;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	uint8_t perm = threaded ? __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE)
 							: vm->direct.permissions[addr >> 12];
 	if ((perm & (C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS)) != C64_PERM_WRITE)
 		return false;
-	memcpy((void *)(vm->direct.bias + addr), src, size);
+	void *dst = (void *)(vm->direct.bias + addr);
+	if (__builtin_expect(threaded, 0)) {
+		uintptr_t p = (uintptr_t)dst;
+		if (size == 1u) {
+			uint8_t v;
+			memcpy(&v, src, 1u);
+			__atomic_store_n((uint8_t *)p, v, __ATOMIC_RELAXED);
+		} else if (size == 2u && (p & 1u) == 0) {
+			uint16_t v;
+			memcpy(&v, src, 2u);
+			__atomic_store_n((uint16_t *)p, v, __ATOMIC_RELAXED);
+		} else if (size == 4u && (p & 3u) == 0) {
+			uint32_t v;
+			memcpy(&v, src, 4u);
+			__atomic_store_n((uint32_t *)p, v, __ATOMIC_RELAXED);
+		} else if ((size & 7u) == 0 && (p & 7u) == 0) {
+			const uint8_t *src8 = (const uint8_t *)src;
+			for (size_t i = 0; i < size; i += 8u) {
+				uint64_t v;
+				memcpy(&v, src8 + i, 8u);
+				__atomic_store_n((uint64_t *)(p + i), v, __ATOMIC_RELAXED);
+			}
+		} else {
+			for (size_t i = 0; i < size; ++i)
+				__atomic_store_n((uint8_t *)(p + i), ((const uint8_t *)src)[i], __ATOMIC_RELAXED);
+		}
+	} else {
+		memcpy(dst, src, size);
+	}
 	if (__builtin_expect(e->reservation.size || e->reservation.epoch, 0))
 		c64_reservation_clear(&e->reservation);
 	if (__builtin_expect(threaded, 0)) {
@@ -47,4 +99,5 @@ static inline bool c64_interp_direct_store(c64_engine *e, uint64_t addr, size_t 
 }
 
 bool c64_interp_fast_scalar(c64_engine *e, uint64_t pc, uint32_t w, c64_exit_kind *kind_out);
+bool c64_interp_fast_fp(c64_engine *e, uint64_t pc, uint32_t w, c64_exit_kind *kind_out);
 #endif
