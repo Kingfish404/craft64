@@ -17,6 +17,19 @@ static void warm_atomic_page(c64_exec_state *e, uint64_t addr, unsigned size, bo
 		c64_vm_rdunlock(e->vm);
 }
 
+/* GCC 16 can compare the sign-extended lr.w result to the original 64-bit
+	register even when the builtin's expected value was cast to uint32_t.
+	Materialize the word before passing a guest register or reservation to it. */
+static inline uint64_t atomic_expected(uint64_t value, size_t size) {
+#if defined(__riscv) && __riscv_xlen == 64
+	if (size == 4)
+		__asm__("sext.w %0, %1" : "=r"(value) : "r"(value));
+#else
+	(void)size;
+#endif
+	return value;
+}
+
 /* Perform a real host atomic operation on an aligned guest backing address when
 	multiple guest threads share this address space. */
 #define ATOMIC_DISPATCH(T, ST, ptr, op, rt, rs, exp, ok_out)                                       \
@@ -33,13 +46,13 @@ static void warm_atomic_page(c64_exec_state *e, uint64_t addr, unsigned size, bo
 		case C64_H_STLUR: __atomic_store_n(_p, (T)(rt), __ATOMIC_SEQ_CST); break;                  \
 		case C64_H_STXR:                                                                           \
 		case C64_H_STLXR: {                                                                        \
-			T _e = (T)(exp);                                                                       \
+			T _e = (T)atomic_expected(exp, sizeof(T));                                              \
 			(ok_out) = __atomic_compare_exchange_n(_p, &_e, (T)(rt), false, __ATOMIC_SEQ_CST,      \
 													__ATOMIC_SEQ_CST);                              \
 			break;                                                                                 \
 		}                                                                                          \
 		case C64_H_CAS: {                                                                          \
-			T _e = (T)(rs);                                                                        \
+			T _e = (T)atomic_expected(rs, sizeof(T));                                               \
 			__atomic_compare_exchange_n(_p, &_e, (T)(rt), false, __ATOMIC_SEQ_CST,                 \
 										__ATOMIC_SEQ_CST);                                         \
 			old = _e;                                                                              \
