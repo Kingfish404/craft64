@@ -17,6 +17,9 @@ fi
 	"$base/tests/integration/desktop.c" -o desktop
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop_abi.c" -o desktop_abi
+ln -s desktop_abi abi-link
+timeout 30 "$@" "$cli" --desktop --artifact-cache off -- ./abi-link check-execfn ./abi-link ./abi-link
+timeout 30 "$@" "$cli" --desktop --artifact-cache off --argv0 alternate -- ./abi-link check-execfn ./abi-link alternate
 mkdir -p root/usr/share/craft64-test root/lib
 printf overlay > root/lib/desktop-data
 ln -s /lib/desktop-data root/usr/share/craft64-test/link

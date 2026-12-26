@@ -258,7 +258,7 @@ static c64_status load(c64_loader *loader, const c64_image_config *image, const 
 	return st;
 }
 
-static c64_status stack(c64_loader *loader, const c64_image_config *image) {
+static c64_status stack(c64_loader *loader, const c64_image_config *image, const char *path) {
 	size_t argc = image->argc, envc = image->environment_count;
 	if (!image->environment_bytes && image->envp) {
 		envc = 0;
@@ -298,7 +298,9 @@ static c64_status stack(c64_loader *loader, const c64_image_config *image) {
 		loader->image.euid = (uint32_t)geteuid();
 		loader->image.gid = (uint32_t)getgid();
 		loader->image.egid = (uint32_t)getegid();
-		loader->image.execfn = image->program ? image->program : loader->exe_path;
+		/* AT_EXECFN preserves the spelling passed at launch. The resolved
+			executable path belongs to /proc/self/exe, even for a symlink. */
+		loader->image.execfn = path;
 		if (!loader->run.services.clock)
 			loader->image.vdso = C64_VDSO_BASE;
 	}
@@ -408,7 +410,7 @@ c64_status c64_loader_prepare(const c64_image_config *image, const c64_run_confi
 	if (st == C64_OK)
 		st = load(loader, image, path);
 	if (st == C64_OK)
-		st = stack(loader, image);
+		st = stack(loader, image, path);
 	if (st == C64_OK)
 		st = prepare_bundle(loader);
 	if (st != C64_OK)

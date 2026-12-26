@@ -1279,6 +1279,16 @@ static void test_darling_abi_compat(void) {
 }
 
 int main(int argc, char **argv) {
+	if (argc == 4 && !strcmp(argv[1], "check-execfn")) {
+		const char *execfn = (const char *)getauxval(AT_EXECFN);
+		char exe[4096], *resolved = realpath(argv[2], NULL);
+		assert(!strcmp(argv[0], argv[3]) && execfn && !strcmp(execfn, argv[2]));
+		ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+		assert(resolved && n > 0 && (size_t)n == strlen(resolved));
+		assert(!memcmp(exe, resolved, (size_t)n));
+		free(resolved);
+		return 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "spawn-child")) {
 		const char *execfn = (const char *)getauxval(AT_EXECFN);
 		assert(execfn != NULL && strcmp(execfn, argv[0]) != 0);
