@@ -528,7 +528,7 @@ done:
 				pd_loc[3].rn.index == pd_loc[1].rd.index) {
 				uint64_t got_addr =
 					c64_pc_target(&pd_loc[0]).value + (uint64_t)c64_displacement(&pd_loc[1].imm);
-				if (!(got_addr & 7u)) {
+				if (got_addr && !(got_addr & 7u)) {
 					c64_vm_rdlock(e->vm);
 					c64_page *gp = c64_translate_page(e->vm, got_addr / C64_PAGE_SIZE);
 					bool ro_got = gp && (gp->permissions & C64_PERM_READ) &&
@@ -546,6 +546,7 @@ done:
 						bool is_math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
 									(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
 						if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm))) {
+							r->plt_got_addr = got_addr;
 							r->libc_thunk = tk;
 						} else if (!e->jit->backend ||
 									(!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0)) {

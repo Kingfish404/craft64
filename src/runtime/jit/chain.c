@@ -484,7 +484,7 @@ void c64_chain_suspend_unpreserved(c64_jit *j, const c64_page_span *ranges, unsi
 					continue;
 				any_live = true;
 				uint64_t bpg = b->key.pc.value / C64_PAGE_SIZE;
-				if (!page_in_spans(ranges, count, bpg) ||
+				if (b->depends_on_plt_got || !page_in_spans(ranges, count, bpg) ||
 					(b->key.page2_delta &&
 					!page_in_spans(ranges, count, (uint64_t)((int64_t)bpg + b->key.page2_delta)))) {
 					all_preserved = false;
@@ -900,6 +900,10 @@ void c64_chain_sync(c64_engine *e) {
 				bool all_mapped = true, mismatch = false;
 				for (size_t m = i; m < end; ++m) {
 					c64_jit_block *mb = c64_jit_bucket_block(j, bk->block_slots[m]);
+					if (mb->depends_on_plt_got) {
+						mismatch = true;
+						break;
+					}
 					c64_page *mp = c64_translate_page(e->vm, mb->key.pc.value / C64_PAGE_SIZE);
 					if (!mp || !(mp->permissions & C64_PERM_EXEC)) {
 						all_mapped = false;
@@ -963,6 +967,10 @@ void c64_chain_sync(c64_engine *e) {
 
 static c64_reactivate_status reactivate_verify_block(c64_engine *e, c64_jit *j,
 													c64_jit_block *mb, bool *mapped) {
+	/* Identical PLT instructions can use different GOT contents after exec.
+		Re-freeze the stub once the new loader has resolved its slot. */
+	if (mb->depends_on_plt_got)
+		return C64_REACT_SOURCE;
 	unsigned mask = mb->unguarded
 						? (C64_MODE_MASK & ~(unsigned)(C64_GUARD | C64_INDEX_GUARD))
 						: C64_MODE_MASK;
