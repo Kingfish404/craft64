@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void clear_gmalloc(c64_jit *j) {
+	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
+	j->gm_owner = nullptr;
+}
+
 void c64_jit_drain_gmalloc(c64_jit *j, c64_vm *vm) {
 	if (!j || !j->gm_owner)
 		return;
@@ -16,8 +21,7 @@ void c64_jit_drain_gmalloc(c64_jit *j, c64_vm *vm) {
 		if (th && th->gmalloc_drain)
 			th->gmalloc_drain(vm, &j->gm_cache);
 	}
-	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
-	j->gm_owner = nullptr;
+	clear_gmalloc(j);
 }
 
 void c64_jit_destroy(c64_jit *j) {
@@ -134,8 +138,7 @@ void c64_jit_prefork(c64_jit *j) {
 void c64_jit_fork_child(c64_jit *j) {
 	jit_reset_common(j, true);
 	if (j) {
-		memset(&j->gm_cache, 0, sizeof(j->gm_cache));
-		j->gm_owner = nullptr;
+		clear_gmalloc(j);
 		c64_shared_rx_release(j->shared);
 		j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
 		j->shared_icache_epoch = 0;
@@ -153,8 +156,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 		return false;
 	if ((j->flags & C64_DIRECT_FLAGS) != vm->direct.flags)
 		return false;
-	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
-	j->gm_owner = nullptr;
+	clear_gmalloc(j);
 	c64_shared_rx_fork_child_keep(j->shared);
 	j->mapping_epoch = vm->mapping_epoch;
 	j->use_memo = false;
@@ -171,8 +173,7 @@ bool c64_jit_fork_child_keep(c64_jit *j, const c64_vm *vm) {
 void c64_jit_reset_exec(c64_jit *j) {
 	if (!j)
 		return;
-	memset(&j->gm_cache, 0, sizeof(j->gm_cache));
-	j->gm_owner = nullptr;
+	clear_gmalloc(j);
 	jit_reset_common(j, false);
 	c64_shared_rx_release(j->shared);
 	j->shared = !j->exact ? c64_shared_rx_create() : nullptr;
@@ -522,6 +523,8 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	req.predecoded = nullptr;
 	req.libc_thunk = 0;
 	req.libc_thunk_mops = false;
+	req.plt_got_addr = 0;
+	req.plt_target = 0;
 	req.kills_flags_known = false;
 	req.kills_flags = false;
 	req.baseline = false;
@@ -639,8 +642,16 @@ static void clear_negative_slots(c64_jit *j) {
 	j->neg_overflow = false;
 }
 
-static void rebind(c64_engine *e, c64_jit *j) {
+static void bind_address_space(c64_engine *e, c64_jit *j) {
+	/* A new allocator may reuse the old owner's host address. Neither
+		its slab bitmap nor the cached guest chunks survive a VM change. */
+	clear_gmalloc(j);
+	j->engine = e;
 	e->jit = j;
+}
+
+static void rebind(c64_engine *e, c64_jit *j) {
+	bind_address_space(e, j);
 	if (j->shared) {
 		if (!c64_shared_rx_reset_if_empty(j->shared)) {
 			c64_shared_rx_release(j->shared);
@@ -737,7 +748,7 @@ void c64_jit_rebind_exec_preserved(c64_engine *e, c64_jit *j, bool cold_filter,
 		if (!threaded && next_flags == j->flags &&
 			j->no_fault_sig == __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) &&
 			(!j->shared || c64_shared_rx_reset_if_empty(j->shared))) {
-			e->jit = j;
+			bind_address_space(e, j);
 			j->async_irq = next_async_irq;
 			j->open_budget = next_open_budget;
 			if (j->shared) {

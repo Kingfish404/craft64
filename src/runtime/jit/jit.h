@@ -54,7 +54,7 @@ typedef struct {
 	uint32_t incoming_epoch;
 	uint16_t libc_thunk : 15;
 	uint16_t baseline : 1;
-	uint8_t pad_meta;
+	bool depends_on_plt_got; /* The target can change even if the stub bytes remain identical. */
 	uint8_t guard_fails : 2;
 	bool negative : 1;
 	bool helper : 1;

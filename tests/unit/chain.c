@@ -7,6 +7,7 @@
 #include "bridge/thunk/host_thunk.h"
 #include "core/base/endian.h"
 #include "core/host/linux/host.h"
+#include "core/vm/fast_va.h"
 #include "../oracle/oracle.h"
 #include <math.h>
 #include <string.h>
@@ -778,6 +779,75 @@ static void rebind_exec_attribution_and_memory_stats(void) {
 	c64_arena_pool_stats(&count, &bytes);
 	C64_CHECK(!count && !bytes);
 }
+
+static void rebind_plt_target(void) {
+	c64_test_begin("exec rebind follows the new read-only GOT slot under identical PLT code");
+	/* adrp x16, 0x20000; ldr x17, [x16, #8]; add x16, x16, #8; br x17 */
+	const uint32_t prog[] = {0x90ffff10, 0xf9400611, 0x91002210, 0xd61f0220,
+							[16] = 0xd2800160, 0xd4000001, [20] = 0xd28002c0, 0xd4000001};
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	c64_jit *j = nullptr;
+	for (unsigned i = 0; i < 3; ++i) {
+		c64_engine *e = PROGRAM(prog);
+		uint64_t target = i == 1 ? 0x40050 : 0x40040;
+		C64_REQUIRE(e && data_page(e));
+		C64_REQUIRE(c64_vm_write(e->vm, 0x20008, &target, sizeof(target), nullptr) == C64_OK);
+		C64_REQUIRE(c64_vm_protect(e->vm, (c64_guest_range){{0x20000}, {4096}}, 1) == C64_OK);
+		C64_REQUIRE(c64_vm_protect(e->vm, (c64_guest_range){{0x40000}, {4096}}, 5) == C64_OK);
+		if (!i) {
+			C64_REQUIRE(c64_engine_configure(e, &cfg) == C64_OK && e->jit);
+			j = e->jit;
+		} else if (i == 1) {
+			c64_jit_rebind_exec(e, j, true);
+		} else {
+			/* The executable page may even survive the address space transfer. */
+			c64_exec_preserve preserved = {.exec_ranges = {{0x40, 0x40}}, .exec_count = 1};
+			c64_direct_open(e->vm, cfg.va_mode);
+			c64_jit_rebind_exec_preserved(e, j, false, &preserved);
+		}
+		C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL);
+		C64_CHECK(e->context.x[0] == (i == 1 ? 22u : 11u));
+		C64_CHECK(e->context.x[16] == 0x20008 && e->context.x[17] == target);
+		if (i < 2)
+			e->jit = nullptr;
+		c64_engine_destroy(e);
+	}
+}
+
+static void rebind_allocator_cache(void) {
+	c64_test_begin("exec and warm rebind forget all cached guest allocator pointers");
+	const uint32_t prog[] = {0xd4000001};
+	c64_engine *e = PROGRAM(prog);
+	c64_run_config cfg = c64_run_config_default();
+	cfg.engine = C64_ENGINE_JIT;
+	cfg.va_mode = C64_VA_BIASED;
+	cfg.pretranslate = C64_PRETRANSLATE_OFF;
+	cfg.cache_mode = C64_CACHE_OFF;
+	C64_REQUIRE(e && c64_engine_configure(e, &cfg) == C64_OK && e->jit);
+	c64_jit *j = e->jit;
+	const c64_exec_preserve preserved = {.exec_ranges = {{0x40, 0x40}}, .exec_count = 1};
+	uint64_t bits = 1;
+	c64_gm_fast_cache previous = {.head = {0x600000040}, .count = {1}, .magic = 42, .slab_bits = &bits};
+	for (unsigned mode = 0; mode < 3; ++mode) {
+		/* The host allocator can recycle the same address for a new heap. */
+		j->gm_owner = &previous;
+		j->gm_cache = previous;
+		if (!mode)
+			c64_jit_rebind_exec(e, j, true);
+		else if (mode == 1)
+			c64_jit_rebind_exec_preserved(e, j, false, &preserved);
+		else
+			c64_jit_rebind(e, j);
+		C64_CHECK(!j->gm_owner && !j->gm_cache.head[0] && !j->gm_cache.count[0] &&
+					!j->gm_cache.magic && !j->gm_cache.slab_bits);
+	}
+	c64_engine_destroy(e);
+}
+
 static void *thread_call(void *arg) {
 	for (unsigned i = 0; i < 32; ++i)
 		if (!invoke(arg, 0x40044, 0, 0, 11))
@@ -1340,6 +1410,8 @@ void c64_test_chain(void) {
 	pic_calls();
 	thunk_and_callback_paths();
 	rebind_exec_attribution_and_memory_stats();
+	rebind_plt_target();
+	rebind_allocator_cache();
 	shared_rx_direct_jal_patching();
 	shared_rx_unguard_and_surgical_inval();
 	non_arena_links_never_dangle();

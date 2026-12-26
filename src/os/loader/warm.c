@@ -332,6 +332,7 @@ static c64_status prepare_bundle(c64_loader *loader) {
 		if (loader->run.executor == C64_EXECUTOR_LOCAL) {
 			template->jit->backend->bundle = loader->cache->bundle;
 			template->jit->backend->bundle.borrowed = true;
+			template->jit->engine = nullptr;
 			loader->cache->available = template->jit;
 			template->jit = nullptr;
 		}
@@ -491,6 +492,9 @@ static c64_status run_engine(const c64_loader *loader, c64_engine *engine, c64_r
 	if (engine->jit && st == C64_OK) {
 		pthread_mutex_lock(&loader->cache->lock);
 		if (!loader->cache->available) {
+			/* The cached JIT can outlive both this engine and its guest heap. */
+			c64_jit_drain_gmalloc(engine->jit, nullptr);
+			engine->jit->engine = nullptr;
 			loader->cache->available = engine->jit;
 			engine->jit = nullptr;
 		}

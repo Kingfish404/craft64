@@ -86,6 +86,7 @@ static c64_status install(c64_engine *e, const c64_frozen *r, const c64_artifact
 			}
 			block->kills_flags = kills;
 			block->libc_thunk = r->libc_thunk & 0x7fffu;
+			block->depends_on_plt_got = r->plt_got_addr != 0;
 			block->baseline = a->is_baseline ? 1u : 0u;
 			block->key.page2_delta = page2_delta;
 		} else
