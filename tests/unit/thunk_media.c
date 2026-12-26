@@ -96,6 +96,15 @@ static void test_scale(media_test *m) {
 	C64_CHECK(!memcmp(dst, src + 48, 16));
 	ptrs[4] = g;
 	MISS("sws_scale", ctx, g, g + 64, 0, 4, g + 32, g + 80);
+	/* PAL8, unlike GRAY8, requires the guest to supply a 1024-byte palette. */
+	C64_REQUIRE(CALL("sws_getCachedContext", ctx, 16, 4, 11, 16, 4, 2, 2) == ctx);
+	ptrs[4] = g + 2048;
+	strides[4] = 48;
+	MISS("sws_scale", ctx, g, g + 64, 0, 4, g + 32, g + 80);
+	ptrs[1] = g + STORAGE - 512;
+	MISS("sws_scale", ctx, g, g + 64, 0, 4, g + 32, g + 80);
+	ptrs[1] = g + 4096;
+	C64_REQUIRE(CALL("sws_scale", ctx, g, g + 64, 0, 4, g + 32, g + 80) == 4);
 	uint64_t coeff = CALL("sws_getCoefficients", 1);
 	C64_CHECK(c64_thunk_g2h(&m->frame, coeff, 16, false) != nullptr);
 	C64_REQUIRE(CALL("sws_getCachedContext", ctx, 16, 4, 0, 16, 4, 2, 2) == ctx);
@@ -198,21 +207,30 @@ static void test_opus(media_test *m) {
 	CALL("opus_encoder_destroy", enc);
 	CALL("opus_decoder_destroy", dec);
 	MISS("opus_encoder_ctl", enc, 4028);
-	uint64_t place = g + 65536;
-	C64_CHECK(CALL("opus_encoder_get_size", 2) < 65536);
+	/* Placement sizes depend on the host Opus build. The stereo decoder
+		alone can exceed the space left in the shared PCM fixture. */
+	uint64_t enc_size = CALL("opus_encoder_get_size", 2);
+	uint64_t dec_size = CALL("opus_decoder_get_size", 2);
+	C64_REQUIRE(enc_size > 0 && enc_size <= INT32_MAX && dec_size > 0 && dec_size <= INT32_MAX);
+	const uint64_t mask = C64_PAGE_SIZE - 1u;
+	uint64_t place = 0x600000, decoder = place + ((enc_size + mask) & ~mask);
+	uint64_t end = decoder + ((dec_size + mask) & ~mask);
+	C64_REQUIRE(c64_vm_map(m->frame.vm, (c64_guest_range){{place}, {end - place}},
+							C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+	MISS("opus_decoder_init", end - 1, 48000, 2);
 	C64_REQUIRE(CALL("opus_encoder_init", place, 48000, 2, 2049) == 0);
 	C64_REQUIRE(CALL("opus_encoder_init", place, 48000, 2, 2049) == 0);
 	len = CALL("opus_encode", place, g + 4096, 960, g + 8192, 4096);
 	C64_REQUIRE(len > 0 && len < 4096);
-	C64_REQUIRE(CALL("opus_decoder_init", place + 65536, 48000, 2) == 0);
-	C64_CHECK(CALL("opus_decode", place + 65536, g + 8192, len, g + 16384, 960, 0) == 960);
+	C64_REQUIRE(CALL("opus_decoder_init", decoder, 48000, 2) == 0);
+	C64_CHECK(CALL("opus_decode", decoder, g + 8192, len, g + 16384, 960, 0) == 960);
 	float *fp = (void *)(m->mem + 24576);
 	for (unsigned i = 0; i < 1920; ++i)
 		fp[i] = (float)pcm[i] / 32768.0f;
 	len = CALL("opus_encode_float", place, g + 24576, 960, g + 8192, 4096);
 	C64_REQUIRE(len > 0 && len < 4096);
-	C64_CHECK(CALL("opus_decode_float", place + 65536, g + 8192, len, g + 32768, 960, 0) == 960);
-	C64_CHECK(CALL("opus_decoder_ctl", place + 65536, 4039, g) == 0 && values[0] == 960);
+	C64_CHECK(CALL("opus_decode_float", decoder, g + 8192, len, g + 32768, 960, 0) == 960);
+	C64_CHECK(CALL("opus_decoder_ctl", decoder, 4039, g) == 0 && values[0] == 960);
 }
 
 static void test_lame(media_test *m) {

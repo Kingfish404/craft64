@@ -2,6 +2,14 @@
 
 Two different QEMU user-mode executables take part. AArch64 QEMU executes guest programs directly to produce an independent observation. RV64 QEMU executes the compiled RV64 test binary or launcher, including the machine code that craft64 emits at run time. The `-L` path for the latter supplies LP64D runtime libraries. The launcher's `--rootfs` option selects the AArch64 guest libraries. [Cross fixture gate](../../mk/cross-test.mk)
 
+The `aarch64-test` target also runs the runtime built for an AArch64 host. A
+user-mode runner can handle a syscall before the kernel sees it. For example,
+the [video tests](../../tests/unit/thunk_video.c) issue a V4L2 ioctl on a memfd.
+Linux returns `ENOTTY` while a runner lacking that ioctl can report `ENOSYS`.
+The test probes the same descriptor and operation directly and requires the
+desktop call to return the observed error. Invalid guest pointers must still
+produce `EFAULT` before forwarding.
+
 | RV64 CPU configuration | What runs |
 | --- | --- |
 | `sifive-u54` | Baseline RV64GC, optional scalar extensions and RVV disabled in code selection |

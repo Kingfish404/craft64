@@ -28,6 +28,18 @@ static int64_t request(c64_process *p, unsigned long op, uint64_t addr) {
 	return rc;
 }
 
+static void check_memfd_error(c64_process *p, unsigned long op) {
+	/* A memfd cannot handle V4L2. Older QEMU user-mode runners return
+		ENOSYS for an untranslated ioctl before it reaches the kernel.
+		Check the exact error observed on the same descriptor and opcode. */
+	alignas(8) unsigned char data[512] = {0};
+	C64_REQUIRE(_IOC_SIZE(op) <= sizeof(data));
+	int rc = ioctl(p->fds[VIDEO_FD].file->host, op, data);
+	int err = errno;
+	C64_REQUIRE(rc == -1 && (err == ENOTTY || err == ENOSYS));
+	C64_CHECK(request(p, op, ARG) == -(int64_t)err);
+}
+
 static void ioctl_errors(c64_process *p) {
 	c64_test_begin("V4L2 LP64 requests and nested guest pointer validation");
 	const unsigned long ops[] = {
@@ -49,9 +61,9 @@ static void ioctl_errors(c64_process *p) {
 	}
 	C64_CHECK(!c64_desktop_is_v4l2_ioctl(_IOR('V', 0, int)));
 	C64_CHECK(!c64_desktop_is_v4l2_ioctl(FIONREAD));
-	C64_CHECK(request(p, VIDIOC_QUERYCAP, ARG) == -ENOTTY);
-	C64_CHECK(request(p, VIDIOC_STREAMON, ARG) == -ENOTTY);
-	C64_CHECK(request(p, VIDIOC_EXPBUF, ARG) == -ENOTTY);
+	check_memfd_error(p, VIDIOC_QUERYCAP);
+	check_memfd_error(p, VIDIOC_STREAMON);
+	check_memfd_error(p, VIDIOC_EXPBUF);
 	struct v4l2_buffer buf = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 							.memory = V4L2_MEMORY_MMAP, .length = VIDEO_MAX_PLANES + 1};
 	PUT(ARG, buf);
@@ -62,7 +74,7 @@ static void ioctl_errors(c64_process *p) {
 	C64_CHECK(request(p, VIDIOC_DQBUF, ARG) == -EFAULT);
 	buf.m.planes = (void *)NESTED;
 	PUT(ARG, buf);
-	C64_CHECK(request(p, VIDIOC_QUERYBUF, ARG) == -ENOTTY);
+	check_memfd_error(p, VIDIOC_QUERYBUF);
 	buf.memory = V4L2_MEMORY_USERPTR;
 	PUT(ARG, buf);
 	C64_CHECK(request(p, VIDIOC_PREPARE_BUF, ARG) == -EINVAL);
@@ -89,7 +101,7 @@ static void ioctl_errors(c64_process *p) {
 	C64_CHECK(request(p, VIDIOC_S_EXT_CTRLS, ARG) == -EFAULT);
 	ctrl.ptr = (void *)DATA;
 	PUT(NESTED, ctrl);
-	C64_CHECK(request(p, VIDIOC_S_EXT_CTRLS, ARG) == -ENOTTY);
+	check_memfd_error(p, VIDIOC_S_EXT_CTRLS);
 }
 
 static int failed_export;
