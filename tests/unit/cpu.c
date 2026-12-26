@@ -188,6 +188,43 @@ static void atomics(void) {
 	c64_engine_destroy(copy);
 }
 
+static void threaded_word_cas(void) {
+	c64_test_begin("threaded CAS compares W registers and returns a zero-extended word");
+	const uint32_t ops[] = {0x88a27c23, 0x88a2fc23, 0x88e27c23, 0x88e2fc23, 0x885f7c20, 0x88027c23};
+	c64_engine *e = machine(ops, C64_COUNT(ops));
+	C64_REQUIRE(e);
+	__atomic_store_n(&e->vm->threaded, true, __ATOMIC_RELEASE);
+	e->context.x[1] = 0x2000;
+	e->context.x[3] = UINT64_C(0xfedcba9812345678);
+	for (unsigned i = 0; i < 4; ++i) {
+		uint32_t word = (i & 1u) ? 0xfe5b5ea9u : 0x123456u;
+		uint8_t bytes[8];
+		c64_store_le32(bytes, word);
+		c64_store_le32(bytes + 4, 0x1234abcd);
+		C64_REQUIRE(c64_vm_write(e->vm, 0x2000, bytes, 8, nullptr) == C64_OK);
+		e->context.x[2] = word ^ 1u;
+		/* First mismatch reads the expected word for the next attempt. */
+		C64_REQUIRE(at(e, i).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.x[2] == word);
+		C64_REQUIRE(c64_vm_read(e->vm, 0x2000, bytes, 8, nullptr) == C64_OK);
+		C64_CHECK(c64_load_le32(bytes) == word);
+		if (i >= 2)
+			e->context.x[2] |= UINT64_C(0xabcdef0100000000);
+		C64_REQUIRE(at(e, i).kind == C64_EXIT_BLOCK);
+		C64_CHECK(e->context.x[2] == word);
+		C64_REQUIRE(c64_vm_read(e->vm, 0x2000, bytes, 8, nullptr) == C64_OK);
+		C64_CHECK(c64_load_le64(bytes) == UINT64_C(0x1234abcd12345678));
+	}
+	uint8_t high[4];
+	c64_store_le32(high, 0x80000000);
+	C64_REQUIRE(c64_vm_write(e->vm, 0x2000, high, 4, nullptr) == C64_OK);
+	C64_REQUIRE(at(e, 4).kind == C64_EXIT_BLOCK && e->context.x[0] == 0x80000000);
+	C64_REQUIRE(at(e, 5).kind == C64_EXIT_BLOCK && e->context.x[2] == 0);
+	C64_REQUIRE(c64_vm_read(e->vm, 0x2000, high, 4, nullptr) == C64_OK);
+	C64_CHECK(c64_load_le32(high) == 0x12345678);
+	c64_engine_destroy(e);
+}
+
 static void system_and_cache(void) {
 	c64_test_begin("ZVA profile, system hints, stale executable bytes and feature boundaries");
 	const uint32_t words[] = {0xd53b00e0, 0xd50b7421, 0xd503201f, 0xd503203f, 0xd503205f,
@@ -468,6 +505,7 @@ void c64_test_cpu(void) {
 	budgets();
 	pair_faults();
 	atomics();
+	threaded_word_cas();
 	system_and_cache();
 	classifier();
 	snapshots();
