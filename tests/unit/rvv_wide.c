@@ -5,23 +5,27 @@
 #include <string.h>
 
 #if defined(__riscv) && __riscv_xlen == 64
-static void poison_rvv_upper_lanes(uint8_t byte) {
+static unsigned long poison_rvv_upper_lanes(uint8_t byte) {
+	/* A nonzero rd requests VLMAX. With rd=rs1=x0 the old vl is reused,
+		and changing VLMAX can set vill on real hardware. */
+	unsigned long vl;
 	__asm__ volatile(
 		".option push\n"
 		".option arch, +v\n"
-		"vsetvli zero, zero, e8, m1, ta, ma\n"
-		"vmv.v.x v0, %0\n"  "vmv.v.x v1, %0\n"  "vmv.v.x v2, %0\n"  "vmv.v.x v3, %0\n"
-		"vmv.v.x v4, %0\n"  "vmv.v.x v5, %0\n"  "vmv.v.x v6, %0\n"  "vmv.v.x v7, %0\n"
-		"vmv.v.x v8, %0\n"  "vmv.v.x v9, %0\n"  "vmv.v.x v10, %0\n" "vmv.v.x v11, %0\n"
-		"vmv.v.x v12, %0\n" "vmv.v.x v13, %0\n" "vmv.v.x v14, %0\n" "vmv.v.x v15, %0\n"
-		"vmv.v.x v16, %0\n" "vmv.v.x v17, %0\n" "vmv.v.x v18, %0\n" "vmv.v.x v19, %0\n"
-		"vmv.v.x v20, %0\n" "vmv.v.x v21, %0\n" "vmv.v.x v22, %0\n" "vmv.v.x v23, %0\n"
-		"vmv.v.x v24, %0\n" "vmv.v.x v25, %0\n" "vmv.v.x v26, %0\n" "vmv.v.x v27, %0\n"
-		"vmv.v.x v28, %0\n" "vmv.v.x v29, %0\n" "vmv.v.x v30, %0\n" "vmv.v.x v31, %0\n"
+		"vsetvli %0, zero, e8, m1, ta, ma\n"
+		"vmv.v.x v0, %1\n"  "vmv.v.x v1, %1\n"  "vmv.v.x v2, %1\n"  "vmv.v.x v3, %1\n"
+		"vmv.v.x v4, %1\n"  "vmv.v.x v5, %1\n"  "vmv.v.x v6, %1\n"  "vmv.v.x v7, %1\n"
+		"vmv.v.x v8, %1\n"  "vmv.v.x v9, %1\n"  "vmv.v.x v10, %1\n" "vmv.v.x v11, %1\n"
+		"vmv.v.x v12, %1\n" "vmv.v.x v13, %1\n" "vmv.v.x v14, %1\n" "vmv.v.x v15, %1\n"
+		"vmv.v.x v16, %1\n" "vmv.v.x v17, %1\n" "vmv.v.x v18, %1\n" "vmv.v.x v19, %1\n"
+		"vmv.v.x v20, %1\n" "vmv.v.x v21, %1\n" "vmv.v.x v22, %1\n" "vmv.v.x v23, %1\n"
+		"vmv.v.x v24, %1\n" "vmv.v.x v25, %1\n" "vmv.v.x v26, %1\n" "vmv.v.x v27, %1\n"
+		"vmv.v.x v28, %1\n" "vmv.v.x v29, %1\n" "vmv.v.x v30, %1\n" "vmv.v.x v31, %1\n"
 		".option pop\n"
-		:
+		: "=&r"(vl)
 		: "r"((unsigned long)byte)
 		: "memory");
+	return vl;
 }
 
 static unsigned long read_rvv_vstart(void) {
@@ -35,7 +39,7 @@ static unsigned long read_rvv_vstart(void) {
 	return v;
 }
 #else
-static void poison_rvv_upper_lanes(uint8_t byte) { (void)byte; }
+static unsigned long poison_rvv_upper_lanes(uint8_t byte) { (void)byte; return 0; }
 static unsigned long read_rvv_vstart(void) { return 0; }
 #endif
 
@@ -463,6 +467,11 @@ static void wide_vlen_inline_str(unsigned vlenb) {
 }
 
 void c64_test_rvv_wide(unsigned vlenb) {
+#if defined(__riscv) && __riscv_xlen == 64
+	c64_test_begin("wide-VLEN poison fills all bytes after a short vector operation");
+	__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 1, e32, m1, ta, ma\n.option pop" ::: "memory");
+	C64_REQUIRE(poison_rvv_upper_lanes(0xa5u) == vlenb);
+#endif
 	wide_vlen_poison_int_crypto(vlenb);
 	wide_vlen_poison_fp();
 	wide_vlen_fault_vstart();

@@ -187,7 +187,8 @@ void rv_v_widen_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	unsigned skip = h->length == 16 ? 8u / h->size : 0;
 	bool unsign = (h->word & rv_v_bit(29)) != 0;
 	if (h->id == C64_H_UADDW) {
-		if (skip || m == d) {
+		/* The .wv forms cannot read one register at two different EEWs. */
+		if (skip || m == d || m == n) {
 			rv_v_config(e, h->size);
 			m = rv_v_scratch(e, &reserved);
 			rv_v_op(e, 15, VI, m, h->rm, skip);

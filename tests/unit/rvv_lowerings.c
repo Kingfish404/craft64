@@ -461,6 +461,11 @@ static void phase2_hot_lowerings(void) {
 		0x0e2fbdef, /* addp v15.8b, v15.8b, v15.8b */
 		0x0e6cbd94, /* addp v20.4h, v12.4h, v12.4h */
 		0x6e2ca595, /* umaxp v21.16b, v12.16b, v12.16b */
+		/* Both operands read the same NEON register at different element widths. */
+		0x2e241085, /* uaddw v5.8h, v4.8h, v4.8b */
+		0x0e6510a6, /* saddw v6.4s, v5.4s, v5.4h */
+		0x2ea630c7, /* usubw v7.2d, v6.2d, v6.2s */
+		0x0e243084, /* ssubw v4.8h, v4.8h, v4.8b */
 		0x14000000, /* b . */
 	};
 	uint8_t mem[256];
