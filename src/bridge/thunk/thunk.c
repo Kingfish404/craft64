@@ -460,7 +460,7 @@ typedef struct {
 	dev_t dev;
 	ino_t ino;
 	off_t size;
-	struct timespec mtime;
+	struct timespec mtime, ctime;
 	uint64_t map_off;
 	uint64_t bias_sub; /* load_bias = map_addr - bias_sub */
 	unsigned count;
@@ -600,14 +600,17 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 		return;
 	bool allow_libc = builtin_libc_thunks_enabled();
 	struct stat st;
-	bool have_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+	/* Anonymous files can reuse the same inode within one timestamp tick.
+		For linked files also check ctime in case a writer restores mtime. */
+	bool have_stat = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink != 0;
 	if (allow_libc && have_stat) {
 		pthread_mutex_lock(&thunk_lock);
 		for (unsigned ci = 0; ci < ELF_CACHE_CAP; ++ci) {
 			const libc_elf_cache_entry *ce = &libc_elf_cache[ci];
 			if (ce->valid && ce->dev == st.st_dev && ce->ino == st.st_ino &&
 				ce->size == st.st_size && ce->mtime.tv_sec == st.st_mtim.tv_sec &&
-				ce->mtime.tv_nsec == st.st_mtim.tv_nsec && ce->map_off == map_off) {
+				ce->mtime.tv_nsec == st.st_mtim.tv_nsec && ce->ctime.tv_sec == st.st_ctim.tv_sec &&
+				ce->ctime.tv_nsec == st.st_ctim.tv_nsec && ce->map_off == map_off) {
 				uint64_t load_bias = map_addr - ce->bias_sub;
 				for (unsigned si = 0; si < ce->count; ++si) {
 					uint64_t pc = load_bias + ce->syms[si].st_value;
@@ -748,6 +751,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 				.ino = have_stat ? st.st_ino : 0,
 				.size = have_stat ? st.st_size : 0,
 				.mtime = have_stat ? st.st_mtim : (struct timespec){0},
+				.ctime = have_stat ? st.st_ctim : (struct timespec){0},
 				.map_off = map_off,
 				.bias_sub = map_addr - load_bias,
 			};

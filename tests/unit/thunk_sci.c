@@ -9,7 +9,10 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 enum {
 	BASE = 0x20000, END = BASE + C64_PAGE_SIZE, STACK = BASE + 0xf00,
@@ -745,13 +748,16 @@ static void test_audit_regressions(void) {
 		c64_store_le64(elf + 360, 0x1100); /* second page */
 		memcpy(elf + 384, "libm.so.6", 10);
 		memcpy(elf + 416, "__exp_finite", 13);
-		FILE *fp = tmpfile();
-		C64_REQUIRE(fp && fwrite(elf, 1, sizeof(elf), fp) == sizeof(elf) && !fflush(fp));
+		char path[] = "/tmp/craft64-elf-XXXXXX";
+		int fd = mkstemp(path);
+		C64_REQUIRE(fd >= 0 && write(fd, elf, sizeof(elf)) == sizeof(elf));
 		/* First register only the first 4 KiB (does not cover 0x1100). */
-		c64_vm_register_libc_elf(vm, fileno(fp), 0x60000, 0, 4096);
+		c64_vm_register_libc_elf(vm, fd, 0x60000, 0, 4096);
 		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x61100, nullptr) == 0);
 		/* Then register the full 8 KiB: cache must NOT have poisoned 0x1100. */
-		c64_vm_register_libc_elf(vm, fileno(fp), 0x60000, 0, sizeof(elf));
+		c64_vm_register_libc_elf(vm, fd, 0x60000, 0, sizeof(elf));
+		C64_CHECK(unlink(path) == 0);
+		close(fd);
 		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x61100, nullptr) == C64_LIBM_EXP);
 		/* M7: cloning VM must preserve registered thunks. */
 		c64_vm *cloned = nullptr;
@@ -759,7 +765,6 @@ static void test_audit_regressions(void) {
 		C64_CHECK(c64_vm_lookup_libc_thunk(cloned, 0x61100, nullptr) == C64_LIBM_EXP);
 		c64_vm_destroy(cloned);
 		c64_vm_unregister_libc_range(vm, 0x60000, sizeof(elf));
-		fclose(fp);
 	}
 
 	/* Section-header-stripped ELF (shoff == 0, shnum == 0) via PT_DYNAMIC + DT_HASH. */
@@ -793,6 +798,15 @@ static void test_audit_regressions(void) {
 		C64_REQUIRE(fp && fwrite(elf, 1, sizeof(elf), fp) == sizeof(elf) && !fflush(fp));
 		c64_vm_register_libc_elf(vm, fileno(fp), 0x70000, 0, sizeof(elf));
 		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x70100, nullptr) == C64_LIBM_SQRT);
+		c64_vm_unregister_libc_range(vm, 0x70000, 4096);
+		/* An unlinked file may present a different ELF with identical metadata. */
+		struct stat st;
+		C64_REQUIRE(fstat(fileno(fp), &st) == 0);
+		C64_REQUIRE(pwrite(fileno(fp), "__exp_finite", 13, 416) == 13);
+		const struct timespec times[] = {st.st_atim, st.st_mtim};
+		C64_REQUIRE(futimens(fileno(fp), times) == 0);
+		c64_vm_register_libc_elf(vm, fileno(fp), 0x70000, 0, sizeof(elf));
+		C64_CHECK(c64_vm_lookup_libc_thunk(vm, 0x70100, nullptr) == C64_LIBM_EXP);
 		c64_vm_unregister_libc_range(vm, 0x70000, 4096);
 		fclose(fp);
 	}
