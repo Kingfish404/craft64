@@ -28,6 +28,10 @@ for mode in fork clone clone-fs vfork-fs; do
 	esac
 done
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
+	"$base/tests/integration/desktop_rseq.c" -o desktop_rseq
+timeout 60 "$@" "$cli" --desktop --artifact-cache off --max-instructions 16777216 -- ./desktop_rseq slice
+timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_rseq signal
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop_abi.c" -o desktop_abi
 ln -s desktop_abi abi-link
 timeout 30 "$@" "$cli" --desktop --artifact-cache off -- ./abi-link check-execfn ./abi-link ./abi-link

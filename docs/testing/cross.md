@@ -32,6 +32,16 @@ qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu sifive-u54 build/rv64/craft64 --engi
 
 ## Process-level checks
 
+The [desktop harness](../../tests/integration/desktop.sh) exercises two ways
+of interrupting an AArch64 [restartable sequence](../../tests/integration/desktop_rseq.c).
+For `slice`, an explicit instruction budget puts the threaded VM on finite
+scheduling slices. For `signal`, a sibling waits until the guest publishes
+the descriptor and sends SIGUSR1 to the owner. Both runs require the abort
+target and a cleared descriptor. The second also requires signal delivery.
+Joining a guest thread can return while host teardown is still in progress.
+In that interval the JIT can run with asynchronous interrupts, so a fixed
+loop count alone cannot guarantee a scheduling boundary.
+
 The fixture builder stages the guest dynamic linker, six runtime libraries and a file probe. There are 12 ELFs, including freestanding C and assembly, static and dynamic glibc, ET_EXEC and PIE, exit 42, memory exit 23, TLS/atomics, argc/envp/auxv and a file/mmap service probe. The gate checks ELF shape with readelf, then compares status, stdout and stderr including all newlines on five configurations. Guest flags after the image are part of these tests. [Fixture definitions](../../tests/fixtures/aarch64-linux/Makefile) / [Byte and exit expectations](../../tests/integration/fixtures.sh)
 
 A second matrix runs all four local/process compiler and executor combinations through the dynamic ABI fixture, including pipe I/O, fixed-address remapping and anonymous page discard. A small shell adapter invokes the RV64 process worker through QEMU on hosts without binfmt registration. Cache and AOT probes cover new processes, concurrent publication, corrupt data, distinct worker counts and repeated execution with fresh mutable state. [Transport matrix](../../tests/integration/modes.sh) / [Cache probes](../../tests/integration/cache.sh) / [AOT probes](../../tests/integration/aot.sh)
