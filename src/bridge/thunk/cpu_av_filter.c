@@ -16,6 +16,7 @@ typedef struct {
 } scaler;
 
 static void (*free_sws)(void *);
+static const char *(*pixel_name)(int);
 static int (*line_sizes)(int *, int, int);
 static int (*plane_sizes)(size_t *, int, int, const ptrdiff_t *);
 static int (*plane_ptrs)(uint8_t **, int, int, uint8_t *, const int *);
@@ -24,6 +25,8 @@ static pthread_once_t sws_once = PTHREAD_ONCE_INIT;
 static void load_sws(void) {
 	void *p = c64_media_symbol(&c64_sws_lib, "sws_freeContext");
 	memcpy(&free_sws, &p, sizeof(p));
+	p = c64_media_symbol(&c64_sws_lib, "av_get_pix_fmt_name");
+	memcpy(&pixel_name, &p, sizeof(p));
 	p = c64_media_symbol(&c64_sws_lib, "av_image_fill_linesizes");
 	memcpy(&line_sizes, &p, sizeof(p));
 	p = c64_media_symbol(&c64_sws_lib, "av_image_fill_plane_sizes");
@@ -134,6 +137,13 @@ static bool image_planes(c64_native_frame *f, image_spec spec, int h, unsigned a
 			continue;
 		}
 		if (!widths[i] && rows[i] == 1024) {
+			/* Older libavutil reports a synthetic GRAY8 palette. A real
+				paletted image still needs all 256 entries in guest memory. */
+			if (i == 1 && !guest[i] && pixel_name) {
+				const char *name = pixel_name(spec.format);
+				if (name && !strcmp(name, "gray"))
+					continue;
+			}
 			widths[i] = 1024;
 			rows[i] = 1;
 		}
