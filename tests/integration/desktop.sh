@@ -16,6 +16,10 @@ fi
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop.c" -o desktop
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
+	"$base/tests/integration/desktop_rseq.c" -o desktop_rseq
+timeout 60 "$@" "$cli" --desktop --artifact-cache off --max-instructions 16777216 -- ./desktop_rseq slice
+timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_rseq signal
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop_abi.c" -o desktop_abi
 mkdir -p root/usr/share/craft64-test root/lib
 printf overlay > root/lib/desktop-data

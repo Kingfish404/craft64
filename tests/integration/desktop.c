@@ -7,7 +7,6 @@
 #include <linux/openat2.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
-#include <sys/rseq.h>
 #include <sys/sem.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -17,6 +16,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/auxv.h>
@@ -240,34 +240,6 @@ static void proc_descriptors(void) {
 	assert(readlinkat(dirfd(dir), "190", path, sizeof(path)) > 0);
 	assert(readlink("/proc/self/fd/190", path, sizeof(path)) > 0);
 	assert(closedir(dir) == 0 && close(190) == 0);
-}
-
-static void restartable_sequence(void) {
-	struct rseq *area = (struct rseq *)((char *)__builtin_thread_pointer() + __rseq_offset);
-	assert(__rseq_size && area->cpu_id < (uint32_t)INT32_MAX);
-	assert(syscall(SYS_rseq, area, sizeof(*area), 0, RSEQ_SIG) == -1 && errno == EBUSY);
-	struct rseq_cs cs = {0};
-	unsigned aborted;
-	/* craft64 preempts a guest thread only at scheduling-slice boundaries,
-		every 2^22 instructions. Eight million iterations span a boundary. */
-	__asm__ volatile(
-		"adr x9, 1f\n"
-		"adr x10, 3f\n"
-		"sub x10, x10, x9\n"
-		"stp x9, x10, [%[cs], #8]\n"
-		"adr x9, 4f\n"
-		"str x9, [%[cs], #24]\n"
-		"mov w9, #0x1200\n"
-		"movk w9, #0x7a, lsl #16\n"
-		"1: str %[cs], [%[area], #8]\n"
-		"2: subs w9, w9, #1\n"
-		"b.ne 2b\n"
-		"3: mov %w[out], #0\n"
-		"b 5f\n"
-		".word 0xd428bc00\n"
-		"4: mov %w[out], #1\n"
-		"5:" : [out] "=r"(aborted) : [cs] "r"(&cs), [area] "r"(area) : "x9", "x10", "cc", "memory");
-	assert(aborted && area->rseq_cs == 0);
 }
 
 static void notifications(void) {
@@ -978,7 +950,6 @@ int main(int argc, char **argv) {
 	assert(raise(SIGUSR1) == 0 && delivered == SIGUSR1);
 	threads();
 	parallel_stress();
-	restartable_sequence();
 	ipc();
 	int pipefd[2];
 	assert(pipe2(pipefd, O_CLOEXEC) == 0);
