@@ -743,15 +743,17 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				}
 				wv[i].uaddr = (uint64_t)(uintptr_t)(c64_page_data(vm, pg) + (wv[i].uaddr & 4095u));
 				bool borrowed = __atomic_load_n(&pg->direct_borrowed, __ATOMIC_ACQUIRE);
-				if (!vm->direct.mapping || !c64_vm_in_aperture(vm, pg->number) ||
-					__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE)) {
+				bool direct = vm->direct.mapping && c64_vm_in_aperture(vm, pg->number);
+				bool alias = direct && !__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE);
+				if (!alias) {
 					__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
 					held[pinned++] = pg;
 				}
 				if (borrowed)
 					any_borrowed = true;
-				if (!reg_addr && vm->direct.mapping && c64_vm_in_aperture(vm, pg->number) &&
-					(!__atomic_load_n(&pg->shared_host, __ATOMIC_ACQUIRE) || borrowed))
+				/* A vfork may move borrowed pages while retaining the alias.
+					Prefer an aperture key if the vector contains both. */
+				if ((direct && borrowed) || (!reg_addr && alias))
 					reg_addr = (uintptr_t)wv[i].uaddr;
 			}
 			if (reg_addr)

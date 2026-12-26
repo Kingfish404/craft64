@@ -78,7 +78,9 @@ bool c64_direct_materialize_memfd(c64_vm *vm) {
 		return true;
 	if (!c64_direct_ensure_memfd(vm))
 		return false;
-	const uint64_t ap_pages = c64_vm_aperture_pages(vm);
+	const uint64_t ap = c64_vm_aperture(vm);
+	const uint64_t ap_pages = ap / C64_PAGE_SIZE;
+	bool woke = false;
 	for (size_t i = 0; i < vm->count && vm->pages[i]->number < ap_pages;) {
 		c64_page *p = vm->pages[i];
 		if (!p->anon_mmap || !p->direct_borrowed || !p->shared_host) {
@@ -94,6 +96,12 @@ bool c64_direct_materialize_memfd(c64_vm *vm) {
 		size_t pages = j - i;
 		uint64_t addr = p->number * C64_PAGE_SIZE;
 		size_t run_bytes = pages * C64_PAGE_SIZE;
+		/* Borrowed pages use the aperture itself for futex waits. Future
+			wakes use the memfd alias. Drain once under the execution gate. */
+		if (!woke && vm->before_direct_unmap) {
+			vm->before_direct_unmap(vm->before_direct_unmap_ctx, d->bias, d->bias + ap);
+			woke = true;
+		}
 		unsigned char vec_stack[256];
 		unsigned char *vec = pages <= sizeof(vec_stack) ? vec_stack : malloc(pages);
 		bool have_mc = vec && mincore((void *)(d->bias + addr), run_bytes, vec) == 0;
@@ -112,7 +120,7 @@ bool c64_direct_materialize_memfd(c64_vm *vm) {
 			c64_page *q = vm->pages[i + k];
 			q->shared_host = nullptr;
 			q->anon_mmap = false;
-			q->direct_borrowed = false;
+			__atomic_store_n(&q->direct_borrowed, false, __ATOMIC_RELEASE);
 			q->direct_only = true;
 		}
 		vm->direct_has_memfd = true;
