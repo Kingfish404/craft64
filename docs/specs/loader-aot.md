@@ -2,6 +2,11 @@
 
 Preparation opens the main ELF, resolves its interpreter inside the guest root, validates segments and builds the initial stack. The resulting loader owns the image and root descriptor. It collects sorted, rebased function candidates from ELF symbols, unwind information and PLT entries, bounded at 4,096 per image. The image identity includes the loaded inputs. Each run initializes process state and refreshes stack random bytes. Guest file offsets, memory writes, registers, TLS and output belong to that run. [Warm loader](../../src/os/loader/warm.c) / [Function discovery](../../src/os/format/elf/functions.c) / [Unwind table reader](../../src/os/format/elf/unwind.c)
 
+On a desktop launch, `AT_EXECFN` holds the program path as supplied, including
+a relative path or symlink. `--argv0` replaces only the first argument. A read
+of `/proc/self/exe` identifies the resolved executable. The desktop ABI tests
+exercise these three values independently.
+
 | Mode | Preparation and execution |
 | --- | --- |
 | `off` | Freeze and compile traces on demand. The disk block cache can still serve matching requests. |
