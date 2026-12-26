@@ -719,6 +719,9 @@ bool rv_vector_word(uint32_t w) {
 				fn == 24 || fn == 25 || fn == 28 || fn == 29 || fn == 31 || fn == 37 ||
 				(fn >= 40 && fn <= 44) || fn == 46 || fn == 47;
 	case MVV:
+		/* Reject cached .wv code that reads one register at two EEWs. */
+		if (fn >= 52 && fn <= 55 && ((w >> 15) & 31u) == ((w >> 20) & 31u))
+			return false;
 		return fn <= 11 || fn == 16 || fn == 18 || fn == 20 || (fn >= 24 && fn <= 26) ||
 				fn == 37 || fn == 45 || fn == 47 ||
 				(fn >= 48 && fn <= 56) || fn == 58 || fn == 59 || fn == 60 || fn == 61;

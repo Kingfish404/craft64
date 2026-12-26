@@ -8,6 +8,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void widening_word_aliases(void) {
+	c64_test_begin("RVV .wv artifacts require distinct wide and narrow source registers");
+	c64_frozen r = {.profile = c64_profile_default(),
+					.key = {.pc = {0x40000}, .generation = 1, .mapping_epoch = 1,
+							.abi = C64_NATIVE_ABI, .flags = C64_RVV | C64_CHAIN, .count = 1}};
+	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	C64_REQUIRE(c64_profile_identity(&r.profile, &r.key.profile) == C64_OK);
+	const uint32_t ops[] = {0x2e241085, 0x0e241085, 0x2e243085, 0x0e243085};
+	for (unsigned i = 0; i < C64_COUNT(ops); ++i) {
+		r.key.source[0] = ops[i]; /* uaddw, saddw, usubw, ssubw with Rn == Rm */
+		c64_artifact a;
+		c64_guest_pc edges[2];
+		unsigned count;
+		C64_REQUIRE(c64_jit_compile(&r, &a, edges, &count) == C64_OK);
+		C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+		uint32_t old = rv_vop(52u + i, MVV, 5, 4, 4);
+		uint32_t j = 0;
+		while (j < a.word_count && (a.words[j] & ~(31u << 15)) != (old & ~(31u << 15)))
+			++j;
+		C64_REQUIRE(j < a.word_count && a.words[j] != old);
+		a.words[j] = old;
+		C64_CHECK(c64_artifact_check_layout(&a) == C64_ERR_FORMAT);
+		C64_CHECK(rv_vector_word(rv_vop(48u + i, MVV, 5, 4, 4))); /* .vv can share */
+	}
+}
+
 static void catalogue(void) {
 	c64_test_begin("all 73 Q arithmetic arrangements and aliases emit admitted RVV words");
 	FILE *file = fopen("tests/oracle/corpus.tsv", "r");
@@ -968,6 +994,7 @@ static void rvv_q_range_guards_combined(void) {
 void c64_test_rvv(void) {
 	scalar_fp_high_mask();
 	c64_test_non_rvv();
+	widening_word_aliases();
 	catalogue();
 	precision_encodings();
 	c64_test_rvv_fp_forms();
