@@ -354,6 +354,8 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	new_vm->prefer_wide_aperture = p->vm->prefer_wide_aperture;
 	new_vm->prefer_64g_aperture = p->vm->prefer_64g_aperture;
 	new_vm->wall_clock = p->vm->wall_clock;
+	new_vm->before_direct_unmap = p->vm->before_direct_unmap;
+	new_vm->before_direct_unmap_ctx = p->vm->before_direct_unmap_ctx;
 	new_vm->anon_alloc = c64_desktop_gmalloc_alloc;
 	new_vm->anon_free = c64_desktop_gmalloc_free;
 	new_vm->anon_ctx = p;

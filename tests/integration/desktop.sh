@@ -26,6 +26,18 @@ ln -s /lib/desktop-data root/usr/share/craft64-test/link
 timeout 120 "$@" "$cli" --desktop --loader-timing --artifact-cache off --rootfs "$work/root" \
 	-- ./desktop overlay 2>"$work/timing" || { cat "$work/timing" >&2; exit 1; }
 timeout 120 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi
+cc=${AARCH64_CC:-aarch64-linux-gnu-gcc}
+"$cc" -O2 -Wall -Wextra -Werror -pthread -fno-builtin-malloc -fno-builtin-free \
+	"$base/tests/integration/desktop_vfork.c" -o desktop_vfork
+mkdir -p root/lib/aarch64-linux-gnu
+for lib in ld-linux-aarch64.so.1 libc.so.6 libpthread.so.0; do
+	cp "$("$cc" -print-file-name="$lib")" "root/lib/$lib"
+	ln -s "../$lib" "root/lib/aarch64-linux-gnu/$lib"
+done
+ln -s lib root/lib64
+for mode in fork vfork futex exec; do
+	timeout 60 "$@" "$cli" --desktop --artifact-cache off --rootfs "$work/root" -- ./desktop_vfork "$mode"
+done
 CRAFT64_HWCAP_SVE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-sve-sigframe
 CRAFT64_HWCAP_BASELINE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-baseline-caps
 grep -Eq 'desktop_fork=[0-9]+ gate_ns=[0-9]+ .*copied_bytes=[0-9]+ remaps=[0-9]+ .*child_ready_ns=[0-9]+' "$work/timing"

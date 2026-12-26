@@ -243,10 +243,8 @@ static void futex_thread_detach(c64_process *p, c64_thread *t) {
 	pthread_mutex_unlock(&p->futex_wait_lock);
 }
 
-/* Called by c64_direct_close() under vm->lock right before munmap(d->alias).
-	Wakes every sibling thread blocked in SYS_futex on d->alias and waits until
-	it leaves the syscall so it can transparently re-wait on the migrated heap
-	page instead of hanging forever on an unmapped futex key. */
+/* Before replacing a direct mapping, wake siblings using its host futex keys
+	and wait for them to leave the syscall while the VM is still locked. */
 static void desktop_before_direct_unmap(void *ctx, uintptr_t start, uintptr_t end) {
 	c64_process *p = ctx;
 	c64_thread *self = c64_current_thread;
@@ -260,7 +258,8 @@ static void desktop_before_direct_unmap(void *ctx, uintptr_t start, uintptr_t en
 			if (cur == self)
 				continue;
 			uintptr_t u = __atomic_load_n(&cur->futex_host_addr, __ATOMIC_ACQUIRE);
-			if (u >= start && u < end) {
+			/* Zero means idle, even when an exact aperture starts at zero. */
+			if (u && u >= start && u < end) {
 				addrs[count] = u;
 				hosts[count] = cur->host;
 				++count;
@@ -604,9 +603,10 @@ static void *worker(void *opaque) {
 	}
 	pthread_mutex_unlock(&p->thread_lock);
 	futex_thread_detach(p, t);
+	pthread_mutex_lock(&p->thread_lock);
+	/* Fork snapshots the surviving threads' caches under thread_lock. */
 	if (t->engine && t->engine->jit)
 		c64_jit_drain_gmalloc(t->engine->jit, p->vm);
-	pthread_mutex_lock(&p->thread_lock);
 	pthread_mutex_lock(&p->fd_lock);
 	c64_thread **link = &p->threads;
 	while (*link != t)
@@ -1022,6 +1022,11 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				if (other->engine && other->engine->jit) {
 					if (other->engine->jit->backend)
 						other->engine->jit->backend->pool = nullptr;
+					/* A vfork child owns a copy of the cache heads, but the
+						chunks and slab headers still belong to the live parent.
+						Discard the copied heads without relinking any chunks. */
+					if (vfork_share_vm)
+						c64_jit_drain_gmalloc(other->engine->jit, nullptr);
 					c64_jit_destroy(other->engine->jit);
 					other->engine->jit = nullptr;
 				}
