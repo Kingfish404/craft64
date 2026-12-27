@@ -203,6 +203,48 @@ static void overlay(void) {
 	assert(stat(link, &st) == 0 && st.st_size == 7);
 }
 
+static void loader_reservations(void) {
+	/* An unrelated mapping advances the ordinary cursor between DSO loads.
+		The next unhinted reservation should still reuse the first gap. */
+	const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE;
+	const size_t len = 3u * 65536u;
+	void *first = mmap(NULL, len, PROT_NONE, flags, -1, 0);
+	void *second = mmap(NULL, len, PROT_NONE, flags, -1, 0);
+	assert(first != MAP_FAILED && second != MAP_FAILED && first != second);
+	unsigned char *guard =
+		mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(guard != MAP_FAILED);
+	guard[0] = 73;
+	assert(munmap(first, len) == 0);
+	assert(munmap(second, len) == 0);
+	assert(mmap(second, len, PROT_NONE, flags, -1, 0) == second);
+	assert(mmap(NULL, len, PROT_NONE, flags, -1, 0) == first);
+	assert(guard[0] == 73);
+	assert(munmap(first, len) == 0 && munmap(second, len) == 0);
+	assert(munmap(guard, 4096) == 0);
+}
+
+static void sparse_gaps(void) {
+	const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	const size_t page = 4096;
+	char *base = mmap(NULL, 14 * page, PROT_NONE, flags, -1, 0);
+	assert(base != MAP_FAILED);
+	/* Leave gaps of two, one, three and three pages. A resident page
+		inside the first three-page gap must still block placement. */
+	assert(munmap(base + page, 2 * page) == 0);
+	assert(munmap(base + 4 * page, page) == 0);
+	assert(munmap(base + 6 * page, 3 * page) == 0);
+	assert(munmap(base + 10 * page, 3 * page) == 0);
+	char *guard = mmap(base + 7 * page, page, PROT_READ | PROT_WRITE, flags, -1, 0);
+	assert(guard == base + 7 * page);
+	guard[0] = 31;
+	assert(mmap(base, 3 * page, PROT_NONE, flags, -1, 0) == base + 10 * page);
+	assert(guard[0] == 31);
+	assert(munmap(guard, page) == 0);
+	assert(mmap(base, 3 * page, PROT_NONE, flags, -1, 0) == base + 6 * page);
+	assert(munmap(base, 14 * page) == 0);
+}
+
 static void sparse_memory(void) {
 	size_t size = (size_t)16 << 30;
 	char *base = mmap(NULL, size, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
@@ -981,6 +1023,8 @@ int main(int argc, char **argv) {
 	proc_identity(argv[0]);
 	futex_permissions();
 	demand_private_and_vdso();
+	loader_reservations();
+	sparse_gaps();
 	sparse_memory();
 	notifications();
 	sysv_memory();

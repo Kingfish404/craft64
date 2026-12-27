@@ -152,7 +152,11 @@ bool c64_free_range(const c64_process *p, uint64_t start, uint64_t size, uint64_
 			*out = start;
 			return true;
 		}
-		start = p->sparse[i].end;
+		/* No mapping of this size can fit between these sorted, disjoint
+			extents. Check resident pages again at the next usable gap. */
+		do {
+			start = p->sparse[i++].end;
+		} while (i < p->sparse_count && p->sparse[i].start - start < size);
 	}
 	return false;
 }
@@ -434,6 +438,12 @@ int64_t c64_mmap_pinned(c64_process *p, const uint64_t a[6], c64_file *pinned_fi
 			} else {
 				if (!addr || !round_page(addr, &addr) || !c64_free_range(p, addr, size, &addr)) {
 					uint64_t start = p->mmap_cursor;
+					/* The dynamic linker reserves space for aligned load segments
+						before mapping them with MAP_FIXED. Try earlier gaps so a
+						concurrent stack allocation need not shift every later DSO. */
+					if (reserve && !a[0] &&
+						flags == (MAP_PRIVATE_GUEST | MAP_ANON_GUEST | MAP_DENYWRITE_GUEST))
+						start = p->mmap_floor;
 					if (!c64_free_range(p, start, size, &addr))
 						return -C64_ENOMEM;
 				}
