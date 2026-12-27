@@ -239,6 +239,21 @@ static void proc_descriptors(void) {
 	char path[256];
 	assert(readlinkat(dirfd(dir), "190", path, sizeof(path)) > 0);
 	assert(readlink("/proc/self/fd/190", path, sizeof(path)) > 0);
+	struct stat st, target;
+	assert(fstat(190, &st) == 0 && fstatat(dirfd(dir), "190", &target, 0) == 0);
+	assert(st.st_dev == target.st_dev && st.st_ino == target.st_ino);
+#ifdef SYS_openat2
+	/* Only the final symlink may be opened. An absolute rewrite through
+		/proc/self would introduce an extra symlink and fail with ELOOP. */
+	struct open_how how = {.flags = O_PATH | O_NOFOLLOW, .resolve = RESOLVE_NO_SYMLINKS};
+	int link = (int)syscall(SYS_openat2, dirfd(dir), "190", &how, sizeof(how));
+	if (link < 0)
+		assert(errno == ENOSYS);
+	else {
+		assert(fstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+		assert(close(link) == 0);
+	}
+#endif
 	assert(closedir(dir) == 0 && close(190) == 0);
 }
 
