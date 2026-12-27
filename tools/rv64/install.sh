@@ -29,6 +29,7 @@ RV64_LTO=${RV64_LTO:-${K3_LTO:-1}}
 RV64_VERIFY=${RV64_VERIFY:-${K3_VERIFY:-0}}
 RV64_STATIC=${RV64_STATIC:-0}
 RV64_EXPECT_VLEN=${RV64_EXPECT_VLEN:-${CRAFT64_EXPECT_VLEN:-}}
+RV64_BUILD_REVISION=$(sh tools/lib/build-revision.sh)
 
 # Resolve the target ISA flags from the remote host when not explicitly overridden.
 if [[ -z $RV64_CFLAGS ]]; then
@@ -46,7 +47,8 @@ remote() {
 	{
 		printf 'set -euo pipefail\n'
 		local key
-		for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY RV64_STATIC RV64_EXPECT_VLEN; do
+		for key in RV64_REMOTE_DIR RV64_PREFIX RV64_CC RV64_CFLAGS RV64_LTO RV64_VERIFY \
+			RV64_STATIC RV64_EXPECT_VLEN RV64_BUILD_REVISION; do
 			printf '%s=%q\n' "$key" "${!key}"
 		done
 		cat
@@ -155,6 +157,7 @@ fi
 
 remote <<'REMOTE'
 cd -- "$RV64_REMOTE_DIR"
+export CRAFT64_BUILD_REVISION="$RV64_BUILD_REVISION"
 prefix=$(realpath -m -- "${RV64_PREFIX/#\~\//$HOME/}")
 cc=$RV64_CC
 if [[ -z $cc ]]; then

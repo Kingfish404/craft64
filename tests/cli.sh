@@ -31,7 +31,8 @@ want_ver=$(awk '/^#define C64_VERSION / {gsub(/"/,"",$3); print $3}' "$version_h
 want_calver=$(awk '/^#define C64_CALVER / {gsub(/"/,"",$3); print $3}' "$version_h")
 test -n "$want_ver" && test -n "$want_calver"
 run 0 "$@" "$cli" --version
-printf 'craft64 %s (%s)\n' "$want_ver" "$want_calver" | cmp - "$scratch/out"
+revision=$(cd "$repo_root" && sh tools/lib/build-revision.sh)
+printf 'craft64 %s (%s)%s\n' "$want_ver" "$want_calver" "${revision:+ $revision}" | cmp - "$scratch/out"
 test ! -s "$scratch/err"
 run 2 "$@" "$cli"
 grep -q 'error=usage' "$scratch/err"
