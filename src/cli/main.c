@@ -325,7 +325,7 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (options.action == C64_CLI_VERSION) {
-		puts("craft64 " C64_VERSION " (" C64_CALVER ")");
+		puts("craft64 " C64_VERSION " (" C64_CALVER ")" C64_BUILD_SUFFIX);
 		return 0;
 	}
 	if (options.image_fd >= 0)

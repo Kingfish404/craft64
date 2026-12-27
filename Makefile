@@ -148,6 +148,7 @@ LIB := $(BUILD_DIR)/libcraft64.a
 CLI := $(BUILD_DIR)/craft64
 TEST := $(BUILD_DIR)/unit-tests
 WORKER := $(BUILD_DIR)/craft64-compiler-worker
+REVISION_H := $(BUILD_DIR)/src/cli/revision.h
 THREAD_FLAGS ?= -pthread
 LDLIBS += -lm -ldl $(THREAD_FLAGS)
 
@@ -162,6 +163,19 @@ all: $(LIB) $(CLI) $(WORKER) ## Build the library, launcher and compiler worker
 $(BUILD_DIR)/%.o: %.c Makefile $(pgo_inputs)
 	@mkdir -p $(@D)
 	$(CC) $(COMMON) $(pgo_object) -MMD -MP -MT '$(abspath $@) $(patsubst $(CURDIR)/%,%,$(abspath $@))' -MF $(@:.o=.d) -c $< -o $@
+
+# HEAD and worktree changes need not touch a source file. Only rebuild the
+# launcher when the revision string itself changes.
+.PHONY: FORCE_REVISION
+$(REVISION_H): FORCE_REVISION
+	@mkdir -p "$(@D)"
+	@set -eu; rev=$$(sh tools/lib/build-revision.sh); \
+		tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+		printf '#define C64_BUILD_SUFFIX "%s"\n' "$${rev:+ $$rev}" > "$$tmp"; \
+		cmp -s "$$tmp" "$@" || mv -f "$$tmp" "$@"
+
+$(BUILD_DIR)/src/cli/main.o: $(REVISION_H)
+$(BUILD_DIR)/src/cli/main.o: COMMON += -include $(REVISION_H)
 
 $(LIB): $(LIBOBJ)
 	@$(RM) $@.tmp
@@ -213,6 +227,7 @@ arch-check-aarch64: aarch64-build ## Check AArch64 host architecture layers, SCC
 	@python3 -B tools/check/symbols.py --build-dir "$(BUILD_ROOT)/aarch64" --label aarch64 --nm "$(AARCH64_HOST_NM)"
 
 check: run-tests ## Run host unit, CLI, transport, corpus and name checks
+	@sh tests/integration/build-revision.sh
 	@./tests/oracle/check-corpus.sh
 	@./tests/integration/wire.sh $(TEST)
 	@./tools/check/isa-coverage.sh

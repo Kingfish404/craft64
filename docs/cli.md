@@ -34,8 +34,23 @@ The dynamic `craft64` launcher exposes three fixed subcommands (`binfmt` and `sh
 | `--artifact-cache` | Private cache directory or `off`. An empty value disables storage. Overrides the environment. |
 | `--loader-repeat` | Positive run count, default 1. Start each run from the prepared template and return output from the final successful iteration. An abnormal exit stops the loop and reports that iteration. |
 | `--loader-timing` | Print loader preparation, per-run wall time and cache/AOT activity in nanoseconds and counts. |
-| `--help`, `--version` | Print launcher help or the release version and exit. |
+| `--help`, `--version` | Print launcher help or the release version and build revision, then exit. |
 | `--` | End launcher options. Useful for program paths beginning with a dash. |
+
+To identify the build in a bug report, run
+
+```sh
+craft64 --version
+```
+
+The launcher prints the release version and CalVer. A Git build appends the
+first 12 hex digits of the commit. A trailing `*`, as in `a1b2c3d4e5f6*`,
+indicates staged changes, unstaged changes or non-ignored untracked files at
+build time. Neither launcher needs Git at run time.
+
+Without Git metadata, the revision is omitted. To supply it when building
+from an archive, set `CRAFT64_BUILD_REVISION` to 12 lowercase hex digits with
+an optional trailing `*`. Set it to an empty string to omit the revision.
 
 With `--desktop --loader-timing`, stderr includes extra diagnostics for child processes and memory accounting. A `desktop_fork` line reports gate wait, preparation, host fork, detachment, copied bytes, remaps and the time until the child is ready. A `desktop_exec` line gives a fallback reason or image setup, Direct-VA transfer, old VM release and JIT reuse information. The cumulative `exec_ready_ns` ends just before the in-process exec path returns to dispatch. Guest execution starts later. A JIT child's `desktop_child` line reports compile requests, pack hits, reactivated blocks, recompile attribution (`cold`, `source`, `epoch`) across its threads and `exec_dispatch_ns` (elapsed time from `exec_ready_ns` to first native dispatch) at exit. At normal desktop process exit, `desktop_memory` reports active JITs, idle pooled JITs, arena pool and process memo counts and byte totals. Time fields are in nanoseconds. Disable diagnostics for end-to-end throughput measurements.
 
