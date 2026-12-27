@@ -4,6 +4,7 @@
 #include "core/base/endian.h"
 #ifdef __linux__
 #include "runtime/jit/jit.h"
+#include "core/base/arena.h"
 #include "core/base/format.h"
 #include "core/base/monotonic.h"
 #include "compile/pool/compiler.h"
@@ -895,22 +896,28 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 		c64_memo_prefork();
 		c64_jit_pool_prefork();
 		uint64_t prepared = timing ? c64_monotonic_ns() : 0;
+		/* A separate address space can still share cwd, root and umask. */
+		uint64_t host_flags = ns_flags | (flags & CLONE_FS);
+		bool raw_clone = host_flags || (cl->exit_signal & 0xffu) != (uint64_t)SIGCHLD;
 		pid_t pid;
 		if (ns_flags & 0x80u) {
 #ifdef SYS_clone3
-			struct clone_args hcl = {.flags = ns_flags, .exit_signal = cl->exit_signal & 0xffu};
+			struct clone_args hcl = {.flags = host_flags, .exit_signal = cl->exit_signal & 0xffu};
 			pid = (pid_t)syscall(SYS_clone3, &hcl, sizeof(hcl));
 #else
 			errno = EINVAL;
 			pid = -1;
 #endif
-		} else if (ns_flags || (cl->exit_signal & 0xffu) != (uint64_t)SIGCHLD) {
-			pid = (pid_t)syscall(SYS_clone, ns_flags | (cl->exit_signal & 0xffu), 0,
+		} else if (raw_clone) {
+			pid = (pid_t)syscall(SYS_clone, host_flags | (cl->exit_signal & 0xffu), 0,
 								nullptr, nullptr, 0);
 		} else {
 			pid = fork();
 		}
 		int fork_error = errno;
+		/* Neither raw clone syscall runs the pthread_atfork child handler. */
+		if (pid == 0 && raw_clone)
+			c64_host_scratch_fork_child();
 		c64_jit_pool_postfork(pid == 0);
 		if (pool_paused) {
 			c64_pool_postfork(backend->pool, pid == 0);

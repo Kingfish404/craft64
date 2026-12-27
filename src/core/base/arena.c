@@ -48,7 +48,7 @@ static pthread_key_t scratch_key;
 static bool scratch_key_ready;
 static thread_local c64_tls_scratch tls_scratch;
 
-static void scratch_atfork_child(void) {
+void c64_host_scratch_fork_child(void) {
 	__atomic_fetch_add(&scratch_fork_epoch, 1u, __ATOMIC_RELEASE);
 }
 
@@ -66,7 +66,7 @@ static void scratch_thread_exit(void *arg) {
 static void scratch_init_once(void) {
 	if (pthread_key_create(&scratch_key, scratch_thread_exit) == 0)
 		scratch_key_ready = true;
-	(void)pthread_atfork(nullptr, nullptr, scratch_atfork_child);
+	(void)pthread_atfork(nullptr, nullptr, c64_host_scratch_fork_child);
 }
 
 /* Thread-local MADV_DONTFORK bump arena for large transient compile structs

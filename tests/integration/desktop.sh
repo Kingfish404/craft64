@@ -15,6 +15,18 @@ else
 fi
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop.c" -o desktop
+"${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -static \
+	"$base/tests/integration/desktop_clone.c" -o desktop_clone
+for mode in fork clone clone-fs vfork-fs; do
+	rc=0
+	timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_clone "$mode" || rc=$?
+	# QEMU linux-user rejects some process clone flags. Native runs must pass.
+	case "$mode:$rc:${1-}" in
+		*:0:*) ;;
+		clone:77:*qemu-riscv64*|*-fs:77:*qemu-riscv64*) echo "QEMU rejected $mode (EINVAL)" ;;
+		*) exit "$rc" ;;
+	esac
+done
 "${AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror -pthread -static \
 	"$base/tests/integration/desktop_abi.c" -o desktop_abi
 mkdir -p root/usr/share/craft64-test root/lib
