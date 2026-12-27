@@ -675,8 +675,12 @@ int c64_desktop_proc_fd_path(c64_desktop_call *c, uint64_t dir, char path[C64_PA
 	if (fd < 0)
 		return -ENOENT;
 	char buf[C64_PATH_LIMIT];
-	int n = snprintf(buf, sizeof(buf), is_fdinfo ? "/proc/self/fdinfo/%d%s" : "/proc/self/fd/%d%s",
-					fd, end);
+	/* Keep *at lookups relative to the open procfd directory. Resolving
+		/proc/self again crosses a symlink and may fail after chroot. */
+	const char *prefix = "";
+	if (path[0] == '/')
+		prefix = is_fdinfo ? "/proc/self/fdinfo/" : "/proc/self/fd/";
+	int n = snprintf(buf, sizeof(buf), "%s%d%s", prefix, fd, end);
 	if (n < 0 || (size_t)n >= sizeof(buf))
 		return -ENAMETOOLONG;
 	memcpy(path, buf, (size_t)n + 1);
