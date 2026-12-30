@@ -204,7 +204,7 @@ static inline void gm_refill_cache_from_slab(c64_gm_fast_cache *cache, unsigned 
 	unsigned cur = cache->count[cls];
 	if (cur >= half)
 		return;
-	unsigned want = cls < 8u ? 64u : 32u;
+	unsigned want = cls < 8u ? 128u : 64u;
 	if (want > half - cur)
 		want = half - cur;
 	uint64_t head = cache->head[cls];
@@ -792,7 +792,7 @@ static inline uint64_t gm_dispatch_unlocked(c64_native_frame *f, c64_vm *vm, c64
 			}
 		}
 	}
-	if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE), 0))
+	if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_RELAXED), 0))
 		return gm_dispatch_threaded(f, vm, gm, cache, x0, x1, x2, kind);
 	return gm_dispatch_unlocked(f, vm, gm, cache, x0, x1, x2, kind);
 }

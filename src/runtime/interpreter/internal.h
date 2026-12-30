@@ -9,9 +9,14 @@ static inline bool c64_interp_direct_load(const c64_vm *vm, uint64_t addr, size_
 	uint64_t ap = c64_vm_aperture(vm);
 	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
 		return false;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
-	uint8_t perm = threaded ? __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE)
-							: vm->direct.permissions[addr >> 12];
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
+	uint8_t perm;
+	if (__builtin_expect(threaded, 0)) {
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		perm = __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE);
+	} else {
+		perm = vm->direct.permissions[addr >> 12];
+	}
 	if ((perm & (C64_PERM_READ | C64_PERM_MAY_BUS)) != C64_PERM_READ)
 		return false;
 	const void *src = (const void *)(vm->direct.bias + addr);
@@ -38,7 +43,13 @@ static inline bool c64_interp_direct_load(const c64_vm *vm, uint64_t addr, size_
 		}
 		return true;
 	}
-	memcpy(out, src, size);
+	switch (size) {
+	case 8u: memcpy(out, src, 8u); break;
+	case 4u: memcpy(out, src, 4u); break;
+	case 2u: memcpy(out, src, 2u); break;
+	case 1u: memcpy(out, src, 1u); break;
+	default: memcpy(out, src, size); break;
+	}
 	return true;
 }
 
@@ -50,9 +61,14 @@ static inline bool c64_interp_direct_store(c64_engine *e, uint64_t addr, size_t 
 	uint64_t ap = c64_vm_aperture(vm);
 	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
 		return false;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
-	uint8_t perm = threaded ? __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE)
-							: vm->direct.permissions[addr >> 12];
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
+	uint8_t perm;
+	if (__builtin_expect(threaded, 0)) {
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		perm = __atomic_load_n(&vm->direct.permissions[addr >> 12], __ATOMIC_ACQUIRE);
+	} else {
+		perm = vm->direct.permissions[addr >> 12];
+	}
 	if ((perm & (C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS)) != C64_PERM_WRITE)
 		return false;
 	void *dst = (void *)(vm->direct.bias + addr);
@@ -82,10 +98,20 @@ static inline bool c64_interp_direct_store(c64_engine *e, uint64_t addr, size_t 
 				__atomic_store_n((uint8_t *)(p + i), ((const uint8_t *)src)[i], __ATOMIC_RELAXED);
 		}
 	} else {
-		memcpy(dst, src, size);
+		switch (size) {
+		case 8u: memcpy(dst, src, 8u); break;
+		case 4u: memcpy(dst, src, 4u); break;
+		case 2u: memcpy(dst, src, 2u); break;
+		case 1u: memcpy(dst, src, 1u); break;
+		default: memcpy(dst, src, size); break;
+		}
 	}
 	if (__builtin_expect(e->reservation.size || e->reservation.epoch, 0))
 		c64_reservation_clear(&e->reservation);
+	if (__builtin_expect(e->interp_fast_stores, 1)) {
+		e->interp_had_store = true;
+		return true;
+	}
 	if (__builtin_expect(threaded, 0)) {
 		uint64_t ver = __atomic_add_fetch(&vm->mutation, 1u, __ATOMIC_RELEASE);
 		if (vm->direct.generations)

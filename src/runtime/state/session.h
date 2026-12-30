@@ -23,6 +23,8 @@ struct c64_engine {
 	bool (*fast_syscall)(void *opaque, c64_engine *e, uint16_t svc);
 	void *fast_syscall_opaque;
 	bool fast_syscall_yield;
+	bool interp_fast_stores;
+	bool interp_had_store;
 };
 static_assert(offsetof(c64_engine, exec) == 0);
 

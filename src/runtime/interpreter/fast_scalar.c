@@ -817,7 +817,7 @@ static inline bool fast_ldst(c64_engine *e, c64_guest_context *c, uint64_t pc, u
 		*kind_out = C64_EXIT_BLOCK;
 		return true;
 	}
-	if (!__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE)) {
+	if (!__atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED)) {
 		if ((w & 0x3fbffc00u) == 0x089ffc00u) { /* LDAR / STLR */
 			unsigned size = w >> 30;
 			bool is_load = ((w >> 22) & 1u) != 0;
@@ -984,6 +984,34 @@ static inline bool fast_simd_move(c64_guest_context *c, uint64_t pc, uint32_t w,
 			*kind_out = C64_EXIT_BLOCK;
 			return true;
 		}
+	}
+	if ((w & 0xfffffc00u) == 0x4e080c00u) { /* DUP Vd.2D, Xn */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		uint64_t v = rn < 31u ? c->x[rn] : 0;
+		c->v[rd].lo = v;
+		c->v[rd].hi = v;
+		c->pc.value = pc + 4u;
+		*kind_out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if ((w & 0xffeffc00u) == 0x4e081c00u) { /* INS Vd.D[idx], Xn */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		uint64_t v = rn < 31u ? c->x[rn] : 0;
+		if ((w >> 20) & 1u)
+			c->v[rd].hi = v;
+		else
+			c->v[rd].lo = v;
+		c->pc.value = pc + 4u;
+		*kind_out = C64_EXIT_BLOCK;
+		return true;
+	}
+	if ((w & 0xffeffc00u) == 0x4e083c00u) { /* UMOV Xd, Vn.D[idx] */
+		unsigned rd = w & 31u, rn = (w >> 5) & 31u;
+		if (rd < 31u)
+			c->x[rd] = ((w >> 20) & 1u) ? c->v[rn].hi : c->v[rn].lo;
+		c->pc.value = pc + 4u;
+		*kind_out = C64_EXIT_BLOCK;
+		return true;
 	}
 	return false;
 }

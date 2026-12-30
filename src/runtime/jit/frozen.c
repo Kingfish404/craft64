@@ -333,14 +333,30 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 								(cond || d.info->opcode == C64_OP_B) &&
 								tgt <= pc.value && pc.value - tgt <= 64u;
 				bool fall_res = false;
-				if (!tight_loop && cond && open_chain && e->jit && e->jit->set_tags && !k->exact &&
+				if (!tight_loop && cond && open_chain && k->count >= 8u && e->jit &&
+					e->jit->set_tags && e->jit->host_count >= 4096u && !k->exact &&
 					!e->jit->region_diagnostics && !e->jit->mesh_diagnostics &&
 					here.value + 4u != pc.value) {
 					c64_jit_block *res = c64_jit_resident(e->jit, here.value + 4u);
 					fall_res = res && !res->negative;
 				}
+				bool b_follow = false;
+				if (!tight_loop && d.info->opcode == C64_OP_B && open_chain &&
+					tgt > here.value && tgt / C64_PAGE_SIZE == base_page && k->count < 32u) {
+					bool tgt_res = false;
+					if (e->jit && e->jit->set_tags && e->jit->host_count >= 4096u && !k->exact &&
+						!e->jit->region_diagnostics && !e->jit->mesh_diagnostics) {
+						c64_jit_block *res = c64_jit_resident(e->jit, tgt);
+						tgt_res = res && !res->negative;
+					}
+					b_follow = !tgt_res;
+				}
 				if (tight_loop) {
 					single_block = false;
+				} else if (b_follow) {
+					straight = false;
+					here.value = tgt;
+					continue;
 				} else if (cond && open_chain && !fall_res && side_exits < 4u && tgt > here.value &&
 						((tgt - here.value <= 64u) || ext_exits < 2u)) {
 					if (tgt - here.value > 64u)
@@ -436,7 +452,8 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			single_block = false;
 		}
 		here = c64_trace_step(here, word, &inline_lr);
-		if (single_block && e->jit && e->jit->set_tags && !k->exact && !inline_lr &&
+		if (single_block && k->count >= 8u && e->jit && e->jit->set_tags &&
+			e->jit->host_count >= 4096u && !k->exact && !inline_lr &&
 			!e->jit->region_diagnostics && !e->jit->mesh_diagnostics && here.value != pc.value) {
 			c64_jit_block *res = c64_jit_resident(e->jit, here.value);
 			if (res && !res->negative) {

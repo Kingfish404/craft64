@@ -28,9 +28,13 @@ typedef struct {
 	uint32_t call_push, call_full, call_mismatch, call_ret_miss;
 	bool has_call, has_call_ret_miss;
 	uint32_t pic_hit, pic_mega, pic_refill, pic_probe, pic_resume, pic_miss, pic_irq_miss;
-	bool has_pic, pic_is_call, has_pic_probe, has_pic_irq;
+	uint32_t pic_link_idx;
+	bool has_pic, pic_is_call, has_pic_probe, has_pic_irq, pic_cold_mega;
 	uint32_t tier_up_br;
 	bool has_tier_up;
+	bool cur_skip_wt;
+	uint32_t zero_vreg;
+	uint64_t skip_wt_mask;
 	uint8_t dyn_reg[32];
 	struct {
 		uint32_t branch;
@@ -172,12 +176,12 @@ unsigned rv_base_read_reg(rv_base *b, c64_register r, unsigned scratch);
 unsigned rv_base_dst_reg(const rv_base *b, c64_register r, unsigned scratch);
 void rv_base_write_reg(rv_base *b, c64_register r, unsigned val, bool needs_zext32);
 void rv_base_defer_flags(rv_base *b, bool is_logic, bool is_sub, bool word, unsigned a, unsigned c,
-						bool skip_store);
+						bool skip_store, bool a_z32, bool c_z32);
 bool rv_base_cond_branch_ops(rv_base *b, rv_base_flags *fs, c64_condition cond, unsigned *out_f3,
 							unsigned *out_l, unsigned *out_r);
 bool rv_base_cond_bool(rv_base *b, rv_base_flags *fs, c64_condition cond);
 unsigned rv_base_apply_shift(rv_base *b, unsigned src, unsigned scratch, c64_shift sh, unsigned amt,
-							bool word);
+							bool word, bool need_zext);
 unsigned rv_base_apply_extend(rv_base *b, unsigned src, unsigned scratch, c64_extend ext,
 							unsigned amt);
 void rv_base_emit_inline_link(rv_base *b, uint64_t target, unsigned kind, uint32_t retired);
@@ -188,6 +192,9 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n);
 bool rv_base_simd_supported(const c64_helper *h);
 void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *checked_gpr,
+					uint32_t *zero32_gpr, bool *has_store);
+void rv_base_emit_mem(rv_base *b, const c64_decoded *d, uint32_t i, bool sp_guarded,
+					uint32_t *checked_gpr, uint32_t *adrp_gpr, uint32_t *zero32_gpr,
 					bool *has_store);
 
 #endif

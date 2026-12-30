@@ -367,7 +367,20 @@ void c64_link_patch_pic_mega(c64_jit *j, c64_bound_link *l) {
 	if (!ar || !ar->rw || (l->jump_off & 3u) || l->jump_off + 4u > ar->code_bytes)
 		return;
 	uint32_t *rw = (uint32_t *)(void *)(ar->rw + l->jump_off);
-	uint32_t jw = rv_j(0, l->admit_delta);
+	int32_t target_delta = l->admit_delta;
+	uint32_t tramp_off = l->jump_off + (uint32_t)target_delta;
+	if (tramp_off + 4u <= ar->code_bytes) {
+		uint32_t tw = c64_load_le32(ar->rx + tramp_off);
+		if ((tw & 0xfffu) == RV_JAL) {
+			uint32_t raw = (((tw >> 31) & 1u) << 20) | (((tw >> 21) & 0x3ffu) << 1) |
+						(((tw >> 20) & 1u) << 11) | (((tw >> 12) & 0xffu) << 12);
+			int32_t jimm = (int32_t)(raw << 11) >> 11;
+			int32_t combined = target_delta + jimm;
+			if (combined >= -1048576 && combined <= 1048574 && !(combined & 1))
+				target_delta = combined;
+		}
+	}
+	uint32_t jw = rv_j(0, target_delta);
 	if (__atomic_load_n(rw, __ATOMIC_RELAXED) != jw) {
 		__atomic_store_n(rw, jw, __ATOMIC_RELEASE);
 		j->icache_dirty = true;

@@ -493,6 +493,18 @@ static bool interp_table_hit(const c64_chain_entry *table, uint64_t pc) {
 	return false;
 }
 
+static inline c64_report_view cold_tier_finish(c64_engine *e, bool threaded, c64_report_view v) {
+	e->interp_fast_stores = false;
+	if (e->interp_had_store) {
+		e->interp_had_store = false;
+		if (__builtin_expect(threaded, 0))
+			(void)__atomic_add_fetch(&e->vm->mutation, 1u, __ATOMIC_RELEASE);
+		else
+			++e->vm->mutation;
+	}
+	return v;
+}
+
 c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 										const c64_chain_entry *table, uint8_t *cold_counts,
 										unsigned cold_mask, unsigned hot_threshold,
@@ -519,9 +531,11 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 	uint64_t retired = 0;
 	unsigned backedges = 0;
 	bool check_entry_thunk = check_thunks;
+	e->interp_fast_stores = true;
+	e->interp_had_store = false;
 	while (retired < max_steps) {
 		if (retired && (retired & 63u) == 0 && c64_interrupt_pending())
-			return c64_boundary(e, C64_EXIT_BLOCK, retired);
+			return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BLOCK, retired));
 		uint64_t pc = e->context.pc.value;
 		if (check_entry_thunk) {
 			check_entry_thunk = false;
@@ -534,7 +548,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			bool is_ifunc = false;
 			uint16_t tk = maybe_thunk ? c64_thunk_lookup(th, vm, pc, &is_ifunc) : 0u;
 			if (tk && is_ifunc && retired > 0)
-				return c64_boundary(e, C64_EXIT_BRANCH, retired);
+				return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
 			if (tk && !is_ifunc && th) {
 				bool host = tk >= C64_THUNK_HOST_BASE;
 				bool libc_str = tk < C64_LIBM_FIRST;
@@ -557,7 +571,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 					uint64_t hit = host ? c64_thunk_dispatch_host(th, &nf, tk)
 										: th->native_libc(&nf, x[0], x[1], x[2], tk);
 					if (hit == 2u)
-						return c64_boundary(e, C64_EXIT_LIMIT, retired);
+						return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_LIMIT, retired));
 					if (hit) {
 						if (!host && !(tk >= C64_LIBM_FIRST && tk <= C64_LIBM_LAST))
 							e->context.x[0] = nf.thunk_ret;
@@ -568,25 +582,26 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 						e->context.pc.value = ret_pc;
 						++retired;
 						if (interp_table_hit(table, ret_pc))
-							return c64_boundary(e, C64_EXIT_BRANCH, retired);
+							return cold_tier_finish(e, threaded,
+													c64_boundary(e, C64_EXIT_BRANCH, retired));
 						continue;
 					}
 				}
 			}
 		}
-		if ((pc & 3u) != 0 || pc >= ap) {
-			if (retired)
-				return c64_boundary(e, C64_EXIT_BLOCK, retired);
-			return c64_interp_step(e);
-		}
 		uint64_t pg = pc >> 12;
-		if (pg != cached_pg) {
+		if (__builtin_expect(pg != cached_pg || (pc & 3u) != 0, 0)) {
+			if ((pc & 3u) != 0 || pc >= ap) {
+				c64_report_view out = retired ? c64_boundary(e, C64_EXIT_BLOCK, retired)
+											: c64_interp_step(e);
+				return cold_tier_finish(e, threaded, out);
+			}
 			uint8_t perm = threaded ? __atomic_load_n(&perms[pg], __ATOMIC_ACQUIRE) : perms[pg];
 			if ((perm & (C64_PERM_EXEC | C64_PERM_READ | C64_PERM_MAY_BUS)) !=
 				(C64_PERM_EXEC | C64_PERM_READ)) {
-				if (retired)
-					return c64_boundary(e, C64_EXIT_BLOCK, retired);
-				return c64_interp_step(e);
+				c64_report_view out = retired ? c64_boundary(e, C64_EXIT_BLOCK, retired)
+											: c64_interp_step(e);
+				return cold_tier_finish(e, threaded, out);
 			}
 			cached_pg = pg;
 		}
@@ -595,14 +610,15 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
 		else
 			memcpy(&word, (const void *)(bias + pc), sizeof(word));
-		if ((word & 0xffe0001fu) == 0xd4000001u) { /* SVC #imm16 */
+		if (__builtin_expect((word & 0xffe0001fu) == 0xd4000001u, 0)) { /* SVC #imm16 */
 			e->context.pc.value = pc + 4u;
 			c64_report_view exit = c64_boundary(e, C64_EXIT_SYSCALL, retired + 1u);
 			exit.svc_immediate = (uint16_t)((word >> 5) & 0xffffu);
-			return c64_instruction_exit(exit, (c64_guest_pc){pc}, word);
+			return cold_tier_finish(e, threaded, c64_instruction_exit(exit, (c64_guest_pc){pc}, word));
 		}
 		c64_exit_kind kind = C64_EXIT_BLOCK;
-		if (!c64_interp_fast_scalar(e, pc, word, &kind)) {
+		if (!c64_interp_fast_scalar(e, pc, word, &kind) &&
+			(((word >> 25) & 7u) != 7u || !c64_interp_fast_fp(e, pc, word, &kind))) {
 			/* FP/SIMD instructions (compute op0==x111 or FP/SIMD ld/st V==1) are much
 				slower in the scalar interpreter than in RVV/FP JIT: promote at block entry
 				(or arm entry_pc for immediate full-block compile on the very next entry). */
@@ -615,7 +631,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 				if (pc == entry_pc) {
 					if (promote_out)
 						*promote_out = true;
-					return c64_boundary(e, C64_EXIT_BLOCK, retired);
+					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BLOCK, retired));
 				}
 			}
 			c64_report_view v = e->interp_cache ? c64_interp_step(e)
@@ -623,7 +639,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			retired += v.instructions;
 			if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
 				v.instructions = retired;
-				return v;
+				return cold_tier_finish(e, threaded, v);
 			}
 			kind = v.kind;
 		} else {
@@ -633,7 +649,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			uint64_t next_pc = e->context.pc.value;
 			entry_pc = next_pc;
 			if (interp_table_hit(table, next_pc))
-				return c64_boundary(e, C64_EXIT_BRANCH, retired);
+				return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
 			if (check_thunks && ((word & 0x7c000000u) == 0x14000000u ||
 								(word & 0xff9ffc1fu) == 0xd61f0000u))
 				check_entry_thunk = true;
@@ -648,15 +664,15 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 					cold_counts[slot] = (uint8_t)hot_threshold;
 					if (promote_out)
 						*promote_out = true;
-					return c64_boundary(e, C64_EXIT_BRANCH, retired);
+					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
 				}
 				cold_counts[slot] = (uint8_t)hits;
 			} else if (next_pc <= pc && ++backedges >= 4u) {
-				return c64_boundary(e, C64_EXIT_BRANCH, retired);
+				return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
 			}
 		}
 	}
-	return c64_boundary(e, C64_EXIT_BLOCK, retired);
+	return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BLOCK, retired));
 }
 
 c64_report_view c64_interp_run_cold_ex(c64_engine *e, unsigned max_steps,
@@ -720,7 +736,8 @@ c64_report_view c64_interp_run_until(c64_engine *e, uint64_t stop_pc, unsigned m
 		}
 		uint32_t word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
 		c64_exit_kind kind = C64_EXIT_BLOCK;
-		if (!c64_interp_fast_scalar(e, pc, word, &kind)) {
+		if (!c64_interp_fast_scalar(e, pc, word, &kind) &&
+			!c64_interp_fast_fp(e, pc, word, &kind)) {
 			c64_report_view v = e->interp_cache ? c64_interp_step(e)
 												: interp_step_uncached(e, (c64_guest_pc){pc}, word);
 			retired += v.instructions;

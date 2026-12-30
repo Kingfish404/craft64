@@ -142,7 +142,7 @@ static bool b_sp_sub_witnessed(const c64_decoded *insns, uint32_t from, uint32_t
 }
 
 static void b_emit_cond_test(rv_base *b, const c64_decoded *d, rv_base_flags *fs,
-							uint32_t *out_branch) {
+							uint32_t zero32_gpr, uint32_t *out_branch) {
 	c64_opcode op = d->info->opcode;
 	if (op == C64_OP_B_COND) {
 		unsigned f3, l, rr;
@@ -156,7 +156,9 @@ static void b_emit_cond_test(rv_base *b, const c64_decoded *d, rv_base_flags *fs
 	}
 	if (op == C64_OP_CBZ || op == C64_OP_CBNZ) {
 		unsigned v_r = rv_base_read_reg(b, d->rd, R_T0);
-		if (d->rd.width == 32) {
+		if (d->rd.width == 32 &&
+			!(v_r == 0 || (d->rd.role == C64_REG_GPR &&
+			(zero32_gpr & (UINT32_C(1) << d->rd.index)) != 0))) {
 			b_zext32(b, R_T0, v_r);
 			v_r = R_T0;
 		}
@@ -213,6 +215,8 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		if (!b_op_supported(op, has_zbb) || d->overlaps != C64_OVERLAP_NONE)
 			return false;
 		if (i + 1u < n && (d->info->effects & C64_EFFECT_FLOW)) {
+			if (op == C64_OP_B)
+				continue;
 			if (!b_is_cond_branch(op) || (op == C64_OP_B_COND && d->condition >= C64_AL))
 				return false;
 			if (++side_ops > 14u)
@@ -233,11 +237,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		}
 	}
 	const c64_decoded *last = &insns[n - 1u];
+	bool tight_back = false;
 	if (last->info->form == C64_FORM_B26 || last->info->form == C64_FORM_CB19 ||
 		last->info->form == C64_FORM_TB14 || last->info->form == C64_FORM_COND19) {
 		uint64_t tgt = c64_pc_target(last).value;
-		if (last->info->opcode != C64_OP_BL && tgt <= k->pc.value && k->pc.value - tgt <= 64u)
+		if (last->info->opcode != C64_OP_BL && tgt == k->pc.value)
 			return false;
+		if (last->info->opcode != C64_OP_BL && tgt < k->pc.value && k->pc.value - tgt <= 64u)
+			tight_back = true;
 	}
 
 	size_t bmark = 0;
@@ -264,12 +271,17 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	b->guard_count = 0;
 	b->side_count = 0;
 	b->has_call = b->has_call_ret_miss = false;
-	b->has_pic = b->pic_is_call = b->has_pic_probe = b->has_pic_irq = false;
+	b->has_pic = b->pic_is_call = b->has_pic_probe = b->has_pic_irq = b->pic_cold_mega = false;
 	b->pic_refill = UINT32_MAX;
 	b->pic_mega = 0;
+	b->pic_link_idx = 0;
 	b->has_tier_up = false;
+	b->cur_skip_wt = false;
+	b->zero_vreg = 0;
+	b->skip_wt_mask = 0;
 	memset(b->dyn_reg, 0, sizeof(b->dyn_reg));
 
+	uint32_t body_n = (last->info->effects & C64_EFFECT_FLOW) ? n - 1u : n;
 	c64_opcode lop = last->info->opcode;
 	bool hot_edge =
 		((last->info->form == C64_FORM_B26 || last->info->form == C64_FORM_CB19 ||
@@ -277,16 +289,21 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		lop != C64_OP_BL && c64_pc_target(last).value <= k->pc.value) ||
 		(lop == C64_OP_BL && c64_pc_target(last).value <= k->pc.value &&
 		k->pc.value - c64_pc_target(last).value <= 4096u);
+	for (uint32_t j = 0; !hot_edge && j < body_n; ++j)
+		if (b_is_cond_branch(insns[j].info->opcode) &&
+			c64_pc_target(&insns[j]).value <= k->pc.value)
+			hot_edge = true;
 	int base_step = baseline_tier_step();
 	int tier_step = 0;
 	if (base_step) {
 		int half_step = base_step >= 2 ? (base_step / 2) : base_step;
+		int fast_step = base_step <= 256 ? (base_step * 4) : base_step;
 		if (r->tier_up_mode == 2u) {
-			tier_step = hot_edge ? base_step : half_step;
+			tier_step = tight_back ? fast_step : (hot_edge ? base_step : half_step);
 		} else if (r->tier_up_mode == 1u && hot_edge) {
-			tier_step = half_step;
+			tier_step = tight_back ? fast_step : half_step;
 		} else if (r->tier_up_mode == 3u && hot_edge) {
-			tier_step = base_step;
+			tier_step = tight_back ? fast_step : base_step;
 		}
 	}
 	if (tier_step) {
@@ -302,7 +319,6 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		b->tier_up_br = b_edge(b, rv_b(1, R_T1, 0, 0));
 	}
 
-	uint32_t body_n = (last->info->effects & C64_EFFECT_FLOW) ? n - 1u : n;
 	uint64_t dead_flag[2], unused_flag[2];
 	rv_base_plan(b, insns, n, body_n, dead_flag, unused_flag);
 
@@ -310,6 +326,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	bool sp_guarded = b_sp_guarded(b);
 	uint32_t checked_gpr = sp_guarded ? (UINT32_C(1) << 31) : 0u;
 	uint32_t adrp_gpr = 0;
+	uint32_t zero32_gpr = 0;
 	uint64_t ap_size = UINT64_C(1) << b_aperture_bits(b);
 	bool has_store = false;
 	/* Hoist aperture guards for >= 2 entry-live register-resident base pointers
@@ -376,20 +393,23 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	for (uint32_t i = 0; i < body_n && b->ok; ++i) {
 		const c64_decoded *d = &insns[i];
 		c64_opcode op = d->info->opcode;
-		if (op != C64_OP_NOP && op != C64_OP_PRFM && op != C64_OP_B_COND && op != C64_OP_CSEL)
+		if (op != C64_OP_NOP && op != C64_OP_PRFM && op != C64_OP_B && op != C64_OP_B_COND &&
+			op != C64_OP_CSEL)
 			fs.in_regs = false;
 		bool word = d->rd.width == 32;
 		bool dead_fl = i < 128u && ((dead_flag[i >> 6] & (UINT64_C(1) << (i & 63u))) != 0);
 		bool unused_fl = i < 128u && ((unused_flag[i >> 6] & (UINT64_C(1) << (i & 63u))) != 0);
+		b->cur_skip_wt = i < 64u && ((b->skip_wt_mask & (UINT64_C(1) << i)) != 0);
 		unsigned rd_hint = rv_base_dst_reg(b, d->rd, R_A0);
 		unsigned dst = rd_hint ? rd_hint : R_A0;
 
 		switch (op) {
 		case C64_OP_NOP:
 		case C64_OP_PRFM:
+		case C64_OP_B:
 			break;
 		case C64_OP_SIMD:
-			rv_base_emit_simd(b, d, i, &checked_gpr, &has_store);
+			rv_base_emit_simd(b, d, i, &checked_gpr, &zero32_gpr, &has_store);
 			adrp_gpr &= checked_gpr;
 			break;
 		case C64_OP_B_COND:
@@ -398,7 +418,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		case C64_OP_TBZ:
 		case C64_OP_TBNZ: {
 			uint32_t br;
-			b_emit_cond_test(b, d, &fs, &br);
+			b_emit_cond_test(b, d, &fs, zero32_gpr, &br);
 			b->sides[b->side_count++] =
 				(typeof(b->sides[0])){br, i + 1u, c64_pc_target(d).value, has_store};
 			break;
@@ -415,8 +435,59 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					tgt += nx->imm.value;
 					fused_add = true;
 					++i;
+				} else if ((nx->info->opcode == C64_OP_LDR ||
+							nx->info->opcode == C64_OP_LDR_SIGNED) &&
+						nx->info->form == C64_FORM_SINGLE &&
+						(nx->address_mode == C64_ADDR_SCALED ||
+						nx->address_mode == C64_ADDR_UNSCALED) &&
+						nx->rd.role == C64_REG_GPR && nx->rn.role == C64_REG_GPR &&
+						nx->rd.index == d->rd.index && nx->rn.index == d->rd.index &&
+						a->deopt_count < C64_DEOPTS) {
+					int64_t disp = c64_displacement(&nx->imm);
+					unsigned sz = nx->access_bytes;
+					uint64_t ea = tgt + (uint64_t)disp;
+					if (disp >= 0 && ea <= ap_size - sz &&
+						(!b_has(b, C64_STRICT_ALIGN) || (ea & (sz - 1u)) == 0)) {
+						bool is_signed = nx->info->opcode == C64_OP_LDR_SIGNED;
+						unsigned f3 = sz == 8u ? 3u : sz == 4u ? 2u : sz == 2u ? 1u : 0u;
+						unsigned lf3 = (f3 == 3u || is_signed) ? f3 : (f3 + 4u);
+						rv_base_li(b, R_A0, ea);
+						unsigned mem_r = R_A0;
+						if (b_has(b, C64_BIASED)) {
+							b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME,
+										offsetof(c64_native_frame, bias)));
+							b_alu(b, R_A4, 0, R_A4, R_A0, 0);
+							mem_r = R_A4;
+						}
+						unsigned l_dst = rv_base_dst_reg(b, nx->rd, R_T2);
+						unsigned l_rd = l_dst ? l_dst : R_T2;
+						unsigned di = a->deopt_count++;
+						b->deopt_had_store[di] = has_store;
+						a->deopts[di] = (c64_deopt){
+							.offset = b_off(b),
+							.instruction = i,
+							.element = 0,
+							.access = C64_ACCESS_READ,
+							.size = (uint8_t)sz,
+							.reason = C64_DEOPT_MEMORY,
+							.resume = C64_RESUME_GUEST_FAULT,
+							.frontier = C64_BEFORE_INSTRUCTION};
+						b_put(b, rv_i(RV_LOAD, l_rd, lf3, mem_r, 0));
+						b->cur_skip_wt = false;
+						rv_base_write_reg(b, nx->rd, l_rd, is_signed && nx->rd.width == 32);
+						uint32_t bit = UINT32_C(1) << nx->rd.index;
+						checked_gpr &= ~bit;
+						adrp_gpr &= ~bit;
+						if (nx->rd.width == 32 || (!is_signed && sz <= 4u))
+							zero32_gpr |= bit;
+						else
+							zero32_gpr &= ~bit;
+						++i;
+						break;
+					}
 				}
 			}
+			b->cur_skip_wt = i < 64u && ((b->skip_wt_mask & (UINT64_C(1) << i)) != 0);
 			rv_base_li(b, dst, tgt);
 			rv_base_write_reg(b, d->rd, dst, false);
 			if (d->rd.role == C64_REG_GPR) {
@@ -429,6 +500,10 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					adrp_gpr |= bit;
 				else
 					adrp_gpr &= ~bit;
+				if (tgt <= UINT32_MAX)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
 			}
 			break;
 		}
@@ -448,10 +523,17 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					++i;
 				}
 			}
+			b->cur_skip_wt = i < 64u && ((b->skip_wt_mask & (UINT64_C(1) << i)) != 0);
 			rv_base_li(b, dst, val);
 			rv_base_write_reg(b, d->rd, dst, false);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word || val <= UINT32_MAX)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_MOVK: {
@@ -468,8 +550,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				b_mv(b, dst, R_T0);
 			}
 			rv_base_write_reg(b, d->rd, dst, false);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_ADD_IMM:
@@ -505,18 +593,25 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				unsigned w = word ? 32u : 64u;
 				uint64_t uimm = d->imm.value & c64_low_mask(w);
 				bool as_sub = sub || (uimm && uimm != (UINT64_C(1) << (w - 1u)));
-				uint64_t cmp_imm = (!sub && as_sub) ? (uint64_t)(0 - uimm) : d->imm.value;
+				uint64_t cmp_imm = (!sub && as_sub) ? ((0 - uimm) & c64_low_mask(w)) : uimm;
 				unsigned fb = 0u;
 				if (cmp_imm) {
 					rv_base_li(b, R_T1, cmp_imm);
 					fb = R_T1;
 				}
-				rv_base_defer_flags(b, false, as_sub, word, a_r, fb, dead_fl);
+				bool a_z32 = word && (a_r == 0 || (d->rn.role == C64_REG_GPR &&
+							(zero32_gpr & (UINT32_C(1) << d->rn.index)) != 0));
+				rv_base_defer_flags(b, false, as_sub, word, a_r, fb, dead_fl, a_z32, true);
 				fs = (rv_base_flags){.valid = true, .is_sub = as_sub, .word = word};
 				if (as_sub && word) {
+					unsigned fa = a_z32 ? a_r : R_A3;
+					if (!dead_rd && dst == fa) {
+						b_mv(b, R_A3, fa);
+						fa = R_A3;
+					}
 					fs.in_regs = true;
-					fs.reg_a = R_A3;
-					fs.reg_b = (uint8_t)(fb ? R_A4 : 0u);
+					fs.reg_a = (uint8_t)fa;
+					fs.reg_b = (uint8_t)fb;
 				} else {
 					unsigned fa = a_r;
 					if (!dead_rd && dst == a_r) {
@@ -537,6 +632,10 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				else
 					checked_gpr &= ~bit;
 				adrp_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
 			} else if (d->rd.role == C64_REG_SP && !sp_write) {
 				checked_gpr &= ~(UINT32_C(1) << 31);
 			}
@@ -558,26 +657,73 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			bool sp_write = sp_guarded && d->rd.role == C64_REG_SP;
 			unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
 			unsigned m_r = rv_base_read_reg(b, d->rm, R_T1);
-			if (is_ext)
-				m_r = rv_base_apply_extend(b, m_r, R_T1, d->extend, d->amount);
-			else
-				m_r = rv_base_apply_shift(b, m_r, R_T1, d->shift, d->amount, word);
+			bool zba_folded = false;
 			unsigned res_r = (sp_write || (wfl && (dst == a_r || dst == m_r))) ? R_A0 : dst;
-			if (!dead_rd) {
-				if (word)
-					b_aluw(b, res_r, 0, a_r, m_r, sub ? 32 : 0);
-				else
-					b_alu(b, res_r, 0, a_r, m_r, sub ? 32 : 0);
+			if (!sub && !wfl && !word && !dead_rd && b->has_zba) {
+				if (!is_ext && d->shift == C64_SHIFT_LSL && d->amount >= 1u && d->amount <= 3u) {
+					static const rv_scalar_op sh_ops[4] = {
+						0, RV_SH1ADD, RV_SH2ADD, RV_SH3ADD};
+					b_put(b, rv_scalar(sh_ops[d->amount], res_r, m_r, a_r));
+					zba_folded = true;
+				} else if (is_ext && (d->extend == C64_UXTX || d->extend == C64_SXTX) &&
+						d->amount >= 1u && d->amount <= 3u) {
+					static const rv_scalar_op sh_ops[4] = {
+						0, RV_SH1ADD, RV_SH2ADD, RV_SH3ADD};
+					b_put(b, rv_scalar(sh_ops[d->amount], res_r, m_r, a_r));
+					zba_folded = true;
+				} else if (is_ext && d->extend == C64_UXTW && d->amount <= 3u) {
+					static const rv_scalar_op sh_uw[4] = {
+						RV_ADD_UW, RV_SH1ADD_UW, RV_SH2ADD_UW, RV_SH3ADD_UW};
+					b_put(b, rv_scalar(sh_uw[d->amount], res_r, m_r, a_r));
+					zba_folded = true;
+				}
+			}
+			bool m_z32 = false;
+			if (!zba_folded) {
+				if (is_ext) {
+					m_r = rv_base_apply_extend(b, m_r, R_T1, d->extend, d->amount);
+					m_z32 = !d->amount &&
+							(d->extend == C64_UXTB || d->extend == C64_UXTH ||
+							d->extend == C64_UXTW);
+				} else {
+					m_r = rv_base_apply_shift(b, m_r, R_T1, d->shift, d->amount, word, wfl);
+					if (word) {
+						if (d->amount)
+							m_z32 = wfl || d->shift == C64_SHIFT_LSR;
+						else
+							m_z32 = m_r == 0 || (d->rm.role == C64_REG_GPR &&
+									(zero32_gpr & (UINT32_C(1) << d->rm.index)) != 0);
+					}
+				}
+				res_r = (sp_write || (wfl && (dst == a_r || dst == m_r))) ? R_A0 : dst;
+				if (!dead_rd) {
+					if (word)
+						b_aluw(b, res_r, 0, a_r, m_r, sub ? 32 : 0);
+					else
+						b_alu(b, res_r, 0, a_r, m_r, sub ? 32 : 0);
+				}
 			}
 			if (sp_write)
 				b_emit_sp_guard(b, res_r, i, has_store);
 			if (wfl && !unused_fl) {
-				rv_base_defer_flags(b, false, sub, word, a_r, m_r, dead_fl);
+				bool a_z32 = word && (a_r == 0 || (d->rn.role == C64_REG_GPR &&
+							(zero32_gpr & (UINT32_C(1) << d->rn.index)) != 0));
+				rv_base_defer_flags(b, false, sub, word, a_r, m_r, dead_fl, a_z32, m_z32);
 				fs = (rv_base_flags){.valid = true, .is_sub = sub, .word = word};
 				if (sub && word) {
+					unsigned fa = a_z32 ? a_r : R_A3;
+					unsigned fm = !m_r ? 0u : m_z32 ? m_r : R_A4;
+					if (!dead_rd && dst == fa) {
+						b_mv(b, R_A3, fa);
+						fa = R_A3;
+					}
+					if (!dead_rd && dst == fm) {
+						b_mv(b, R_A4, fm);
+						fm = R_A4;
+					}
 					fs.in_regs = true;
-					fs.reg_a = R_A3;
-					fs.reg_b = R_A4;
+					fs.reg_a = (uint8_t)fa;
+					fs.reg_b = (uint8_t)fm;
 				} else {
 					unsigned fa = a_r, fm = m_r;
 					if (!dead_rd && dst == a_r) {
@@ -595,8 +741,13 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			}
 			rv_base_write_reg(b, d->rd, res_r, true);
 			if (d->rd.role == C64_REG_GPR) {
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
-				adrp_gpr &= ~(UINT32_C(1) << d->rd.index);
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				adrp_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
 			} else if (d->rd.role == C64_REG_SP && !sp_write) {
 				checked_gpr &= ~(UINT32_C(1) << 31);
 			}
@@ -607,38 +758,67 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		case C64_OP_EOR_IMM:
 		case C64_OP_ANDS_IMM: {
 			bool wfl = op == C64_OP_ANDS_IMM;
+			bool is_and = op == C64_OP_AND_IMM || op == C64_OP_ANDS_IMM;
 			bool sp_write = sp_guarded && d->rd.role == C64_REG_SP;
 			unsigned out_r = sp_write ? R_A0 : dst;
-			unsigned f3 = (op == C64_OP_AND_IMM || op == C64_OP_ANDS_IMM) ? 7u
-							: op == C64_OP_ORR_IMM ? 6u : 4u;
+			unsigned f3 = is_and ? 7u : op == C64_OP_ORR_IMM ? 6u : 4u;
 			unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
 			int64_t imm = (int64_t)d->imm.value;
+			uint64_t uimm = word ? (d->imm.value & UINT32_MAX) : d->imm.value;
+			bool imm_z32 = (d->imm.value >> 32) == 0;
+			bool used_zbs = false;
 			if (imm >= -2048 && imm <= 2047) {
 				b_put(b, rv_i(RV_IMM, out_r, f3, a_r, (int)imm));
+			} else if (b->has_zbs && !is_and && uimm && (uimm & (uimm - 1u)) == 0) {
+				unsigned bit = (unsigned)__builtin_ctzll(uimm);
+				b_put(b, rv_scalar(op == C64_OP_ORR_IMM ? RV_BSETI : RV_BINVI, out_r, a_r, bit));
+				used_zbs = true;
+			} else if (b->has_zbs && op == C64_OP_AND_IMM &&
+					((!word && (~uimm) && ((~uimm) & ((~uimm) - 1u)) == 0) ||
+					(word && (~(uint32_t)uimm) &&
+					((~(uint32_t)uimm) & ((~(uint32_t)uimm) - 1u)) == 0))) {
+				unsigned bit = word ? (unsigned)__builtin_ctz(~(uint32_t)uimm)
+									: (unsigned)__builtin_ctzll(~uimm);
+				b_put(b, rv_scalar(RV_BCLRI, out_r, a_r, bit));
+				if (word)
+					imm_z32 = false;
+				used_zbs = true;
+			} else if (b->has_zbs && op == C64_OP_ANDS_IMM && d->rd.role == C64_REG_ZR && uimm &&
+					(uimm & (uimm - 1u)) == 0 &&
+					(unsigned)__builtin_ctzll(uimm) < (word ? 31u : 63u)) {
+				b_put(b, rv_scalar(RV_BEXTI, out_r, a_r, (unsigned)__builtin_ctzll(uimm)));
+				used_zbs = true;
 			} else {
 				rv_base_li(b, R_T1, d->imm.value);
 				b_alu(b, out_r, f3, a_r, R_T1, 0);
 			}
-			if (word)
+			bool a_z32 = a_r == 0 || (d->rn.role == C64_REG_GPR &&
+						(zero32_gpr & (UINT32_C(1) << d->rn.index)) != 0);
+			if (word && !(imm_z32 && (is_and || a_z32)) && !(used_zbs && a_z32))
 				b_zext32(b, out_r, out_r);
 			if (sp_write)
 				b_emit_sp_guard(b, out_r, i, has_store);
 			if (wfl && !unused_fl) {
-				rv_base_defer_flags(b, true, false, word, out_r, 0, dead_fl);
+				rv_base_defer_flags(b, true, false, word, out_r, 0, dead_fl, true, true);
 				fs = (rv_base_flags){.valid = true, .is_logic = true, .word = word,
 									.in_regs = true, .reg_a = (uint8_t)out_r};
 			}
 			rv_base_write_reg(b, d->rd, out_r, false);
 			if (d->rd.role == C64_REG_GPR) {
-				bool keep_chk = (op == C64_OP_AND_IMM || op == C64_OP_ANDS_IMM) && !word &&
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				bool keep_chk = is_and && !word &&
 								((d->imm.value >> b_aperture_bits(b)) == 0 ||
 								(d->rn.role == C64_REG_GPR &&
 								(checked_gpr & (UINT32_C(1) << d->rn.index)) != 0));
 				if (keep_chk)
-					checked_gpr |= UINT32_C(1) << d->rd.index;
+					checked_gpr |= bit;
 				else
-					checked_gpr &= ~(UINT32_C(1) << d->rd.index);
-				adrp_gpr &= ~(UINT32_C(1) << d->rd.index);
+					checked_gpr &= ~bit;
+				adrp_gpr &= ~bit;
+				if (word || (is_and && imm_z32))
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
 			} else if (d->rd.role == C64_REG_SP && !sp_write) {
 				checked_gpr &= ~(UINT32_C(1) << 31);
 			}
@@ -660,7 +840,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 							: (op == C64_OP_ORR_SHIFT || op == C64_OP_ORN_SHIFT) ? 6u : 4u;
 			unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
 			unsigned m_r = rv_base_read_reg(b, d->rm, R_T1);
-			m_r = rv_base_apply_shift(b, m_r, R_T1, d->shift, d->amount, word);
+			m_r = rv_base_apply_shift(b, m_r, R_T1, d->shift, d->amount, word, false);
 			if (inv) {
 				if (b->has_zbb && f3 == 7u)
 					b_put(b, rv_scalar(RV_ANDN, dst, a_r, m_r));
@@ -677,22 +857,34 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			} else {
 				b_alu(b, dst, f3, a_r, m_r, 0);
 			}
-			if (word)
+			bool a_z32 = a_r == 0 || (d->rn.role == C64_REG_GPR &&
+						(zero32_gpr & (UINT32_C(1) << d->rn.index)) != 0);
+			bool m_z32 = d->amount ? (word && d->shift == C64_SHIFT_LSR)
+								: (m_r == 0 || (d->rm.role == C64_REG_GPR &&
+								(zero32_gpr & (UINT32_C(1) << d->rm.index)) != 0));
+			bool res_z32 = (!inv && a_z32 && m_z32) || (f3 == 7u && ((!inv && (a_z32 || m_z32)) ||
+						(inv && a_z32)));
+			if (word && !res_z32)
 				b_zext32(b, dst, dst);
 			if (wfl && !unused_fl) {
-				rv_base_defer_flags(b, true, false, word, dst, 0, dead_fl);
+				rv_base_defer_flags(b, true, false, word, dst, 0, dead_fl, true, true);
 				fs = (rv_base_flags){.valid = true, .is_logic = true, .word = word,
 									.in_regs = true, .reg_a = (uint8_t)dst};
 			}
 			rv_base_write_reg(b, d->rd, dst, false);
 			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
 				bool is_mov = op == C64_OP_ORR_SHIFT && !word && d->rn.role == C64_REG_ZR &&
 							!d->amount && d->rm.role == C64_REG_GPR &&
 							(checked_gpr & (UINT32_C(1) << d->rm.index)) != 0;
 				if (is_mov)
-					checked_gpr |= UINT32_C(1) << d->rd.index;
+					checked_gpr |= bit;
 				else
-					checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+					checked_gpr &= ~bit;
+				if (word || res_z32)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
 			}
 			break;
 		}
@@ -708,29 +900,39 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			unsigned length = imms - from + 1u;
 			unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
 			unsigned out_r = insert ? R_A0 : dst;
+			bool out_z32 = false;
 			if (from && (imms == 31u || imms == 63u)) {
 				b_put(b, rv_i(imms == 31u ? RV_IMMW : RV_IMM, out_r, 5, a_r,
 								(int)from + (sign ? 1024 : 0)));
+				out_z32 = !sign && imms == 31u;
 			} else if (to && length + to == width) {
 				b_put(b, rv_i(word ? RV_IMMW : RV_IMM, out_r, 1, a_r, (int)to));
 			} else if (!from && !to && !insert && sign && length == 32u) {
 				b_sext32(b, out_r, a_r);
 			} else if (!from && !to && !insert && !sign && length == 32u && b->has_zba) {
 				b_zext32(b, out_r, a_r);
+				out_z32 = true;
+			} else if (!word && !from && to && !insert && !sign && length == 32u && b->has_zba) {
+				b_put(b, rv_scalar(RV_SLLI_UW, out_r, a_r, to));
 			} else if (!from && !to && !insert && !sign && length == 8u) {
 				b_put(b, rv_i(RV_IMM, out_r, 7, a_r, 0xff));
+				out_z32 = true;
 			} else if (!from && !to && !insert && b->has_zbb &&
 						((sign && length == 8u) || length == 16u)) {
 				b_put(b, rv_scalar(length == 8u ? RV_SEXT_B : sign ? RV_SEXT_H : RV_ZEXT_H,
 									out_r, a_r, 0));
+				out_z32 = !sign && length == 16u;
 			} else if (from && !sign && length == 1u && b->has_zbs) {
 				b_put(b, rv_scalar(RV_BEXTI, out_r, a_r, from));
+				out_z32 = true;
 			} else {
 				b_shli(b, out_r, a_r, 64u - from - length);
 				if (sign)
 					b_srai(b, out_r, out_r, 64u - length - to);
-				else
+				else {
 					b_srli(b, out_r, out_r, 64u - length - to);
+					out_z32 = to + length <= 32u;
+				}
 			}
 			if (insert) {
 				if (length == width) {
@@ -742,10 +944,17 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					b_alu(b, R_A3, 7, old_r, R_A3, 0);
 					b_alu(b, dst, 6, R_A3, out_r, 0);
 				}
+				out_z32 = false;
 			}
-			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			rv_base_write_reg(b, d->rd, dst, !out_z32);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word || out_z32)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_EXTR: {
@@ -764,8 +973,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				b_alu(b, dst, 6, R_A3, R_A4, 0);
 			}
 			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_LSLV:
@@ -790,8 +1005,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					b_alu(b, dst, f3, a_r, m_r, f7);
 			}
 			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_UDIV:
@@ -799,7 +1020,8 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			bool sign = op == C64_OP_SDIV;
 			unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
 			unsigned m_r = rv_base_read_reg(b, d->rm, R_T1);
-			if (word) {
+			if (word && !(m_r == 0 || (d->rm.role == C64_REG_GPR &&
+				(zero32_gpr & (UINT32_C(1) << d->rm.index)) != 0))) {
 				b_zext32(b, R_T1, m_r);
 				m_r = R_T1;
 			}
@@ -822,8 +1044,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				dst = q;
 			}
 			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_CLZ:
@@ -842,8 +1070,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 					b_put(b, rv_scalar(RV_RORI, dst, dst, 32));
 			}
 			rv_base_write_reg(b, d->rd, dst, false);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word || op == C64_OP_CLZ)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_MADD:
@@ -880,8 +1114,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				b_alu(b, dst, 0, acc, R_A0, sub ? 32 : 0);
 			}
 			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_SMULH:
@@ -890,11 +1130,53 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			unsigned m_r = rv_base_read_reg(b, d->rm, R_T1);
 			b_alu(b, dst, op == C64_OP_SMULH ? 1u : 3u, a_r, m_r, 1);
 			rv_base_write_reg(b, d->rd, dst, false);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				zero32_gpr &= ~bit;
+			}
 			break;
 		}
 		case C64_OP_CSEL: {
+			if (d->select_kind == C64_INCREMENT && d->condition < C64_AL &&
+				d->rn.role == C64_REG_ZR && d->rm.role == C64_REG_ZR) {
+				if (!rv_base_cond_bool(b, &fs, (c64_condition)(d->condition ^ 1u))) {
+					b->ok = false;
+					break;
+				}
+				rv_base_write_reg(b, d->rd, R_A3, false);
+				if (d->rd.role == C64_REG_GPR) {
+					uint32_t bit = UINT32_C(1) << d->rd.index;
+					checked_gpr &= ~bit;
+					zero32_gpr |= bit;
+				}
+				fs.in_regs = false;
+				break;
+			}
+			if (d->select_kind == C64_INCREMENT && d->condition < C64_AL &&
+				d->rn.role == C64_REG_GPR && d->rm.role == C64_REG_GPR &&
+				d->rn.index == d->rm.index) {
+				if (!rv_base_cond_bool(b, &fs, (c64_condition)(d->condition ^ 1u))) {
+					b->ok = false;
+					break;
+				}
+				unsigned a_r = rv_base_read_reg(b, d->rn, R_T0);
+				if (word)
+					b_aluw(b, dst, 0, a_r, R_A3, 0);
+				else
+					b_alu(b, dst, 0, a_r, R_A3, 0);
+				rv_base_write_reg(b, d->rd, dst, true);
+				if (d->rd.role == C64_REG_GPR) {
+					uint32_t bit = UINT32_C(1) << d->rd.index;
+					checked_gpr &= ~bit;
+					if (word)
+						zero32_gpr |= bit;
+					else
+						zero32_gpr &= ~bit;
+				}
+				fs.in_regs = false;
+				break;
+			}
 			if (!rv_base_cond_bool(b, &fs, d->condition)) {
 				b->ok = false;
 				break;
@@ -915,18 +1197,35 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				m_r = R_T1;
 			}
 			if (b->has_zicond) {
-				b_put(b, rv_scalar(RV_CZERO_EQZ, R_A0, a_r, R_A3));
-				b_put(b, rv_scalar(RV_CZERO_NEZ, R_A4, m_r, R_A3));
-				b_alu(b, dst, 6, R_A0, R_A4, 0);
+				if (a_r == 0) {
+					b_put(b, rv_scalar(RV_CZERO_NEZ, dst, m_r, R_A3));
+				} else if (m_r == 0) {
+					b_put(b, rv_scalar(RV_CZERO_EQZ, dst, a_r, R_A3));
+				} else {
+					b_put(b, rv_scalar(RV_CZERO_EQZ, R_A0, a_r, R_A3));
+					b_put(b, rv_scalar(RV_CZERO_NEZ, R_A4, m_r, R_A3));
+					b_alu(b, dst, 6, R_A0, R_A4, 0);
+				}
 			} else {
 				b_alu(b, R_A4, 0, 0, R_A3, 32);
 				b_alu(b, R_A0, 4, a_r, m_r, 0);
 				b_alu(b, R_A0, 7, R_A0, R_A4, 0);
 				b_alu(b, dst, 4, m_r, R_A0, 0);
 			}
-			rv_base_write_reg(b, d->rd, dst, true);
-			if (d->rd.role == C64_REG_GPR)
-				checked_gpr &= ~(UINT32_C(1) << d->rd.index);
+			bool csel_z32 = word && d->select_kind == C64_SELECT &&
+							(a_r == 0 || (d->rn.role == C64_REG_GPR &&
+							(zero32_gpr & (UINT32_C(1) << d->rn.index)) != 0)) &&
+							(m_r == 0 || (d->rm.role == C64_REG_GPR &&
+							(zero32_gpr & (UINT32_C(1) << d->rm.index)) != 0));
+			rv_base_write_reg(b, d->rd, dst, !csel_z32);
+			if (d->rd.role == C64_REG_GPR) {
+				uint32_t bit = UINT32_C(1) << d->rd.index;
+				checked_gpr &= ~bit;
+				if (word)
+					zero32_gpr |= bit;
+				else
+					zero32_gpr &= ~bit;
+			}
 			fs.in_regs = false;
 			break;
 		}
@@ -945,7 +1244,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				rv_base_li(b, R_T1, d->imm.value);
 				m_r = R_T1;
 			}
-			rv_base_defer_flags(b, false, d->subtract, cword, a_r, m_r, false);
+			rv_base_defer_flags(b, false, d->subtract, cword, a_r, m_r, false, false, false);
 			uint32_t done = b_edge(b, rv_j(0, 0));
 			b_bind(b, fal, b_off(b));
 			rv_base_li(b, R_A3, (uint64_t)d->fallback_nzcv << 28);
@@ -961,187 +1260,10 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		case C64_OP_STR:
 		case C64_OP_LDP:
 		case C64_OP_LDPSW:
-		case C64_OP_STP: {
-			bool is_store = (d->info->effects & C64_EFFECT_WRITE) != 0;
-			bool is_pair = d->info->form == C64_FORM_PAIR;
-			bool is_signed = op == C64_OP_LDR_SIGNED || op == C64_OP_LDPSW;
-			unsigned sz = d->access_bytes;
-			unsigned f3 = sz == 8u ? 3u : sz == 4u ? 2u : sz == 2u ? 1u : 0u;
-			unsigned base_idx = d->rn.role == C64_REG_SP ? 31u : (unsigned)d->rn.index;
-			unsigned base_r = rv_base_read_reg(b, d->rn, R_T0);
-			int64_t disp = d->address_mode == C64_ADDR_POST ? 0 : c64_displacement(&d->imm);
-			unsigned ea_r = base_r;
-			int load_disp = 0;
-			bool guard_win = b_has(b, C64_GUARD);
-			bool can_skip_guard = false;
-			if (d->address_mode == C64_ADDR_REGISTER) {
-				unsigned idx_r = rv_base_read_reg(b, d->rm, R_T1);
-				idx_r = rv_base_apply_extend(b, idx_r, R_T1, d->extend, d->amount);
-				b_alu(b, R_A0, 0, base_r, idx_r, 0);
-				ea_r = R_A0;
-			} else if (!is_pair && disp >= -2048 && disp <= 2047) {
-				load_disp = (int)disp;
-				can_skip_guard = guard_win && (checked_gpr & (UINT32_C(1) << base_idx)) != 0;
-			} else if (is_pair && disp >= -2048 && disp + (int64_t)sz <= 2047) {
-				if (d->rd.role == d->rn.role && d->rd.index == d->rn.index && !is_store) {
-					b_addi(b, R_A0, base_r, (int)disp);
-					ea_r = R_A0;
-				} else {
-					load_disp = (int)disp;
-				}
-				can_skip_guard = guard_win && (checked_gpr & (UINT32_C(1) << base_idx)) != 0;
-			} else {
-				rv_base_li(b, R_T1, (uint64_t)disp);
-				b_alu(b, R_A0, 0, base_r, R_T1, 0);
-				ea_r = R_A0;
-			}
-			unsigned abits = b_aperture_bits(b);
-			bool sp_wb_keep = sp_guarded && base_idx == 31u;
-			if (sp_wb_keep &&
-				(d->address_mode == C64_ADDR_PRE || d->address_mode == C64_ADDR_POST)) {
-				int64_t wb = c64_displacement(&d->imm);
-				if (wb > 0 || wb < -32768) {
-					if (wb >= -2048 && wb <= 2047) {
-						b_addi(b, R_A4, base_r, (int)wb);
-					} else {
-						rv_base_li(b, R_T1, (uint64_t)wb);
-						b_alu(b, R_A4, 0, base_r, R_T1, 0);
-					}
-					b_emit_sp_guard(b, R_A4, i, has_store);
-				}
-			}
-			if (!can_skip_guard) {
-				unsigned chk_r = (guard_win && ea_r == base_r && disp >= -2048 && disp <= 2047)
-									? base_r : ea_r;
-				if (!guard_win && load_disp) {
-					b_addi(b, R_A0, ea_r, load_disp);
-					ea_r = R_A0;
-					load_disp = 0;
-					chk_r = R_A0;
-				}
-				b_srli(b, R_A4, chk_r, abits);
-				if (b->guard_count >= 62u) {
-					b->ok = false;
-					break;
-				}
-				b->guards[b->guard_count++] =
-					(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, has_store};
-				if (!guard_win && sz > 1u) {
-					b_addi(b, R_A4, ea_r, (int)(is_pair ? 2u * sz - 1u : sz - 1u));
-					b_srli(b, R_A4, R_A4, abits);
-					b->guards[b->guard_count++] =
-						(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, has_store};
-				}
-				if (guard_win && chk_r == base_r && d->address_mode != C64_ADDR_REGISTER)
-					checked_gpr |= UINT32_C(1) << base_idx;
-			}
-			if (b_has(b, C64_STRICT_ALIGN) && sz > 1u) {
-				unsigned a_chk = ea_r;
-				if (load_disp & ((int)sz - 1)) {
-					b_addi(b, R_A4, ea_r, load_disp);
-					a_chk = R_A4;
-				}
-				b_put(b, rv_i(RV_IMM, R_A4, 7, a_chk, (int)sz - 1));
-				if (b->guard_count >= 63u) {
-					b->ok = false;
-					break;
-				}
-				b->guards[b->guard_count++] =
-					(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, has_store};
-			}
-			unsigned mem_r = ea_r;
-			if (b_has(b, C64_BIASED)) {
-				b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-				b_alu(b, R_A4, 0, R_A4, ea_r, 0);
-				mem_r = R_A4;
-			}
-			const c64_register regs[2] = {d->rd, d->rt2};
-			unsigned transfers = is_pair ? 2u : 1u;
-			if (!is_store && is_pair) {
-				if (a->deopt_count + 2u > C64_DEOPTS) {
-					b->ok = false;
-					break;
-				}
-				unsigned lf3 = (f3 == 3u || is_signed) ? f3 : (f3 + 4u);
-				unsigned tmp_r[2] = {R_T2, R_A3};
-				for (unsigned t = 0; t < 2u; ++t) {
-					int toff = load_disp + (int)(t * sz);
-					unsigned di = a->deopt_count++;
-					b->deopt_had_store[di] = has_store;
-					a->deopts[di] = (c64_deopt){
-						.offset = b_off(b),
-						.instruction = i,
-						.element = t,
-						.access = C64_ACCESS_READ,
-						.size = (uint8_t)sz,
-						.reason = C64_DEOPT_MEMORY,
-						.resume = C64_RESUME_GUEST_FAULT,
-						.frontier = t ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION};
-					b_put(b, rv_i(RV_LOAD, tmp_r[t], lf3, mem_r, toff));
-				}
-				for (unsigned t = 0; t < 2u; ++t) {
-					rv_base_write_reg(b, regs[t], tmp_r[t], is_signed && regs[t].width == 32);
-					if (regs[t].role == C64_REG_GPR)
-						checked_gpr &= ~(UINT32_C(1) << regs[t].index);
-				}
-			} else {
-				for (unsigned t = 0; t < transfers; ++t) {
-					if (a->deopt_count >= C64_DEOPTS) {
-						b->ok = false;
-						break;
-					}
-					int toff = load_disp + (int)(t * sz);
-					unsigned di = a->deopt_count++;
-					b->deopt_had_store[di] = has_store;
-					if (is_store) {
-						unsigned v_r = rv_base_read_reg(b, regs[t], R_T2);
-						a->deopts[di] = (c64_deopt){
-							.offset = b_off(b),
-							.instruction = i,
-							.element = t,
-							.access = C64_ACCESS_WRITE,
-							.size = (uint8_t)sz,
-							.reason = C64_DEOPT_MEMORY,
-							.resume = C64_RESUME_GUEST_FAULT,
-							.frontier = t ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION};
-						b_put(b, rv_s(RV_STORE, f3, mem_r, v_r, toff));
-						has_store = true;
-					} else {
-						unsigned l_dst = rv_base_dst_reg(b, regs[t], R_T2);
-						unsigned l_rd = l_dst ? l_dst : R_T2;
-						unsigned lf3 = (f3 == 3u || is_signed) ? f3 : (f3 + 4u);
-						a->deopts[di] = (c64_deopt){
-							.offset = b_off(b),
-							.instruction = i,
-							.element = t,
-							.access = C64_ACCESS_READ,
-							.size = (uint8_t)sz,
-							.reason = C64_DEOPT_MEMORY,
-							.resume = C64_RESUME_GUEST_FAULT,
-							.frontier = t ? C64_AFTER_ELEMENT : C64_BEFORE_INSTRUCTION};
-						b_put(b, rv_i(RV_LOAD, l_rd, lf3, mem_r, toff));
-						rv_base_write_reg(b, regs[t], l_rd, is_signed && regs[t].width == 32);
-						if (regs[t].role == C64_REG_GPR)
-							checked_gpr &= ~(UINT32_C(1) << regs[t].index);
-					}
-				}
-			}
-			if (d->address_mode == C64_ADDR_PRE || d->address_mode == C64_ADDR_POST) {
-				int64_t wb = c64_displacement(&d->imm);
-				unsigned cur_b = rv_base_read_reg(b, d->rn, R_T0);
-				unsigned wb_dst = rv_base_dst_reg(b, d->rn, R_T0);
-				if (wb >= -2048 && wb <= 2047)
-					b_addi(b, wb_dst, cur_b, (int)wb);
-				else {
-					rv_base_li(b, R_T1, (uint64_t)wb);
-					b_alu(b, wb_dst, 0, cur_b, R_T1, 0);
-				}
-				rv_base_write_reg(b, d->rn, wb_dst, false);
-				if (!sp_wb_keep)
-					checked_gpr &= ~(UINT32_C(1) << base_idx);
-			}
+		case C64_OP_STP:
+			b->cur_skip_wt = false;
+			rv_base_emit_mem(b, d, i, sp_guarded, &checked_gpr, &adrp_gpr, &zero32_gpr, &has_store);
 			break;
-		}
 		default:
 			b->ok = false;
 			break;
@@ -1225,7 +1347,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				break;
 			}
 			uint32_t taken;
-			b_emit_cond_test(b, last, &fs, &taken);
+			b_emit_cond_test(b, last, &fs, zero32_gpr, &taken);
 			rv_base_emit_inline_link(b, next_pc, C64_EXIT_BRANCH, n);
 			b_bind(b, taken, b_off(b));
 			rv_base_emit_inline_link(b, tgt, C64_EXIT_BRANCH, n);

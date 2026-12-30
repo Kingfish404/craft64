@@ -19,6 +19,39 @@ void rv_base_li(rv_base *b, unsigned rd, uint64_t value) {
 			b_put(b, rv_i(RV_IMMW, rd, 0, rd, lo));
 		return;
 	}
+	if ((value & (value - 1u)) == 0) {
+		unsigned bit = (unsigned)__builtin_ctzll(value);
+		if (b->has_zbs) {
+			b_put(b, rv_scalar(RV_BSETI, rd, 0, bit));
+		} else {
+			b_addi(b, rd, 0, 1);
+			b_shli(b, rd, rd, bit);
+		}
+		return;
+	}
+	unsigned tz = (unsigned)__builtin_ctzll(value);
+	if (tz) {
+		int64_t sh = s >> tz;
+		if (sh >= -2048 && sh <= 2047) {
+			b_addi(b, rd, 0, (int)sh);
+			b_shli(b, rd, rd, tz);
+			return;
+		}
+		uint64_t ush = value >> tz;
+		if (ush <= 2047u) {
+			b_addi(b, rd, 0, (int)ush);
+			b_shli(b, rd, rd, tz);
+			return;
+		}
+	}
+	if (b->has_zbs) {
+		uint64_t inv = ~value;
+		if (inv && (inv & (inv - 1u)) == 0) {
+			b_addi(b, rd, 0, -1);
+			b_put(b, rv_scalar(RV_BCLRI, rd, rd, (unsigned)__builtin_ctzll(inv)));
+			return;
+		}
+	}
 	uint64_t hi = (value + 0x800u) >> 12;
 	int lo = (int)((value + 0x800u) & 0xfffu) - 0x800;
 	rv_base_li(b, rd, hi);
@@ -62,23 +95,34 @@ void rv_base_write_reg(rv_base *b, c64_register r, unsigned val, bool needs_zext
 	if (hr) {
 		b_mv(b, hr, val);
 	} else {
-		if (dr)
+		if (dr) {
 			b_mv(b, dr, val);
+			if (b->cur_skip_wt)
+				return;
+		}
 		b_put(b, rv_s(RV_STORE, 3, R_T6, val, (int)(idx * 8u)));
 	}
 }
 
 void rv_base_defer_flags(rv_base *b, bool is_logic, bool is_sub, bool word, unsigned a, unsigned c,
-						bool skip_store) {
+						bool skip_store, bool a_z32, bool c_z32) {
 	if (!is_logic && is_sub && word) {
-		b_zext32(b, R_A3, a);
+		unsigned az = a;
+		if (!a_z32) {
+			b_zext32(b, R_A3, a);
+			az = R_A3;
+		}
 		unsigned cz = 0u;
 		if (c) {
-			b_zext32(b, R_A4, c);
-			cz = R_A4;
+			if (c_z32) {
+				cz = c;
+			} else {
+				b_zext32(b, R_A4, c);
+				cz = R_A4;
+			}
 		}
 		if (!skip_store) {
-			b_put(b, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
+			b_put(b, rv_s(RV_STORE, 3, R_FRAME, az, offsetof(c64_native_frame, flag_kind)));
 			b_put(b, rv_s(RV_STORE, 3, R_FRAME, cz, offsetof(c64_native_frame, flag_right)));
 		}
 		return;
@@ -250,11 +294,13 @@ bool rv_base_cond_branch_ops(rv_base *b, rv_base_flags *fs, c64_condition cond, 
 	}
 	if (fs->word && cond >= C64_GE && cond <= C64_LE) {
 		b_sext32(b, R_T0, la);
-		b_sext32(b, R_T1, rb);
+		if (rb)
+			b_sext32(b, R_T1, rb);
 		if (fs->reg_a == R_T0 || fs->reg_a == R_T1 || fs->reg_b == R_T0 || fs->reg_b == R_T1)
 			fs->in_regs = false;
 		la = R_T0;
-		rb = R_T1;
+		if (rb)
+			rb = R_T1;
 	}
 	switch (cond) {
 	case C64_EQ: *out_f3 = 0; *out_l = la; *out_r = rb; return true;
@@ -321,31 +367,35 @@ bool rv_base_cond_bool(rv_base *b, rv_base_flags *fs, c64_condition cond) {
 }
 
 unsigned rv_base_apply_shift(rv_base *b, unsigned src, unsigned scratch, c64_shift sh, unsigned amt,
-							bool word) {
+							bool word, bool need_zext) {
 	if (!amt)
 		return src;
 	if (word) {
 		switch (sh) {
 		case C64_SHIFT_LSL:
 			b_put(b, rv_i(RV_IMMW, scratch, 1, src, (int)amt));
-			b_zext32(b, scratch, scratch);
+			if (need_zext)
+				b_zext32(b, scratch, scratch);
 			return scratch;
 		case C64_SHIFT_LSR:
 			b_put(b, rv_i(RV_IMMW, scratch, 5, src, (int)amt));
 			return scratch;
 		case C64_SHIFT_ASR:
 			b_put(b, rv_i(RV_IMMW, scratch, 5, src, (int)(amt | 1024u)));
-			b_zext32(b, scratch, scratch);
+			if (need_zext)
+				b_zext32(b, scratch, scratch);
 			return scratch;
 		case C64_SHIFT_ROR:
 			if (b->has_zbb) {
 				b_put(b, rv_scalar(RV_RORIW, scratch, src, amt));
-				b_zext32(b, scratch, scratch);
+				if (need_zext)
+					b_zext32(b, scratch, scratch);
 			} else {
 				b_put(b, rv_i(RV_IMMW, scratch, 5, src, (int)amt));
 				b_put(b, rv_i(RV_IMMW, R_A4, 1, src, (int)(32u - amt)));
 				b_alu(b, scratch, 6, scratch, R_A4, 0);
-				b_zext32(b, scratch, scratch);
+				if (need_zext)
+					b_zext32(b, scratch, scratch);
 			}
 			return scratch;
 		}
@@ -380,7 +430,13 @@ unsigned rv_base_apply_extend(rv_base *b, unsigned src, unsigned scratch, c64_ex
 			b_srli(b, scratch, scratch, 48);
 		}
 		break;
-	case C64_UXTW: b_zext32(b, scratch, src); break;
+	case C64_UXTW:
+		if (amt && b->has_zba) {
+			b_put(b, rv_scalar(RV_SLLI_UW, scratch, src, amt));
+			return scratch;
+		}
+		b_zext32(b, scratch, src);
+		break;
 	case C64_UXTX:
 	case C64_SXTX:
 		if (!amt)
@@ -461,6 +517,26 @@ void rv_base_emit_call(rv_base *b, c64_direct_link *direct_link, uint64_t expect
 	rv_base_emit_inline_link(b, expected, C64_EXIT_BRANCH, retired);
 }
 
+static void b_emit_pic_mega(rv_base *b, bool is_call) {
+	b_put(b, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
+	b_shli(b, R_T0, R_A1, 64 - 2 * RV_CHAIN_SET_BITS - 2);
+	b_shli(b, R_T2, R_A1, 64 - RV_CHAIN_SET_BITS - 2);
+	b_alu(b, R_T2, 4, R_T2, R_T0, 0);
+	b_srli(b, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS);
+	b_shli(b, R_T2, R_T2, RV_CHAIN_SET_SHIFT);
+	b_alu(b, R_T1, 0, R_T1, R_T2, 0);
+	b_put(b, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, pc)));
+	b->has_pic_probe = true;
+	b->pic_probe = b_edge(b, rv_b(1, R_T2, R_A1, 0));
+	b_put(b, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
+	b->pic_resume = b_off(b);
+	b->pic_miss = b_edge(b, rv_b(0, R_T2, 0, 0));
+	if (is_call)
+		b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_hit);
+	else
+		b_put(b, rv_i(RV_JALR, 0, 0, R_T2, 0));
+}
+
 void rv_base_emit_indirect(rv_base *b, bool is_call, uint64_t expected, uint32_t retired) {
 	if (b_has(b, C64_OPEN_BUDGET | C64_SINGLE_PIC) &&
 		b->a->link_count + (is_call ? 2u : 1u) <= C64_LINKS) {
@@ -490,27 +566,18 @@ void rv_base_emit_indirect(rv_base *b, bool is_call, uint64_t expected, uint32_t
 			b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_hit);
 		else
 			b_put(b, rv_i(RV_JALR, 0, 0, R_T2, 0));
+		if (!b_has(b, C64_ASYNC_IRQ)) {
+			b->pic_cold_mega = true;
+			b->pic_link_idx = pidx;
+			b->a->links[pidx] = (c64_direct_link){
+				.target = {UINT64_MAX}, .address = pic_off, .check = pic_off, .jump = pic_off};
+			return;
+		}
 		uint32_t mega_off = b_off(b);
 		b->pic_mega = mega_off;
 		b->a->links[pidx] = (c64_direct_link){
 			.target = {UINT64_MAX}, .address = pic_off, .check = mega_off, .jump = pic_off};
-		b_put(b, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, table)));
-		b_shli(b, R_T0, R_A1, 64 - 2 * RV_CHAIN_SET_BITS - 2);
-		b_shli(b, R_T2, R_A1, 64 - RV_CHAIN_SET_BITS - 2);
-		b_alu(b, R_T2, 4, R_T2, R_T0, 0);
-		b_srli(b, R_T2, R_T2, 64 - RV_CHAIN_SET_BITS);
-		b_shli(b, R_T2, R_T2, RV_CHAIN_SET_SHIFT);
-		b_alu(b, R_T1, 0, R_T1, R_T2, 0);
-		b_put(b, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, pc)));
-		b->has_pic_probe = true;
-		b->pic_probe = b_edge(b, rv_b(1, R_T2, R_A1, 0));
-		b_put(b, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
-		b->pic_resume = b_off(b);
-		b->pic_miss = b_edge(b, rv_b(0, R_T2, 0, 0));
-		if (is_call)
-			b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_hit);
-		else
-			b_put(b, rv_i(RV_JALR, 0, 0, R_T2, 0));
+		b_emit_pic_mega(b, is_call);
 		return;
 	}
 	b->has_pic = true;
@@ -552,7 +619,7 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 	/* Emit 1-word JAL trampolines before cold_offset so every bulky cold stub
 		moves out of the hot L1I region without any C64_RELOC_BRANCH crossing cold_offset. */
 	uint32_t tier_j = UINT32_MAX, cmis_j = UINT32_MAX, cfull_j = UINT32_MAX;
-	uint32_t pref_j = UINT32_MAX, pprb_j = UINT32_MAX, pmis_j = UINT32_MAX;
+	uint32_t pref_j = UINT32_MAX, pprb_j = UINT32_MAX, pmis_j = UINT32_MAX, mega_j = UINT32_MAX;
 	uint32_t guard_j[64];
 	unsigned uniq_g[64];
 	unsigned uniq_count = 0;
@@ -572,15 +639,20 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 				b_bind(b, b->pic_refill, b_off(b));
 				pref_j = b_edge(b, rv_j(0, 0));
 			}
-			if (b->has_pic_probe) {
-				b_bind(b, b->pic_probe, b_off(b));
-				pprb_j = b_edge(b, rv_j(0, 0));
-			}
-			if (b->pic_miss < a->reloc_count && a->relocs[b->pic_miss].kind == C64_RELOC_JAL) {
-				pmis_j = b->pic_miss;
+			if (b->pic_cold_mega) {
+				a->links[b->pic_link_idx].check = b_off(b);
+				mega_j = b_edge(b, rv_j(0, 0));
 			} else {
-				b_bind(b, b->pic_miss, b_off(b));
-				pmis_j = b_edge(b, rv_j(0, 0));
+				if (b->has_pic_probe) {
+					b_bind(b, b->pic_probe, b_off(b));
+					pprb_j = b_edge(b, rv_j(0, 0));
+				}
+				if (b->pic_miss < a->reloc_count && a->relocs[b->pic_miss].kind == C64_RELOC_JAL) {
+					pmis_j = b->pic_miss;
+				} else {
+					b_bind(b, b->pic_miss, b_off(b));
+					pmis_j = b_edge(b, rv_j(0, 0));
+				}
 			}
 		}
 		for (unsigned g = 0; g < b->guard_count && b->ok; ++g) {
@@ -626,6 +698,11 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 		b_bind(b, b_edge(b, rv_j(0, 0)), b->call_push);
 	}
 	if (b->has_pic) {
+		if (b->pic_cold_mega) {
+			b->pic_mega = b_off(b);
+			b_bind(b, mega_j, b->pic_mega);
+			b_emit_pic_mega(b, b->pic_is_call);
+		}
 		uint32_t cold_miss = UINT32_MAX;
 		if (b->pic_refill != UINT32_MAX) {
 			b_bind(b, split ? pref_j : b->pic_refill, b_off(b));
@@ -650,13 +727,13 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 			b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_mega);
 		}
 		if (b->has_pic_probe) {
-			b_bind(b, split ? pprb_j : b->pic_probe, b_off(b));
+			b_bind(b, (split && !b->pic_cold_mega) ? pprb_j : b->pic_probe, b_off(b));
 			b_tramp_call(b, R_T0, RV_CHAIN_PROBE);
 			b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_resume);
 		}
 		if (b->has_pic_irq)
 			b_bind(b, b->pic_irq_miss, b_off(b));
-		b_bind(b, split ? pmis_j : b->pic_miss, b_off(b));
+		b_bind(b, (split && !b->pic_cold_mega) ? pmis_j : b->pic_miss, b_off(b));
 		if (cold_miss != UINT32_MAX)
 			b_bind(b, cold_miss, b_off(b));
 		rv_base_li(b, R_A2, k->pc.value);
@@ -852,14 +929,17 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 				}
 			}
 		}
-		unsigned pool[3];
+		unsigned pool[4];
 		unsigned npool = 0;
 		if (b->has_zba)
 			pool[npool++] = R_A7;
 		if (b_has(b, C64_OPEN_BUDGET) && !b_has(b, C64_ASYNC_IRQ))
 			pool[npool++] = R_T3;
-		if (!a2_busy)
+		if (!a2_busy) {
 			pool[npool++] = R_A2;
+			pool[npool++] = R_A1;
+		}
+		uint32_t dyn_mask = 0;
 		for (unsigned p = 0; p < npool; ++p) {
 			unsigned best_g = 32u, best_score = 0u;
 			for (unsigned g = 0; g < 31u; ++g) {
@@ -875,8 +955,47 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			if (best_g >= 31u)
 				break;
 			b->dyn_reg[best_g] = (uint8_t)pool[p];
+			dyn_mask |= UINT32_C(1) << best_g;
 			if (!(first_write_only & (UINT32_C(1) << best_g)))
 				b_put(b, rv_i(RV_LOAD, pool[p], 3, R_T6, (int)(best_g * 8u)));
+		}
+		/* Dead write-through store elimination for dyn_reg GPRs overwritten before
+			any side exit, faultable memory op, or block exit. */
+		if (dyn_mask) {
+			uint32_t overwritten = 0;
+			for (uint32_t i = body_n; i > 0u; --i) {
+				uint32_t idx = i - 1u;
+				const c64_decoded *d = &insns[idx];
+				c64_opcode op = d->info->opcode;
+				if (op == C64_OP_B)
+					continue;
+				if ((d->info->effects & (C64_EFFECT_FLOW | C64_EFFECT_READ | C64_EFFECT_WRITE)) !=
+					0) {
+					overwritten = 0;
+					continue;
+				}
+				if (op == C64_OP_SIMD) {
+					c64_helper h = {0};
+					if (!c64_helper_classify(d->word, &h) || h.count ||
+						h.id == C64_H_LDAR || h.id == C64_H_STLR ||
+						h.id == C64_H_LDR_LITERAL ||
+						(h.effects.write_state & C64_H_MEM))
+						overwritten = 0;
+					continue;
+				}
+				if (d->rd.role == C64_REG_SP) {
+					overwritten = 0;
+					continue;
+				}
+				if (d->rd.role == C64_REG_GPR && d->rd.index < 31u) {
+					uint32_t bit = UINT32_C(1) << d->rd.index;
+					if (dyn_mask & bit) {
+						if ((overwritten & bit) && idx < 64u)
+							b->skip_wt_mask |= UINT64_C(1) << idx;
+						overwritten |= bit;
+					}
+				}
+			}
 		}
 	}
 
@@ -913,7 +1032,7 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 		uint32_t idx = i - 1u;
 		const c64_decoded *d = &insns[idx];
 		c64_opcode op = d->info->opcode;
-		if (op == C64_OP_NOP || op == C64_OP_PRFM)
+		if (op == C64_OP_NOP || op == C64_OP_PRFM || op == C64_OP_B)
 			continue;
 		if (op == C64_OP_SIMD) {
 			c64_helper h = {0};

@@ -1094,6 +1094,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			if (result == C64_GMALLOC_GROW_EXIT)
 				return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
 			if (!exact && result == C64_TIER_UP_EXIT) {
+				if (j->tier_counts) {
+					unsigned tslot =
+						(unsigned)(((f.source_pc >> 2) ^ (f.source_pc >> 12) ^ (f.source_pc >> 19)) &
+									2047u);
+					j->tier_counts[tslot] = 0;
+				}
 				if (c64_jit_promote_tier2(e, f.source_pc) && e->context.pc.value == f.source_pc)
 					continue;
 			}

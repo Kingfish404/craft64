@@ -174,7 +174,7 @@ static_assert(RV_GM_FAST_OFF < 2048);
 enum {
 	C64_GM_FAST_CLASSES = 16u, /* 16..128 (step 16), 160..256 (step 32), 320..512 (step 64) */
 	C64_GM_FAST_MAX = 512u,
-	C64_GM_FAST_CAP = 512u,
+	C64_GM_FAST_CAP = 1024u,
 	C64_GM_BASE_HI32 = 6u,     /* C64_GM_BASE == 0x600000000 (4 GiB window) */
 	C64_GM_SLAB_MAGIC_OFF = 0u,
 	C64_GM_SLAB_CLASS_OFF = 40u,
