@@ -114,7 +114,6 @@ jobs:
       - run: make -j4 coremark-test && make -j4 embench-test && make -j4 neon-test
       - run: |
           make -j4 release-bundle
-          (cd build/package && sha256sum --strict -c SHA256SUMS)
           make -j4 package-test && make -j4 doc-check && ./tools/check/names.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -122,10 +121,7 @@ jobs:
           if-no-files-found: error
           path: |
             build/package/craft64-*.tar.gz
-            build/package/craft64-*.tar.gz.sha256
             build/package/craft64*.deb
-            build/package/craft64*.deb.sha256
-            build/package/SHA256SUMS
 
   publish:
     needs: [prepare, verify-host, build-release]
@@ -143,11 +139,11 @@ jobs:
         with:
           name: craft64-release-${{ needs.prepare.outputs.tag }}
           path: release-assets
-      - name: Verify release checksums
+      - name: List release assets
         working-directory: release-assets
         run: |
-          sha256sum --strict -c SHA256SUMS
           ls -lh
+          sha256sum *.tar.gz *.deb
       - name: Attest build provenance
         if: ${{ needs.prepare.outputs.dry_run != 'true' }}
         uses: actions/attest-build-provenance@v2

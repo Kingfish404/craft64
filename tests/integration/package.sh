@@ -33,7 +33,7 @@ for tier in $tiers; do
 	fi
 	[[ ${#kit[@]} == 1 && -f ${kit[0]} ]]
 	archive=${kit[0]##*/}
-	(cd "$archives" && sha256sum --strict -c "$archive.sha256")
+	test ! -e "$archives/$archive.sha256"
 	dest="$temp/$tier"; mkdir "$dest"
 	tar -xzf "${kit[0]}" --no-same-owner -C "$dest"
 	pkg="$dest/${archive%.tar.gz}"
@@ -170,7 +170,7 @@ verify_deb() {
 	local debs=( "$archives/${pkgname}"_*_"${deb_arch}".deb )
 	[[ ${#debs[@]} == 1 && -f ${debs[0]} ]]
 	local deb=${debs[0]##*/}
-	(cd "$archives" && sha256sum --strict -c "$deb.sha256")
+	test ! -e "$archives/$deb.sha256"
 	dpkg-deb --info "${debs[0]}" | grep -q "^ Package: ${pkgname}$"
 	dpkg-deb --info "${debs[0]}" | grep -q "^ Architecture: ${deb_arch}$"
 	local debroot="$temp/deb-${pkgname}-${deb_arch}"
@@ -196,6 +196,19 @@ verify_deb() {
 	echo "Debian package passed (${pkgname}_${deb_arch})"
 }
 
+if [[ $kind == release ]]; then
+	if [[ -e "$archives/SHA256SUMS" ]]; then
+		echo "FAIL: unexpected top-level SHA256SUMS in release directory" >&2
+		exit 1
+	fi
+	shopt -s nullglob
+	src_archives=( "$archives"/craft64-*-src.tar.gz )
+	shopt -u nullglob
+	if [[ ${#src_archives[@]} -ne 0 ]]; then
+		echo "FAIL: unexpected standalone source archive in release directory: ${src_archives[*]}" >&2
+		exit 1
+	fi
+fi
 if [[ $kind == release ]] && command -v dpkg-deb >/dev/null 2>&1; then
 	for tier in $tiers; do
 		case "$tier" in

@@ -35,13 +35,34 @@ static void probe_set(rv_emitter *e, bool bounded) {
 	for (unsigned w = 1; w < RV_CHAIN_WAYS; ++w) {
 		int off = (int)(w * sizeof(c64_chain_entry));
 		rv_bind(e, hit[w], rv_offset(e));
-		if (!bounded)
+		if (!bounded) {
+			/* Promote matched way w into way 0 (and swap parallel meta) so hot
+				indirect targets hit way 0 inline without re-entering this stub. */
 			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, off + (int)offsetof(c64_chain_entry, entry)));
-		rv_addi(e, R_T1, R_T1, off);
-		if (bounded)
-			rv_bind(e, rv_edge(e, rv_j(0, 0)), found);
-		else
+			uint32_t skip = rv_edge(e, rv_b(0, R_T2, 0, 0));
+			rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_T1, offsetof(c64_chain_entry, pc)));
+			rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_T1, offsetof(c64_chain_entry, entry)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A1, offsetof(c64_chain_entry, pc)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T1, R_T2, offsetof(c64_chain_entry, entry)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A3, off + (int)offsetof(c64_chain_entry, pc)));
+			rv_put(e, rv_s(RV_STORE, 3, R_T1, R_A4, off + (int)offsetof(c64_chain_entry, entry)));
+			rv_put(e, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, table)));
+			rv_alu(e, R_A3, 0, R_T1, R_A4, 32);
+			rv_shift_i(e, R_A3, R_A3, 3, C64_SHIFT_LSR);
+			rv_alu(e, R_A4, 0, R_A4, R_A3, 0);
+			rv_li(e, R_A3, RV_CHAIN_TABLE_BYTES);
+			rv_alu(e, R_A4, 0, R_A4, R_A3, 0);
+			rv_put(e, rv_i(RV_LOAD, R_A3, 5, R_A4, 0));
+			rv_put(e, rv_i(RV_LOAD, R_T2, 5, R_A4, (int)(w * sizeof(c64_chain_meta))));
+			rv_put(e, rv_s(RV_STORE, 1, R_A4, R_T2, 0));
+			rv_put(e, rv_s(RV_STORE, 1, R_A4, R_A3, (int)(w * sizeof(c64_chain_meta))));
+			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, offsetof(c64_chain_entry, entry)));
+			rv_bind(e, skip, rv_offset(e));
 			stub_return(e);
+		} else {
+			rv_addi(e, R_T1, R_T1, off);
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), found);
+		}
 	}
 	if (bounded)
 		rv_bind(e, check, rv_offset(e)); /* Fall through to the common short slice check. */
@@ -301,6 +322,7 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 	rv_bind(e, secondary, rv_offset(e));
 	uint32_t other = rv_edge(e, rv_j(R_T0, 0));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, exact)));
 	rv_bind(e, rv_edge(e, rv_j(0, 0)), admit);
 	rv_bind(e, check, rv_offset(e));
 	rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));

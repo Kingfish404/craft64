@@ -132,13 +132,12 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 llvm-18 lld-18 libclang-rt-18-dev gcc-14-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user scons unzip dpkg z3 cvc5
       - name: Build benchmark results, offline kits, Debian packages and verify docs
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           make -j4 bench
           make -j4 release-bundle
-          (cd build/package && sha256sum --strict -c SHA256SUMS)
           make -j4 package-test
           make -j4 doc-check
           ./tools/check/names.sh
@@ -177,9 +176,8 @@ jobs:
         with:
           name: rv64-distributions-and-measurements
           path: |
-            build/package/*.tar.gz*
-            build/package/*.deb*
-            build/package/SHA256SUMS
+            build/package/*.tar.gz
+            build/package/*.deb
             build/bench/results/*.json
 
   ci-gate:

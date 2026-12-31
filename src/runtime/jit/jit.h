@@ -187,12 +187,15 @@ typedef struct c64_jit {
 	uint64_t instance_id;
 #define C64_COLD_SLOTS 65536u
 #define C64_COLD_MASK (C64_COLD_SLOTS - 1u)
+#define C64_COLD_TABLE_BIT 0x80u
+#define C64_COLD_COUNT_MASK 0x7fu
 #define C64_TIER_SLOTS 2048u
 #define C64_TIER_MASK (C64_TIER_SLOTS - 1u)
 	uint8_t *cold_counts;
 	int16_t *tier_counts;
 	int16_t *tier_counts_mid;
 	uint64_t *tier2_bits;
+	uint32_t tier2_promotions;
 	unsigned cold_threshold;
 	bool cold_threshold_fixed;
 	c64_gm_fast_cache gm_cache;
@@ -208,11 +211,14 @@ static_assert(offsetof(c64_jit, pic_log) == offsetof(c64_jit_hot, pic_log) &&
 				offsetof(c64_jit, crypto) == offsetof(c64_jit_hot, crypto) &&
 				offsetof(c64_jit, fast_syscall) == offsetof(c64_jit_hot, fast_syscall));
 
+static inline unsigned c64_jit_cold_slot(uint64_t pc) {
+	return (unsigned)(((pc >> 2) ^ (pc >> 14) ^ (pc >> 22)) & C64_COLD_MASK);
+}
+
 static inline bool c64_jit_cold_seen(const c64_jit *j, uint64_t pc) {
 	if (!j->cold_counts)
 		return false;
-	unsigned slot = (unsigned)(((pc >> 2) ^ (pc >> 14) ^ (pc >> 22)) & C64_COLD_MASK);
-	return j->cold_counts[slot] > 0;
+	return (j->cold_counts[c64_jit_cold_slot(pc)] & C64_COLD_COUNT_MASK) > 0;
 }
 
 static inline size_t c64_jit_cache_index(const c64_jit *j, uint64_t pc) {
@@ -313,6 +319,8 @@ static inline void c64_jit_table_insert(c64_jit *j, const c64_jit_block *b) {
 	}
 	set[0] = (c64_chain_entry){b->key.pc.value, b->rx.base};
 	meta[0] = (c64_chain_meta){(uint8_t)b->key.count, b->kills_flags};
+	if (j->cold_counts)
+		j->cold_counts[c64_jit_cold_slot(b->key.pc.value)] |= C64_COLD_TABLE_BIT;
 }
 
 static inline void c64_jit_table_remove(c64_jit *j, const c64_jit_block *b) {

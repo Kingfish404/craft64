@@ -95,28 +95,9 @@ deb: $(PACKAGE_TIER_DEPS) ## Build reproducible Debian packages (.deb for riscv6
 	@PACKAGE_TIERS="$(PACKAGE_TIERS)" BUILD_ROOT="$(abspath $(BUILD_ROOT))" PACKAGE_DIR="$(PACKAGE_DIR)" \
 		AARCH64_SYSROOT="$(AARCH64_SYSROOT)" tools/cross/deb.sh
 
-release-bundle: package deb ## Build multi-arch kits, .deb packages, source archive and SHA256SUMS
+release-bundle: package deb ## Build multi-arch kits and .deb packages
 	@set -eu; version=$$(awk '/^#define C64_VERSION / {gsub(/"/,"",$$3); print $$3}' include/craft64/version.h); \
-		src="craft64-$$version-src.tar.gz"; \
-		tar --sort=name --format=gnu --mtime="@$${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
-			--transform="s|^|craft64-$$version/|" -cf - \
-			Makefile .github README.md CONTRIBUTING.md SECURITY.md CITATION.cff LICENSE app include mk packaging src tests tools docs | \
-			gzip -n -9 > "$(PACKAGE_DIR)/$$src"; \
-		./tools/check/names.sh --archive "$(PACKAGE_DIR)/$$src"; \
-		(cd "$(PACKAGE_DIR)" && sha256sum "$$src" > "$$src.sha256" && \
-		 files=""; \
-		 for tier in $(PACKAGE_TIERS); do files="$$files craft64-$$version-$$tier.tar.gz"; done; \
-		 files="$$files $$src"; \
-		 for tier in $(PACKAGE_TIERS); do \
-			case "$$tier" in \
-				rv64gc) files="$$files craft64_$${version}_riscv64.deb" ;; \
-				rva22) files="$$files craft64-rva22_$${version}_riscv64.deb" ;; \
-				rva23) files="$$files craft64-rva23_$${version}_riscv64.deb" ;; \
-				x86_64) files="$$files craft64_$${version}_amd64.deb" ;; \
-				aarch64) files="$$files craft64_$${version}_arm64.deb" ;; \
-			esac; \
-		 done; \
-		 sha256sum $$files > SHA256SUMS); \
+		(cd "$(PACKAGE_DIR)" && rm -f SHA256SUMS "craft64-$$version-src.tar.gz" "craft64-$$version-src.tar.gz.sha256"); \
 		echo "Release bundle ready in $(PACKAGE_DIR) (version $$version, tiers: $(PACKAGE_TIERS))"
 
 package-test: package deb fixtures ## Verify offline multi-arch kits and Debian packages in isolation

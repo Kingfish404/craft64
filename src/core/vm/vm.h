@@ -233,8 +233,10 @@ void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size);
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc);
 void c64_vm_resolve_libc_ifunc(c64_vm *vm, uint64_t resolver_pc, uint64_t impl_pc);
 static inline bool c64_vm_maybe_pending_ifunc(const c64_vm *vm, uint64_t pc) {
-	if (!__atomic_load_n(&vm->pending_ifuncs, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&vm->pending_ifuncs, __ATOMIC_RELAXED))
 		return false;
+	if (__builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_RELAXED), 0))
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	uint64_t h1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
 	uint64_t h2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
 	unsigned b1 = (unsigned)(h1 & 255u), b2 = (unsigned)(h2 & 255u);
@@ -253,7 +255,8 @@ static inline bool c64_vm_maybe_pending_ifunc(const c64_vm *vm, uint64_t pc) {
 typedef bool c64_exec_gate C64_CAPABILITY("exec_gate");
 extern thread_local c64_exec_gate c64_vm_gate_held;
 static inline bool c64_vm_locking(const c64_vm *vm) {
-	return __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE) && !c64_vm_gate_held;
+	return __builtin_expect(__atomic_load_n(&vm->threaded, __ATOMIC_RELAXED), 0) &&
+			!c64_vm_gate_held;
 }
 /* Model logical access even when the execution gate or single-threaded
 	ownership lets us elide the physical pthread operation. */

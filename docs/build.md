@@ -12,11 +12,10 @@ build/host/craft64 --version
 
 ### Prebuilt Debian packages (RV64 Linux)
 
-Download the matching `riscv64` `.deb` package from GitHub Releases (`craft64` for baseline RV64GC, `craft64-rva22` for RVA22, or `craft64-rva23` for RVA23), verify `SHA256SUMS`, and install:
+Download the matching `riscv64` `.deb` package from GitHub Releases (`craft64` for baseline RV64GC, `craft64-rva22` for RVA22, or `craft64-rva23` for RVA23) and install:
 
 <!-- no-run -->
 ```sh
-sha256sum -c SHA256SUMS --ignore-missing
 sudo apt install ./craft64_<version>_riscv64.deb
 craft64 binfmt status
 ```
@@ -84,9 +83,9 @@ Run these GNU Make targets in the repository root.
 | `bench` | Build the RVA23 release, compile workloads and write four standalone JSON files. |
 | `install`, `uninstall` | Build optimized release artifacts (`-O3 -DNDEBUG`) and stage or install binaries, static library, public headers, `craft64.pc` and `binfmt.d` drop-in using `DESTDIR` and `PREFIX`. |
 | `install-binfmt`, `uninstall-binfmt` | Register or remove the Linux `binfmt_misc` handler and optional `/etc/binfmt.d/craft64-aarch64.conf` (root). |
-| `package`, `deb`, `release-bundle` | Build optimized end-user runtime `.tar.gz` archives (`rv64gc`, `rva22`, `rva23`, without tests/benchmarks), reproducible `riscv64` `.deb` packages, source archive and unified `SHA256SUMS`. |
+| `package`, `deb`, `release-bundle` | Build optimized end-user runtime `.tar.gz` archives (`rv64gc`, `rva22`, `rva23`, `x86_64`, `aarch64`, without tests/benchmarks) and reproducible `.deb` packages (`riscv64`, `amd64`, `arm64`). |
 | `dev-kit`, `devkit-test` | Build and smoke-test separate developer offline qualification/benchmark kits (`craft64-<version>-devkit-<tier>.tar.gz`) containing fixtures, NEON probes, CoreMark, Embench, and source trees. |
-| `package-test` | Re-extract and verify all three end-user `.tar.gz` archives (asserting zero leaked test/bench files, staged `install`/`uninstall`, and dynamic guest execution) and all three `.deb` packages. |
+| `package-test` | Re-extract and verify all end-user `.tar.gz` archives (asserting zero leaked test/bench files, staged `install`/`uninstall`, and dynamic guest execution) and all `.deb` packages. |
 | `doc-check` | Validate manual links and fragments, the instruction ledger, option spellings, and shell examples on their designated host, RV64 or extracted package. |
 | `clean` | Remove the selected build root. The external upstream source cache can be reused on the next build. |
 

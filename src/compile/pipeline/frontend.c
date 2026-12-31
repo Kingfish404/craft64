@@ -8,9 +8,24 @@ bool c64_jit_decode(c64_guest_pc pc, uint32_t word, const c64_guest_profile *pro
 	c64_helper h;
 	return c64_jit_decode_tier(pc, word, profile, 0, d, &h);
 }
+static inline bool word_is_pure_scalar(uint32_t w) {
+	unsigned op0 = (w >> 25) & 15u;
+	if (op0 == 8u || op0 == 9u || op0 == 5u)
+		return true;
+	return (w & 0x3f000000u) == 0x39000000u || /* scalar uimm LDR/STR/PRFM (V==0) */
+		(w & 0x3e000000u) == 0x28000000u ||    /* scalar LDP/STP (V==0) */
+		(w & 0x7c000000u) == 0x14000000u ||    /* B / BL */
+		(w & 0x7c000000u) == 0x34000000u ||    /* CBZ / CBNZ / TBZ / TBNZ */
+		(w & 0xff000010u) == 0x54000000u ||    /* B.cond */
+		(w & 0xff9ffc1fu) == 0xd61f0000u ||    /* BR / BLR / RET */
+		(w & 0x3fe00800u) == 0x1a800000u ||    /* CSEL / CSINC / CSINV / CSNEG */
+		(w & 0x7f000000u) == 0x1b000000u;      /* MADD / MSUB / MULH */
+}
+
 bool c64_jit_decode_tier(c64_guest_pc pc, uint32_t word, const c64_guest_profile *profile, unsigned flags,
 						c64_decoded *d, c64_helper *h) {
-	if (c64_helper_classify(word, h) && h->id != C64_H_HINT && h->id != C64_H_BC_COND) {
+	if (!word_is_pure_scalar(word) && c64_helper_classify(word, h) &&
+		h->id != C64_H_HINT && h->id != C64_H_BC_COND) {
 		if (rv_helper_lowering(h, flags) == RV_HL_UNSUPPORTED ||
 			!c64_profile_supports(profile, h->features))
 			return false;

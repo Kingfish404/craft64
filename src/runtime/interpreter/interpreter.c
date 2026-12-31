@@ -488,7 +488,7 @@ static bool interp_table_hit(const c64_chain_entry *table, uint64_t pc) {
 		return false;
 	const c64_chain_entry *set = &table[rv_chain_slot(pc)];
 	for (unsigned w = 0; w < RV_CHAIN_WAYS; ++w)
-		if (set[w].entry && set[w].pc == pc)
+		if (set[w].pc == pc && set[w].entry)
 			return true;
 	return false;
 }
@@ -518,14 +518,19 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 	const c64_vm *vm = e->vm;
 	if (!vm->direct.mapping || !vm->direct.permissions)
 		return c64_interp_step(e);
+	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
 	const c64_thunk_hooks *th = nullptr;
-	bool check_thunks = vm->wall_clock && __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE) > 0;
+	bool check_thunks = vm->wall_clock &&
+						(__builtin_expect(threaded, 0)
+							? __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE)
+							: __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_RELAXED)) > 0;
 	if (check_thunks)
-		th = __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE);
+		th = __builtin_expect(threaded, 0)
+				? __atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE)
+				: __atomic_load_n(&vm->thunk_hooks, __ATOMIC_RELAXED);
 	uint64_t ap = c64_vm_aperture(vm);
 	const uint8_t *perms = vm->direct.permissions;
 	uintptr_t bias = vm->direct.bias;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
 	uint64_t entry_pc = e->context.pc.value;
 	uint64_t cached_pg = UINT64_MAX;
 	uint64_t retired = 0;
@@ -581,7 +586,14 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 						uint64_t ret_pc = e->context.x[30];
 						e->context.pc.value = ret_pc;
 						++retired;
-						if (interp_table_hit(table, ret_pc))
+						bool check_ret_tbl = true;
+						if (cold_counts && hot_threshold > 0 && hot_threshold <= 0x7fu) {
+							unsigned rslot = (unsigned)(((ret_pc >> 2) ^ (ret_pc >> 14) ^
+														(ret_pc >> 22)) &
+														cold_mask);
+							check_ret_tbl = (cold_counts[rslot] & 0x80u) != 0;
+						}
+						if (check_ret_tbl && interp_table_hit(table, ret_pc))
 							return cold_tier_finish(e, threaded,
 													c64_boundary(e, C64_EXIT_BRANCH, retired));
 						continue;
@@ -610,15 +622,16 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			word = __atomic_load_n((const uint32_t *)(bias + pc), __ATOMIC_RELAXED);
 		else
 			memcpy(&word, (const void *)(bias + pc), sizeof(word));
-		if (__builtin_expect((word & 0xffe0001fu) == 0xd4000001u, 0)) { /* SVC #imm16 */
-			e->context.pc.value = pc + 4u;
-			c64_report_view exit = c64_boundary(e, C64_EXIT_SYSCALL, retired + 1u);
-			exit.svc_immediate = (uint16_t)((word >> 5) & 0xffffu);
-			return cold_tier_finish(e, threaded, c64_instruction_exit(exit, (c64_guest_pc){pc}, word));
-		}
 		c64_exit_kind kind = C64_EXIT_BLOCK;
 		if (!c64_interp_fast_scalar(e, pc, word, &kind) &&
 			(((word >> 25) & 7u) != 7u || !c64_interp_fast_fp(e, pc, word, &kind))) {
+			if ((word & 0xffe0001fu) == 0xd4000001u) { /* SVC #imm16 */
+				e->context.pc.value = pc + 4u;
+				c64_report_view exit = c64_boundary(e, C64_EXIT_SYSCALL, retired + 1u);
+				exit.svc_immediate = (uint16_t)((word >> 5) & 0xffffu);
+				return cold_tier_finish(e, threaded,
+										c64_instruction_exit(exit, (c64_guest_pc){pc}, word));
+			}
 			/* FP/SIMD instructions (compute op0==x111 or FP/SIMD ld/st V==1) are much
 				slower in the scalar interpreter than in RVV/FP JIT: promote at block entry
 				(or arm entry_pc for immediate full-block compile on the very next entry). */
@@ -627,7 +640,11 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 			if (cold_counts && hot_threshold > 0 && is_fp_simd) {
 				unsigned eslot =
 					(unsigned)(((entry_pc >> 2) ^ (entry_pc >> 14) ^ (entry_pc >> 22)) & cold_mask);
-				cold_counts[eslot] = (uint8_t)hot_threshold;
+				if (hot_threshold <= 0x7fu)
+					cold_counts[eslot] =
+						(uint8_t)((cold_counts[eslot] & 0x80u) | (hot_threshold & 0x7fu));
+				else
+					cold_counts[eslot] = (uint8_t)hot_threshold;
 				if (pc == entry_pc) {
 					if (promote_out)
 						*promote_out = true;
@@ -648,27 +665,51 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 		if (kind == C64_EXIT_BRANCH) {
 			uint64_t next_pc = e->context.pc.value;
 			entry_pc = next_pc;
-			if (interp_table_hit(table, next_pc))
-				return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
-			if (check_thunks && ((word & 0x7c000000u) == 0x14000000u ||
-								(word & 0xff9ffc1fu) == 0xd61f0000u))
-				check_entry_thunk = true;
-			if (cold_counts && hot_threshold > 0) {
+			if (cold_counts && hot_threshold > 0 && hot_threshold <= 0x7fu) {
+				unsigned slot =
+					(unsigned)(((next_pc >> 2) ^ (next_pc >> 14) ^ (next_pc >> 22)) & cold_mask);
+				uint8_t cur = cold_counts[slot];
+				if (__builtin_expect((cur & 0x80u) != 0, 0) && interp_table_hit(table, next_pc))
+					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
+				if (check_thunks && ((word & 0x7c000000u) == 0x14000000u ||
+									(word & 0xff9ffc1fu) == 0xd61f0000u))
+					check_entry_thunk = true;
 				bool is_loop_back = (next_pc <= pc) && ((word & 0xfc000000u) != 0x94000000u) &&
 									((word & 0xfffffc1fu) != 0xd65f0000u);
 				unsigned step = is_loop_back ? (hot_threshold >= 64u ? 8u : 4u) : 1u;
-				unsigned slot =
-					(unsigned)(((next_pc >> 2) ^ (next_pc >> 14) ^ (next_pc >> 22)) & cold_mask);
-				unsigned hits = (unsigned)cold_counts[slot] + step;
+				unsigned hits = (unsigned)(cur & 0x7fu) + step;
 				if (hits >= hot_threshold) {
-					cold_counts[slot] = (uint8_t)hot_threshold;
+					cold_counts[slot] = (uint8_t)((cur & 0x80u) | hot_threshold);
 					if (promote_out)
 						*promote_out = true;
 					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
 				}
-				cold_counts[slot] = (uint8_t)hits;
-			} else if (next_pc <= pc && ++backedges >= 4u) {
-				return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
+				cold_counts[slot] = (uint8_t)((cur & 0x80u) | hits);
+			} else {
+				if (interp_table_hit(table, next_pc))
+					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
+				if (check_thunks && ((word & 0x7c000000u) == 0x14000000u ||
+									(word & 0xff9ffc1fu) == 0xd61f0000u))
+					check_entry_thunk = true;
+				if (cold_counts && hot_threshold > 0) {
+					bool is_loop_back = (next_pc <= pc) && ((word & 0xfc000000u) != 0x94000000u) &&
+										((word & 0xfffffc1fu) != 0xd65f0000u);
+					unsigned step = is_loop_back ? (hot_threshold >= 64u ? 8u : 4u) : 1u;
+					unsigned slot =
+						(unsigned)(((next_pc >> 2) ^ (next_pc >> 14) ^ (next_pc >> 22)) &
+									cold_mask);
+					unsigned hits = (unsigned)cold_counts[slot] + step;
+					if (hits >= hot_threshold) {
+						cold_counts[slot] = (uint8_t)hot_threshold;
+						if (promote_out)
+							*promote_out = true;
+						return cold_tier_finish(e, threaded,
+												c64_boundary(e, C64_EXIT_BRANCH, retired));
+					}
+					cold_counts[slot] = (uint8_t)hits;
+				} else if (next_pc <= pc && ++backedges >= 4u) {
+					return cold_tier_finish(e, threaded, c64_boundary(e, C64_EXIT_BRANCH, retired));
+				}
 			}
 		}
 	}

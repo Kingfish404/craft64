@@ -7,8 +7,12 @@ static inline bool c64_interp_direct_load(const c64_vm *vm, uint64_t addr, size_
 	if (!vm->direct.mapping || !vm->direct.permissions)
 		return false;
 	uint64_t ap = c64_vm_aperture(vm);
-	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
+	if (__builtin_expect((addr & (size - 1u)) == 0, 1)) {
+		if (__builtin_expect(addr >= ap, 0))
+			return false;
+	} else if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12)) {
 		return false;
+	}
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
 	uint8_t perm;
 	if (__builtin_expect(threaded, 0)) {
@@ -59,8 +63,12 @@ static inline bool c64_interp_direct_store(c64_engine *e, uint64_t addr, size_t 
 	if (!vm->direct.mapping || !vm->direct.permissions)
 		return false;
 	uint64_t ap = c64_vm_aperture(vm);
-	if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12))
+	if (__builtin_expect((addr & (size - 1u)) == 0, 1)) {
+		if (__builtin_expect(addr >= ap, 0))
+			return false;
+	} else if (addr >= ap || size > ap - addr || ((addr + size - 1u) >> 12) != (addr >> 12)) {
 		return false;
+	}
 	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_RELAXED);
 	uint8_t perm;
 	if (__builtin_expect(threaded, 0)) {

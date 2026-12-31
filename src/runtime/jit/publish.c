@@ -196,19 +196,6 @@ uint32_t c64_rvc_plan_artifact(const c64_artifact *a, bool patchable_links,
 	if (bits_buf != small_bits)
 		c64_host_scratch_pop(bits_buf, bmark);
 	if (hot_wc < wc) {
-		uint32_t last_end = hot_wc
-								? (uint32_t)off_map[hot_wc - 1u] + (comp_out[hot_wc - 1u] ? 2u : 4u)
-								: 0u;
-		if (last_end != cur) {
-			for (uint32_t k = hot_wc; k-- > 0;) {
-				if (comp_out[k]) {
-					comp_out[k] = 0u;
-					for (uint32_t j = k + 1u; j < hot_wc; ++j)
-						off_map[j] = (uint16_t)(off_map[j] + 2u);
-					break;
-				}
-			}
-		}
 		memset(comp_out + hot_wc, 0, (size_t)(wc - hot_wc) * sizeof(*comp_out));
 		for (uint32_t i = hot_wc; i < wc; ++i) {
 			off_map[i] = (uint16_t)cur;
@@ -457,7 +444,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
 		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
-	bool use_rvc = off_map != nullptr && !a->is_baseline && rv_rvc_enabled();
+	bool use_rvc = off_map != nullptr && rv_rvc_enabled();
 	size_t cmark = 0;
 	uint16_t *comp = use_rvc ? c64_host_scratch_push((size_t)a->word_count * sizeof(*comp), &cmark) : nullptr;
 	if (use_rvc && !comp)

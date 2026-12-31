@@ -494,8 +494,8 @@ void rv_base_emit_call(rv_base *b, c64_direct_link *direct_link, uint64_t expect
 	}
 	b->has_call = true;
 	b->call_push = b_off(b);
-	b_put(b, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, floor)));
-	b->call_full = b_edge(b, rv_b(0, R_SP, R_T1, 0));
+	b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, floor)));
+	b->call_full = b_edge(b, rv_b(0, R_SP, R_A4, 0));
 	b_addi(b, R_SP, R_SP, -16);
 	b_put(b, rv_s(RV_STORE, 3, R_SP, R_RA, 0));
 	b_put(b, rv_s(RV_STORE, 3, R_SP, rv_core[30], 8));
@@ -566,7 +566,7 @@ void rv_base_emit_indirect(rv_base *b, bool is_call, uint64_t expected, uint32_t
 			b_bind(b, b_edge(b, rv_j(0, 0)), b->pic_hit);
 		else
 			b_put(b, rv_i(RV_JALR, 0, 0, R_T2, 0));
-		if (!b_has(b, C64_ASYNC_IRQ)) {
+		if (!b_has(b, C64_ASYNC_IRQ) && is_call) {
 			b->pic_cold_mega = true;
 			b->pic_link_idx = pidx;
 			b->a->links[pidx] = (c64_direct_link){
@@ -612,6 +612,10 @@ void rv_base_emit_cold_stubs(rv_base *b, const c64_decoded *insns, uint32_t n) {
 	bool split = !b_has(b, C64_ASYNC_IRQ);
 	for (unsigned s = 0; s < b->side_count && b->ok; ++s) {
 		b_bind(b, b->sides[s].branch, b_off(b));
+		if (b->sides[s].spill_flags)
+			rv_base_defer_flags(b, b->sides[s].fs.is_logic, b->sides[s].fs.is_sub,
+								b->sides[s].fs.word, b->sides[s].fs.reg_a, b->sides[s].fs.reg_b,
+								false, true, true);
 		if (b->sides[s].had_store)
 			b_addi(b, R_T4, R_T4, 1);
 		rv_base_emit_inline_link(b, b->sides[s].target, C64_EXIT_BRANCH, b->sides[s].retired);
@@ -931,14 +935,14 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 		}
 		unsigned pool[4];
 		unsigned npool = 0;
-		if (b->has_zba)
-			pool[npool++] = R_A7;
-		if (b_has(b, C64_OPEN_BUDGET) && !b_has(b, C64_ASYNC_IRQ))
-			pool[npool++] = R_T3;
 		if (!a2_busy) {
 			pool[npool++] = R_A2;
 			pool[npool++] = R_A1;
 		}
+		if (b->has_zba)
+			pool[npool++] = R_A7;
+		if (b_has(b, C64_OPEN_BUDGET) && !b_has(b, C64_ASYNC_IRQ))
+			pool[npool++] = R_T3;
 		uint32_t dyn_mask = 0;
 		for (unsigned p = 0; p < npool; ++p) {
 			unsigned best_g = 32u, best_score = 0u;
@@ -1022,11 +1026,22 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			++side_total;
 	unsigned side_pos = side_total;
 	int single_reader = -1;
+	uint8_t pending_term_spill = 0;
+	int pending_side_spill = -1;
 	if (lop == C64_OP_B_COND && last->condition < C64_AL) {
-		if (!flags_live_ctx && last->condition != C64_VS && last->condition != C64_VC)
+		bool dead_taken = (fl & C64_DEAD_TAKEN) != 0;
+		bool dead_next = (fl & C64_DEAD_NEXT) != 0;
+		if (!flags_live_ctx && last->condition != C64_VS && last->condition != C64_VC) {
 			single_reader = (int)(n - 1u);
-		else
+		} else if (dead_taken != dead_next && last->condition != C64_VS &&
+				last->condition != C64_VC && last->condition != C64_MI &&
+				last->condition != C64_PL) {
+			single_reader = (int)(n - 1u);
+			flags_live_ctx = false;
+			pending_term_spill = dead_next ? 1u : 2u;
+		} else {
 			flags_live_ctx = true;
+		}
 	}
 	for (uint32_t i = body_n; i > 0u; --i) {
 		uint32_t idx = i - 1u;
@@ -1042,10 +1057,17 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 				if (!h.count && !((h.effects.read_state | h.effects.write_state) &
 								(C64_H_MEM | C64_H_NZCV))) {
 					single_reader = -1;
+					if (pending_term_spill || pending_side_spill >= 0) {
+						pending_term_spill = 0;
+						pending_side_spill = -1;
+						flags_live_ctx = true;
+					}
 					continue;
 				}
 			}
 			single_reader = -1;
+			pending_term_spill = 0;
+			pending_side_spill = -1;
 			flags_live_ctx = true;
 			continue;
 		}
@@ -1055,6 +1077,8 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 				single_reader = (int)idx;
 			} else {
 				single_reader = -1;
+				pending_term_spill = 0;
+				pending_side_spill = -1;
 				flags_live_ctx = true;
 			}
 			continue;
@@ -1067,43 +1091,69 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 				if (side_dead && !flags_live_ctx && single_reader == -1 &&
 					d->condition < C64_AL && d->condition != C64_VS && d->condition != C64_VC) {
 					single_reader = (int)idx;
+				} else if (!side_dead && !flags_live_ctx && single_reader == -1 &&
+						sidx < 16u && d->condition < C64_AL &&
+						d->condition != C64_VS && d->condition != C64_VC &&
+						d->condition != C64_MI && d->condition != C64_PL) {
+					single_reader = (int)idx;
+					pending_side_spill = (int)sidx;
 				} else {
 					single_reader = -1;
+					pending_term_spill = 0;
+					pending_side_spill = -1;
 					flags_live_ctx = true;
 				}
 			} else {
 				/* CBZ/CBNZ/TBZ/TBNZ do not read NZCV; keep flags dead if side exit kills them. */
 				single_reader = -1;
-				if (!side_dead)
+				if (!side_dead || pending_term_spill || pending_side_spill >= 0) {
+					pending_term_spill = 0;
+					pending_side_spill = -1;
 					flags_live_ctx = true;
+				}
 			}
 			continue;
 		}
 		if ((d->info->effects & (C64_EFFECT_READ | C64_EFFECT_WRITE)) != 0 ||
 			op == C64_OP_CCMP) {
 			single_reader = -1;
+			pending_term_spill = 0;
+			pending_side_spill = -1;
 			flags_live_ctx = true;
 			continue;
 		}
 		if (d->info->effects & C64_EFFECT_WFLAGS) {
 			bool is_add = op == C64_OP_ADDS_IMM || op == C64_OP_ADDS_SHIFT || op == C64_OP_ADDS_EXT;
+			bool pword = d->rd.width == 32;
 			bool reader_ok = true;
 			if (single_reader >= 0) {
 				c64_condition rc = insns[single_reader].condition;
 				if (is_add && rc != C64_EQ && rc != C64_NE && rc != C64_MI && rc != C64_PL)
 					reader_ok = false;
+				if (pending_term_spill || pending_side_spill >= 0) {
+					if (is_add || (pword && rc >= C64_GE && rc <= C64_LE))
+						reader_ok = false;
+				}
 			}
 			if (!flags_live_ctx && reader_ok && idx < 128u) {
 				dead_flag[idx >> 6] |= UINT64_C(1) << (idx & 63u);
 				if (single_reader < 0)
 					unused_flag[idx >> 6] |= UINT64_C(1) << (idx & 63u);
+				if (pending_term_spill)
+					b->term_spill_edge = pending_term_spill;
+				if (pending_side_spill >= 0)
+					b->side_spill_mask |= (uint16_t)(1u << (unsigned)pending_side_spill);
 			}
 			flags_live_ctx = false;
 			single_reader = -1;
+			pending_term_spill = 0;
+			pending_side_spill = -1;
 			continue;
 		}
 		if (single_reader >= 0) {
 			single_reader = -1;
+			pending_term_spill = 0;
+			pending_side_spill = -1;
 			flags_live_ctx = true;
 		}
 	}

@@ -280,11 +280,14 @@ GUIDE
 	tar --sort=name --format=gnu --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" |
 		gzip -n -9 > "$stage/$name.tar.gz"
 	"$repo/tools/check/names.sh" --archive "$stage/$name.tar.gz"
-	(cd "$stage" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 done
 exec 9<"$out"
 flock -x 9
-for artifact in "$stage"/*.tar.gz "$stage"/*.sha256; do mv -f "$artifact" "$out/"; done
+for artifact in "$stage"/*.tar.gz; do
+	base=${artifact##*/}
+	rm -f "$out/$base.sha256"
+	mv -f "$artifact" "$out/"
+done
 if [[ $kind == devkit ]]; then
 	printf 'Developer qualification kits in %s\n' "$out"
 else

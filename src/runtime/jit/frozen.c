@@ -199,12 +199,15 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	r->plt_got_addr = 0;
 	if (used_single)
 		*used_single = false;
+	const bool vm_threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
 	if (!e->jit->exact &&
 		(flags & (C64_CHAIN | C64_DIRECT_VA)) == (C64_CHAIN | C64_DIRECT_VA) &&
-		((flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) ||
-		__atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE))) {
+		((flags & (C64_OPEN_BUDGET | C64_ASYNC_IRQ)) || vm_threaded)) {
 		bool is_ifunc = false;
-		uint16_t tk = c64_thunk_lookup(__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, pc.value, &is_ifunc);
+		const c64_thunk_hooks *th = __builtin_expect(vm_threaded, 0)
+										? __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE)
+										: __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_RELAXED);
+		uint16_t tk = c64_thunk_lookup(th, e->vm, pc.value, &is_ifunc);
 		bool is_math = (tk >= C64_LIBM_FIRST && tk <= C64_LIBMVEC_LAST) ||
 						(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
 		if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm)))
@@ -231,12 +234,14 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	unsigned fp_index = 0;
 	bool open_chain = (k->flags & C64_CHAIN) && (k->flags & (C64_OPEN_BUDGET | C64_FAST_STORES));
 	bool observed = false;
-	bool allow_mem = !e->jit->exact && __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE);
+	bool allow_mem = !e->jit->exact &&
+					(__builtin_expect(vm_threaded, 0)
+						? __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE)
+						: __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_RELAXED));
 	c64_decoded last_d = {0};
 	uint64_t base_page = pc.value / C64_PAGE_SIZE;
 	uint64_t second_page = 0;
 	const bool direct_fast = !e->vm->remote && e->vm->direct.mapping && e->vm->direct.permissions;
-	const bool vm_threaded = direct_fast && __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
 	const uint8_t *direct_perms = direct_fast ? e->vm->direct.permissions : nullptr;
 	const uint64_t direct_ap = direct_fast ? c64_vm_aperture(e->vm) : 0u;
 	const uintptr_t direct_bias = direct_fast ? e->vm->direct.bias : 0u;
@@ -331,7 +336,9 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			if (single_block) {
 				bool tight_loop = d.info->opcode != C64_OP_BL &&
 								(cond || d.info->opcode == C64_OP_B) &&
-								tgt <= pc.value && pc.value - tgt <= 64u;
+								(tgt == pc.value ||
+								((!e->jit || e->jit->host_count < 3072u) &&
+								tgt < pc.value && pc.value - tgt <= 64u));
 				bool fall_res = false;
 				if (!tight_loop && cond && open_chain && k->count >= 8u && e->jit &&
 					e->jit->set_tags && e->jit->host_count >= 4096u && !k->exact &&
@@ -449,6 +456,8 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 			}
 		}
 		if (single_block && k->count >= 48u) {
+			if (e->jit && e->jit->host_count >= 4096u)
+				break;
 			single_block = false;
 		}
 		here = c64_trace_step(here, word, &inline_lr);

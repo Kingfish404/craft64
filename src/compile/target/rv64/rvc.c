@@ -300,6 +300,12 @@ void rv_rvc_emit(const uint32_t *words, uint32_t start_word, uint32_t end_word,
 	uint32_t base = off_map[start_word];
 	uint8_t *p = dst;
 	for (uint32_t i = start_word; i < end_word; ++i) {
+		uint32_t want = (uint32_t)off_map[i] - base;
+		while ((size_t)(p - dst) < want) {
+			uint16_t nop = 0x0001u;
+			memcpy(p, &nop, 2u);
+			p += 2;
+		}
 		uint16_t c = comp[i];
 		if (c) {
 			memcpy(p, &c, 2u);

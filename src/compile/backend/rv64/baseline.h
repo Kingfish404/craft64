@@ -35,6 +35,8 @@ typedef struct {
 	bool cur_skip_wt;
 	uint32_t zero_vreg;
 	uint64_t skip_wt_mask;
+	uint16_t side_spill_mask;
+	uint8_t term_spill_edge;
 	uint8_t dyn_reg[32];
 	struct {
 		uint32_t branch;
@@ -47,6 +49,8 @@ typedef struct {
 		uint32_t retired;
 		uint64_t target;
 		bool had_store;
+		bool spill_flags;
+		rv_base_flags fs;
 	} sides[16];
 	struct {
 		uint32_t dispatch;

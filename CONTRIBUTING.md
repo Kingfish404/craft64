@@ -141,7 +141,7 @@ Every pull request and push runs two GitHub Actions workflows:
    - `host`: Clang-18 debug + release build, `check`, Clang-18 & GCC-14 ASan+UBSan (`sanitize`), Clang TSan (`tsan`), staged `install`/`uninstall`/`pkg-config`/`binfmt.d`, `compiler-throughput`, and `names.sh`.
    - `rv64-simulated`: `oracle`, `cross-build`, `rv64-test` (RV64GC, RVA22, RVA23 scalar, RVA23 RVV `VLEN=128/256`), `cross-test`, `desktop-test`, `rv64-desktop-test`, and `concurrency-test` across RV64GC, RVA22+RVV, and RVA23+RVV.
    - `cross-workloads`: `app-test`, `game-test`, `coremark-test`, `embench-test`, and `neon-test`.
-   - `release-package-smoke`: `bench` (CoreMark, Embench, NEON, startup/AOT), `release-bundle` (3 ISA tiers + source tarball + `SHA256SUMS`), `package-test` (all `.tar.gz` kits and `.deb` packages), `doc-check`, and `names.sh`.
+   - `release-package-smoke`: `bench` (CoreMark, Embench, NEON, startup/AOT), `release-bundle` (multi-arch `.tar.gz` kits + `.deb` packages), `package-test` (all `.tar.gz` kits and `.deb` packages), `doc-check`, and `names.sh`.
    - `CI Gate`: Final aggregator check that passes only when all five upstream verification jobs succeed.
 3. **[`Release`](.github/workflows/release.yml)** (tags `v*` & manual dispatch):
    - Enforces `v<C64_VERSION>` and `CITATION.cff` parity, runs full verification, builds reproducible `.tar.gz` kits and `.deb` packages with `SOURCE_DATE_EPOCH`, attaches SLSA provenance attestations, and publishes the GitHub Release.

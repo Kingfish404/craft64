@@ -590,8 +590,10 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 	bool came_from_rx = false;
 
 	for (;;) {
-		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_ACQUIRE);
-		bool async_sig = __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE);
+		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
+		bool async_sig = __builtin_expect(threaded, 0)
+							? __atomic_load_n(&e->vm->async_signals, __ATOMIC_ACQUIRE)
+							: __atomic_load_n(&e->vm->async_signals, __ATOMIC_RELAXED);
 		bool async_irq = open_budget && !exact && (threaded || async_sig || j->keep_async_irq);
 		bool real_open = open_budget && !async_irq;
 		j->open_budget = real_open;
@@ -606,7 +608,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			c64_vm_maybe_pending_ifunc(e->vm, e->context.pc.value)) {
 			bool is_ifunc = false;
 			uint64_t resolver_pc = e->context.pc.value;
-			const c64_thunk_hooks *th = __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE);
+			const c64_thunk_hooks *th = __builtin_expect(threaded, 0)
+											? __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE)
+											: __atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_RELAXED);
 			if (c64_thunk_lookup(th, e->vm, resolver_pc, &is_ifunc) && is_ifunc) {
 				uint64_t ret_pc = e->context.x[30];
 				c64_report_view v = c64_interp_run_until(e, ret_pc, 4096u);
@@ -633,7 +637,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		bool fast_stores = !exact && (open_budget || threaded);
 		bool single_pic = async_irq && !threaded &&
 						!(j->keep_async_irq && !(j->flags & C64_SINGLE_PIC));
-		bool hi_va = !exact && __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE);
+		bool hi_va = !exact && (__builtin_expect(threaded, 0)
+									? __atomic_load_n(&e->vm->has_high_va, __ATOMIC_ACQUIRE)
+									: __atomic_load_n(&e->vm->has_high_va, __ATOMIC_RELAXED));
 		uint32_t sfp = __atomic_load_n(&e->vm->strict_fp_budget, __ATOMIC_RELAXED);
 		if (sfp)
 			__atomic_compare_exchange_n(&e->vm->strict_fp_budget, &sfp, sfp - 1u, true,
@@ -646,6 +652,12 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			c64_helper h;
 		} neg_cache[512];
 		uint64_t vm_map_epoch = e->vm->mapping_epoch;
+		bool no_fault_sig = __builtin_expect(threaded, 0)
+								? __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE)
+								: __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_RELAXED);
+		uint64_t vm_code_epoch = __builtin_expect(threaded, 0)
+									? __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE)
+									: __atomic_load_n(&e->vm->code_epoch, __ATOMIC_RELAXED);
 		bool fast_synced =
 			!exact &&
 			((j->flags & C64_OPEN_BUDGET) != 0) == real_open &&
@@ -655,14 +667,14 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			((j->flags & C64_HI_VA) != 0) == hi_va &&
 			((j->flags & C64_FP_FZ) != 0) == fp_fz &&
 			((j->flags & C64_FAST_FP) != 0) == fast_fp &&
-			j->no_fault_sig == __atomic_load_n(&e->vm->no_fault_sig, __ATOMIC_ACQUIRE) &&
+			j->no_fault_sig == no_fault_sig &&
 			(j->flags & C64_DIRECT_FLAGS) == e->vm->direct.flags &&
 			(j->mapping_epoch == vm_map_epoch ||
 			(j->mapping_epoch != 0 &&
 			!(j->has_suspended && j->exec_map_epoch != e->vm->exec_map_epoch) &&
 			(j->va_mode == C64_VA_PORTABLE || e->vm->direct.mapping != nullptr || threaded))) &&
-			j->code_epoch == __atomic_load_n(&e->vm->code_epoch, __ATOMIC_ACQUIRE) &&
-			j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared);
+			j->code_epoch == vm_code_epoch &&
+			(!j->shared || j->shared_inval_epoch == c64_shared_rx_inval_epoch(j->shared));
 		if (fast_synced) {
 			if (j->mapping_epoch != vm_map_epoch)
 				j->mapping_epoch = vm_map_epoch;
@@ -784,19 +796,41 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 							eff_thresh = j->cold_threshold / 4u;
 						else if (comp < 6144u)
 							eff_thresh = 96u;
+						else if (comp < 12288u)
+							eff_thresh = 16u;
 						else
 							eff_thresh = 0u;
 					}
 					if (eff_thresh > 0u) {
-						if (!j->cold_counts)
+						if (eff_thresh > C64_COLD_COUNT_MASK)
+							eff_thresh = C64_COLD_COUNT_MASK;
+						if (!j->cold_counts) {
 							j->cold_counts = calloc(C64_COLD_SLOTS, sizeof(*j->cold_counts));
+							if (j->cold_counts && j->table) {
+								for (unsigned pw = 0; pw < RV_CHAIN_PAGE_WORDS; ++pw) {
+									uint64_t bits = j->table_pages[pw];
+									while (bits) {
+										unsigned bit = (unsigned)__builtin_ctzll(bits);
+										bits &= bits - 1u;
+										size_t pg = (size_t)pw * 64u + bit;
+										size_t start = (pg << 12) / sizeof(c64_chain_entry);
+										size_t end = start + (4096u / sizeof(c64_chain_entry));
+										for (size_t ti = start; ti < end; ++ti)
+											if (j->table[ti].entry)
+												j->cold_counts[c64_jit_cold_slot(j->table[ti].pc)] |=
+													C64_COLD_TABLE_BIT;
+									}
+								}
+							}
+						}
 						if (j->cold_counts) {
-							unsigned slot =
-								(unsigned)(((fpc >> 2) ^ (fpc >> 14) ^ (fpc >> 22)) & C64_COLD_MASK);
+							unsigned slot = c64_jit_cold_slot(fpc);
+							uint8_t cur = j->cold_counts[slot];
 							unsigned bump = (came_from_rx && eff_thresh >= 16u) ? 4u : 1u;
-							unsigned hits = (unsigned)j->cold_counts[slot] + bump;
+							unsigned hits = (unsigned)(cur & C64_COLD_COUNT_MASK) + bump;
 							if (hits < eff_thresh) {
-								j->cold_counts[slot] = (uint8_t)hits;
+								j->cold_counts[slot] =
+									(uint8_t)((cur & C64_COLD_TABLE_BIT) | hits);
 								came_from_rx = false;
 								unsigned max_steps = 8192u;
 								if (!open_budget && limit - total_retired < max_steps)
@@ -815,7 +849,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 								if (!promote)
 									continue;
 							} else {
-								j->cold_counts[slot] = (uint8_t)eff_thresh;
+								j->cold_counts[slot] =
+									(uint8_t)((cur & C64_COLD_TABLE_BIT) | eff_thresh);
 							}
 						}
 					}
@@ -1013,7 +1048,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
 		uintptr_t gm_slot = 0u;
 		if (!exact && e->vm->direct.bias == 0) {
-			void *gm = __atomic_load_n(&e->vm->gmalloc, __ATOMIC_ACQUIRE);
+			void *gm = __builtin_expect(threaded, 0)
+							? __atomic_load_n(&e->vm->gmalloc, __ATOMIC_ACQUIRE)
+							: __atomic_load_n(&e->vm->gmalloc, __ATOMIC_RELAXED);
 			if (gm) {
 				if (__builtin_expect(j->gm_owner != gm, 0)) {
 					const c64_gm_fast_cache *proto = (const c64_gm_fast_cache *)gm;

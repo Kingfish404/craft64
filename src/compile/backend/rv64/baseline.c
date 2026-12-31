@@ -196,12 +196,14 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	uint32_t n = k->count;
 	bool kills_entry_flags = false;
 	bool first_flag_seen = false;
+	bool has_simd = false;
 	unsigned mem_ops = 0;
 	unsigned side_ops = 0;
 	for (uint32_t i = 0; i < n; ++i) {
 		const c64_decoded *d = &insns[i];
 		c64_opcode op = d->info->opcode;
 		if (op == C64_OP_SIMD) {
+			has_simd = true;
 			c64_helper h = {0};
 			if (!c64_helper_classify(d->word, &h) || !rv_base_simd_supported(&h))
 				return false;
@@ -252,7 +254,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	if (!b)
 		return false;
 
-	a->key = *k;
+	memcpy(&a->key, k, offsetof(c64_block_key, source) + (size_t)k->count * sizeof(k->source[0]));
 	a->link_count = a->word_count = a->reloc_count = a->deopt_count = 0;
 	a->deferred_edges = 0;
 	a->cold_offset = 0;
@@ -279,6 +281,8 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	b->cur_skip_wt = false;
 	b->zero_vreg = 0;
 	b->skip_wt_mask = 0;
+	b->side_spill_mask = 0;
+	b->term_spill_edge = 0;
 	memset(b->dyn_reg, 0, sizeof(b->dyn_reg));
 
 	uint32_t body_n = (last->info->effects & C64_EFFECT_FLOW) ? n - 1u : n;
@@ -295,7 +299,8 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			hot_edge = true;
 	int base_step = baseline_tier_step();
 	int tier_step = 0;
-	if (base_step) {
+	bool skip_tier = lop == C64_OP_BR && !has_simd;
+	if (base_step && !skip_tier) {
 		int half_step = base_step >= 2 ? (base_step / 2) : base_step;
 		int fast_step = base_step <= 256 ? (base_step * 4) : base_step;
 		if (r->tier_up_mode == 2u) {
@@ -310,13 +315,13 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		unsigned slot =
 			(unsigned)(((k->pc.value >> 2) ^ (k->pc.value >> 12) ^ (k->pc.value >> 19)) & 2047u);
 		int off = (int)(slot * 2u) - 2048;
-		b_put(b, rv_i(RV_LOAD, R_T0, 3, R_FRAME, RV_TIER_COUNTS_OFF));
-		b_put(b, rv_i(RV_LOAD, R_T1, 5, R_T0, off));
-		b_addi(b, R_T1, R_T1, tier_step);
-		b_put(b, rv_s(RV_STORE, 1, R_T0, R_T1, off));
-		b_srli(b, R_T1, R_T1, 16);
+		b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, RV_TIER_COUNTS_OFF));
+		b_put(b, rv_i(RV_LOAD, R_A3, 5, R_A4, off));
+		b_addi(b, R_A3, R_A3, tier_step);
+		b_put(b, rv_s(RV_STORE, 1, R_A4, R_A3, off));
+		b_srli(b, R_A3, R_A3, 16);
 		b->has_tier_up = true;
-		b->tier_up_br = b_edge(b, rv_b(1, R_T1, 0, 0));
+		b->tier_up_br = b_edge(b, rv_b(1, R_A3, 0, 0));
 	}
 
 	uint64_t dead_flag[2], unused_flag[2];
@@ -417,10 +422,15 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 		case C64_OP_CBNZ:
 		case C64_OP_TBZ:
 		case C64_OP_TBNZ: {
+			bool spill_s = op == C64_OP_B_COND && b->side_count < 16u &&
+						(b->side_spill_mask & (1u << b->side_count)) != 0;
+			rv_base_flags sfs = fs;
+			if (spill_s && (!sfs.valid || !sfs.in_regs))
+				b->ok = false;
 			uint32_t br;
 			b_emit_cond_test(b, d, &fs, zero32_gpr, &br);
 			b->sides[b->side_count++] =
-				(typeof(b->sides[0])){br, i + 1u, c64_pc_target(d).value, has_store};
+				(typeof(b->sides[0])){br, i + 1u, c64_pc_target(d).value, has_store, spill_s, sfs};
 			break;
 		}
 		case C64_OP_ADRP:
@@ -1346,10 +1356,19 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 				rv_base_emit_inline_link(b, tgt, C64_EXIT_BRANCH, n);
 				break;
 			}
+			rv_base_flags tfs = fs;
+			if (b->term_spill_edge && (!tfs.valid || !tfs.in_regs))
+				b->ok = false;
 			uint32_t taken;
 			b_emit_cond_test(b, last, &fs, zero32_gpr, &taken);
+			if (b->term_spill_edge == 2u)
+				rv_base_defer_flags(b, tfs.is_logic, tfs.is_sub, tfs.word, tfs.reg_a, tfs.reg_b,
+									false, true, true);
 			rv_base_emit_inline_link(b, next_pc, C64_EXIT_BRANCH, n);
 			b_bind(b, taken, b_off(b));
+			if (b->term_spill_edge == 1u)
+				rv_base_defer_flags(b, tfs.is_logic, tfs.is_sub, tfs.word, tfs.reg_a, tfs.reg_b,
+									false, true, true);
 			rv_base_emit_inline_link(b, tgt, C64_EXIT_BRANCH, n);
 			break;
 		}

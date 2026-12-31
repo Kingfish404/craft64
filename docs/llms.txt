@@ -6,8 +6,8 @@ CRaft64 translates AArch64 directly to RV64 (`arm2rv`). Because ARMv8 and RVWMO 
 
 ## Website
 
-- [Home](https://kingfish404.github.io/craft64/): Overview, quick-start commands (Debian `.deb`, ARM64 Podman, source build, RV64 deploy), architecture summary, featured cross-ecosystem apps, and RV64 silicon profiles.
-- [Supported Applications](https://kingfish404.github.io/craft64/apps.html): Filterable catalog of 28 verified entries across Linux desktop, ARM64 OCI containers, Android Bionic/APK, Apple Silicon macOS/iOS Mach-O, games, and CLI tools with GPU routing notes and runbook links.
+- [Home](https://craft64.org/): Overview, quick-start commands (Debian `.deb`, ARM64 Podman, source build, RV64 deploy), architecture summary, featured cross-ecosystem apps, and RV64 silicon profiles.
+- [Supported Applications](https://craft64.org/apps.html): Filterable catalog of 28 verified entries across Linux desktop, ARM64 OCI containers, Android Bionic/APK, Apple Silicon macOS/iOS Mach-O, games, and CLI tools with GPU routing notes and runbook links.
 
 ## Core Documentation
 

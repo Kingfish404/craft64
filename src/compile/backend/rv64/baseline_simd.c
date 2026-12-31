@@ -749,7 +749,15 @@ void rv_base_emit_mem(rv_base *b, const c64_decoded *d, uint32_t i, bool sp_guar
 			return;
 		}
 		unsigned lf3 = (f3 == 3u || is_signed) ? f3 : (f3 + 4u);
-		unsigned tmp_r[2] = {R_T2, R_A3};
+		unsigned dst1 = rv_base_dst_reg(b, regs[1], R_A3);
+		bool direct1 = dst1 && dst1 != R_A3 && dst1 != mem_r && dst1 != R_T2 &&
+						!(is_signed && regs[1].width == 32) &&
+						!(regs[0].role == C64_REG_GPR && regs[1].role == C64_REG_GPR &&
+						regs[0].index == regs[1].index) &&
+						!(d->address_mode != C64_ADDR_SCALED &&
+						d->address_mode != C64_ADDR_UNSCALED &&
+						regs[1].role == d->rn.role && regs[1].index == d->rn.index);
+		unsigned tmp_r[2] = {R_T2, direct1 ? dst1 : R_A3};
 		for (unsigned t = 0; t < 2u; ++t) {
 			int toff = load_disp + (int)(t * sz);
 			unsigned di = a->deopt_count++;
@@ -799,8 +807,8 @@ void rv_base_emit_mem(rv_base *b, const c64_decoded *d, uint32_t i, bool sp_guar
 				b_put(b, rv_s(RV_STORE, f3, mem_r, v_r, toff));
 				*has_store = true;
 			} else {
-				unsigned l_dst = rv_base_dst_reg(b, regs[t], R_T2);
-				unsigned l_rd = l_dst ? l_dst : R_T2;
+				unsigned l_dst = rv_base_dst_reg(b, regs[t], R_A3);
+				unsigned l_rd = l_dst ? l_dst : R_A3;
 				unsigned lf3 = (f3 == 3u || is_signed) ? f3 : (f3 + 4u);
 				a->deopts[di] = (c64_deopt){
 					.offset = b_off(b),

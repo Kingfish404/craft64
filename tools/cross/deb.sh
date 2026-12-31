@@ -129,7 +129,6 @@ EOF
 	find "$root" -depth -exec touch -h -d "@$epoch" {} +
 	dpkg-deb --root-owner-group --uniform-compression -Zgzip --build "$root" "$stage/$debfile" >/dev/null
 	"$repo/tools/check/names.sh" --archive "$stage/$debfile"
-	(cd "$stage" && sha256sum "$debfile" > "$debfile.sha256")
 }
 
 rv64_desc=$'\tcraft64 executes little-endian AArch64 Linux user programs on RV64 Linux using\n\ta C23 JIT with optional RVA23 scalar and RVV 1.0 vector tiers, parallel AOT\n\tcompilation, and transparent Linux binfmt_misc registration.'
@@ -178,5 +177,9 @@ done
 
 exec 9<"$out"
 flock -x 9
-for artifact in "$stage"/*.deb "$stage"/*.deb.sha256; do mv -f "$artifact" "$out/"; done
+for artifact in "$stage"/*.deb; do
+	base=${artifact##*/}
+	rm -f "$out/$base.sha256"
+	mv -f "$artifact" "$out/"
+done
 printf 'Debian packages in %s\n' "$out"
