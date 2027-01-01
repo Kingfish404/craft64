@@ -136,6 +136,9 @@ c64_status c64_aot_prepare(c64_engine *e, const c64_run_config *run, const uint6
 				enqueue(&queue, node.successor[k].value);
 			if ((r.key.source[r.key.count - 1] & UINT32_C(0xffe0001f)) == UINT32_C(0xd4000001))
 				enqueue(&queue, c64_key_pc(&r.key, r.key.count - 1).value + 4);
+			/* Keep AOT requests portable and byte-identical between local and
+				process compiler pools (matching c64_freeze_encode). */
+			r = (c64_frozen){.key = r.key, .profile = r.profile};
 			status = c64_submit(pool, &r, C64_P3, &tickets[submitted % WINDOW]);
 			if (status == C64_OK)
 				++submitted;

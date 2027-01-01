@@ -76,7 +76,7 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 							unsigned *count, bool seal) {
 	if (!r || !out || !count || !successors || !r->key.count || r->key.count > C64_BLOCK_INSNS)
 		return C64_ERR_ARGUMENT;
-	if (r->plt_target && !seal && rv_plt_fold_lower(r, out, successors, count))
+	if (r->plt_target && !r->libc_thunk && !seal && rv_plt_fold_lower(r, out, successors, count))
 		return C64_OK;
 	if (r->baseline && !seal && rv_baseline_lower(r, out, successors, count))
 		return C64_OK;
@@ -101,6 +101,9 @@ c64_status c64_jit_lower(const c64_frozen *r, c64_artifact *out, c64_guest_pc su
 	unit.profile = r->profile;
 	unit.libc_thunk = r->libc_thunk;
 	unit.libc_thunk_mops = r->libc_thunk_mops;
+	unit.plt_got_guarded = r->plt_got_guarded;
+	unit.plt_got_addr = r->plt_got_addr;
+	unit.plt_target = r->plt_target;
 	c64_terminator term = {0};
 	c64_guest_pc pc = r->key.pc;
 	/* Hoist live-in 64-bit GPR imports read inside diamond-branch regions and

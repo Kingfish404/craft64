@@ -528,6 +528,11 @@ static void wire_links(c64_jit *j, c64_jit_block *mb) {
 	for (unsigned k = 0; k < mb->rx.link_count; ++k) {
 		c64_bound_link *l = &mb->rx.links[k];
 		if (l->meta & C64_LINK_IS_PIC) {
+			if (!(mb->key.flags & (C64_OPEN_BUDGET | C64_SINGLE_PIC))) {
+				l->pc = 0u;
+				l->entry = nullptr;
+				continue;
+			}
 			reset_pic(j, l);
 			if (l->arena_id == C64_LINK_NO_ARENA) {
 				/* Non-arena PIC cells are not tracked on j->pic_head, so keep

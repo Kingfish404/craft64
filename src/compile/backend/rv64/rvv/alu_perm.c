@@ -59,6 +59,36 @@ void rv_v_pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	rv_v_op(e, 14, VI, h->rd, high, lanes / 2);
 }
 void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
+	if (h->size <= 4u) {
+		unsigned first = rv_v_scratch(e, &reserved);
+		unsigned sh = h->id == C64_H_UZP2 ? h->size * 8u : 0u;
+		rv_v_set_word(e, rv_v_half_config(h->size), 0);
+		if (h->rn == h->rm) {
+			if (sh >= 32u) {
+				rv_li(e, R_A0, sh);
+				rv_v_op(e, 44, VX, first, h->rn, R_A0); /* vnsrl.wx */
+			} else {
+				rv_v_op(e, 44, VI, first, h->rn, sh); /* vnsrl.wi */
+			}
+			rv_v_config(e, h->size);
+			rv_v_op(e, 23, VV, h->rd, 0, first);
+			rv_v_op(e, 14, VI, h->rd, first, h->length / (2u * h->size));
+			return;
+		}
+		unsigned second = rv_v_scratch(e, &reserved);
+		if (sh >= 32u) {
+			rv_li(e, R_A0, sh);
+			rv_v_op(e, 44, VX, first, h->rn, R_A0); /* vnsrl.wx */
+			rv_v_op(e, 44, VX, second, h->rm, R_A0);
+		} else {
+			rv_v_op(e, 44, VI, first, h->rn, sh); /* vnsrl.wi */
+			rv_v_op(e, 44, VI, second, h->rm, sh);
+		}
+		rv_v_config(e, h->size);
+		rv_v_op(e, 14, VI, first, second, h->length / (2u * h->size));
+		rv_v_op(e, 23, VV, h->rd, 0, first);
+		return;
+	}
 	unsigned index = rv_v_scratch(e, &reserved), first = rv_v_scratch(e, &reserved), second = rv_v_scratch(e, &reserved);
 	rv_v_op(e, 20, MVV, index, 0, 17); /* vid.v */
 	rv_v_op(e, 37, VI, index, index, 1);
@@ -120,16 +150,20 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 		bool unsign = (h->word & rv_v_bit(29)) != 0;
 		bool sqxtun = ((h->word >> 13) & 3u) == 1u;
 		if (sqxtun) {
-			unsigned tmp = rv_v_scratch(e, &reserved), mask = rv_v_scratch(e, &reserved);
-			rv_v_config(e, 2u * size);
-			rv_v_op(e, 27, VX, mask, n, 0); /* vmslt.vx mask, n, 0 */
-			rv_v_op(e, 16, MVV, R_A1, mask, 16); /* vcpop.m a1, mask */
-			rv_v_op(e, 7, VX, tmp, n, 0); /* vmax.vx tmp, n, 0 */
+			unsigned sign = rv_v_scratch(e, &reserved);
+			unsigned sign_sh = 2u * bits - 1u;
 			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
 			rv_v_prep_vxsat(e);
 			rv_v_set_word(e, rv_v_half_config(size), 0);
-			rv_v_op(e, 46, VI, dst, tmp, 0); /* vnclipu.wi */
-			rv_v_flush_vxsat_or(e, R_A1);
+			if (sign_sh >= 32u) {
+				rv_li(e, R_A0, sign_sh);
+				rv_v_op(e, 45, VX, sign, n, R_A0); /* vnsra.wx */
+			} else {
+				rv_v_op(e, 45, VI, sign, n, sign_sh); /* vnsra.wi */
+			}
+			rv_v_op(e, 46, VI, dst, n, 0); /* vnclipu.wi (sets vxsat on < 0 or > MAX_U) */
+			rv_v_op(e, 11, VV, dst, dst, sign); /* vxor.vv (clamps < 0 from MAX_U to 0) */
+			rv_v_flush_vxsat_or(e, 0);
 		} else {
 			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
 			rv_v_prep_vxsat(e);
@@ -143,25 +177,36 @@ void rv_v_narrow_emit(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 		bool src_unsign = dst_unsign && ((h->word & rv_v_bit(12)) != 0);
 		unsigned sh = h->shift;
 		if (dst_unsign && !src_unsign) {
-			unsigned tmp = rv_v_scratch(e, &reserved), mask = rv_v_scratch(e, &reserved);
-			rv_v_config(e, 2u * size);
-			if (round)
-				rv_v_set_vxrm(e, 0); /* vxrm = rnu */
-			unsigned sfn = round ? 43u : 41u; /* vssra / vsra */
-			if (sh >= 32u) {
-				rv_li(e, R_A0, sh);
-				rv_v_op(e, sfn, VX, tmp, n, R_A0);
-			} else {
-				rv_v_op(e, sfn, VI, tmp, n, sh);
+			unsigned sign = rv_v_scratch(e, &reserved);
+			unsigned sign_sh = 2u * bits - 1u;
+			unsigned src = n;
+			unsigned clip_sh = sh;
+			if (round || sh >= bits) {
+				src = rv_v_scratch(e, &reserved);
+				rv_v_config(e, 2u * size);
+				if (round)
+					rv_v_set_vxrm(e, 0); /* vxrm = rnu */
+				unsigned sfn = round ? 43u : 41u; /* vssra / vsra */
+				if (sh >= 32u) {
+					rv_li(e, R_A0, sh);
+					rv_v_op(e, sfn, VX, src, n, R_A0);
+				} else {
+					rv_v_op(e, sfn, VI, src, n, sh);
+				}
+				clip_sh = 0u;
 			}
-			rv_v_op(e, 27, VX, mask, tmp, 0); /* vmslt.vx mask, tmp, 0 */
-			rv_v_op(e, 16, MVV, R_A1, mask, 16);
-			rv_v_op(e, 7, VX, tmp, tmp, 0); /* vmax.vx tmp, tmp, 0 */
 			rv_v_set_vxrm(e, 2); /* vxrm = rdn */
 			rv_v_prep_vxsat(e);
 			rv_v_set_word(e, rv_v_half_config(size), 0);
-			rv_v_op(e, 46, VI, dst, tmp, 0); /* vnclipu.wi */
-			rv_v_flush_vxsat_or(e, R_A1);
+			if (sign_sh >= 32u) {
+				rv_li(e, R_A0, sign_sh);
+				rv_v_op(e, 45, VX, sign, src, R_A0); /* vnsra.wx */
+			} else {
+				rv_v_op(e, 45, VI, sign, src, sign_sh); /* vnsra.wi */
+			}
+			rv_v_op(e, 46, VI, dst, src, clip_sh); /* vnclipu.wi */
+			rv_v_op(e, 11, VV, dst, dst, sign); /* vxor.vv */
+			rv_v_flush_vxsat_or(e, 0);
 		} else {
 			rv_v_set_vxrm(e, round ? 0u : 2u);
 			rv_v_prep_vxsat(e);

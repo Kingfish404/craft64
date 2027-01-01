@@ -117,21 +117,27 @@ struct c64_native_frame {
 	uint64_t *generations;
 	const uint8_t *permissions;
 	uint64_t remaining, source_pc, stop, exact;
-	uint64_t blocks, chain_hits, chain_misses, direct_loads, direct_stores, direct_faults, direct_slow;
-	uint64_t ras_hits, ras_mismatches, ras_overflows, ras_underflows;
-	uint64_t body_words, measured_words, spill_reads, spill_writes, metric_scratch;
-	void (*resolve_flags)(c64_native_frame *);
-	uint64_t flag_kind, flag_left, flag_right, mutation;
-	uint8_t *(*vector_address)(c64_native_frame *, uint64_t, unsigned);
-	void *reservation;
+	/* Keep hot JIT-accessed frame fields inside 0..248 for 16-bit RVC c.ld/c.sd off R_FRAME (s0). */
+	uint64_t flag_kind, flag_left, flag_right;
+	uintptr_t hi_win_bias;
+	void *ras_exit, *memory_slow;
 	c64_hi_tlb_entry *hi_tlb;
 	uint64_t (*libc_thunk)(c64_native_frame *, uint64_t, uint64_t, uint64_t, uint64_t);
-	const c64_libm_fn *libm_table;
 	uint64_t thunk_ret;
+	uint64_t mutation;
+	void (*resolve_flags)(c64_native_frame *);
+	uint8_t *(*vector_address)(c64_native_frame *, uint64_t, unsigned);
+	void *reservation;
+	const c64_libm_fn *libm_table;
+	uint64_t blocks, chain_hits, chain_misses, direct_loads, direct_stores;
+	uint64_t ras_hits, ras_mismatches, ras_overflows, ras_underflows;
+	uint64_t body_words, measured_words, spill_reads, spill_writes, metric_scratch;
 	uint64_t saved[13], slots[192];
-	void *ras_exit, *memory_slow;
+	uint64_t direct_faults, direct_slow;
 };
-static_assert(offsetof(c64_native_frame, memory_slow) < 2048);
+static_assert(offsetof(c64_native_frame, flag_kind) <= 248 &&
+				offsetof(c64_native_frame, mutation) <= 248);
+static_assert(offsetof(c64_native_frame, slots) + 192u * sizeof(uint64_t) <= 2048);
 /* The common vector cold stub returns the guard token for both memory and
 	register-only operations. The latter supply their precise exit in the frame. */
 static inline uint64_t c64_native_result(const c64_native_frame *f, uint64_t token) {
@@ -156,7 +162,7 @@ enum {
 	RV_NEON_SCRATCH_SLOTS = 2,
 	RV_TIER_COUNTS_SLOT = 3,
 	RV_GM_FAST_SLOT = 4,
-	RV_HI_WIN_SLOT = 5,
+	RV_A7_INIT_SLOT = 5,
 };
 #define RV_NEON_SCRATCH_OFF \
 	(offsetof(c64_native_frame, slots) + (size_t)RV_NEON_SCRATCH_FIRST * sizeof(uint64_t))
@@ -164,16 +170,18 @@ enum {
 	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_TIER_COUNTS_SLOT * sizeof(uint64_t)))
 #define RV_GM_FAST_OFF \
 	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_GM_FAST_SLOT * sizeof(uint64_t)))
-#define RV_HI_WIN_OFF \
-	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_HI_WIN_SLOT * sizeof(uint64_t)))
+#define RV_A7_INIT_OFF \
+	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_A7_INIT_SLOT * sizeof(uint64_t)))
+#define RV_HI_WIN_OFF ((int)offsetof(c64_native_frame, hi_win_bias))
 static_assert(RV_NEON_SCRATCH_FIRST + RV_NEON_SCRATCH_SLOTS <= RV_FLOAT_CALLEE);
 static_assert((unsigned)RV_TIER_COUNTS_SLOT < (unsigned)RV_FLOAT_CALLEE);
 static_assert((unsigned)RV_GM_FAST_SLOT < (unsigned)RV_FLOAT_CALLEE);
-static_assert((unsigned)RV_HI_WIN_SLOT < (unsigned)RV_FLOAT_CALLEE);
+static_assert((unsigned)RV_A7_INIT_SLOT < (unsigned)RV_FLOAT_CALLEE);
 static_assert(RV_NEON_SCRATCH_OFF + (size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint64_t) <= 2048);
 static_assert(RV_TIER_COUNTS_OFF < 2048);
 static_assert(RV_GM_FAST_OFF < 2048);
-static_assert(RV_HI_WIN_OFF < 2048);
+static_assert(RV_A7_INIT_OFF < 2048);
+static_assert(RV_HI_WIN_OFF <= 248);
 
 /* Shared fixed layout of the inline per-thread gmalloc fast cache (and offset 0 prototype of c64_gmalloc). */
 enum {

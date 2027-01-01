@@ -92,6 +92,8 @@ const c64_host_lib_desc *c64_cpu_lib_descs(size_t *count);
 void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool graphics_gated);
 void c64_host_thunk_register_custom_provider(c64_host_lib_provider_fn provider,
 											bool (*enabled)(void), void (*cleanup)(c64_vm *));
+bool c64_thunk_env_bool(const char *name, bool *out);
+bool c64_graphics_thunks_enabled(void);
 bool c64_video_thunks_enabled(void);
 
 /* Optional OS personality hooks (execution gate upgrade for host mappings and

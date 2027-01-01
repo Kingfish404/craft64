@@ -230,6 +230,32 @@ bool c64_hi_win_map_anon_try(c64_vm *vm, c64_guest_range range, unsigned permiss
 	return true;
 }
 
+bool c64_hi_win_map_private_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+								uint64_t offset, uint8_t **host_out) {
+	if (!hi_win_vm_eligible(vm) || fd < 0 || !range.size.value ||
+		offset > (uint64_t)INT64_MAX || !c64_direct_perm_borrow_ok(permissions))
+		return false;
+	uint64_t start = range.start.value;
+	uint64_t last = start + range.size.value - 1u;
+	uint64_t slot = start >> C64_HI_WIN_SHIFT;
+	if (slot != (last >> C64_HI_WIN_SHIFT))
+		return false;
+	c64_hi_win_slot *win = hi_win_ensure_slot(vm, slot);
+	if (!win)
+		return false;
+	uint64_t off = start - (slot << C64_HI_WIN_SHIFT);
+	uint8_t *dst = win->host + off;
+	int prot = c64_direct_host_protection(permissions);
+	if (mmap(dst, range.size.value, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)offset) != dst)
+		return false;
+	uint8_t pbits = c64_direct_perm_bits(permissions, false, false);
+	if (win->perm)
+		memset(win->perm + (off / C64_PAGE_SIZE), pbits, range.size.value / C64_PAGE_SIZE);
+	if (host_out)
+		*host_out = dst;
+	return true;
+}
+
 bool c64_hi_win_adopt_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions,
 								void *old_host, uint8_t **host_out) {
 	if (!old_host || !hi_win_vm_eligible(vm) || !range.size.value ||
@@ -476,6 +502,11 @@ bool c64_hi_win_covers_range(const c64_vm *vm, uint64_t start, uint64_t end) {
 bool c64_hi_win_map_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions,
 							uint8_t **host_out) {
 	(void)vm; (void)range; (void)permissions; (void)host_out;
+	return false;
+}
+bool c64_hi_win_map_private_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+								uint64_t offset, uint8_t **host_out) {
+	(void)vm; (void)range; (void)permissions; (void)fd; (void)offset; (void)host_out;
 	return false;
 }
 bool c64_hi_win_adopt_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions,

@@ -195,6 +195,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	r->tier_up_mode = 0;
 	r->plt_reg_a = 0;
 	r->plt_reg_b = 0;
+	r->plt_got_guarded = false;
 	r->plt_target = 0;
 	r->plt_got_addr = 0;
 	if (used_single)
@@ -560,11 +561,17 @@ done:
 					bool ro_got = gp && (gp->permissions & C64_PERM_READ) &&
 								!(gp->permissions & C64_PERM_WRITE) && !gp->shared_writable &&
 								!gp->external_host;
+					bool rw_got = !ro_got && (flags & C64_DIRECT_VA) && gp &&
+								!(got_addr & 7u) &&
+								(gp->permissions & C64_PERM_READ) &&
+								!(gp->permissions & C64_PERM_EXEC) && !gp->shared_writable &&
+								!gp->external_host &&
+								got_addr + 8u <= c64_vm_aperture(e->vm);
 					c64_vm_rdunlock(e->vm);
 					uint64_t target = 0;
-					if (ro_got &&
+					if ((ro_got || rw_got) &&
 						c64_vm_read(e->vm, got_addr, &target, sizeof(target), nullptr) == C64_OK &&
-						target && !(target & 3u)) {
+						target && !(target & 3u) && target != pc.value) {
 						bool is_ifunc = false;
 						uint16_t tk = c64_thunk_lookup(
 							__atomic_load_n(&e->vm->thunk_hooks, __ATOMIC_ACQUIRE), e->vm, target,
@@ -573,9 +580,11 @@ done:
 									(tk >= C64_LIBC_SINCOS && tk <= C64_LIBC_LGAMMAF_R);
 						if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm))) {
 							r->plt_got_addr = got_addr;
+							r->plt_target = rw_got ? target : 0u;
+							r->plt_got_guarded = rw_got;
 							r->libc_thunk = tk;
-						} else if (!e->jit->backend ||
-									(!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0)) {
+						} else if (ro_got && (!e->jit->backend ||
+									(!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0))) {
 							r->plt_reg_a = (uint8_t)pd_loc[0].rd.index;
 							r->plt_reg_b = (uint8_t)pd_loc[1].rd.index;
 							r->plt_got_addr = got_addr;
@@ -583,6 +592,20 @@ done:
 							if (n) {
 								n->successor[0] = (c64_guest_pc){target};
 								n->count = 1;
+							}
+						} else if (rw_got && (!e->jit->backend || !e->jit->backend->bundle.count)) {
+							uint32_t tw = 0;
+							if (c64_vm_fetch(e->vm, target, &tw, nullptr) == C64_OK &&
+								tw != 0xa9bf7bf0u) {
+								r->plt_reg_a = (uint8_t)pd_loc[0].rd.index;
+								r->plt_reg_b = (uint8_t)pd_loc[1].rd.index;
+								r->plt_got_addr = got_addr;
+								r->plt_target = target;
+								r->plt_got_guarded = true;
+								if (n) {
+									n->successor[0] = (c64_guest_pc){target};
+									n->count = 1;
+								}
 							}
 						}
 					}

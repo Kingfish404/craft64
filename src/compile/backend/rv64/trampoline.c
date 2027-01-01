@@ -274,9 +274,13 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_SP, offsetof(c64_native_frame, anchor)));
 	rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
 	rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
-	/* GC keeps a native zero-extension mask through calls and linked entries. */
+	/* Keep permanent R_A7 through calls and linked entries: a7_init when set
+		(e.g. Zba+HI_VA hi_win_bias table), else 0xffffffff (RV64GC zero-extension mask). */
+	rv_put(e, rv_i(RV_LOAD, R_A7, 3, R_FRAME, RV_A7_INIT_OFF));
+	uint32_t have_a7 = rv_edge(e, rv_b(1, R_A7, 0, 0));
 	rv_addi(e, R_A7, 0, -1);
 	rv_shift_i(e, R_A7, R_A7, 32, C64_SHIFT_LSR);
+	rv_bind(e, have_a7, rv_offset(e));
 	rv_move(e, R_T3, R_A1);
 	rv_put(e, rv_i(RV_LOAD, R_T6, 3, R_FRAME, offsetof(c64_native_frame, ctx)));
 	rv_put(e, rv_i(RV_LOAD, R_T4, 3, R_FRAME, offsetof(c64_native_frame, mutation)));
@@ -533,7 +537,7 @@ c64_status rv_trampoline_emit(c64_artifact *a, size_t *exit_offset, size_t *ras_
 	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_T1, offsetof(c64_jit_hot, fast_syscall)));
 	uint32_t no_fast_sys = rv_edge(e, rv_b(0, R_T1, 0, 0));
 	rv_put(e, rv_s(RV_STORE, 3, R_T6, R_A1, offsetof(c64_guest_context, pc)));
-	for (unsigned g = 0; g <= 5u; ++g)
+	for (unsigned g = 0; g <= 8u; ++g)
 		if (rv_core[g])
 			rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
 	const unsigned sys_save[] = {R_RA, R_T3, R_T4, R_T5, R_T6, R_A5, R_A6, R_A7, R_T0};

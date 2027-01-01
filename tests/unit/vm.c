@@ -558,6 +558,36 @@ void c64_test_vm(void) {
 			/* Unmap clears win->perm. */
 			C64_REQUIRE(c64_vm_unmap(hv, (c64_guest_range){{hi_addr}, {hi_size}}) == C64_OK);
 			C64_CHECK(w_perm[0] == 0);
+			/* High-VA MAP_PRIVATE file mapping borrows hi_win directly with COW isolation. */
+			char ppath[] = "/tmp/craft64-hiwin-pf-XXXXXX";
+			int pfd = mkstemp(ppath);
+			C64_REQUIRE(pfd >= 0);
+			C64_CHECK(unlink(ppath) == 0);
+			uint8_t fbuf[C64_PAGE_SIZE];
+			memset(fbuf, 0x5a, sizeof(fbuf));
+			memcpy(fbuf + 128, bytes, sizeof(bytes));
+			C64_REQUIRE(write(pfd, fbuf, sizeof(fbuf)) == (ssize_t)sizeof(fbuf));
+			const uint64_t pf_addr = hi_addr + 4u * C64_PAGE_SIZE;
+			C64_REQUIRE(c64_vm_map_private_file(hv, (c64_guest_range){{pf_addr}, {C64_PAGE_SIZE}},
+												C64_PERM_READ | C64_PERM_WRITE, pfd, 0, true) ==
+						C64_OK);
+			C64_CHECK(!memcmp(w_host + 4u * C64_PAGE_SIZE + 128, bytes, sizeof(bytes)));
+			C64_CHECK((w_perm[4] & (C64_PERM_READ | C64_PERM_WRITE)) ==
+					(C64_PERM_READ | C64_PERM_WRITE));
+			const uint8_t cow_pat[8] = {0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4};
+			C64_REQUIRE(c64_vm_write(hv, pf_addr + 128, cow_pat, sizeof(cow_pat), nullptr) ==
+						C64_OK);
+			C64_CHECK(!memcmp(w_host + 4u * C64_PAGE_SIZE + 128, cow_pat, sizeof(cow_pat)));
+			uint8_t orig_file[8] = {0};
+			C64_REQUIRE(pread(pfd, orig_file, sizeof(orig_file), 128) == (ssize_t)sizeof(orig_file));
+			C64_CHECK(!memcmp(orig_file, bytes, sizeof(bytes)));
+			C64_REQUIRE(c64_vm_protect(hv, (c64_guest_range){{pf_addr}, {C64_PAGE_SIZE}},
+									C64_PERM_READ | C64_PERM_EXEC) == C64_OK);
+			C64_CHECK((w_perm[4] & (C64_PERM_READ | C64_PERM_EXEC)) ==
+					(C64_PERM_READ | C64_PERM_EXEC));
+			C64_REQUIRE(c64_vm_unmap(hv, (c64_guest_range){{pf_addr}, {C64_PAGE_SIZE}}) == C64_OK);
+			C64_CHECK(w_perm[4] == 0);
+			close(pfd);
 		}
 		c64_vm_destroy(hv);
 		/* JIT vs interpreter oracle on high-VA scalar 2-way LRU + NEON ldp/uaddl/uaddw/st1 loop. */

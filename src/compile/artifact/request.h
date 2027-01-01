@@ -21,6 +21,7 @@ typedef struct {
 	int16_t page2_delta;
 	uint8_t plt_reg_a;
 	uint8_t plt_reg_b;
+	bool plt_got_guarded;
 	uint64_t plt_target;
 	uint64_t plt_got_addr;
 } c64_frozen;

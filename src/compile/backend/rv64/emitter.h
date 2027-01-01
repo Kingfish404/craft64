@@ -90,10 +90,16 @@ typedef struct {
 		bool active, has_ret_miss;
 	} call_cold;
 	struct {
-		uint32_t hit, mega, refill, probe, resume, miss, irq_miss, kind;
-		bool active, has_probe, has_irq_miss, call;
+		uint32_t hit, mega, refill, null_miss, probe, resume, miss, irq_miss, kind;
+		bool active, shared, has_probe, has_irq_miss, call;
 	} pic_cold;
-	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
+	struct {
+		uint32_t low_br, exit_off;
+		unsigned f_stay, value, right;
+		bool active, taken, defer_after_loop;
+	} loop_irq_cold;
+	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, hi_win_displaced,
+		word_guards, nonneg32_guards;
 	c64_status status;
 	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, hi_win_reg,
 		hi_win_cache_reg[2], pass1_guards, fp_entry_guards;
@@ -198,6 +204,14 @@ static inline bool rv_skip_budget(const rv_emitter *e) {
 }
 static inline bool rv_no_budget_count(const rv_emitter *e) {
 	return e->chain && rv_has(e, C64_OPEN_BUDGET | C64_ASYNC_IRQ) && !e->art->key.exact;
+}
+static inline bool rv_a7_hi_win(const rv_emitter *e) {
+	return e->chain && rv_has(e, C64_ZBA) && rv_has(e, C64_DIRECT_VA) && rv_has(e, C64_HI_VA) &&
+			rv_has(e, C64_FAST_STORES) && !e->art->key.exact &&
+			!(rv_has(e, C64_WIDE_APERTURE) && !rv_has(e, C64_BIASED));
+}
+static inline bool rv_a7_free(const rv_emitter *e) {
+	return rv_has(e, C64_ZBA) && !rv_a7_hi_win(e);
 }
 void rv_vector_emit(rv_emitter *e, unsigned origin);
 bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_write_gpr);

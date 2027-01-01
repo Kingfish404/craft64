@@ -402,8 +402,11 @@ static void aperture(c64_va_mode mode, bool map_low) {
 		words[n++] = 0x91000400u | (g << 5) | g;
 	}
 	words[n++] = 0x14000001;
-	for (unsigned g = 5; g <= 8; ++g)
+	const unsigned loop_regs[] = {8, 9, 5, 6};
+	for (unsigned i = 0; i < C64_COUNT(loop_regs); ++i) {
+		unsigned g = loop_regs[i];
 		words[n++] = 0x91000400u | (g << 5) | g;
+	}
 	words[n++] = 0xa8c10440; /* LDP X0,X1,[X2],#16 */
 	words[n++] = 0x17fffffb;
 	c64_engine *ref = c64_test_chain_program(0x41000 - 13 * 4, words, n), *jit;

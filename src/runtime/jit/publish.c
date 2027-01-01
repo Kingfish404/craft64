@@ -580,28 +580,36 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
 		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
-			bool is_call = (l.address / 4u + 5u < a->word_count) &&
-							a->words[l.address / 4u + 5u] != rv_i(RV_JALR, 0, 0, R_T2, 0);
-			void *empty = j && j->trampoline.base
-							? (uint8_t *)j->trampoline.base + j->ras_offset +
-								(is_call ? RV_PIC_CALL_EMPTY : 0)
-							: nullptr;
 			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
 			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
-			int16_t mega_delta = 0;
-			if (l.check > l.address && m_check > m_addr && m_check - m_addr <= 32766u &&
-				!((m_check - m_addr) & 1u))
-				mega_delta = (int16_t)(m_check - m_addr);
-			*cell = (c64_bound_link){.count = ar_id == C64_LINK_NO_ARENA ? 8u : 0u,
-									.entry = empty,
-									.pc = 1,
-									.fixed_entry = empty,
-									.miss = (void *)(uintptr_t)1,
-									.jump_off = (uint32_t)((uintptr_t)anchor_rx - (uintptr_t)code_origin),
-									.orig_word = ar_id == C64_LINK_NO_ARENA ? 1u : 0u,
-									.arena_id = ar_id,
-									.admit_delta = mega_delta,
-									.meta = C64_LINK_IS_PIC | (is_call ? C64_LINK_IS_CALL : 0u)};
+			if (!(a->key.flags & (C64_OPEN_BUDGET | C64_SINGLE_PIC))) {
+				*cell = (c64_bound_link){.count = UINT64_MAX,
+										.entry = nullptr,
+										.pc = 0u,
+										.arena_id = C64_LINK_NO_ARENA,
+										.meta = C64_LINK_IS_PIC};
+			} else {
+				bool is_call = (l.address / 4u + 5u < a->word_count) &&
+								a->words[l.address / 4u + 5u] != rv_i(RV_JALR, 0, 0, R_T2, 0);
+				void *empty = j && j->trampoline.base
+								? (uint8_t *)j->trampoline.base + j->ras_offset +
+									(is_call ? RV_PIC_CALL_EMPTY : 0)
+								: nullptr;
+				int16_t mega_delta = 0;
+				if (l.check > l.address && m_check > m_addr && m_check - m_addr <= 32766u &&
+					!((m_check - m_addr) & 1u))
+					mega_delta = (int16_t)(m_check - m_addr);
+				*cell = (c64_bound_link){.count = ar_id == C64_LINK_NO_ARENA ? 8u : 0u,
+										.entry = empty,
+										.pc = 1,
+										.fixed_entry = empty,
+										.miss = (void *)(uintptr_t)1,
+										.jump_off = (uint32_t)((uintptr_t)anchor_rx - (uintptr_t)code_origin),
+										.orig_word = ar_id == C64_LINK_NO_ARENA ? 1u : 0u,
+										.arena_id = ar_id,
+										.admit_delta = mega_delta,
+										.meta = C64_LINK_IS_PIC | (is_call ? C64_LINK_IS_CALL : 0u)};
+			}
 			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
 			int low = (int)((delta + 2048) & 4095) - 2048;
 			unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;

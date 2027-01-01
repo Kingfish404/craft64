@@ -22,6 +22,8 @@ const int64_t *c64_hi_win_empty_table(void);
 bool c64_hi_win_covers_range(const c64_vm *vm, uint64_t start, uint64_t end);
 bool c64_hi_win_map_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions,
 							uint8_t **host_out);
+bool c64_hi_win_map_private_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,
+								uint64_t offset, uint8_t **host_out);
 bool c64_hi_win_adopt_anon_try(c64_vm *vm, c64_guest_range range, unsigned permissions,
 								void *old_host, uint8_t **host_out);
 bool c64_hi_win_map_shared_try(c64_vm *vm, c64_guest_range range, unsigned permissions, int fd,

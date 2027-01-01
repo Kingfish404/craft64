@@ -38,7 +38,7 @@ static unsigned guard_preload_reg(rv_emitter *e, const c64_ir *u, unsigned g, bo
 			if (loc <= 0)
 				return 0;
 			unsigned r = (unsigned)loc;
-			bool safe_scratch = (r == R_A7 && rv_has(e, C64_ZBA)) ||
+			bool safe_scratch = (r == R_A7 && rv_a7_free(e)) ||
 								(r == R_T3 && rv_skip_budget(e));
 			if (!safe_scratch || (*used_regs & (UINT32_C(1) << r)))
 				return 0;
@@ -1262,7 +1262,7 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 	unsigned reg = 0;
 	for (unsigned c = 0; c < 5 && !reg; ++c) {
 		unsigned cand = cands[c];
-		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
+		if ((cand == R_A7 && !rv_a7_free(e)) || (cand == R_T3 && !rv_skip_budget(e)) ||
 			(cand == R_A2 && clobbers_a2))
 			continue;
 		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||

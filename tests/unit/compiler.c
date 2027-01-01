@@ -525,6 +525,10 @@ static void compressed_offsets(void) {
 	rv_rvc_emit(a.words, split, a.word_count, comp, offsets, bytes + cold);
 	uint32_t pos = 0;
 	for (uint32_t i = 0; i < a.word_count; ++i) {
+		if (offsets[i] == pos + 2u) {
+			C64_CHECK(c64_load_le16(bytes + pos) == 0x0001u);
+			pos += 2;
+		}
 		C64_REQUIRE(offsets[i] == pos);
 		if (comp[i]) {
 			C64_CHECK(c64_load_le16(bytes + pos) == rv_try_compress(a.words[i]));
@@ -608,6 +612,23 @@ static void spec_opt_codegen_tests(void) {
 	C64_CHECK(fmap.count == 3);
 	c64_fault_map_destroy(&fmap);
 #endif
+	c64_test_begin("async-irq compact direct JAL links and permanent a7 hi_win pinning");
+	r = example();
+	r.key.flags = C64_CHAIN | C64_ASYNC_IRQ | C64_DIRECT_VA | C64_FAST_STORES | C64_HI_VA |
+				C64_ZBA | C64_ZBB | C64_ZBS | C64_ZICOND;
+	const uint32_t async_words[] = {
+		0xf9400002u, /* ldr x2, [x0] */
+		0xf1000442u, /* subs x2, x2, #1 */
+		0x54000060u, /* b.eq +12 */
+	};
+	r.key.count = C64_COUNT(async_words);
+	memcpy(r.key.source, async_words, sizeof(async_words));
+	memset(&a, 0, sizeof(a));
+	C64_REQUIRE(c64_compile_local(&r, &a) == C64_OK && a.link_count == 2u);
+	for (unsigned i = 0; i < a.link_count; ++i)
+		C64_CHECK(!rv_link_inline(&a, a.links[i]));
+	for (unsigned g = 0; g < 32u; ++g)
+		C64_CHECK(a.host[g] != 17u); /* R_A7 stays pinned to hi_win_bias */
 	c64_test_begin("Zbb CPOP vector popcount fusion");
 	r = example();
 	r.profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;

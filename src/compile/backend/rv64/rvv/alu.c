@@ -844,6 +844,44 @@ static int rv_v_alu_emit_basic(rv_emitter *e, const c64_helper *h, unsigned i,
 	return 1;
 }
 
+static bool rv_v_reads_low64_only(const c64_helper *nh, unsigned d) {
+	if (!rv_vector_form(nh) || nh->length != 8)
+		return false;
+	switch (nh->id) {
+	case C64_H_VAND:
+	case C64_H_VBIC:
+	case C64_H_VORR:
+	case C64_H_VEOR:
+	case C64_H_VNOT:
+	case C64_H_VADD:
+	case C64_H_VSUB:
+	case C64_H_VMUL:
+	case C64_H_VMLA:
+	case C64_H_VMLS:
+	case C64_H_VNEG:
+	case C64_H_VABS:
+	case C64_H_SHL:
+	case C64_H_USHR:
+	case C64_H_SSHR:
+		return true;
+	case C64_H_UZP1:
+	case C64_H_UZP2:
+		return nh->size <= 4u;
+	case C64_H_UADDL:
+	case C64_H_SSUBL:
+	case C64_H_UMULL:
+	case C64_H_SMULL:
+	case C64_H_USHLL:
+	case C64_H_SSHLL:
+	case C64_H_SHLL:
+		return !(nh->word & rv_v_bit(30));
+	case C64_H_UADDW:
+		return !(nh->word & rv_v_bit(30)) && nh->rn != d;
+	default:
+		return false;
+	}
+}
+
 void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 	unsigned d = h->rd, n = h->rn, m = h->rm;
 	if (h->id == C64_H_USHR_D) {
@@ -1047,16 +1085,40 @@ void rv_v_alu_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 						h->id == C64_H_SQDMULL || h->id == C64_H_SQDMULL_ELEM ||
 						((h->id == C64_H_VMUL_ELEM || h->id == C64_H_MLA_ELEM) && (h->word & rv_v_bit(13)));
 	bool skip_zero_hi = false;
-	if (h->length == 8 && !full_result && !e->art->key.exact &&
-		i + 1u < e->unit->instructions && !e->diamond_join[i + 1u] &&
-		e->unit->origins[i + 1u].opcode == C64_OP_SIMD) {
-		c64_helper next_h;
-		if (rv_classify_helper(e->unit->origins[i + 1u].word, &next_h) &&
-			rv_vector_form(&next_h) && next_h.length == 16 && next_h.rd == d &&
-			(next_h.id == C64_H_XTN || next_h.id == C64_H_SHRN || next_h.id == C64_H_ADDHN ||
-			next_h.id == C64_H_QXTN || next_h.id == C64_H_QSHRN) &&
-			next_h.rn != d && (next_h.id != C64_H_ADDHN || next_h.rm != d))
-			skip_zero_hi = true;
+	if (h->length == 8 && !full_result && !e->art->key.exact) {
+		uint32_t dbit = rv_v_bit(d);
+		for (uint32_t k = i + 1u; k < e->unit->instructions; ++k) {
+			if (e->diamond_join[k])
+				break;
+			c64_opcode kop = e->unit->origins[k].opcode;
+			if (kop != C64_OP_SIMD) {
+				unsigned fx = c64_opcode_metadata(kop)->effects;
+				if (fx & (C64_EFFECT_READ | C64_EFFECT_WRITE | C64_EFFECT_FLOW))
+					break;
+				continue;
+			}
+			c64_helper nh = {0};
+			if (!rv_classify_helper(e->unit->origins[k].word, &nh) || nh.count ||
+				((nh.effects.read_state | nh.effects.write_state) & C64_H_MEM))
+				break;
+			if (k == i + 1u && rv_vector_form(&nh) && nh.length == 16 && nh.rd == d &&
+				(nh.id == C64_H_XTN || nh.id == C64_H_SHRN || nh.id == C64_H_ADDHN ||
+				nh.id == C64_H_QXTN || nh.id == C64_H_QSHRN) &&
+				nh.rn != d && (nh.id != C64_H_ADDHN || nh.rm != d)) {
+				skip_zero_hi = true;
+				break;
+			}
+			if ((nh.effects.read_vec & dbit) && !rv_v_reads_low64_only(&nh, d))
+				break;
+			if ((nh.effects.write_vec & dbit) && rv_vector_form(&nh) &&
+				(nh.length == 16 || nh.length == 8) && nh.id != C64_H_INS_ELEMENT &&
+				nh.id != C64_H_INS_GPR && nh.id != C64_H_XTN && nh.id != C64_H_SHRN &&
+				nh.id != C64_H_ADDHN && nh.id != C64_H_QXTN && nh.id != C64_H_QSHRN &&
+				nh.id != C64_H_VFP_PRECISION) {
+				skip_zero_hi = true;
+				break;
+			}
+		}
 	}
 	if (h->length == 8 && !full_result && !skip_zero_hi &&
 		h->id != C64_H_DUP_SCALAR && h->id != C64_H_UADDLV) {

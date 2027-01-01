@@ -355,7 +355,7 @@ static void rv_libm_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	save[nsave++] = R_T5;
 	save[nsave++] = R_A5;
 	save[nsave++] = R_A6;
-	if (!rv_has(e, C64_ZBA))
+	if (!rv_a7_free(e))
 		save[nsave++] = R_A7;
 	for (unsigned i = 0; i < nsave; ++i)
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
@@ -1159,7 +1159,7 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 	save[nsave++] = R_T6;
 	save[nsave++] = R_A5;
 	save[nsave++] = R_A6;
-	if (!rv_has(e, C64_ZBA))
+	if (!rv_a7_free(e))
 		save[nsave++] = R_A7;
 	for (unsigned i = 0; i < nsave; ++i)
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, save[i],
@@ -1172,9 +1172,9 @@ static void rv_libc_thunk_prefix(rv_emitter *e, uint16_t kind) {
 		rv_addi(e, R_T0, R_T4, -1);
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, mutation)));
 	} else if (is_leaf_host) {
-		/* Leaf host thunk: only sync AAPCS64 arg GPRs x0..x6 and SP (callee-saved
+		/* Leaf host thunk: only sync AAPCS64 arg/xr GPRs x0..x8 and SP (callee-saved
 			x19..x30 remain intact in RV64 s-registers / save[] across the C call). */
-		for (unsigned g = 0; g <= 6u; ++g)
+		for (unsigned g = 0; g <= 8u; ++g)
 			if (rv_core[g])
 				rv_put(e, rv_s(RV_STORE, 3, R_T6, rv_core[g], (int)g * 8));
 		if (rv_core[31])
@@ -1382,8 +1382,32 @@ static c64_status rv_lower_impl(c64_ir *u_mut, const c64_ir *u, c64_artifact *a,
 		return res;
 	}
 	if (ep->chain) {
-		if (u->libc_thunk)
+		if (u->libc_thunk) {
+			uint32_t got_pfail = UINT32_MAX, got_vfail = UINT32_MAX;
+			if (u->plt_got_guarded && u->plt_got_addr && !(u->plt_got_addr & 7u) &&
+				u->plt_target && rv_has(ep, C64_DIRECT_VA) &&
+				u->plt_got_addr + 8u <= rv_aperture(ep)) {
+				rv_put(ep, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+				rv_li(ep, R_T1, u->plt_got_addr >> 12);
+				rv_alu(ep, R_T0, 0, R_T0, R_T1, 0);
+				rv_put(ep, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));
+				rv_put(ep, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_READ));
+				got_pfail = rv_edge(ep, rv_b(0, R_T0, 0, 0));
+				rv_li(ep, R_T1, u->plt_got_addr);
+				if (rv_has(ep, C64_BIASED)) {
+					rv_put(ep, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+					rv_alu(ep, R_T1, 0, R_T1, R_T0, 0);
+				}
+				rv_put(ep, rv_i(RV_LOAD, R_T0, 3, R_T1, 0));
+				rv_li(ep, R_T1, u->plt_target);
+				got_vfail = rv_edge(ep, rv_b(1, R_T0, R_T1, 0));
+			}
 			rv_libc_thunk_prefix(ep, u->libc_thunk);
+			if (got_pfail != UINT32_MAX) {
+				rv_bind(ep, got_pfail, rv_offset(ep));
+				rv_bind(ep, got_vfail, rv_offset(ep));
+			}
+		}
 		rv_capsule_transfer(ep, true);
 		rv_select(ep, u);
 		if (a->key.exact && ep->status == C64_OK)

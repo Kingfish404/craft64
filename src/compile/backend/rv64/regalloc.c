@@ -845,9 +845,10 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 			const unsigned cands[] = {R_A5, R_A6, R_A7};
 			for (unsigned c = 0; c < 3 && !e->bias_reg; ++c) {
 				unsigned cand = cands[c];
-				if (cand == R_A7 && !rv_has(e, C64_ZBA))
+				if (cand == R_A7 && !rv_a7_free(e))
 					continue;
-				bool used = cand == e->generation_reg;
+				bool used = cand == e->generation_reg || cand == e->hi_win_reg ||
+							cand == e->hi_win_cache_reg[0] || cand == e->hi_win_cache_reg[1];
 				for (unsigned g = 0; g < 32 && !used; ++g)
 					used |= e->art->host[g] == cand;
 				for (uint32_t v = 0; v < u->values && !used; ++v)
@@ -884,10 +885,12 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 		if (hi_total >= 2u || (hi_total >= 1u && self)) {
 			for (unsigned c = 0; c < 4 && !e->hi_win_reg; ++c) {
 				unsigned cand = cands[c];
-				if ((cand == R_A7 && !rv_has(e, C64_ZBA)) ||
+				if ((cand == R_A7 && !rv_a7_free(e)) ||
 					(cand == R_T3 && !rv_skip_budget(e)))
 					continue;
-				bool used = cand == e->generation_reg || cand == e->bias_reg;
+				bool used = cand == e->generation_reg || cand == e->bias_reg ||
+							cand == e->hi_win_reg || cand == e->hi_win_cache_reg[0] ||
+							cand == e->hi_win_cache_reg[1];
 				for (unsigned g = 0; g < 32 && !used; ++g)
 					used |= e->art->host[g] == cand;
 				for (uint32_t v = 0; v < u->values && !used; ++v)
@@ -900,7 +903,7 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 		for (unsigned slot = 0; slot < want_cache; ++slot) {
 			for (unsigned c = 0; c < 4 && !e->hi_win_cache_reg[slot]; ++c) {
 				unsigned cand = cands[c];
-				if ((cand == R_A7 && !rv_has(e, C64_ZBA)) ||
+				if ((cand == R_A7 && !rv_a7_free(e)) ||
 					(cand == R_T3 && !rv_skip_budget(e)))
 					continue;
 				bool used = cand == e->generation_reg || cand == e->bias_reg ||

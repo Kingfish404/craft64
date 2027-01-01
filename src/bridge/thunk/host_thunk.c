@@ -220,14 +220,25 @@ static bool host_thunks_enabled(const c64_vm *vm) {
 	return true;
 }
 
-static bool graphics_thunks_enabled(void) {
-	const char *env = getenv("CRAFT64_GRAPHICS_THUNKS");
-	if (env) {
-		if (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false"))
-			return false;
-		if (!strcmp(env, "1") || !strcmp(env, "on") || !strcmp(env, "true"))
-			return true;
+bool c64_thunk_env_bool(const char *name, bool *out) {
+	const char *env = getenv(name);
+	if (!env || !env[0])
+		return false;
+	if (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false")) {
+		*out = false;
+		return true;
 	}
+	if (!strcmp(env, "1") || !strcmp(env, "on") || !strcmp(env, "true")) {
+		*out = true;
+		return true;
+	}
+	return false;
+}
+
+bool c64_graphics_thunks_enabled(void) {
+	bool explicit_val = false;
+	if (c64_thunk_env_bool("CRAFT64_GRAPHICS_THUNKS", &explicit_val))
+		return explicit_val;
 	/* Auto mode: keep guest Mesa intact when software rendering or virpipe is
 		explicitly selected so Route 2 (virgl) and llvmpipe work transparently. */
 	const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
@@ -240,14 +251,15 @@ static bool graphics_thunks_enabled(void) {
 }
 
 bool c64_video_thunks_enabled(void) {
-	const char *env = getenv("CRAFT64_VIDEO_THUNKS");
-	if (env && (!strcmp(env, "1") || !strcmp(env, "0")))
-		return *env == '1';
-	return graphics_thunks_enabled();
+	bool explicit_val = false;
+	if (c64_thunk_env_bool("CRAFT64_VIDEO_THUNKS", &explicit_val))
+		return explicit_val;
+	return c64_graphics_thunks_enabled();
 }
 
 void c64_host_thunk_register_provider(c64_host_lib_provider_fn provider, bool graphics_gated) {
-	c64_host_thunk_register_custom_provider(provider, graphics_gated ? graphics_thunks_enabled : nullptr,
+	c64_host_thunk_register_custom_provider(provider,
+											graphics_gated ? c64_graphics_thunks_enabled : nullptr,
 											nullptr);
 }
 
@@ -1343,11 +1355,10 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 	if ((!thunk_angle || strcmp(thunk_angle, "1") != 0) &&
 		is_guest_angle_lib(soname, symbuf, sym_sz, sym_ent, strbuf, str_sz))
 		return false;
-	if (!strncmp(lib->soname_prefix, "libvulkan.so", 12)) {
-		const char *vk_env = getenv("CRAFT64_VULKAN_THUNKS");
-		if (!vk_env || strcmp(vk_env, "1") != 0)
-			return false;
-	}
+	/* Vulkan create/submit structs carry nested guest pointers (C64_HOST_EXACT_VA),
+		so avoid splitting libvulkan across host/guest on biased Sv39 apertures. */
+	if (!strncmp(lib->soname_prefix, "libvulkan.so", 12) && vm->direct.bias != 0)
+		return false;
 	bool in_process = !lib->host_names || !lib->host_names[0] || !lib->host_names[0][0];
 	void *handle = in_process ? nullptr : open_host_lib(lib);
 	if (!in_process && !handle)

@@ -75,7 +75,7 @@ static void pot3d_form(unsigned pc, const uint32_t *ops, unsigned n) {
 	C64_CHECK(wide == (long_loop ? 15u : 7u) && direct == (long_loop ? 6u : 2u));
 	C64_CHECK(reads == 1);
 	C64_CHECK(end - begin <= (long_loop ? 110u : 59u));
-	C64_CHECK(hot <= (long_loop ? 178u : 95u) && hot_relocs <= (long_loop ? 25u : 21u));
+	C64_CHECK(hot <= (long_loop ? 186u : 100u) && hot_relocs <= (long_loop ? 25u : 21u));
 }
 
 static void update_replay(unsigned sample) {

@@ -100,7 +100,10 @@ typedef struct {
 	uint32_t instructions;
 	uint16_t capacity, count, values, effects, origin_capacity, vector_prefix, libc_thunk;
 	bool libc_thunk_mops;
+	bool plt_got_guarded;
 	bool trace;
+	uint64_t plt_got_addr;
+	uint64_t plt_target;
 	c64_terminator term;
 } c64_ir;
 typedef struct {

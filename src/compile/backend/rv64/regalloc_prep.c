@@ -192,10 +192,12 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 		memset(guest, 32, 32);
 		for (unsigned g = 0; g < 32; ++g)
 			guest[e->art->host[g]] = (uint8_t)g;
-		for (unsigned r = R_A5; r <= (rv_has(e, C64_ZBA) ? R_A7 : R_A6); ++r)
-			if (guest[r] == 32 && r != e->bias_reg)
+		for (unsigned r = R_A5; r <= (rv_a7_free(e) ? R_A7 : R_A6); ++r)
+			if (guest[r] == 32 && r != e->bias_reg && r != e->hi_win_reg &&
+				r != e->hi_win_cache_reg[0] && r != e->hi_win_cache_reg[1])
 				pool[size++] = r;
-		if (rv_skip_budget(e) && guest[R_T3] == 32)
+		if (rv_skip_budget(e) && guest[R_T3] == 32 && R_T3 != e->hi_win_reg &&
+			R_T3 != e->hi_win_cache_reg[0] && R_T3 != e->hi_win_cache_reg[1])
 			pool[size++] = R_T3;
 		loop_alignment(e, u);
 		if (!u->vector_prefix && rv_has(e, C64_GUARD)) {
@@ -297,7 +299,7 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 					e->fused = true;
 					e->flag_op = i;
 					bool candidate = rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) &&
-						!e->art->key.exact && !e->displaced &&
+						!e->art->key.exact && !(e->displaced & ~e->hi_win_displaced) &&
 						(rv_has(e, C64_ZBA) || e->word_mask) &&
 						(rv_has(e, C64_DEAD_TAKEN) || rv_has(e, C64_DEAD_NEXT)) &&
 						u->entry.value != u->term.target.value && u->entry.value != u->term.next.value &&
@@ -490,7 +492,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				e->dead_flags[found] = true;
 			} else if (!killed && !saw_effect && !e->fused &&
 						rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) && !e->art->key.exact &&
-						!e->displaced && (rv_has(e, C64_ZBA) || e->word_mask) &&
+						!(e->displaced & ~e->hi_win_displaced) && (rv_has(e, C64_ZBA) || e->word_mask) &&
 						(rv_has(e, C64_DEAD_TAKEN) || rv_has(e, C64_DEAD_NEXT) ||
 						any_side_dead) &&
 						(u->term.tag == C64_DIRECT || u->term.tag == C64_FALLTHROUGH ||

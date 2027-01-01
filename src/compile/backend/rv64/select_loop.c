@@ -44,7 +44,7 @@ static unsigned loop_flag_temp(const rv_emitter *e, const c64_ir *u) {
 	unsigned sreg = 0;
 	for (unsigned c = 0; c < (u->vector_prefix ? 4u : 6u) && !sreg; ++c) {
 		unsigned cand = cands[c];
-		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
+		if ((cand == R_A7 && !rv_a7_free(e)) || (cand == R_T3 && !rv_skip_budget(e)))
 			continue;
 		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||
 					cand == e->hi_win_cache_reg[0] || cand == e->hi_win_cache_reg[1];
@@ -352,6 +352,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (u->ops[j].tag == C64_IR_SIDE_EXIT && u->ops[j].origin < first_side_exit)
 			first_side_exit = u->ops[j].origin;
 	uint32_t vec_written = 0, vec_read = 0, scalar_touched = 0, indexed_loads = 0;
+	uint32_t smem_read = 0, smem_written = 0;
 	uint32_t sfp_read = 0, sfp_written = 0, sfp_live_in = 0, sfp_loads = 0, sfp_f32 = 0, sfp_f64 = 0,
 			sfp_bad = 0, sfp_no_pin = 0, sfp_uncond_written = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
@@ -391,9 +392,10 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 						h.id == C64_H_QDMULH || h.id == C64_H_QDMULH_ELEM))
 			has_vxsat = true;
 		/* FCVTL/N use length to select the half. All four stay in Q registers. */
-		bool is_128 = has_rvv && (native_crypto || (h.count && h.size == 16) || h.id == C64_H_LD1R ||
+		bool is_128 = has_rvv && (native_crypto || (h.count && (h.size == 16 || h.lane)) ||
+						h.id == C64_H_LD1R ||
 						(h.id == C64_H_INS_ELEMENT && h.size == 8 && h.lane_index == 1 && h.second <= 1) ||
-						(!h.count && (h.length == 16 || h.id == C64_H_VFP_PRECISION) &&
+						(!h.count && (h.length == 16 || h.length == 8 || h.id == C64_H_VFP_PRECISION) &&
 						(rv_vector_form(&h) || (rv_has(e, C64_ZVFH) && rv_zvfh_form(&h)) ||
 						(rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) && rv_fast_fp_vec_form(&h))) &&
 						!rv_v_scalar_fp_form(&h)));
@@ -435,7 +437,6 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 				sfp_f32 |= rb;
 			continue;
 		}
-		scalar_touched |= h.effects.read_vec | h.effects.write_vec;
 		bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
 		if ((h.count == 1 || h.count == 2) && (h.size == 4 || h.size == 8) && !h.lane &&
 			!is_ldst && h.id != C64_H_LD1R) {
@@ -444,66 +445,79 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 				uint32_t bit = UINT32_C(1) << q;
 				if (h.load) {
 					sfp_written |= bit;
+					smem_written |= bit;
 					if (h.count == 1 || (h.count == 2 && rv_has(e, C64_FAST_FP)))
 						sfp_loads |= bit;
 				} else {
 					sfp_live_in |= bit & ~sfp_written;
 					sfp_read |= bit;
+					smem_read |= bit;
 				}
 				if (h.size == 8)
 					sfp_f64 |= bit;
 				else
 					sfp_f32 |= bit;
 			}
-		} else if (!h.count && rv_v_scalar_fp_form(&h) && h.id != C64_H_INS_GPR &&
+		} else {
+			scalar_touched |= h.effects.read_vec | h.effects.write_vec;
+			if (!h.count && rv_v_scalar_fp_form(&h) && h.id != C64_H_INS_GPR &&
 					h.id != C64_H_INS_ELEMENT &&
 					(h.id != C64_H_FCSEL || h.size == 4 || h.size == 8) && h.id != C64_H_FCCMP &&
 					h.id != C64_H_HIGH_TO_X && h.id != C64_H_X_TO_HIGH &&
 					h.id != C64_H_FADDP_SCALAR && h.id != C64_H_VFMUL_ELEM &&
 					h.id != C64_H_VFMLA_ELEM && h.id != C64_H_VFMLS_ELEM) {
-			if (h.id == C64_H_FCVT_TO_S) {
-				uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
-				sfp_live_in |= rb & ~sfp_written;
-				sfp_read |= rb;
-				sfp_f64 |= rb;
-				sfp_written |= wb;
-				sfp_f32 |= wb;
-			} else if (h.id == C64_H_FCVT_TO_D) {
-				uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
-				sfp_live_in |= rb & ~sfp_written;
-				sfp_read |= rb;
-				sfp_f32 |= rb;
-				sfp_written |= wb;
-				sfp_f64 |= wb;
-			} else if (h.id == C64_H_LANE_SCVTF || h.id == C64_H_LANE_UCVTF) {
-				sfp_bad |= UINT32_C(1) << h.rn;
-				uint32_t db = UINT32_C(1) << h.rd;
-				sfp_written |= db;
-				if (h.size == 8)
-					sfp_f64 |= db;
-				else
-					sfp_f32 |= db;
-			} else {
-				uint32_t rv = h.effects.read_vec, wv = h.effects.write_vec;
-				sfp_live_in |= rv & ~sfp_written;
-				sfp_read |= rv;
-				sfp_written |= wv;
-				if (h.size == 8)
-					sfp_f64 |= rv | wv;
-				else
-					sfp_f32 |= rv | wv;
-				if (!rv_has(e, C64_FAST_FP) && rv_sfp_batchable(h.id) && i + 1 < u->instructions &&
-					u->origins[i + 1].opcode == C64_OP_SIMD) {
-					c64_helper nh = {0};
-					if (rv_classify_helper(u->origins[i + 1].word, &nh) &&
-						rv_v_scalar_fp_form(&nh) && rv_sfp_batchable(nh.id) &&
-						nh.size == h.size)
-						sfp_no_pin |= wv;
+				if (h.id == C64_H_FCVT_TO_S) {
+					uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
+					sfp_live_in |= rb & ~sfp_written;
+					sfp_read |= rb;
+					sfp_f64 |= rb;
+					sfp_written |= wb;
+					sfp_f32 |= wb;
+				} else if (h.id == C64_H_FCVT_TO_D) {
+					uint32_t rb = UINT32_C(1) << h.rn, wb = UINT32_C(1) << h.rd;
+					sfp_live_in |= rb & ~sfp_written;
+					sfp_read |= rb;
+					sfp_f32 |= rb;
+					sfp_written |= wb;
+					sfp_f64 |= wb;
+				} else if (h.id == C64_H_LANE_SCVTF || h.id == C64_H_LANE_UCVTF) {
+					sfp_bad |= UINT32_C(1) << h.rn;
+					uint32_t db = UINT32_C(1) << h.rd;
+					sfp_written |= db;
+					if (h.size == 8)
+						sfp_f64 |= db;
+					else
+						sfp_f32 |= db;
+				} else {
+					uint32_t rv = h.effects.read_vec, wv = h.effects.write_vec;
+					sfp_live_in |= rv & ~sfp_written;
+					sfp_read |= rv;
+					sfp_written |= wv;
+					if (h.size == 8)
+						sfp_f64 |= rv | wv;
+					else
+						sfp_f32 |= rv | wv;
+					if (!rv_has(e, C64_FAST_FP) && rv_sfp_batchable(h.id) && i + 1 < u->instructions &&
+						u->origins[i + 1].opcode == C64_OP_SIMD) {
+						c64_helper nh = {0};
+						if (rv_classify_helper(u->origins[i + 1].word, &nh) &&
+							rv_v_scalar_fp_form(&nh) && rv_sfp_batchable(nh.id) &&
+							nh.size == h.size)
+							sfp_no_pin |= wv;
+					}
 				}
+			} else {
+				sfp_bad |= h.effects.read_vec | h.effects.write_vec;
 			}
-		} else {
-			sfp_bad |= h.effects.read_vec | h.effects.write_vec;
 		}
+	}
+	if (has_rvv) {
+		uint32_t vec_smem = (smem_read | smem_written) & (vec_read | vec_written) & ~scalar_touched;
+		vec_read |= smem_read & vec_smem;
+		vec_written |= smem_written & vec_smem;
+		scalar_touched |= (smem_read | smem_written) & ~vec_smem;
+	} else {
+		scalar_touched |= smem_read | smem_written;
 	}
 	e->loop_defers_fflags = !reads_fpsr && !rv_has(e, C64_FAST_FP);
 	if (has_vxsat && !reads_fpsr) {
@@ -649,7 +663,7 @@ void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 	const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3, R_A2};
 	for (unsigned c = 0; c < 5u && e->loop_const_count < 4u; ++c) {
 		unsigned cand = cands[c];
-		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
+		if ((cand == R_A7 && !rv_a7_free(e)) || (cand == R_T3 && !rv_skip_budget(e)) ||
 			(cand == R_A2 && clobbers_a2))
 			continue;
 		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||

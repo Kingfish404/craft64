@@ -550,6 +550,8 @@ static uint64_t c64_native_fast_syscall(c64_native_frame *f) {
 static void init_native_frame(c64_native_frame *f, c64_engine *e, c64_jit *j, bool exact,
 								bool real_open, bool async_irq) {
 	memset(f, 0, offsetof(c64_native_frame, saved));
+	f->direct_faults = 0;
+	f->direct_slow = 0;
 	f->ctx = &e->context;
 	f->vm = e->vm;
 	f->slow = c64_native_memory;
@@ -588,6 +590,7 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 	bool libm_checked = false;
 	uint64_t total_retired = 0;
 	bool came_from_rx = false;
+	uint64_t pic_fill_src = 0, pic_fill_tgt = 0;
 
 	for (;;) {
 		bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
@@ -878,6 +881,11 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				if (st == C64_ERR_NOT_FOUND || st == C64_ERR_PERMISSION ||
 					st == C64_ERR_ALIGNMENT || st == C64_ERR_BUS ||
 					st == C64_ERR_FORMAT || st == C64_ERR_CAPACITY) {
+					if (pic_fill_src) {
+						(void)c64_shared_rx_fill_pic(j->shared, pic_fill_src, j->flags, pic_fill_tgt,
+													true);
+						pic_fill_src = 0;
+					}
 					c64_report_view v = c64_interp_step(e);
 					total_retired += v.instructions;
 					if ((v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) ||
@@ -890,6 +898,11 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				return jit_internal_exit(e, total_retired, "lookup", (uint64_t)st, 0, 0);
 			}
 			if (b->negative) {
+				if (pic_fill_src) {
+					(void)c64_shared_rx_fill_pic(j->shared, pic_fill_src, j->flags, pic_fill_tgt,
+												true);
+					pic_fill_src = 0;
+				}
 				c64_helper dh;
 				bool use_helper = false;
 				if (b->helper) {
@@ -1026,6 +1039,10 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			}
 			j->fast_syscall = (!exact && e->fast_syscall) ? c64_native_fast_syscall : nullptr;
 		}
+		if (pic_fill_src) {
+			(void)c64_shared_rx_fill_pic(j->shared, pic_fill_src, j->flags, pic_fill_tgt, true);
+			pic_fill_src = 0;
+		}
 		f.entry = entry;
 		f.bias = e->vm->direct.bias;
 		j->last_ivau_page = UINT64_MAX;
@@ -1044,7 +1061,9 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			if (!hi_win_tab)
 				hi_win_tab = c64_hi_win_empty_table();
 		}
-		f.slots[RV_HI_WIN_SLOT] = (uintptr_t)hi_win_tab;
+		f.hi_win_bias = (uintptr_t)hi_win_tab;
+		f.slots[RV_A7_INIT_SLOT] =
+			(!exact && hi_win_tab && (j->flags & C64_ZBA)) ? (uintptr_t)hi_win_tab : 0u;
 		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
 		uintptr_t gm_slot = 0u;
 		if (!exact && e->vm->direct.bias == 0) {
@@ -1173,7 +1192,15 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 			continue;
 		}
 		if (!exact && (result & 255u) == C64_PIC_MEGA_EXIT) {
-			c64_jit_patch_pic_mega(e, f.source_pc);
+			if (j->shared && !(j->flags & (C64_OPEN_BUDGET | C64_SINGLE_PIC))) {
+				if (!c64_shared_rx_fill_pic(j->shared, f.source_pc, j->flags, e->context.pc.value,
+											false)) {
+					pic_fill_src = f.source_pc;
+					pic_fill_tgt = e->context.pc.value;
+				}
+			} else {
+				c64_jit_patch_pic_mega(e, f.source_pc);
+			}
 			result = (result & ~UINT64_C(255)) | C64_EXIT_BRANCH;
 		}
 		c64_exit_kind kind = (c64_exit_kind)(result & 255);

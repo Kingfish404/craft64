@@ -524,6 +524,7 @@ static bool try_shm_fast_pc(c64_engine *e, c64_guest_pc pc, c64_jit_block **out)
 	req.libc_thunk = 0;
 	req.libc_thunk_mops = false;
 	req.plt_got_addr = 0;
+	req.plt_got_guarded = false;
 	req.plt_target = 0;
 	req.kills_flags_known = false;
 	req.kills_flags = false;

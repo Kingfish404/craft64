@@ -170,8 +170,10 @@ void rv_side_stubs(rv_emitter *e) {
 		rv_count(e, offsetof(c64_native_frame, chain_hits));
 		++e->art->link_count;
 		if (!e->art->key.exact && rv_has(e, C64_ASYNC_IRQ)) {
-			e->edge_path[index].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-			e->edge_path[index].has_budget_miss = true;
+			if (se->target <= u->entry.value) {
+				e->edge_path[index].budget_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
+				e->edge_path[index].has_budget_miss = true;
+			}
 		} else if (!e->art->key.exact && !rv_has(e, C64_OPEN_BUDGET)) {
 			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_T3, C64_BLOCK_INSNS));
 			e->edge_path[index].budget_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
@@ -179,7 +181,8 @@ void rv_side_stubs(rv_emitter *e) {
 		}
 		c64_direct_link *l = &e->art->links[index];
 		*l = (c64_direct_link){.target = {se->target}, .address = rv_offset(e), .jump = rv_offset(e)};
-		if (!e->art->key.exact && !(e->art->deferred_edges & (1u << index))) {
+		if (!e->art->key.exact && !rv_has(e, C64_ASYNC_IRQ) &&
+			!(e->art->deferred_edges & (1u << index))) {
 			rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
 			rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 0));
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
@@ -344,59 +347,43 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 					low = rv_edge(e, rv_b(4, R_A0, 0, 0));
 				}
 				rv_bind(e, rv_edge(e, rv_b(taken ? f : (f ^ 1u), value, right, 0)), e->loop);
-				uint32_t normal_exit = rv_edge(e, rv_j(0, 0));
-				rv_bind(e, low, rv_offset(e));
-				uint32_t exit_br = rv_edge(e, rv_b(taken ? (f ^ 1u) : f, value, right, 0));
-				rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
-				if (e->defer_mutation)
-					rv_addi(e, R_T4, R_T4, 1);
-				uint64_t zext_low = e->deferred_zext;
-				while (zext_low) {
-					unsigned g = (unsigned)__builtin_ctzll(zext_low);
-					unsigned r = e->art->host[g];
-					rv_extend(e, r, r, 32, false);
-					zext_low &= zext_low - 1u;
+				if (!e->art->key.exact) {
+					e->loop_irq_cold.active = true;
+					e->loop_irq_cold.low_br = low;
+					e->loop_irq_cold.exit_off = rv_offset(e);
+					e->loop_irq_cold.f_stay = taken ? f : (f ^ 1u);
+					e->loop_irq_cold.value = value;
+					e->loop_irq_cold.right = right;
+					e->loop_irq_cold.taken = taken;
+					e->loop_irq_cold.defer_after_loop = defer_after_loop;
+				} else {
+					uint32_t normal_exit = rv_edge(e, rv_j(0, 0));
+					rv_bind(e, low, rv_offset(e));
+					uint32_t exit_br = rv_edge(e, rv_b(taken ? (f ^ 1u) : f, value, right, 0));
+					rv_adjust_count(e, offsetof(c64_native_frame, chain_hits), -1);
+					if (e->defer_mutation)
+						rv_addi(e, R_T4, R_T4, 1);
+					uint64_t zext_low = e->deferred_zext;
+					while (zext_low) {
+						unsigned g = (unsigned)__builtin_ctzll(zext_low);
+						unsigned r = e->art->host[g];
+						rv_extend(e, r, r, 32, false);
+						zext_low &= zext_low - 1u;
+					}
+					if (defer_after_loop)
+						rv_defer_flags(e, &u->ops[e->flag_op]);
+					if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
+						rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
+											e->fflags_pending || e->loop_defers_fflags,
+											e->vxsat_pending || e->loop_defers_vxsat);
+					if (e->fcmp_fused && (!rv_has(e, C64_ASYNC_IRQ) ||
+						!rv_has(e, taken ? C64_DEAD_TAKEN : C64_DEAD_NEXT)))
+						rv_v_materialize_fcmp_nzcv(e, e->fcmp_rn, e->fcmp_rm, e->fcmp_fmt, e->fcmp_zero);
+					rv_count(e, offsetof(c64_native_frame, chain_misses));
+					rv_tail_leave(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value);
+					rv_bind(e, normal_exit, rv_offset(e));
+					rv_bind(e, exit_br, rv_offset(e));
 				}
-				bool loop_flags_killed = defer_after_loop && rv_has(e, C64_ASYNC_IRQ) &&
-										c64_ir_flags_killed(u) &&
-										rv_has(e, taken ? C64_DEAD_NEXT : C64_DEAD_TAKEN);
-				if (loop_flags_killed && u->vector_prefix) {
-					uint32_t first_flag = u->ops[e->flag_op].origin;
-					for (uint32_t fi = 0; fi < u->count; ++fi)
-						if (u->ops[fi].tag == C64_IR_FLAGS || u->ops[fi].tag == C64_IR_LOGIC_FLAGS) {
-							first_flag = u->ops[fi].origin;
-							break;
-						}
-					for (uint32_t o = 0; o < first_flag; ++o)
-						if (u->origins[o].opcode == C64_OP_SIMD) {
-							c64_helper h;
-							bool pure_fast_fp =
-								!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
-								!rv_has(e, C64_FP_FZ) &&
-								rv_classify_helper(u->origins[o].word, &h) && !h.count &&
-								rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
-								!((h.effects.read_state | h.effects.write_state) &
-								(C64_H_NZCV | C64_H_MEM));
-							if (!pure_fast_fp) {
-								loop_flags_killed = false;
-								break;
-							}
-						}
-				}
-				if (defer_after_loop && !loop_flags_killed)
-					rv_defer_flags(e, &u->ops[e->flag_op]);
-				if (e->loop_q_pin || e->loop_f_pin || e->loop_defers_fflags || e->loop_defers_vxsat)
-					rv_vector_cold_state(e, e->q_dirty, e->f_dirty, e->f_double,
-										e->fflags_pending || e->loop_defers_fflags,
-										e->vxsat_pending || e->loop_defers_vxsat);
-				if (e->fcmp_fused && (!rv_has(e, C64_ASYNC_IRQ) ||
-					!rv_has(e, taken ? C64_DEAD_TAKEN : C64_DEAD_NEXT)))
-					rv_v_materialize_fcmp_nzcv(e, e->fcmp_rn, e->fcmp_rm, e->fcmp_fmt, e->fcmp_zero);
-				/* This edge already failed the budget/IRQ check above. */
-				rv_count(e, offsetof(c64_native_frame, chain_misses));
-				rv_tail_leave(e, taken ? C64_EXIT_BRANCH : C64_EXIT_BLOCK, true, u->entry.value);
-				rv_bind(e, normal_exit, rv_offset(e));
-				rv_bind(e, exit_br, rv_offset(e));
 			} else {
 				rv_bind(e, rv_edge(e, rv_b(taken ? f : f ^ 1u, value, right, 0)), e->loop);
 			}

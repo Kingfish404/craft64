@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "test.h"
+#include "bridge/graphics/graphics.h"
 #include "bridge/graphics/internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 static int cfg[3], display, surface, gc, visual;
@@ -1096,6 +1098,62 @@ static void test_gl_bool_and_proc_fallback(void) {
 	c64_vm_destroy(vm);
 }
 
+static void restore_env_var(const char *name, const char *saved) {
+	if (saved)
+		C64_CHECK(setenv(name, saved, 1) == 0);
+	else
+		C64_CHECK(unsetenv(name) == 0);
+}
+
+static void test_graphics_thunk_controls(void) {
+	c64_test_begin("CRAFT64_EGL_THUNKS and CRAFT64_VULKAN_THUNKS decouple EGL/GL from Vulkan");
+	c64_graphics_register_thunks();
+	const char *vars[5] = {"CRAFT64_GRAPHICS_THUNKS", "CRAFT64_EGL_THUNKS", "CRAFT64_VULKAN_THUNKS",
+							"GALLIUM_DRIVER", "LIBGL_ALWAYS_SOFTWARE"};
+	char saved_buf[5][128];
+	const char *saved[5] = {0};
+	for (unsigned i = 0; i < 5; ++i) {
+		const char *v = getenv(vars[i]);
+		if (v) {
+			snprintf(saved_buf[i], sizeof(saved_buf[i]), "%s", v);
+			saved[i] = saved_buf[i];
+		}
+		C64_REQUIRE(unsetenv(vars[i]) == 0);
+	}
+	/* Default auto mode: EGL/GL enabled, Vulkan remains opt-in. */
+	C64_CHECK(c64_host_thunk_matches_soname("libEGL.so.1"));
+	C64_CHECK(c64_host_thunk_matches_soname("libGL.so.1"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libvulkan.so.1"));
+
+	/* Global disable turns off EGL/GL; explicit CRAFT64_VULKAN_THUNKS=1 still enables Vulkan. */
+	C64_REQUIRE(setenv("CRAFT64_GRAPHICS_THUNKS", "0", 1) == 0);
+	C64_CHECK(!c64_host_thunk_matches_soname("libEGL.so.1"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libvulkan.so.1"));
+	C64_REQUIRE(setenv("CRAFT64_VULKAN_THUNKS", "1", 1) == 0);
+	C64_CHECK(!c64_host_thunk_matches_soname("libEGL.so.1"));
+	C64_CHECK(c64_host_thunk_matches_soname("libvulkan.so.1"));
+
+	/* Explicit CRAFT64_EGL_THUNKS=0 + CRAFT64_VULKAN_THUNKS=1 decouples EGL/GL from Vulkan. */
+	C64_REQUIRE(unsetenv("CRAFT64_GRAPHICS_THUNKS") == 0);
+	C64_REQUIRE(setenv("CRAFT64_EGL_THUNKS", "0", 1) == 0);
+	C64_CHECK(!c64_host_thunk_matches_soname("libEGL.so.1"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libGLESv2.so.2"));
+	C64_CHECK(c64_host_thunk_matches_soname("libvulkan.so.1"));
+
+	/* Auto GALLIUM_DRIVER=zink leaves GL/EGL to guest Mesa Zink while Vulkan stays opt-in. */
+	C64_REQUIRE(unsetenv("CRAFT64_EGL_THUNKS") == 0);
+	C64_REQUIRE(unsetenv("CRAFT64_VULKAN_THUNKS") == 0);
+	C64_REQUIRE(setenv("GALLIUM_DRIVER", "zink", 1) == 0);
+	C64_CHECK(!c64_host_thunk_matches_soname("libEGL.so.1"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libGL.so.1"));
+	C64_CHECK(!c64_host_thunk_matches_soname("libvulkan.so.1"));
+	C64_REQUIRE(setenv("CRAFT64_VULKAN_THUNKS", "1", 1) == 0);
+	C64_CHECK(c64_host_thunk_matches_soname("libvulkan.so.1"));
+
+	for (unsigned i = 0; i < 5; ++i)
+		restore_env_var(vars[i], saved[i]);
+}
+
 void c64_test_graphics(void) {
 	test_fence_export();
 	test_dmabuf_and_fence_import();
@@ -1103,6 +1161,7 @@ void c64_test_graphics(void) {
 	test_wayland_surfaceless_and_gl_domain();
 	test_skia_gles_ext_thunks();
 	test_gl_bool_and_proc_fallback();
+	test_graphics_thunk_controls();
 	c64_test_begin("ARGB config matching, bridge damage, exposure, flip, alpha and resize polling");
 	c64_vm *vm;
 	C64_REQUIRE(c64_vm_create(48, &vm) == C64_OK);

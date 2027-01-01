@@ -488,12 +488,22 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 	if (r.first < r.end && !c64_direct_evacuate_borrowed(vm, r.first, r.end, true))
 		c64_direct_close(vm, true);
 	/* Single-authority host MAP_PRIVATE VMA: borrow d->bias directly for ordinary
-		R/RX/RW mappings inside Direct-VA, or hold one out-of-line RW VMA otherwise. */
+		R/RX/RW mappings inside Direct-VA, hi_win for high-VA slots on Sv39, or hold
+		one out-of-line RW VMA otherwise. */
 	bool borrowed = c64_direct_map_private_try(vm, range, perm, fd, offset);
+	bool hi_win_borrowed = false;
+	uint8_t *hi_win_host = nullptr;
 	if (borrowed) {
 		for (size_t i = 0; i < r.pages; ++i) {
 			added[i]->direct_borrowed = true;
 			added[i]->shared_host = (uint8_t *)(vm->direct.bias + (r.number + i) * C64_PAGE_SIZE);
+		}
+	} else if (!c64_vm_in_aperture(vm, r.number + r.pages - 1) &&
+				c64_hi_win_map_private_try(vm, range, perm, fd, offset, &hi_win_host)) {
+		hi_win_borrowed = true;
+		for (size_t i = 0; i < r.pages; ++i) {
+			added[i]->direct_borrowed = true;
+			added[i]->shared_host = hi_win_host + i * C64_PAGE_SIZE;
 		}
 	} else {
 		if (!c64_vm_in_aperture(vm, r.number + r.pages - 1))
@@ -547,6 +557,12 @@ c64_status c64_vm_map_private_file(c64_vm *vm, c64_guest_range range, unsigned p
 		++vm->exec_map_epoch;
 	c64_vm_mutated(vm);
 	c64_vm_note_page_num(vm, r.number + r.pages - 1);
+	if (hi_win_borrowed) {
+		for (size_t i = 0; i < r.pages; ++i) {
+			if (vm->pages[r.first + i]->may_bus)
+				c64_hi_win_set_perm(vm, r.number + i, c64_direct_perm_bits(perm, false, true));
+		}
+	}
 	for (size_t i = 0; i < r.pages; ++i) {
 		uint64_t n = r.number + i;
 		if (!c64_vm_in_aperture(vm, n))
@@ -615,11 +631,14 @@ c64_status c64_vm_protect(c64_vm *vm, c64_guest_range range, unsigned perm) {
 				c64_guest_range part = {{p->number * C64_PAGE_SIZE}, {(j - i) * C64_PAGE_SIZE}};
 				c64_hi_win_protect(vm, part, perm);
 				i = j;
-			} else if (borrow_perm && p->anon_mmap && p->shared_host && !c64_page_aliased(p) &&
-						!p->may_bus && __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1u) {
+			} else if (borrow_perm && (p->anon_mmap || p->private_file) && p->shared_host &&
+						!c64_page_aliased(p) && !p->may_bus &&
+						__atomic_load_n(&p->refs, __ATOMIC_ACQUIRE) == 1u) {
 				size_t j = i + 1;
 				while (j < r.end && !c64_vm_in_aperture(vm, vm->pages[j]->number) &&
-						!vm->pages[j]->direct_borrowed && vm->pages[j]->anon_mmap &&
+						!vm->pages[j]->direct_borrowed &&
+						vm->pages[j]->anon_mmap == p->anon_mmap &&
+						vm->pages[j]->private_file == p->private_file &&
 						vm->pages[j]->shared_host == p->shared_host + (j - i) * C64_PAGE_SIZE &&
 						!c64_page_aliased(vm->pages[j]) && !vm->pages[j]->may_bus &&
 						__atomic_load_n(&vm->pages[j]->refs, __ATOMIC_ACQUIRE) == 1u)

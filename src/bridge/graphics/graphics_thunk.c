@@ -322,32 +322,66 @@ void *c64_gfx_gles_dlsym(const char *name) {
 	return c64_gfx_api.gles_handle ? c64_dlsym(c64_gfx_api.gles_handle, name) : nullptr;
 }
 
-static const c64_host_lib_desc *c64_graphics_lib_descs(size_t *count) {
-	static c64_host_lib_desc graphics_libs[7];
+static const c64_host_lib_desc *c64_egl_gl_lib_descs(size_t *count) {
+	static c64_host_lib_desc egl_gl_libs[6];
 	static bool initialized = false;
 	if (!initialized) {
-		size_t egl_n = 0, gl_n = 0, glx_n = 0, vk_n = 0, gbm_n = 0;
+		size_t egl_n = 0, gl_n = 0, glx_n = 0, gbm_n = 0;
 		const c64_host_sym_desc *egl = c64_graphics_egl_syms(&egl_n);
 		const c64_host_sym_desc *gl = c64_graphics_gl_syms(&gl_n);
 		const c64_host_sym_desc *glx = c64_graphics_glx_obs_syms(&glx_n);
-		const c64_host_sym_desc *vk = c64_graphics_vk_syms(&vk_n);
 		const c64_host_sym_desc *gbm = c64_graphics_gbm_syms(&gbm_n);
-		graphics_libs[0] = (c64_host_lib_desc){"libEGL.so", libegl_names, egl, egl_n};
-		graphics_libs[1] = (c64_host_lib_desc){"libGLESv2.so", libgles2_names, gl, gl_n};
-		graphics_libs[2] = (c64_host_lib_desc){"libGLESv3.so", libgles2_names, gl, gl_n};
-		graphics_libs[3] = (c64_host_lib_desc){"libGL.so", libgles2_names, gl, gl_n};
-		graphics_libs[4] = (c64_host_lib_desc){"libGLX.so", nullptr, glx, glx_n};
-		graphics_libs[5] = (c64_host_lib_desc){"libvulkan.so", libvulkan_names, vk, vk_n};
-		graphics_libs[6] = (c64_host_lib_desc){"libgbm.so", libgbm_names, gbm, gbm_n};
+		egl_gl_libs[0] = (c64_host_lib_desc){"libEGL.so", libegl_names, egl, egl_n};
+		egl_gl_libs[1] = (c64_host_lib_desc){"libGLESv2.so", libgles2_names, gl, gl_n};
+		egl_gl_libs[2] = (c64_host_lib_desc){"libGLESv3.so", libgles2_names, gl, gl_n};
+		egl_gl_libs[3] = (c64_host_lib_desc){"libGL.so", libgles2_names, gl, gl_n};
+		egl_gl_libs[4] = (c64_host_lib_desc){"libGLX.so", nullptr, glx, glx_n};
+		egl_gl_libs[5] = (c64_host_lib_desc){"libgbm.so", libgbm_names, gbm, gbm_n};
 		initialized = true;
 	}
 	if (count)
-		*count = sizeof(graphics_libs) / sizeof(*graphics_libs);
-	return graphics_libs;
+		*count = sizeof(egl_gl_libs) / sizeof(*egl_gl_libs);
+	return egl_gl_libs;
+}
+
+static const c64_host_lib_desc *c64_vulkan_lib_descs(size_t *count) {
+	static c64_host_lib_desc vk_libs[1];
+	static bool initialized = false;
+	if (!initialized) {
+		size_t vk_n = 0;
+		const c64_host_sym_desc *vk = c64_graphics_vk_syms(&vk_n);
+		vk_libs[0] = (c64_host_lib_desc){"libvulkan.so", libvulkan_names, vk, vk_n};
+		initialized = true;
+	}
+	if (count)
+		*count = sizeof(vk_libs) / sizeof(*vk_libs);
+	return vk_libs;
+}
+
+static bool egl_thunks_enabled(void) {
+	bool explicit_val = false;
+	if (c64_thunk_env_bool("CRAFT64_EGL_THUNKS", &explicit_val))
+		return explicit_val;
+	if (c64_thunk_env_bool("CRAFT64_GRAPHICS_THUNKS", &explicit_val))
+		return explicit_val;
+	/* Auto mode: leave GL/EGL/GBM to guest Mesa when Zink is selected so
+		guest Mesa Zink can translate desktop OpenGL onto host Vulkan thunks. */
+	const char *gal = getenv("GALLIUM_DRIVER");
+	if (gal && !strcmp(gal, "zink"))
+		return false;
+	return c64_graphics_thunks_enabled();
+}
+
+static bool vulkan_thunks_enabled(void) {
+	bool explicit_val = false;
+	if (c64_thunk_env_bool("CRAFT64_VULKAN_THUNKS", &explicit_val))
+		return explicit_val;
+	return false;
 }
 
 void c64_graphics_register_thunks(void) {
-	c64_host_thunk_register_provider(c64_graphics_lib_descs, true);
+	c64_host_thunk_register_custom_provider(c64_egl_gl_lib_descs, egl_thunks_enabled, nullptr);
+	c64_host_thunk_register_custom_provider(c64_vulkan_lib_descs, vulkan_thunks_enabled, nullptr);
 	c64_host_thunk_register_custom_provider(c64_vaapi_lib_descs, c64_video_thunks_enabled, c64_vaapi_vm_cleanup);
 	c64_host_thunk_register_custom_provider(c64_v4l2_lib_descs, c64_video_thunks_enabled, c64_v4l2_vm_cleanup);
 }

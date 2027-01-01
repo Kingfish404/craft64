@@ -473,7 +473,7 @@ void rv_base_emit_inline_link(rv_base *b, uint64_t target, unsigned kind, uint32
 	}
 	unsigned idx = b->a->link_count++;
 	b->links[idx].has_irq_miss = false;
-	if (b_has(b, C64_ASYNC_IRQ)) {
+	if (b_has(b, C64_ASYNC_IRQ) && target <= b->r->key.pc.value) {
 		b->links[idx].irq_miss = b_edge(b, rv_b(0, R_T3, 0, 0));
 		b->links[idx].has_irq_miss = true;
 	}
@@ -510,10 +510,6 @@ void rv_base_emit_call(rv_base *b, c64_direct_link *direct_link, uint64_t expect
 	b_put(b, rv_i(RV_LOAD, R_T1, 3, R_SP, 8));
 	b_addi(b, R_SP, R_SP, 16);
 	b->call_mismatch = b_edge(b, rv_b(1, R_A1, R_T1, 0));
-	if (b_has(b, C64_ASYNC_IRQ)) {
-		b->call_ret_miss = b_edge(b, rv_b(0, R_T3, 0, 0));
-		b->has_call_ret_miss = true;
-	}
 	rv_base_emit_inline_link(b, expected, C64_EXIT_BRANCH, retired);
 }
 
@@ -939,7 +935,7 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 			pool[npool++] = R_A2;
 			pool[npool++] = R_A1;
 		}
-		if (b->has_zba)
+		if (b->has_zba && !b_has(b, C64_HI_VA))
 			pool[npool++] = R_A7;
 		if (b_has(b, C64_OPEN_BUDGET) && !b_has(b, C64_ASYNC_IRQ))
 			pool[npool++] = R_T3;
@@ -1175,6 +1171,27 @@ bool rv_plt_fold_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	a->is_baseline = false;
 	memcpy(a->host, rv_core, sizeof(rv_core));
 
+	uint32_t got_pfail = UINT32_MAX, got_vfail = UINT32_MAX;
+	if (r->plt_got_guarded) {
+		if (!r->plt_got_addr || (r->plt_got_addr & 7u) || !b_has(&b, C64_DIRECT_VA) ||
+			r->plt_got_addr + 8u > c64_aperture_from_flags(k->flags))
+			return false;
+		b_put(&b, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, permissions)));
+		rv_base_li(&b, R_T1, r->plt_got_addr >> 12);
+		b_alu(&b, R_T0, 0, R_T0, R_T1, 0);
+		b_put(&b, rv_i(RV_LOAD, R_T0, 4, R_T0, 0));
+		b_put(&b, rv_i(RV_IMM, R_T0, 7, R_T0, C64_PERM_READ));
+		got_pfail = b_edge(&b, rv_b(0, R_T0, 0, 0));
+		rv_base_li(&b, R_T1, r->plt_got_addr);
+		if (b_has(&b, C64_BIASED)) {
+			b_put(&b, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+			b_alu(&b, R_T1, 0, R_T1, R_T0, 0);
+		}
+		b_put(&b, rv_i(RV_LOAD, R_T0, 3, R_T1, 0));
+		rv_base_li(&b, R_T1, r->plt_target);
+		got_vfail = b_edge(&b, rv_b(1, R_T0, R_T1, 0));
+	}
+
 	unsigned ra_dst = rv_core[r->plt_reg_a] ? rv_core[r->plt_reg_a] : R_A0;
 	rv_base_li(&b, ra_dst, r->plt_got_addr);
 	if (!rv_core[r->plt_reg_a])
@@ -1195,6 +1212,25 @@ bool rv_plt_fold_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	rv_base_li(&b, R_A2, k->pc.value);
 	rv_base_li(&b, R_A0, C64_EXIT_BRANCH | ((uint64_t)k->count << 8));
 	b_chain_ret(&b);
+	if (got_vfail != UINT32_MAX) {
+		b_bind(&b, got_vfail, b_off(&b));
+		b_mv(&b, R_A1, R_T0);
+		rv_base_li(&b, ra_dst, r->plt_got_addr);
+		if (!rv_core[r->plt_reg_a])
+			b_put(&b, rv_s(RV_STORE, 3, R_T6, ra_dst, (int)(r->plt_reg_a * 8u)));
+		if (rv_core[r->plt_reg_b])
+			b_mv(&b, rv_core[r->plt_reg_b], R_A1);
+		else
+			b_put(&b, rv_s(RV_STORE, 3, R_T6, R_A1, (int)(r->plt_reg_b * 8u)));
+		rv_base_li(&b, R_A2, k->pc.value);
+		rv_base_li(&b, R_A0, C64_EXIT_BRANCH | ((uint64_t)k->count << 8));
+		b_chain_ret(&b);
+		b_bind(&b, got_pfail, b_off(&b));
+		rv_base_li(&b, R_A1, k->pc.value);
+		rv_base_li(&b, R_A2, k->pc.value);
+		rv_base_li(&b, R_A0, C64_GUARD_EXIT);
+		b_chain_ret(&b);
+	}
 	b_put(&b, rv_i(RV_IMM, 0, 0, 0, 0));
 	if (!b.ok)
 		return false;

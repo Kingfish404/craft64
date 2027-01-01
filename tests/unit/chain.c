@@ -1380,6 +1380,59 @@ static void rvv_unaligned_vseg_portable_safe(void) {
 	}
 }
 
+static void guarded_lazy_plt_and_shared_pic(void) {
+	c64_test_begin("guarded writable lazy-PLT follows GOT updates and faults when unmapped");
+	/* adrp x16, 0x20000; ldr x17, [x16, #8]; add x16, x16, #8; br x17 */
+	const uint32_t plt[] = {0x90ffff10, 0xf9400611, 0x91002210, 0xd61f0220,
+							[16] = 0xd2800160, 0xd4000001, [20] = 0xd28002c0, 0xd4000001};
+	c64_engine *e = PROGRAM(plt);
+	C64_REQUIRE(e && data_page(e));
+	uint64_t t1 = 0x40040, t2 = 0x40050;
+	C64_REQUIRE(c64_vm_write(e->vm, 0x20008, &t1, sizeof(t1), nullptr) == C64_OK);
+	C64_REQUIRE(c64_vm_protect(e->vm, (c64_guest_range){{0x40000}, {4096}}, 5) == C64_OK);
+	C64_REQUIRE(native(e, false, C64_VA_PORTABLE));
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL && e->context.x[0] == 11u);
+	C64_CHECK(e->context.x[16] == 0x20008 && e->context.x[17] == t1);
+	C64_REQUIRE(c64_vm_write(e->vm, 0x20008, &t2, sizeof(t2), nullptr) == C64_OK);
+	e->context.pc.value = 0x40000;
+	C64_CHECK(run(e, 0).kind == C64_EXIT_SYSCALL && e->context.x[0] == 22u);
+	C64_CHECK(e->context.x[16] == 0x20008 && e->context.x[17] == t2);
+	C64_REQUIRE(c64_vm_unmap(e->vm, (c64_guest_range){{0x20000}, {4096}}) == C64_OK);
+	e->context.pc.value = 0x40000;
+	C64_CHECK(run(e, 0).kind == C64_EXIT_FAULT);
+	c64_engine_destroy(e);
+
+	c64_test_begin("shared_rx monomorphic PIC fills after compile, falls back, and invalidates");
+	/* 0x40000: br x10; 0x40040: mov x0, #11; svc #0; 0x40050: mov x0, #22; svc #0 */
+	const uint32_t pic[] = {0xd61f0140, [16] = 0xd2800160, 0xd4000001,
+							[20] = 0xd28002c0, 0xd4000001};
+	c64_engine *p0 = PROGRAM(pic), *p1 = nullptr;
+	c64_guest_range range = {{0x40000}, {4096}};
+	C64_REQUIRE(p0 && c64_vm_protect(p0->vm, range, 5) == C64_OK);
+	p0->vm->pages[0]->static_code = true;
+	C64_REQUIRE(native(p0, false, C64_VA_PORTABLE) && c64_engine_attach_thread(p0, &p1) == C64_OK);
+	for (unsigned k = 0; k < 3; ++k) {
+		p0->context.pc.value = 0x40000;
+		p0->context.x[10] = 0x40040;
+		C64_CHECK(run(p0, 0).kind == C64_EXIT_SYSCALL && p0->context.x[0] == 11u);
+	}
+	/* Second target must fall back through the hash table without corrupting PIC. */
+	p1->context.pc.value = 0x40000;
+	p1->context.x[10] = 0x40050;
+	C64_CHECK(run(p1, 0).kind == C64_EXIT_SYSCALL && p1->context.x[0] == 22u);
+	/* Invalidate cached target 0x40040 -> mov x0, #33; svc #0 and confirm PIC unpatches. */
+	C64_REQUIRE(c64_vm_protect(p0->vm, range, 7) == C64_OK && write_word(p0, 0x40040, 0xd2800420));
+	C64_REQUIRE(c64_vm_protect(p0->vm, range, 5) == C64_OK);
+	p0->vm->pages[0]->static_code = true;
+	p0->context.pc.value = 0x40000;
+	p0->context.x[10] = 0x40040;
+	C64_CHECK(run(p0, 0).kind == C64_EXIT_SYSCALL && p0->context.x[0] == 33u);
+	p1->context.pc.value = 0x40000;
+	p1->context.x[10] = 0x40040;
+	C64_CHECK(run(p1, 0).kind == C64_EXIT_SYSCALL && p1->context.x[0] == 33u);
+	dispose_pair(p1, p0);
+}
+
 void c64_test_chain(void) {
 	layout();
 	compact_jit_metadata_and_chain_meta();
@@ -1414,6 +1467,7 @@ void c64_test_chain(void) {
 	rebind_allocator_cache();
 	shared_rx_direct_jal_patching();
 	shared_rx_unguard_and_surgical_inval();
+	guarded_lazy_plt_and_shared_pic();
 	non_arena_links_never_dangle();
 	loop_const_deferred_compare_branch();
 	unguarded_chained_loop_fault();

@@ -533,7 +533,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			rv_put(e, rv_i(RV_LOAD, e->generation_reg, 3, R_FRAME, offsetof(c64_native_frame, generations)));
 		if (e->bias_reg)
 			rv_put(e, rv_i(RV_LOAD, e->bias_reg, 3, R_FRAME, offsetof(c64_native_frame, bias)));
-		if (e->hi_win_reg)
+		if (e->hi_win_reg && !(e->hi_win_reg == R_A7 && rv_a7_hi_win(e)))
 			rv_put(e, rv_i(RV_LOAD, e->hi_win_reg, 3, R_FRAME, RV_HI_WIN_OFF));
 		e->hi_win_cached_val[0] = e->hi_win_cached_val[1] = 0;
 		e->hi_win_cached_gpr[0] = e->hi_win_cached_gpr[1] = 32;

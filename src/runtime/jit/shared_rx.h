@@ -28,6 +28,12 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 	shared block reached via a shared direct link without a local L1 entry. */
 bool c64_shared_rx_source(c64_shared_rx *srx, uint64_t pc, unsigned flags, c64_jit_block *out);
 
+/* Populate a write-once lock-free monomorphic shared PIC cell after its first miss.
+	Returns true once populated or finalized; when finalize is true and target is not
+	a live shared block, seals the cell to 0 so future misses use the hash table. */
+bool c64_shared_rx_fill_pic(c64_shared_rx *srx, uint64_t source_pc, unsigned flags,
+							uint64_t target_pc, bool finalize);
+
 /* Synchronize VM code_epoch invalidations and handle unguard/flush/fork/stats. */
 uint64_t c64_shared_rx_inval_epoch(const c64_shared_rx *srx);
 void c64_shared_rx_sync(c64_shared_rx *srx, c64_vm *vm);
