@@ -265,6 +265,12 @@ static void operation(rv_emitter *e, const c64_ir_op *p) {
 			e->written_gpr |= UINT32_C(1) << p->reg;
 			e->checked_gpr &= ~(UINT32_C(1) << p->reg);
 			e->aligned_bases &= ~(UINT32_C(1) << p->reg);
+			for (unsigned hk = 0; hk < 2u; ++hk) {
+				if (p->type == C64_I64 && p->a && p->a == e->hi_win_cached_val[hk])
+					e->hi_win_cached_gpr[hk] = (uint8_t)p->reg;
+				else if (p->reg == e->hi_win_cached_gpr[hk])
+					e->hi_win_cached_gpr[hk] = 32;
+			}
 			for (unsigned vk = 0; vk < e->vec_idx_count;) {
 				unsigned rn = e->vec_idx_key[vk] & 31u;
 				unsigned rm = (e->vec_idx_key[vk] >> 5) & 31u;
@@ -527,6 +533,11 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			rv_put(e, rv_i(RV_LOAD, e->generation_reg, 3, R_FRAME, offsetof(c64_native_frame, generations)));
 		if (e->bias_reg)
 			rv_put(e, rv_i(RV_LOAD, e->bias_reg, 3, R_FRAME, offsetof(c64_native_frame, bias)));
+		if (e->hi_win_reg)
+			rv_put(e, rv_i(RV_LOAD, e->hi_win_reg, 3, R_FRAME, RV_HI_WIN_OFF));
+		e->hi_win_cached_val[0] = e->hi_win_cached_val[1] = 0;
+		e->hi_win_cached_gpr[0] = e->hi_win_cached_gpr[1] = 32;
+		e->hi_win_cache_lru = 0;
 		bool skip_t3 = rv_no_budget_count(e);
 		bool is_self_loop =
 			(u->term.tag == C64_CONDITIONAL || u->term.tag == C64_COMPARE_ZERO) &&
@@ -634,6 +645,9 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				e->fcmp_deferred = false;
 				e->a0_val = 0;
 				e->t0_hi_live = false;
+				e->hi_win_cached_val[0] = e->hi_win_cached_val[1] = 0;
+				e->hi_win_cached_gpr[0] = e->hi_win_cached_gpr[1] = 32;
+				e->hi_win_cache_lru = 0;
 				memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				e->vset_pos = 0;
 				e->vxrm_mode = 0;
@@ -670,6 +684,10 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					}
 					e->written_gpr |= h.effects.write_gpr;
 					e->zero32_gpr &= ~h.effects.write_gpr;
+					for (unsigned hk = 0; hk < 2u; ++hk)
+						if (e->hi_win_cached_gpr[hk] < 32 &&
+							(h.effects.write_gpr & (UINT32_C(1) << e->hi_win_cached_gpr[hk])))
+							e->hi_win_cached_gpr[hk] = 32;
 					uint32_t wm = h.effects.write_gpr;
 					while (wm) {
 						unsigned g = (unsigned)__builtin_ctz(wm);
@@ -682,6 +700,8 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					e->zero32_gpr = 0;
 					e->vec_idx_count = 0;
 					e->written_gpr = ~UINT32_C(0);
+					e->hi_win_cached_val[0] = e->hi_win_cached_val[1] = 0;
+					e->hi_win_cached_gpr[0] = e->hi_win_cached_gpr[1] = 32;
 					memset(e->gpr_val, 0, sizeof(e->gpr_val));
 				}
 				uint32_t pop_wgpr = 0;
@@ -692,6 +712,10 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 						e->zero32_gpr &= ~pop_wgpr;
 						e->vec_idx_count = 0;
 						e->written_gpr |= pop_wgpr;
+						for (unsigned hk = 0; hk < 2u; ++hk)
+							if (e->hi_win_cached_gpr[hk] < 32 &&
+								(pop_wgpr & (UINT32_C(1) << e->hi_win_cached_gpr[hk])))
+								e->hi_win_cached_gpr[hk] = 32;
 						uint32_t wm = pop_wgpr;
 						while (wm) {
 							unsigned g = (unsigned)__builtin_ctz(wm);

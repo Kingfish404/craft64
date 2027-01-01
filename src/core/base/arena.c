@@ -40,6 +40,7 @@ typedef struct {
 	size_t cap;
 	size_t used;
 	uint64_t epoch;
+	bool dirty;
 } c64_tls_scratch;
 
 static uint64_t scratch_fork_epoch = 1;
@@ -104,6 +105,7 @@ void *c64_host_scratch_push(size_t bytes, size_t *mark) {
 		*mark = tls_scratch.used;
 		void *out = tls_scratch.base + tls_scratch.used;
 		tls_scratch.used += need;
+		tls_scratch.dirty = true;
 		return out;
 	}
 	*mark = SIZE_MAX;
@@ -119,6 +121,15 @@ void c64_host_scratch_pop(void *ptr, size_t mark) {
 	if (tls_scratch.epoch == cur && mark <= tls_scratch.used)
 		tls_scratch.used = mark;
 }
+
+void c64_host_scratch_trim(void) {
+	uint64_t cur = __atomic_load_n(&scratch_fork_epoch, __ATOMIC_ACQUIRE);
+	if (tls_scratch.epoch == cur && tls_scratch.base && tls_scratch.used == 0 &&
+		tls_scratch.dirty) {
+		(void)madvise(tls_scratch.base, tls_scratch.cap, MADV_DONTNEED);
+		tls_scratch.dirty = false;
+	}
+}
 #else
 void *c64_host_scratch_push(size_t bytes, size_t *mark) {
 	*mark = SIZE_MAX;
@@ -128,5 +139,8 @@ void *c64_host_scratch_push(size_t bytes, size_t *mark) {
 void c64_host_scratch_pop(void *ptr, size_t mark) {
 	(void)mark;
 	free(ptr);
+}
+
+void c64_host_scratch_trim(void) {
 }
 #endif

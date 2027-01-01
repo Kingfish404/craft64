@@ -101,7 +101,7 @@ static bool page_has_translated_code(const c64_page *page) {
 	do {
 		if ((p->permissions & C64_PERM_EXEC) && __atomic_load_n(&p->translated, __ATOMIC_ACQUIRE))
 			return true;
-		p = p->alias_next;
+		p = p->slab_owned ? nullptr : p->alias_next;
 	} while (p && p != page);
 	return false;
 }

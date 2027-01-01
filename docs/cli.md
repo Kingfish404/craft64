@@ -91,6 +91,7 @@ craft64 --engine jit --jit-pretranslate off --artifact-cache off --jit-stats -- 
 | `CRAFT64_SYSCALL_TRACE` | Presence prints the syscall number, SVC immediate, six raw arguments and signed result to stderr. |
 | `CRAFT64_DESKTOP` | Full Linux compatibility mode (`1`, default) or single-task sandbox (`0`, `off`, or `false`). Overridden by `--desktop` / `--sandbox`. |
 | `CRAFT64_APERTURE_LIMIT` | Set to `1` in `--desktop` mode to cap `mmap` guest virtual addresses at the host Direct-VA aperture (e.g., 64 GiB on `Sv39`), keeping runtimes that probe from 128 TiB (such as 64-bit Wine) inside Direct-VA. Default is unset (full 48-bit VA limit). |
+| `CRAFT64_VA_LIMIT` | Optional `--desktop` guest `mmap` / `mremap` virtual address cap. Accepts `aperture`/`ap` (same as `CRAFT64_APERTURE_LIMIT=1`) or a decimal/hex byte size with optional `K`/`M`/`G`/`T` suffix (e.g., `4t` to keep Darling's `dyld` dylib arena inside Direct-VA on `Sv39` while still permitting fixed mappings above 64 GiB). Clamped to at least 8 GiB and at most the VM limit. |
 | `CRAFT64_X86_64_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_X86_64` child binaries. Overridden by `--x86-64-runner`. |
 | `CRAFT64_I386_RUNNER` | Default native runner (`PATH`, command name, or `off`) for `EM_386` child binaries. Overridden by `--i386-runner`. |
 | `CRAFT64_REPLACE_FEX` | Redirect `FEX`/`FEXInterpreter` launches to `CRAFT64_X86_64_RUNNER` (`1` to enable, `0` default). Overridden by `--replace-fex`. |

@@ -448,15 +448,24 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	unsigned mode = ((h->word >> 27) & 4u) | ((h->word >> 22) & 2u) | ((h->word >> 12) & 1u);
 	unsigned rm = rmap[mode];
 	unsigned n = h->rn;
-	rv_v_flush_one(e, 0);
-	e->q_loaded &= ~1u;
-	reserved |= 1u;
-	if (!n) {
-		n = rv_v_scratch(e, &reserved);
-		rv_v_op(e, 23, VV, n, 0, 0); /* preserve the source before using v0 as mask */
+	bool fast_fp = rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ);
+	unsigned saved_v0 = 32u;
+	if (fast_fp && e->fpcr_checked && h->length == 16 && (e->q_loaded & 1u) &&
+		reserved != UINT32_MAX) {
+		saved_v0 = rv_v_scratch(e, &reserved);
+		rv_v_op(e, 23, VV, saved_v0, 0, 0); /* preserve v0 without memory roundtrip */
+		if (!n)
+			n = saved_v0;
+	} else {
+		rv_v_flush_one(e, 0);
+		e->q_loaded &= ~1u;
+		reserved |= 1u;
+		if (!n) {
+			n = rv_v_scratch(e, &reserved);
+			rv_v_op(e, 23, VV, n, 0, 0); /* preserve the source before using v0 as mask */
+		}
 	}
 	unsigned tmp = rv_v_scratch(e, &reserved);
-	bool fast_fp = rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ);
 	struct rv_vec_cold *vc = nullptr;
 	if (!fast_fp || !e->fpcr_checked) {
 		vc = rv_v_fp_cold(e, i);
@@ -489,6 +498,8 @@ void rv_v_vfrint_emit(rv_emitter *e, const c64_helper *h, unsigned i, uint32_t r
 	if (rm > 1)
 		rv_put(e, rv_csr(0, 5, 0, 2)); /* fsrmi rne */
 	rv_v_op(e, 8, FVV, h->rd, tmp, n); /* vfsgnj.vv also restores -0 */
+	if (saved_v0 < 32u && h->rd != 0)
+		rv_v_op(e, 23, VV, 0, 0, saved_v0);
 	if (!fast_fp) {
 		if (mode == 5) {
 			e->fflags_pending = true;

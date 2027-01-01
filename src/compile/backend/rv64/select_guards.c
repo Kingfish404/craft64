@@ -42,8 +42,9 @@ static unsigned guard_preload_reg(rv_emitter *e, const c64_ir *u, unsigned g, bo
 								(r == R_T3 && rv_skip_budget(e));
 			if (!safe_scratch || (*used_regs & (UINT32_C(1) << r)))
 				return 0;
-			if (r == e->generation_reg || r == e->bias_reg || r == e->loop_flag_sreg ||
-				r == e->page_base_reg)
+			if (r == e->generation_reg || r == e->bias_reg || r == e->hi_win_reg ||
+				r == e->hi_win_cache_reg[0] || r == e->hi_win_cache_reg[1] ||
+				r == e->loop_flag_sreg || r == e->page_base_reg)
 				return 0;
 			for (unsigned h = 0; h < 32u; ++h)
 				if (e->art->host[h] == r)
@@ -1264,7 +1265,9 @@ void rv_plan_page_base(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
 			(cand == R_A2 && clobbers_a2))
 			continue;
-		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->loop_flag_sreg;
+		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||
+					cand == e->hi_win_cache_reg[0] || cand == e->hi_win_cache_reg[1] ||
+					cand == e->loop_flag_sreg;
 		for (unsigned g = 0; g < 32 && !used; ++g)
 			used |= e->art->host[g] == cand;
 		for (uint32_t v = 0; v < u->values && !used; ++v)

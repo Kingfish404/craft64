@@ -715,7 +715,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 															: sizeof(soname) - 1;
 			if (pread_full(fd, soname, want, str_off + val)) {
 				if (strstr(soname, "malloc") || strstr(soname, "asan") || strstr(soname, "tsan"))
-					vm->custom_malloc = true;
+					__atomic_store_n(&vm->custom_malloc, true, __ATOMIC_RELEASE);
 				is_libc = libc_soname(soname);
 				is_libm = math_soname(soname);
 				if (!strncmp(soname, "libc.musl-", 10) || !strncmp(soname, "ld-musl-", 8)) {
@@ -1031,6 +1031,10 @@ uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc)
 	}
 	if (threaded)
 		pthread_mutex_unlock(&thunk_lock);
+	if (result >= C64_LIBC_MALLOC && result <= C64_LIBC_OP_NEW_NOTHROW &&
+		__atomic_load_n(&vm->custom_malloc, __ATOMIC_ACQUIRE) &&
+		!__atomic_load_n(&vm->gmalloc, __ATOMIC_ACQUIRE))
+		return C64_LIBC_NONE;
 	return result;
 }
 

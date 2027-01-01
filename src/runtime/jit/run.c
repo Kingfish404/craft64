@@ -305,8 +305,8 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 	j->perf_fd = -1;
 	j->va_mode = parent->va_mode;
 	j->desktop = parent->desktop;
-	j->cold_threshold = parent->cold_threshold / 4u;
-	j->cold_threshold_fixed = true;
+	j->cold_threshold = parent->cold_threshold;
+	j->cold_threshold_fixed = parent->cold_threshold_fixed;
 	j->use_memo = parent->use_memo;
 	j->use_shm = parent->use_shm;
 	j->isa = parent->isa;
@@ -765,8 +765,11 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				}
 			}
 		}
-		if (!entry && !exact && !j->exact &&
-			(j->fork_cold_filter || (j->cold_threshold > 0 && e->vm->direct.mapping))) {
+		unsigned eff_thresh = (!entry && !exact && !j->exact && !j->fork_cold_filter &&
+							e->vm->direct.mapping)
+								? c64_jit_eff_cold_threshold(j, threaded)
+								: 0u;
+		if (!entry && !exact && !j->exact && (j->fork_cold_filter || eff_thresh > 0u)) {
 			if (!fast_synced)
 				c64_chain_sync(e);
 			c64_jit_block *hit = c64_jit_find(e, e->context.pc, nullptr);
@@ -788,70 +791,56 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				entry = hit->rx.base;
 			} else if (!hit) {
 				uint64_t fpc = e->context.pc.value;
-				if (j->cold_threshold > 0 && e->vm->direct.mapping && !j->fork_cold_filter) {
-					unsigned eff_thresh = j->cold_threshold;
-					if (!j->cold_threshold_fixed) {
-						uint64_t comp = j->stats.compile_requests;
-						if (threaded)
-							eff_thresh = j->cold_threshold / 4u;
-						else if (comp < 6144u)
-							eff_thresh = 96u;
-						else if (comp < 12288u)
-							eff_thresh = 16u;
-						else
-							eff_thresh = 0u;
-					}
-					if (eff_thresh > 0u) {
-						if (eff_thresh > C64_COLD_COUNT_MASK)
-							eff_thresh = C64_COLD_COUNT_MASK;
-						if (!j->cold_counts) {
-							j->cold_counts = calloc(C64_COLD_SLOTS, sizeof(*j->cold_counts));
-							if (j->cold_counts && j->table) {
-								for (unsigned pw = 0; pw < RV_CHAIN_PAGE_WORDS; ++pw) {
-									uint64_t bits = j->table_pages[pw];
-									while (bits) {
-										unsigned bit = (unsigned)__builtin_ctzll(bits);
-										bits &= bits - 1u;
-										size_t pg = (size_t)pw * 64u + bit;
-										size_t start = (pg << 12) / sizeof(c64_chain_entry);
-										size_t end = start + (4096u / sizeof(c64_chain_entry));
-										for (size_t ti = start; ti < end; ++ti)
-											if (j->table[ti].entry)
-												j->cold_counts[c64_jit_cold_slot(j->table[ti].pc)] |=
-													C64_COLD_TABLE_BIT;
-									}
+				if (eff_thresh > 0u) {
+					if (eff_thresh > C64_COLD_COUNT_MASK)
+						eff_thresh = C64_COLD_COUNT_MASK;
+					if (!j->cold_counts) {
+						j->cold_counts = calloc(C64_COLD_SLOTS, sizeof(*j->cold_counts));
+						if (j->cold_counts && j->table) {
+							for (unsigned pw = 0; pw < RV_CHAIN_PAGE_WORDS; ++pw) {
+								uint64_t bits = j->table_pages[pw];
+								while (bits) {
+									unsigned bit = (unsigned)__builtin_ctzll(bits);
+									bits &= bits - 1u;
+									size_t pg = (size_t)pw * 64u + bit;
+									size_t start = (pg << 12) / sizeof(c64_chain_entry);
+									size_t end = start + (4096u / sizeof(c64_chain_entry));
+									for (size_t ti = start; ti < end; ++ti)
+										if (j->table[ti].entry)
+											j->cold_counts[c64_jit_cold_slot(j->table[ti].pc)] |=
+												C64_COLD_TABLE_BIT;
 								}
 							}
 						}
-						if (j->cold_counts) {
-							unsigned slot = c64_jit_cold_slot(fpc);
-							uint8_t cur = j->cold_counts[slot];
-							unsigned bump = (came_from_rx && eff_thresh >= 16u) ? 4u : 1u;
-							unsigned hits = (unsigned)(cur & C64_COLD_COUNT_MASK) + bump;
-							if (hits < eff_thresh) {
-								j->cold_counts[slot] =
-									(uint8_t)((cur & C64_COLD_TABLE_BIT) | hits);
-								came_from_rx = false;
-								unsigned max_steps = 8192u;
-								if (!open_budget && limit - total_retired < max_steps)
-									max_steps = (unsigned)(limit - total_retired);
-								bool promote = false;
-								c64_report_view v = c64_interp_run_cold_tier(
-									e, max_steps, j->table, j->cold_counts, C64_COLD_MASK,
-									eff_thresh, &promote);
-								total_retired += v.instructions;
-								if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
-									v.instructions = total_retired;
-									return v;
-								}
-								if (!open_budget && total_retired >= limit)
-									return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
-								if (!promote)
-									continue;
-							} else {
-								j->cold_counts[slot] =
-									(uint8_t)((cur & C64_COLD_TABLE_BIT) | eff_thresh);
+					}
+					if (j->cold_counts) {
+						unsigned slot = c64_jit_cold_slot(fpc);
+						uint8_t cur = j->cold_counts[slot];
+						unsigned bump = (came_from_rx && eff_thresh >= 16u) ? 4u : 1u;
+						unsigned hits = (unsigned)(cur & C64_COLD_COUNT_MASK) + bump;
+						if (hits < eff_thresh) {
+							j->cold_counts[slot] =
+								(uint8_t)((cur & C64_COLD_TABLE_BIT) | hits);
+							came_from_rx = false;
+							unsigned max_steps = 8192u;
+							if (!open_budget && limit - total_retired < max_steps)
+								max_steps = (unsigned)(limit - total_retired);
+							bool promote = false;
+							c64_report_view v = c64_interp_run_cold_tier(
+								e, max_steps, j->table, j->cold_counts, C64_COLD_MASK,
+								eff_thresh, &promote);
+							total_retired += v.instructions;
+							if (v.kind != C64_EXIT_BLOCK && v.kind != C64_EXIT_BRANCH) {
+								v.instructions = total_retired;
+								return v;
 							}
+							if (!open_budget && total_retired >= limit)
+								return c64_boundary(e, C64_EXIT_LIMIT, total_retired);
+							if (!promote)
+								continue;
+						} else {
+							j->cold_counts[slot] =
+								(uint8_t)((cur & C64_COLD_TABLE_BIT) | eff_thresh);
 						}
 					}
 				} else if (j->fork_cold_filter) {
@@ -1045,6 +1034,17 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 		f.generations = e->vm->direct.generations;
 		f.permissions = e->vm->direct.permissions;
 		f.hi_tlb = exact ? nullptr : c64_hi_tlb_sync(j, e->vm->hi_tlb_epoch, fast_stores);
+		const int64_t *hi_win_tab = nullptr;
+		if (__builtin_expect(!exact && hi_va, 0)) {
+			hi_win_tab = __atomic_load_n(&e->vm->hi_win_bias, __ATOMIC_ACQUIRE);
+			if (!hi_win_tab && e->vm->direct.mapping) {
+				c64_hi_win_prepare(e->vm);
+				hi_win_tab = __atomic_load_n(&e->vm->hi_win_bias, __ATOMIC_ACQUIRE);
+			}
+			if (!hi_win_tab)
+				hi_win_tab = c64_hi_win_empty_table();
+		}
+		f.slots[RV_HI_WIN_SLOT] = (uintptr_t)hi_win_tab;
 		f.slots[RV_TIER_COUNTS_SLOT] = (uintptr_t)j->tier_counts_mid;
 		uintptr_t gm_slot = 0u;
 		if (!exact && e->vm->direct.bias == 0) {

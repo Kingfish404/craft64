@@ -22,7 +22,14 @@ typedef struct c64_mem_ops {
 	c64_status (*write)(c64_vm *vm, uint64_t address, const void *data, size_t size, c64_fault *fault);
 } c64_mem_ops;
 
-enum { C64_CODE_INVAL_SLOTS = 2048, C64_STATIC_INVAL_SLOTS = 64 };
+typedef struct {
+	void *raw_base;
+	uint8_t *host;
+	uint8_t *perm;
+	uint32_t slot;
+} c64_hi_win_slot;
+
+enum { C64_CODE_INVAL_SLOTS = 2048, C64_STATIC_INVAL_SLOTS = 64, C64_HI_WIN_MAX = 64 };
 
 struct c64_vm {
 	c64_page **pages; /* Sorted by guest page number. */
@@ -77,6 +84,10 @@ struct c64_vm {
 	uint64_t (*anon_alloc)(void *ctx, uint64_t hint, uint64_t limit, size_t size);
 	void (*anon_free)(void *ctx, uint64_t addr, size_t size);
 	void *anon_ctx;
+	int64_t *hi_win_bias;
+	c64_hi_win_slot *hi_win_slots;
+	uint8_t *hi_win_index;
+	unsigned hi_win_count;
 };
 static_assert(offsetof(c64_vm, mapping_epoch) == offsetof(c64_vm_hot, mapping_epoch) &&
 				offsetof(c64_vm, mutation) == offsetof(c64_vm_hot, mutation) &&
@@ -130,7 +141,7 @@ static inline bool c64_page_can_promote(const c64_page *p) {
 /* A file page mapped at more than one guest address. Writes through any member
 	must publish a new version to all of them. */
 static inline bool c64_page_aliased(const c64_page *p) {
-	return p->alias_next && p->alias_next != p;
+	return !p->slab_owned && p->alias_next && p->alias_next != p;
 }
 static inline unsigned c64_vm_aperture_bits(const c64_vm *vm) {
 	return vm ? c64_direct_aperture_bits(&vm->direct) : C64_APERTURE_BITS;
@@ -173,6 +184,8 @@ static inline uint8_t *c64_page_data(const c64_vm *vm, c64_page *p) {
 }
 bool c64_page_materialize(c64_vm *vm, c64_page *p);
 c64_status c64_vm_map_zero_slim(c64_vm *vm, c64_guest_range range, unsigned permissions);
+c64_status c64_vm_map_anon_host(c64_vm *vm, c64_guest_range range, unsigned permissions,
+								void *anon_host);
 
 /* A direct store updates the dense generation map without chasing a page
 	descriptor. Mapping changes copy the current generations back to pages. */

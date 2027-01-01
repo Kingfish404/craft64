@@ -56,6 +56,7 @@ for mode in fork vfork futex exec; do
 done
 CRAFT64_HWCAP_SVE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-sve-sigframe
 CRAFT64_HWCAP_BASELINE=1 timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-baseline-caps
+CRAFT64_VA_LIMIT=4t timeout 60 "$@" "$cli" --desktop --artifact-cache off -- ./desktop_abi check-va-limit
 grep -Eq 'desktop_fork=[0-9]+ gate_ns=[0-9]+ .*copied_bytes=[0-9]+ remaps=[0-9]+ .*child_ready_ns=[0-9]+' "$work/timing"
 grep -Eq 'desktop_exec=[0-9]+ (fallback=[a-z_]+|image_ns=[0-9]+ .*exec_ready_ns=[0-9]+)' "$work/timing"
 grep -Eq 'desktop_memory=[0-9]+ active_jits=[0-9]+ active_jit_bytes=[0-9]+ idle_jits=[0-9]+ idle_jit_bytes=[0-9]+ arena_pool=[0-9]+ arena_pool_bytes=[0-9]+ memo_entries=[0-9]+ memo_bytes=[0-9]+' "$work/timing"

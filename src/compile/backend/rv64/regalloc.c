@@ -857,6 +857,64 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 			}
 		}
 	}
+	/* On Sv39 with high-VA mappings, pin vm->hi_win_bias in an idle argument
+		register and optionally reserve up to 2 registers for 2-way LRU intra-block
+		base translation caching (e.g. sp + this, or src + dst). */
+	if (e->chain && rv_has(e, C64_DIRECT_VA) && rv_has(e, C64_HI_VA) &&
+		rv_has(e, C64_FAST_STORES) && !e->art->key.exact &&
+		!(rv_has(e, C64_WIDE_APERTURE) && !rv_has(e, C64_BIASED))) {
+		c64_guest_pc successors[2];
+		size_t n = c64_ir_successors(&u->term, successors);
+		bool self = (n && successors[0].value == u->entry.value) ||
+					(n == 2 && successors[1].value == u->entry.value);
+		unsigned hi_scalar = 0, hi_vec = 0;
+		for (uint32_t i = 0; i < u->count; ++i)
+			if ((u->ops[i].tag == C64_IR_LOAD || u->ops[i].tag == C64_IR_STORE) && !e->guarded[i])
+				++hi_scalar;
+		if (!rv_has(e, C64_GUARD) && u->vector_prefix) {
+			for (uint32_t i = 0; i < u->instructions && hi_vec < 3; ++i) {
+				c64_helper h;
+				if (u->origins[i].opcode == C64_OP_SIMD &&
+					rv_classify_helper(u->origins[i].word, &h) && h.count)
+					++hi_vec;
+			}
+		}
+		unsigned hi_total = hi_scalar + hi_vec;
+		const unsigned cands[] = {R_A5, R_A6, R_A7, R_T3};
+		if (hi_total >= 2u || (hi_total >= 1u && self)) {
+			for (unsigned c = 0; c < 4 && !e->hi_win_reg; ++c) {
+				unsigned cand = cands[c];
+				if ((cand == R_A7 && !rv_has(e, C64_ZBA)) ||
+					(cand == R_T3 && !rv_skip_budget(e)))
+					continue;
+				bool used = cand == e->generation_reg || cand == e->bias_reg;
+				for (unsigned g = 0; g < 32 && !used; ++g)
+					used |= e->art->host[g] == cand;
+				for (uint32_t v = 0; v < u->values && !used; ++v)
+					used |= !e->omit[v] && e->locations[v] == (int)cand;
+				if (!used)
+					e->hi_win_reg = cand;
+			}
+		}
+		unsigned want_cache = hi_total >= 3u ? 2u : (hi_total >= 2u ? 1u : 0u);
+		for (unsigned slot = 0; slot < want_cache; ++slot) {
+			for (unsigned c = 0; c < 4 && !e->hi_win_cache_reg[slot]; ++c) {
+				unsigned cand = cands[c];
+				if ((cand == R_A7 && !rv_has(e, C64_ZBA)) ||
+					(cand == R_T3 && !rv_skip_budget(e)))
+					continue;
+				bool used = cand == e->generation_reg || cand == e->bias_reg ||
+							cand == e->hi_win_reg || cand == e->hi_win_cache_reg[0] ||
+							cand == e->hi_win_cache_reg[1];
+				for (unsigned g = 0; g < 32 && !used; ++g)
+					used |= e->art->host[g] == cand;
+				for (uint32_t v = 0; v < u->values && !used; ++v)
+					used |= !e->omit[v] && e->locations[v] == (int)cand;
+				if (!used)
+					e->hi_win_cache_reg[slot] = cand;
+			}
+		}
+	}
 	e->frame_bytes = ((4 + e->registers + e->spills) * 8 + 15) & ~15u;
 	if ((e->chain && e->spills > 183) || e->frame_bytes > 2032 ||
 		(e->chain && u->instructions > 96 && e->spills > RV_FLOAT_SCRATCH))
@@ -878,6 +936,7 @@ static void allocate_scalar_fp(rv_emitter *e, const c64_ir *u) {
 	if (mapped < 8u + (first - e->spills)) /* fa0..fa7 plus unused fs0..fs11 */
 		return;
 	uint16_t uses[32] = {0};
+	uint32_t sfp_ops = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
 		if (u->origins[i].opcode != C64_OP_SIMD || !c64_helper_classify(u->origins[i].word, &h))
@@ -886,9 +945,17 @@ static void allocate_scalar_fp(rv_emitter *e, const c64_ir *u) {
 						(h.count && h.count <= 2 && !h.lane && h.id != C64_H_LDST2 && h.id != C64_H_LD1R));
 		if (!transfer && !rv_v_scalar_fp_form(&h))
 			continue;
+		if (rv_v_scalar_fp_form(&h) || h.id == C64_H_VLDR_LITERAL || (h.count && !h.load))
+			sfp_ops |= (uint32_t)(h.effects.read_vec | h.effects.write_vec);
 		uint64_t m = h.effects.read_vec | h.effects.write_vec;
 		for (; m; m &= m - 1u)
 			++uses[__builtin_ctzll(m)];
+	}
+	if (rv_has(e, C64_RVV)) {
+		uint32_t skip = e->rvv_vec_regs & ~sfp_ops;
+		for (unsigned q = 0; q < 32; ++q)
+			if (skip & (UINT32_C(1) << q))
+				uses[q] = 0;
 	}
 	/* Integer spills own [0, spills). The remaining ft0..ft8 exclude
 		ft9..ft11 (FP temporaries). Skip f0, the unmapped sentinel.

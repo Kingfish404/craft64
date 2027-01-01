@@ -268,15 +268,21 @@ static bool is_ignored_signal_locked(const c64_process *p, unsigned sig) {
 	return !handler && (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT);
 }
 
-static void sync_host_sigaction(unsigned sig, uint64_t handler) {
+static void sync_host_sigaction(unsigned sig, uint64_t handler, uint64_t flags) {
 	if (!is_forwardable_host_sig(sig))
 		return;
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
 	sigemptyset(&sa.sa_mask);
+	if (sig == SIGCHLD) {
+		if (flags & (uint64_t)SA_NOCLDSTOP)
+			sa.sa_flags |= SA_NOCLDSTOP;
+		if (flags & (uint64_t)SA_NOCLDWAIT)
+			sa.sa_flags |= SA_NOCLDWAIT;
+	}
 	if (handler > 1) {
 		sa.sa_sigaction = host_async_signal;
-		sa.sa_flags = SA_SIGINFO;
+		sa.sa_flags |= SA_SIGINFO;
 	} else {
 		sa.sa_handler = handler == 1 ? SIG_IGN : SIG_DFL;
 	}
@@ -288,17 +294,24 @@ void c64_desktop_init_signals(c64_process *p) {
 		if (!is_forwardable_host_sig(s) || c64_load_le64(p->actions[s - 1]) != 0)
 			continue;
 		struct sigaction sa;
-		if (sigaction((int)s, nullptr, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO) &&
-			sa.sa_handler == SIG_IGN)
-			c64_store_le64(p->actions[s - 1], 1);
+		if (sigaction((int)s, nullptr, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO)) {
+			if (sa.sa_handler == SIG_IGN)
+				c64_store_le64(p->actions[s - 1], 1);
+			if (s == SIGCHLD) {
+				uint64_t keep = (uint64_t)(sa.sa_flags & (SA_NOCLDSTOP | SA_NOCLDWAIT));
+				if (keep)
+					c64_store_le64(p->actions[s - 1] + 8, keep);
+			}
+		}
 	}
 }
 
 void c64_desktop_reset_host_signals(c64_process *p, bool exec_reset) {
 	for (unsigned s = 0; s < 64; ++s) {
 		uint64_t handler = c64_load_le64(p->actions[s]);
-		if (exec_reset ? (handler > 1) : (handler != 0))
-			sync_host_sigaction(s + 1, 0);
+		uint64_t flags = c64_load_le64(p->actions[s] + 8);
+		if (exec_reset ? (handler > 1) : (handler != 0 || (s + 1 == SIGCHLD && flags != 0)))
+			sync_host_sigaction(s + 1, 0, 0);
 	}
 }
 
@@ -368,7 +381,7 @@ static bool deliver_signal(c64_thread *t, unsigned index, bool sync, bool requir
 	uint64_t flags = c64_load_le64(action + 8);
 	if (handler > 1 && (flags & (unsigned)SA_RESETHAND) && !(sync && (mask & bit))) {
 		memset(p->actions[index], 0, sizeof(action));
-		sync_host_sigaction(index + 1, 0);
+		sync_host_sigaction(index + 1, 0, 0);
 	}
 	pthread_mutex_unlock(&p->thread_lock);
 	if (sync && ((mask & bit) || handler == 1))
@@ -915,7 +928,8 @@ int64_t c64_desktop_signal(c64_desktop_call *c, uint64_t nr, const uint64_t a[6]
 			memcpy(prev, p->actions[a[0] - 1], sizeof(prev));
 			memcpy(p->actions[a[0] - 1], next, sizeof(next));
 			uint64_t handler = c64_load_le64(next);
-			sync_host_sigaction((unsigned)a[0], handler);
+			uint64_t sflags = c64_load_le64(next + 8);
+			sync_host_sigaction((unsigned)a[0], handler, sflags);
 			if (handler > 1 && is_forwardable_host_sig((unsigned)a[0]))
 				__atomic_store_n(&p->vm->async_signals, true, __ATOMIC_RELEASE);
 			if (handler > 1 && (a[0] == SIGSEGV || a[0] == SIGBUS) &&

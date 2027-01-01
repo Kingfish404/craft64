@@ -265,6 +265,8 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 				c64_desktop_futex_wait_register(p, t, (uintptr_t)u);
 			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 			c64_gate_leave_shared(t);
+			if (!a[3] || ts.tv_sec > 0 || ts.tv_nsec >= 200000000L)
+				c64_desktop_maybe_trim_idle(p);
 			rc = c64_host_result(
 				syscall(SYS_futex, u, a[1], a[2], a[3] ? (uintptr_t)&ts : 0, (uintptr_t)0, a[5]));
 			if (had_direct)
@@ -378,6 +380,8 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 			c64_gate_leave_shared(t);
 		}
+		if (!a[2] || ts.tv_sec > 0 || ts.tv_nsec >= 200000000L)
+			c64_desktop_maybe_trim_idle(p);
 		int64_t rc = c64_host_result(
 			syscall(SYS_ppoll, nfds ? hpfd : nullptr, nfds, a[2] ? &ts : nullptr, nullptr, a[4]));
 		for (size_t i = 0; i < npinned; ++i)
@@ -499,6 +503,9 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			__atomic_store_n(&t->executing, false, __ATOMIC_RELEASE);
 			c64_gate_leave_shared(t);
 		}
+		if ((nr == 22 && ((int)a[3] < 0 || (int)a[3] >= 200)) ||
+			(nr == 441 && (!a[3] || ts.tv_sec > 0 || ts.tv_nsec >= 200000000L)))
+			c64_desktop_maybe_trim_idle(p);
 		int64_t rc = c64_host_result(
 #ifdef SYS_epoll_pwait2
 			nr == 441 ? syscall(SYS_epoll_pwait2, host, direct_dst ? direct_dst : (void *)evs,

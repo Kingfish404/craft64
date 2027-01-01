@@ -707,7 +707,8 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 				continue;
 			c64_guest_pc target =
 				s < node->count ? node->successor[s] : node->side_targets[s - node->count];
-			if (!seed && !blk_has_fp_simd && e->jit->cold_counts && e->jit->cold_threshold > 0 &&
+			if (!seed && !blk_has_fp_simd && e->jit->cold_counts &&
+				c64_jit_eff_cold_threshold(e->jit, threaded) > 0u &&
 				(node->count > 1u || s >= node->count) &&
 				target.value > node->pc.value && !c64_jit_cold_seen(e->jit, target.value) &&
 				!c64_jit_find(e, target, nullptr))

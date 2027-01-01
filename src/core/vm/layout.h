@@ -14,14 +14,14 @@ typedef struct c64_page {
 	bool direct_borrowed; /* shared_host aliases d->bias + guest_va; owned by Direct-VA aperture. */
 	bool smc_tainted;     /* private_file page became writable after exec (blocks static_code). */
 	bool cow_dirty;       /* private_file page was ever mapped/protected writable. */
-	bool slab_owned;      /* Allocated inside a refcounted c64_page_slab (slab in file_page union). */
+	bool slab_owned;      /* Allocated inside a refcounted c64_page_slab (slab in alias_next union). */
 	uint8_t *shared_host; /* Out-of-line mapping, borrowed host buffer or lazy heap payload. */
 	uint64_t device, inode;
+	uint64_t file_page;
 	union {
-		uint64_t file_page;
+		struct c64_page *alias_next;
 		struct c64_page_slab *slab;
 	};
-	struct c64_page *alias_next;
 	unsigned refs;
 	bool shared_writable;
 	bool external_host; /* Externally owned host pointer (e.g. GPU buffer); never munmap on free. */

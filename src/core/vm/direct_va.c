@@ -432,11 +432,14 @@ bool c64_direct_evacuate_borrowed(c64_vm *vm, size_t first, size_t end, bool onl
 		}
 		i = j;
 	}
+	if (!c64_hi_win_evacuate_borrowed(vm, first, end, only_pinned))
+		return false;
 	return true;
 }
 
 void c64_direct_close(c64_vm *vm, bool preserve) {
 	c64_direct_va *d = &vm->direct;
+	c64_hi_win_close(vm, preserve);
 	if (!d->mapping)
 		return;
 	const uint64_t ap = c64_vm_aperture(vm);
@@ -681,7 +684,7 @@ void c64_direct_shrink_pages(c64_vm *vm) {
 			p->shared_host = nullptr;
 			p->heap_data = false;
 		}
-		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next)
+		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->slab_owned && !p->alias_next)
 			++count;
 		++i;
 	}
@@ -699,7 +702,8 @@ void c64_direct_shrink_pages(c64_vm *vm) {
 		size_t n = 0;
 		for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
 			c64_page *p = vm->pages[i];
-			if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
+			if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->slab_owned &&
+				!p->alias_next) {
 				c64_page *slim = malloc(sizeof(*slim));
 				if (slim) {
 					*slim = *p;
@@ -720,7 +724,7 @@ void c64_direct_shrink_pages(c64_vm *vm) {
 	}
 	for (size_t i = 0; i < vm->count && c64_vm_in_aperture(vm, vm->pages[i]->number); ++i) {
 		c64_page *p = vm->pages[i];
-		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->alias_next) {
+		if (!p->shared_host && !p->direct_only && p->refs == 1 && !p->slab_owned && !p->alias_next) {
 			c64_page *slim = malloc(sizeof(*slim));
 			if (slim) {
 				*slim = *p;
@@ -970,6 +974,7 @@ static bool open_aperture(c64_vm *vm, c64_va_mode mode, unsigned tier) {
 	__atomic_store_n(&vm->has_high_va,
 					vm->count > 0 && !c64_vm_in_aperture(vm, vm->pages[vm->count - 1]->number),
 					__ATOMIC_RELEASE);
+	c64_hi_win_sync_low(vm);
 	++vm->hi_tlb_epoch;
 	return true;
 fail:

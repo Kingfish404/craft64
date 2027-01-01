@@ -95,11 +95,12 @@ typedef struct {
 	} pic_cold;
 	uint32_t flag_op, loop, dirty, local_mask, local_load_mask, displaced, word_guards, nonneg32_guards;
 	c64_status status;
-	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, pass1_guards,
-		fp_entry_guards;
-	uint32_t aligned_bases;
+	unsigned registers, spills, frame_bytes, alignment, generation_reg, bias_reg, hi_win_reg,
+		hi_win_cache_reg[2], pass1_guards, fp_entry_guards;
+	uint32_t aligned_bases, rvv_vec_regs;
 	uint32_t exit_count, faults, pred_flag_op;
-	c64_value a0_val;
+	c64_value a0_val, hi_win_cached_val[2];
+	uint8_t hi_win_cached_gpr[2], hi_win_cache_lru;
 	c64_condition pred_cond;
 	unsigned tramp_count;
 	uint16_t fault_zext_count, dead_const_count;
@@ -173,11 +174,11 @@ typedef struct {
 	int32_t simd_flag[C64_BLOCK_INSNS];
 	uint16_t sve_p_checked[8];
 	struct rv_cold_access {
-		uint32_t op, point, fault, resume, commit, bail, misalign, pair_second, slow[4];
+		uint32_t op, point, fault, resume, commit, bail, misalign, pair_second, slow[6];
 		uint32_t q_dirty, q_loaded;
 		uint32_t f_dirty, f_double;
 		unsigned count;
-		uint8_t q_size, vxrm_mode;
+		uint8_t q_size, vxrm_mode, clear_hi_win_cache;
 		uint32_t vset_word;
 		bool flush_fflags, flush_vxsat, may_be_high;
 	} cold[C64_FAULTS];

@@ -17,7 +17,7 @@ grep -Eq 'mesh_pc=0x[0-9a-f]+ successors=' "$tmp/err"
 map="/tmp/perf-$pid.map"
 test -s "$map"
 while read -r address length name; do
-	[[ $name =~ ^craft64_[0-9a-f]+$ ]]
+	[[ $name =~ ^craft64_(cold_)?[0-9a-f]+$ ]]
 	[[ $(wc -c < "/tmp/perf-$pid-$address.bin") == "$((16#$length))" ]]
 done < "$map"
 echo 'Region and demand-edge diagnostics, perf map symbols and matching raw code lengths passed'

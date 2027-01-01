@@ -2,9 +2,12 @@
 
 void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 	memset(e->f_reg, 0, sizeof(e->f_reg));
+	e->rvv_vec_regs = 0;
 	if (!u->vector_prefix)
 		return;
 	uint16_t score[32] = {0};
+	uint32_t sfp_ops = 0;
+	bool has_rvv = rv_has(e, C64_RVV);
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
@@ -19,6 +22,8 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 					unsigned q = c64_transfer_register(&h, k);
 					if (q < 32 && score[q] < 60000u)
 						score[q] += 2u;
+					if (!h.load && q < 32)
+						sfp_ops |= UINT32_C(1) << q;
 				}
 			} else if (h.count == 1 && h.load && h.size < 4 && !h.lane && !is_ldst &&
 						h.id != C64_H_LD1R && !score[h.rd]) {
@@ -31,9 +36,15 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 		if (h.id == C64_H_VLDR_LITERAL && (h.size == 4 || h.size == 8)) {
 			if (h.rd < 32 && score[h.rd] < 60000u)
 				score[h.rd] += 2u;
+			if (h.rd < 32)
+				sfp_ops |= UINT32_C(1) << h.rd;
 			continue;
 		}
 		if (!rv_v_scalar_fp_form(&h)) {
+			if (has_rvv && (rv_vector_form(&h) || (rv_has(e, C64_ZVFH) && rv_zvfh_form(&h)) ||
+							(rv_has(e, C64_FAST_FP) && !rv_has(e, C64_FP_FZ) &&
+							rv_fast_fp_vec_form(&h))))
+				e->rvv_vec_regs |= (uint32_t)(h.effects.read_vec | h.effects.write_vec);
 			if (h.length == 8 && (h.id == C64_H_VAND || h.id == C64_H_VORR ||
 								h.id == C64_H_VEOR || h.id == C64_H_VNOT ||
 								h.id == C64_H_VBIC || h.id == C64_H_USHR_D)) {
@@ -48,12 +59,21 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 			continue;
 		}
 		uint64_t m = h.effects.read_vec | h.effects.write_vec;
+		sfp_ops |= (uint32_t)m;
 		while (m) {
 			unsigned q = (unsigned)__builtin_ctzll(m);
 			m &= m - 1u;
 			if (score[q] < 60000u)
 				score[q] += 3u;
 		}
+	}
+	if (has_rvv) {
+		/* Avoid caching S/D loads in scalar F registers when the register is only
+			consumed by RVV NEON instructions (eliminates F->ctx->RVV store-to-load stalls). */
+		uint32_t skip = e->rvv_vec_regs & ~sfp_ops;
+		for (unsigned q = 0; q < 32u; ++q)
+			if (skip & (UINT32_C(1) << q))
+				score[q] = 0;
 	}
 	uint8_t pool[20];
 	unsigned npool = 0;

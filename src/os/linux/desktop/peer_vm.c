@@ -16,7 +16,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define C64_PEER_VM_MAGIC UINT64_C(0x4336345045455232) /* "C64PEER2" */
+#define C64_PEER_VM_MAGIC UINT64_C(0x4336345045455233) /* "C64PEER3" */
 #define C64_PEER_VM_MARKER "/memfd:c64-vm-meta"
 
 typedef struct {
@@ -28,6 +28,7 @@ typedef struct {
 	uint64_t process_struct_size;
 	uint64_t vma_struct_size;
 	uint64_t backing_struct_size;
+	uint64_t sparse_struct_size;
 } c64_peer_vm_meta;
 
 typedef struct {
@@ -41,6 +42,7 @@ typedef struct {
 	uint64_t process_addr;
 	uint64_t vm_va;
 	uint64_t mapping_epoch;
+	uint64_t sparse_epoch;
 	uint64_t ap_pages;
 	uint64_t direct_bias;
 	uint64_t direct_perms;
@@ -54,6 +56,7 @@ typedef struct {
 	pid_t pid;
 	uint64_t vm_va;
 	uint64_t mapping_epoch;
+	uint64_t sparse_epoch;
 	uint64_t gpage;
 	uint64_t host_page;
 	uint8_t perm;
@@ -87,6 +90,7 @@ void c64_peer_vm_publish(c64_process *p) {
 	meta->process_struct_size = sizeof(c64_process);
 	meta->vma_struct_size = sizeof(c64_vma);
 	meta->backing_struct_size = sizeof(c64_vma_backing);
+	meta->sparse_struct_size = sizeof(c64_sparse_extent);
 	__atomic_store_n(&meta->magic, C64_PEER_VM_MAGIC, __ATOMIC_RELEASE);
 	p->vm_meta = mem;
 }
@@ -193,20 +197,25 @@ static void populate_entry_from_vm(c64_peer_vm_entry *e, uint64_t vm_va, const c
 
 static int acquire_peer_vm(pid_t pid, bool force_refresh, c64_peer_vm_entry *out) {
 	c64_peer_vm_entry *cached = peer_cache_find(pid);
-	if (cached && cached->vm_va && cached->vm_slot_addr && !force_refresh) {
-		uint64_t cur_vm_va = 0, cur_epoch = 0;
-		struct iovec liov[2] = {
+	if (cached && cached->vm_va && cached->vm_slot_addr && cached->process_addr && !force_refresh) {
+		uint64_t cur_vm_va = 0, cur_epoch = 0, cur_sparse_epoch = 0;
+		struct iovec liov[3] = {
 			{.iov_base = &cur_vm_va, .iov_len = sizeof(cur_vm_va)},
 			{.iov_base = &cur_epoch, .iov_len = sizeof(cur_epoch)},
+			{.iov_base = &cur_sparse_epoch, .iov_len = sizeof(cur_sparse_epoch)},
 		};
-		struct iovec riov[2] = {
+		struct iovec riov[3] = {
 			{.iov_base = (void *)(uintptr_t)cached->vm_slot_addr, .iov_len = sizeof(cur_vm_va)},
 			{.iov_base = (void *)(uintptr_t)(cached->vm_va + offsetof(c64_vm, mapping_epoch)),
 				.iov_len = sizeof(cur_epoch)},
+			{.iov_base = (void *)(uintptr_t)(cached->process_addr +
+											offsetof(c64_process, sparse_epoch)),
+				.iov_len = sizeof(cur_sparse_epoch)},
 		};
-		ssize_t n = process_vm_readv(pid, liov, 2, riov, 2, 0);
-		if (n == (ssize_t)(sizeof(cur_vm_va) + sizeof(cur_epoch)) &&
-			cur_vm_va == cached->vm_va) {
+		size_t expect = sizeof(cur_vm_va) + sizeof(cur_epoch) + sizeof(cur_sparse_epoch);
+		ssize_t n = process_vm_readv(pid, liov, 3, riov, 3, 0);
+		if (n == (ssize_t)expect && cur_vm_va == cached->vm_va) {
+			cached->sparse_epoch = cur_sparse_epoch;
 			if (cur_epoch == cached->mapping_epoch) {
 				*out = *cached;
 				return 0;
@@ -249,14 +258,27 @@ static int acquire_peer_vm(pid_t pid, bool force_refresh, c64_peer_vm_entry *out
 			meta.page_struct_size != sizeof(c64_page) ||
 			meta.process_struct_size != sizeof(c64_process) ||
 			meta.vma_struct_size != sizeof(c64_vma) ||
-			meta.backing_struct_size != sizeof(c64_vma_backing) || !meta.vm_slot_addr ||
+			meta.backing_struct_size != sizeof(c64_vma_backing) ||
+			meta.sparse_struct_size != sizeof(c64_sparse_extent) || !meta.vm_slot_addr ||
 			!meta.process_addr) {
 			peer_cache_drop(pid);
 			meta_va = 0;
 			continue;
 		}
-		uint64_t vm_va = 0;
-		if (!host_peer_read(pid, meta.vm_slot_addr, &vm_va, sizeof(vm_va), &err)) {
+		uint64_t vm_va = 0, sparse_ep = 0;
+		struct iovec liov[2] = {
+			{.iov_base = &vm_va, .iov_len = sizeof(vm_va)},
+			{.iov_base = &sparse_ep, .iov_len = sizeof(sparse_ep)},
+		};
+		struct iovec riov[2] = {
+			{.iov_base = (void *)(uintptr_t)meta.vm_slot_addr, .iov_len = sizeof(vm_va)},
+			{.iov_base = (void *)(uintptr_t)(meta.process_addr +
+											offsetof(c64_process, sparse_epoch)),
+				.iov_len = sizeof(sparse_ep)},
+		};
+		ssize_t rn = process_vm_readv(pid, liov, 2, riov, 2, 0);
+		if (rn != (ssize_t)(sizeof(vm_va) + sizeof(sparse_ep))) {
+			err = rn < 0 ? errno : EFAULT;
 			if (err == ESRCH || err == EPERM)
 				return -err;
 			return -EFAULT;
@@ -273,6 +295,7 @@ static int acquire_peer_vm(pid_t pid, bool force_refresh, c64_peer_vm_entry *out
 		e->meta_va = meta_va;
 		e->vm_slot_addr = meta.vm_slot_addr;
 		e->process_addr = meta.process_addr;
+		e->sparse_epoch = sparse_ep;
 		populate_entry_from_vm(e, vm_va, &rvm);
 		*out = *e;
 		return 0;
@@ -286,9 +309,134 @@ static unsigned peer_tlb_slot(pid_t pid, uint64_t gpage) {
 	return h & (C64_PEER_TLB_SIZE - 1u);
 }
 
+static int resolve_peer_sparse_page(pid_t pid, c64_peer_vm_entry *ve, uint64_t gpage,
+									bool is_write, uint64_t *host_page_out, bool *zero_page_out) {
+	if (!ve->process_addr)
+		return -EFAULT;
+	uint8_t want = (uint8_t)(is_write ? C64_PERM_WRITE : C64_PERM_READ);
+	uint64_t gaddr = gpage * C64_PAGE_SIZE;
+	for (unsigned attempt = 0; attempt < 6u; ++attempt) {
+		uint64_t e1 = 0, e2 = 0, sparse_va = 0;
+		size_t cnt = 0;
+		struct iovec liov[3] = {
+			{.iov_base = &e1, .iov_len = sizeof(e1)},
+			{.iov_base = &sparse_va, .iov_len = sizeof(sparse_va)},
+			{.iov_base = &cnt, .iov_len = sizeof(cnt)},
+		};
+		struct iovec riov[3] = {
+			{.iov_base = (void *)(uintptr_t)(ve->process_addr +
+											offsetof(c64_process, sparse_epoch)),
+				.iov_len = sizeof(e1)},
+			{.iov_base = (void *)(uintptr_t)(ve->process_addr + offsetof(c64_process, sparse)),
+				.iov_len = sizeof(sparse_va)},
+			{.iov_base = (void *)(uintptr_t)(ve->process_addr +
+											offsetof(c64_process, sparse_count)),
+				.iov_len = sizeof(cnt)},
+		};
+		size_t expect = sizeof(e1) + sizeof(sparse_va) + sizeof(cnt);
+		ssize_t n = process_vm_readv(pid, liov, 3, riov, 3, 0);
+		if (n != (ssize_t)expect) {
+			int err = n < 0 ? errno : EFAULT;
+			return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
+		}
+		if ((e1 & 1u) != 0) {
+			sched_yield();
+			continue;
+		}
+		if (!cnt || !sparse_va || cnt > (1u << 20))
+			return -EFAULT;
+		c64_sparse_extent found = {0};
+		bool hit = false;
+		if (cnt <= 64u) {
+			c64_sparse_extent exts[64];
+			int err = 0;
+			if (!host_peer_read(pid, sparse_va, exts, cnt * sizeof(*exts), &err)) {
+				if (err == ESRCH || err == EPERM)
+					return -err;
+				sched_yield();
+				continue;
+			}
+			size_t lo = 0, hi = cnt;
+			while (lo < hi) {
+				size_t mid = lo + (hi - lo) / 2u;
+				if (exts[mid].end <= gaddr)
+					lo = mid + 1u;
+				else
+					hi = mid;
+			}
+			if (lo < cnt && exts[lo].start <= gaddr && gaddr < exts[lo].end) {
+				found = exts[lo];
+				hit = true;
+			}
+		} else {
+			size_t lo = 0, hi = cnt;
+			bool io_retry = false;
+			while (lo < hi) {
+				size_t mid = lo + (hi - lo) / 2u;
+				c64_sparse_extent cur = {0};
+				int err = 0;
+				if (!host_peer_read(pid, sparse_va + mid * sizeof(cur), &cur, sizeof(cur), &err)) {
+					if (err == ESRCH || err == EPERM)
+						return -err;
+					io_retry = true;
+					break;
+				}
+				if (cur.end <= gaddr) {
+					lo = mid + 1u;
+				} else if (cur.start > gaddr) {
+					hi = mid;
+				} else {
+					found = cur;
+					hit = true;
+					break;
+				}
+			}
+			if (io_retry) {
+				sched_yield();
+				continue;
+			}
+		}
+		int err = 0;
+		if (!host_peer_read(pid, ve->process_addr + offsetof(c64_process, sparse_epoch), &e2,
+							sizeof(e2), &err))
+			return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
+		if (e1 != e2) {
+			sched_yield();
+			continue;
+		}
+		ve->sparse_epoch = e1;
+		if (!hit || found.file || (found.perm & want) != want)
+			return -EFAULT;
+		uint64_t hpage = 0;
+		bool zpage = false;
+		if (found.anon_host) {
+			hpage = (uintptr_t)found.anon_host + (gaddr - found.start);
+		} else if (!is_write) {
+			zpage = true;
+		} else {
+			return -EFAULT;
+		}
+		unsigned slot = peer_tlb_slot(pid, gpage);
+		peer_tlb[slot] = (c64_peer_tlb_entry){
+			.pid = pid,
+			.vm_va = ve->vm_va,
+			.mapping_epoch = ve->mapping_epoch,
+			.sparse_epoch = e1,
+			.gpage = gpage,
+			.host_page = hpage,
+			.perm = (uint8_t)(found.perm & (C64_PERM_READ | C64_PERM_WRITE)),
+			.zero_page = zpage,
+		};
+		*host_page_out = hpage;
+		*zero_page_out = zpage;
+		return 0;
+	}
+	return -EFAULT;
+}
+
 /* Resolve a single guest page in a remote craft64 VM to its host address (or
 	zero_page_out = true for a readable unmaterialized zero page). */
-static int resolve_peer_page(pid_t pid, const c64_peer_vm_entry *ve, uint64_t gpage, bool is_write,
+static int resolve_peer_page(pid_t pid, c64_peer_vm_entry *ve, uint64_t gpage, bool is_write,
 							uint64_t *host_page_out, bool *zero_page_out) {
 	*host_page_out = 0;
 	*zero_page_out = false;
@@ -297,7 +445,7 @@ static int resolve_peer_page(pid_t pid, const c64_peer_vm_entry *ve, uint64_t gp
 	unsigned slot = peer_tlb_slot(pid, gpage);
 	const c64_peer_tlb_entry *te = &peer_tlb[slot];
 	if (te->pid == pid && te->vm_va == ve->vm_va && te->mapping_epoch == ve->mapping_epoch &&
-		te->gpage == gpage) {
+		te->sparse_epoch == ve->sparse_epoch && te->gpage == gpage) {
 		if ((te->perm & want) == want && !(te->zero_page && is_write)) {
 			*host_page_out = te->host_page;
 			*zero_page_out = te->zero_page;
@@ -315,6 +463,7 @@ static int resolve_peer_page(pid_t pid, const c64_peer_vm_entry *ve, uint64_t gp
 					.pid = pid,
 					.vm_va = ve->vm_va,
 					.mapping_epoch = ve->mapping_epoch,
+					.sparse_epoch = ve->sparse_epoch,
 					.gpage = gpage,
 					.host_page = hpage,
 					.perm = (uint8_t)(dperm & (C64_PERM_READ | C64_PERM_WRITE)),
@@ -328,63 +477,64 @@ static int resolve_peer_page(pid_t pid, const c64_peer_vm_entry *ve, uint64_t gp
 		}
 	}
 
-	if (!ve->pages_ptr || !ve->pages_count)
-		return -EFAULT;
-	size_t lo = 0, hi = ve->pages_count;
-	while (lo < hi) {
-		size_t mid = lo + (hi - lo) / 2u;
-		uint64_t pptr = 0;
-		int err = 0;
-		if (!host_peer_read(pid, ve->pages_ptr + mid * sizeof(c64_page *), &pptr, sizeof(pptr),
-							&err))
-			return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
-		if (!pptr)
-			return -EFAULT;
-		uint64_t pnum = 0;
-		if (!host_peer_read(pid, pptr + offsetof(c64_page, number), &pnum, sizeof(pnum), &err))
-			return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
-		if (pnum < gpage) {
-			lo = mid + 1u;
-		} else if (pnum > gpage) {
-			hi = mid;
-		} else {
-			c64_page hdr = {0};
-			if (!host_peer_read(pid, pptr, &hdr, sizeof(hdr), &err))
+	if (ve->pages_ptr && ve->pages_count) {
+		size_t lo = 0, hi = ve->pages_count;
+		while (lo < hi) {
+			size_t mid = lo + (hi - lo) / 2u;
+			uint64_t pptr = 0;
+			int err = 0;
+			if (!host_peer_read(pid, ve->pages_ptr + mid * sizeof(c64_page *), &pptr, sizeof(pptr),
+								&err))
 				return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
-			if ((hdr.permissions & want) != want)
+			if (!pptr)
 				return -EFAULT;
-			uint64_t hpage = 0;
-			bool zpage = false;
-			if (hdr.shared_host) {
-				hpage = (uintptr_t)hdr.shared_host;
-			} else if (hdr.direct_only) {
-				if (ve->direct_alias && gpage < ve->ap_pages) {
-					hpage = ve->direct_alias + gpage * C64_PAGE_SIZE;
-				} else if (!is_write) {
-					zpage = true;
-				} else {
-					return -EFAULT;
-				}
-			} else if (ve->direct_alias && gpage < ve->ap_pages) {
-				hpage = ve->direct_alias + gpage * C64_PAGE_SIZE;
+			uint64_t pnum = 0;
+			if (!host_peer_read(pid, pptr + offsetof(c64_page, number), &pnum, sizeof(pnum), &err))
+				return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
+			if (pnum < gpage) {
+				lo = mid + 1u;
+			} else if (pnum > gpage) {
+				hi = mid;
 			} else {
-				hpage = pptr + offsetof(c64_page, data);
+				c64_page hdr = {0};
+				if (!host_peer_read(pid, pptr, &hdr, sizeof(hdr), &err))
+					return (err == ESRCH || err == EPERM) ? -err : -EFAULT;
+				if ((hdr.permissions & want) != want)
+					return -EFAULT;
+				uint64_t hpage = 0;
+				bool zpage = false;
+				if (hdr.shared_host) {
+					hpage = (uintptr_t)hdr.shared_host;
+				} else if (hdr.direct_only) {
+					if (ve->direct_alias && gpage < ve->ap_pages) {
+						hpage = ve->direct_alias + gpage * C64_PAGE_SIZE;
+					} else if (!is_write) {
+						zpage = true;
+					} else {
+						return -EFAULT;
+					}
+				} else if (ve->direct_alias && gpage < ve->ap_pages) {
+					hpage = ve->direct_alias + gpage * C64_PAGE_SIZE;
+				} else {
+					hpage = pptr + offsetof(c64_page, data);
+				}
+				peer_tlb[slot] = (c64_peer_tlb_entry){
+					.pid = pid,
+					.vm_va = ve->vm_va,
+					.mapping_epoch = ve->mapping_epoch,
+					.sparse_epoch = ve->sparse_epoch,
+					.gpage = gpage,
+					.host_page = hpage,
+					.perm = (uint8_t)(hdr.permissions & (C64_PERM_READ | C64_PERM_WRITE)),
+					.zero_page = zpage,
+				};
+				*host_page_out = hpage;
+				*zero_page_out = zpage;
+				return 0;
 			}
-			peer_tlb[slot] = (c64_peer_tlb_entry){
-				.pid = pid,
-				.vm_va = ve->vm_va,
-				.mapping_epoch = ve->mapping_epoch,
-				.gpage = gpage,
-				.host_page = hpage,
-				.perm = (uint8_t)(hdr.permissions & (C64_PERM_READ | C64_PERM_WRITE)),
-				.zero_page = zpage,
-			};
-			*host_page_out = hpage;
-			*zero_page_out = zpage;
-			return 0;
 		}
 	}
-	return -EFAULT;
+	return resolve_peer_sparse_page(pid, ve, gpage, is_write, host_page_out, zero_page_out);
 }
 
 int64_t c64_desktop_peer_vm_rw(c64_process *p, pid_t target_pid, uint64_t liov_va,

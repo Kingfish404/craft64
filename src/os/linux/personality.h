@@ -103,6 +103,7 @@ typedef struct {
 	uint8_t fork_flags;
 	c64_sparse_file *file;
 	uint64_t file_offset;
+	uint8_t *anon_host;
 } c64_sparse_extent;
 
 struct c64_vma;
@@ -110,6 +111,7 @@ struct c64_vma;
 struct c64_process {
 	c64_sparse_extent *sparse;
 	size_t sparse_count, sparse_capacity;
+	uint64_t sparse_epoch;
 	struct c64_vma *vmas;
 	size_t vma_count, vma_capacity;
 	uint64_t vma_next_id, vma_total_bytes, vma_epoch;
@@ -145,6 +147,7 @@ struct c64_process {
 	struct c64_jit *jit_pool[16];
 	uint64_t jit_pool_idle_ns[16];
 	unsigned jit_pool_count;
+	uint64_t last_idle_trim_ns;
 	uint64_t sigreturn_pc;
 	uint32_t personality;
 	struct c64_thread *threads;

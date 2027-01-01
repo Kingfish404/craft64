@@ -51,6 +51,12 @@ void c64_profile_block(c64_jit *j, const c64_jit_block *block) {
 					start, (size_t)rx->size, block->key.pc.value);
 	if (n <= 0 || (size_t)n >= sizeof(line) || !perf_write(j->perf_fd, (const uint8_t *)line, (size_t)n))
 		return;
+	if (rx->cold_base && rx->cold_size) {
+		int cn = snprintf(line, sizeof(line), "%" PRIxPTR " %zx craft64_cold_%" PRIx64 "\n",
+						(uintptr_t)rx->cold_base, (size_t)rx->cold_size, block->key.pc.value);
+		if (cn > 0 && (size_t)cn < sizeof(line))
+			(void)perf_write(j->perf_fd, (const uint8_t *)line, (size_t)cn);
+	}
 	if (rx->slab && !rx->slab->profiled) {
 		++rx->slab->references;
 		rx->slab->profiled = true;
@@ -65,6 +71,16 @@ void c64_profile_block(c64_jit *j, const c64_jit_block *block) {
 			if (!perf_write(fd, rx->base, rx->size))
 				unlink(path);
 			close(fd);
+		}
+		if (rx->cold_base && rx->cold_size) {
+			snprintf(path, sizeof(path), "/tmp/perf-%jd-%" PRIxPTR ".bin", (intmax_t)getpid(),
+					(uintptr_t)rx->cold_base);
+			int cfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			if (cfd >= 0) {
+				if (!perf_write(cfd, rx->cold_base, rx->cold_size))
+					unlink(path);
+				close(cfd);
+			}
 		}
 	}
 #else

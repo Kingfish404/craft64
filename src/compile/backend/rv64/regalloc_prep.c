@@ -241,6 +241,16 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 						pre_side_ptrs |= UINT32_C(1) << u->ops[u->definitions[proof.index - 1]].reg;
 				}
 			}
+		} else if (!u->vector_prefix && rv_has(e, C64_DIRECT_VA)) {
+			uint64_t ap = rv_aperture(e);
+			for (uint32_t i = 0; i < u->count; ++i) {
+				const c64_ir_op *p = &u->ops[i];
+				if (p->tag != C64_IR_LOAD && p->tag != C64_IR_STORE)
+					continue;
+				const c64_ir_op *ad = &u->ops[u->definitions[p->a - 1]];
+				if (ad->tag == C64_IR_CONST && ad->imm < ap && p->size <= ap - ad->imm)
+					e->guarded[i] = true;
+			}
 		}
 		pool[size++] = R_T2;
 		pool[size++] = R_A2;

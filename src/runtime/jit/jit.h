@@ -215,6 +215,21 @@ static inline unsigned c64_jit_cold_slot(uint64_t pc) {
 	return (unsigned)(((pc >> 2) ^ (pc >> 14) ^ (pc >> 22)) & C64_COLD_MASK);
 }
 
+static inline unsigned c64_jit_eff_cold_threshold(const c64_jit *j, bool threaded) {
+	if (!j || !j->cold_threshold)
+		return 0u;
+	if (j->cold_threshold_fixed)
+		return j->cold_threshold;
+	uint64_t comp = j->stats.compile_requests;
+	if (threaded)
+		return comp < 2048u ? 8u : 0u;
+	if (comp < 6144u)
+		return 96u;
+	if (comp < 12288u)
+		return 16u;
+	return 0u;
+}
+
 static inline bool c64_jit_cold_seen(const c64_jit *j, uint64_t pc) {
 	if (!j->cold_counts)
 		return false;

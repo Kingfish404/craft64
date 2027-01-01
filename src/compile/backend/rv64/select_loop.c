@@ -46,7 +46,8 @@ static unsigned loop_flag_temp(const rv_emitter *e, const c64_ir *u) {
 		unsigned cand = cands[c];
 		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)))
 			continue;
-		bool used = cand == e->generation_reg || cand == e->bias_reg;
+		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||
+					cand == e->hi_win_cache_reg[0] || cand == e->hi_win_cache_reg[1];
 		for (unsigned g = 0; g < 32 && !used; ++g)
 			used |= e->art->host[g] == cand;
 		for (uint32_t v = 0; v < u->values && !used; ++v)
@@ -328,8 +329,11 @@ void rv_plan_loop_flag(rv_emitter *e, const c64_ir *u) {
 }
 
 void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
+	bool vec_hi_win = !rv_has(e, C64_GUARD) && rv_has(e, C64_RVV) && rv_has(e, C64_HI_VA) &&
+					rv_has(e, C64_FAST_STORES) &&
+					!(rv_has(e, C64_WIDE_APERTURE) && !rv_has(e, C64_BIASED));
 	if (!u->vector_prefix || !rv_has(e, C64_OPEN_BUDGET | C64_FAST_STORES) || e->art->key.exact ||
-		!rv_has(e, C64_DIRECT_VA) || !rv_has(e, C64_GUARD) ||
+		!rv_has(e, C64_DIRECT_VA) || (!rv_has(e, C64_GUARD) && !vec_hi_win) ||
 		(u->term.tag != C64_CONDITIONAL && u->term.tag != C64_COMPARE_ZERO) ||
 		(u->entry.value != u->term.target.value && u->entry.value != u->term.next.value))
 		return;
@@ -569,7 +573,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 	}
 	uint32_t f_pin = sfp_uncond_written & sfp_live_in & mapped & ~sfp_bad & ~sfp_no_pin;
 	uint32_t f_ro = sfp_read & mapped & ~sfp_written & ~sfp_bad;
-	if (f_pin || f_ro)
+	if (rv_has(e, C64_GUARD) && (f_pin || f_ro))
 		rv_vector_f_pin(e, f_pin, f_ro, sfp_f64 & (f_pin | f_ro));
 }
 
@@ -648,8 +652,9 @@ void rv_plan_loop_consts(rv_emitter *e, const c64_ir *u, bool is_self_loop) {
 		if ((cand == R_A7 && !rv_has(e, C64_ZBA)) || (cand == R_T3 && !rv_skip_budget(e)) ||
 			(cand == R_A2 && clobbers_a2))
 			continue;
-		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->loop_flag_sreg ||
-					cand == e->page_base_reg;
+		bool used = cand == e->generation_reg || cand == e->bias_reg || cand == e->hi_win_reg ||
+					cand == e->hi_win_cache_reg[0] || cand == e->hi_win_cache_reg[1] ||
+					cand == e->loop_flag_sreg || cand == e->page_base_reg;
 		for (unsigned g = 0; g < 32u && !used; ++g)
 			used |= e->art->host[g] == cand;
 		for (uint32_t v = 0; v < u->values && !used; ++v)

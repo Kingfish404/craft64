@@ -156,6 +156,7 @@ enum {
 	RV_NEON_SCRATCH_SLOTS = 2,
 	RV_TIER_COUNTS_SLOT = 3,
 	RV_GM_FAST_SLOT = 4,
+	RV_HI_WIN_SLOT = 5,
 };
 #define RV_NEON_SCRATCH_OFF \
 	(offsetof(c64_native_frame, slots) + (size_t)RV_NEON_SCRATCH_FIRST * sizeof(uint64_t))
@@ -163,12 +164,16 @@ enum {
 	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_TIER_COUNTS_SLOT * sizeof(uint64_t)))
 #define RV_GM_FAST_OFF \
 	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_GM_FAST_SLOT * sizeof(uint64_t)))
+#define RV_HI_WIN_OFF \
+	((int)(offsetof(c64_native_frame, slots) + (size_t)RV_HI_WIN_SLOT * sizeof(uint64_t)))
 static_assert(RV_NEON_SCRATCH_FIRST + RV_NEON_SCRATCH_SLOTS <= RV_FLOAT_CALLEE);
 static_assert((unsigned)RV_TIER_COUNTS_SLOT < (unsigned)RV_FLOAT_CALLEE);
 static_assert((unsigned)RV_GM_FAST_SLOT < (unsigned)RV_FLOAT_CALLEE);
+static_assert((unsigned)RV_HI_WIN_SLOT < (unsigned)RV_FLOAT_CALLEE);
 static_assert(RV_NEON_SCRATCH_OFF + (size_t)RV_NEON_SCRATCH_SLOTS * sizeof(uint64_t) <= 2048);
 static_assert(RV_TIER_COUNTS_OFF < 2048);
 static_assert(RV_GM_FAST_OFF < 2048);
+static_assert(RV_HI_WIN_OFF < 2048);
 
 /* Shared fixed layout of the inline per-thread gmalloc fast cache (and offset 0 prototype of c64_gmalloc). */
 enum {

@@ -114,6 +114,21 @@ static bool pages_writable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint
 	return true;
 }
 
+const uint8_t *c64_thunk_readable_page_slow(c64_vm *vm, uint64_t addr) {
+	uint64_t slot = addr >> C64_HI_WIN_SHIFT;
+	uint8_t *whost = nullptr;
+	const uint8_t *wperm = nullptr;
+	if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+		uint64_t off = addr - (slot << C64_HI_WIN_SHIFT);
+		if (wperm[off >> 12] & C64_PERM_READ)
+			return whost + off;
+	}
+	c64_page *p = c64_translate_page(vm, addr >> 12);
+	if (!p || p->may_bus || !(p->permissions & C64_PERM_READ))
+		return nullptr;
+	return c64_page_data(vm, p) + (addr & (C64_PAGE_SIZE - 1));
+}
+
 static bool validate_range_impl(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
 								uint64_t n, bool write, bool allow_bus, c64_thunk_range *out) {
 	out->host = nullptr;
@@ -132,6 +147,20 @@ static bool validate_range_impl(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
 		out->host = (uint8_t *)(bias + addr);
 		out->may_bus = bus;
 		return true;
+	}
+	uint64_t slot = addr >> C64_HI_WIN_SHIFT;
+	uint64_t last_slot = (addr + n - 1u) >> C64_HI_WIN_SHIFT;
+	uint8_t *whost = nullptr;
+	const uint8_t *wperm = nullptr;
+	if (slot == last_slot && c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+		uint64_t off = addr - (slot << C64_HI_WIN_SHIFT);
+		bool bus = false;
+		if (write ? pages_writable(wperm, C64_HI_WIN_SIZE, off, n, allow_bus, &bus)
+					: pages_readable(wperm, C64_HI_WIN_SIZE, off, n, allow_bus, &bus)) {
+			out->host = whost + off;
+			out->may_bus = bus;
+			return true;
+		}
 	}
 	uint64_t first_num = addr >> 12, last_num = (addr + n - 1) >> 12;
 	uint64_t count64 = last_num - first_num + 1;

@@ -5,7 +5,9 @@ Runbook for deploying, configuring, and running **upstream Darling (`host-arm64`
 ## 1. Compatibility & Runtime Notes
 
 - **Zero kernel module & zero root required**: Upstream Darling runs `darlingserver` and `mldr` completely in userspace with `DARLING_NONROOT=1` (no Linux kernel module, no setuid, no overlayfs, and no user namespaces required).
-- **CRaft64 Linux AArch64 ABI support**: CRaft64 `--desktop` natively supports cross-process `process_vm_readv` / `process_vm_writev` (required by `darlingserver` Mach IPC / procmem reads and writes across both Direct-VA and high-VA Darwin stacks), Linux `MAP_GROWSDOWN` downward stack expansion below the Darwin commpage (`0x0000000fffffc000`), `AF_UNIX` `/proc/self/fd/<fd>/...` socket path translation (`shellspawn.sock`), and AArch64 PAC `prctl` controls (`PR_PAC_RESET_KEYS`, `PR_PAC_SET_ENABLED_KEYS`, `PR_PAC_GET_ENABLED_KEYS`).
+- **CRaft64 Linux AArch64 ABI support**: CRaft64 `--desktop` natively supports cross-process `process_vm_readv` / `process_vm_writev` (including untouched high-VA sparse extents used by `darlingserver` Mach IPC / procmem), `SIGCHLD` `SA_NOCLDWAIT` auto-reaping (`shellspawn`), Linux `MAP_GROWSDOWN` downward stack expansion below the Darwin commpage (`0x0000000fffffc000`), `AF_UNIX` `/proc/self/fd/<fd>/...` socket path translation (`shellspawn.sock`), and AArch64 PAC `prctl` controls (`PR_PAC_RESET_KEYS`, `PR_PAC_SET_ENABLED_KEYS`, `PR_PAC_GET_ENABLED_KEYS`).
+- **Sv39 Direct-VA tuning (`CRAFT64_VA_LIMIT=4t`)**: Recent upstream Darling `dyld` probes a 4-32 TiB `DarlingDylibArena` before falling back to a 12 GiB arena. On RV64 `Sv39` hosts (64 GiB Direct-VA aperture), exporting `CRAFT64_VA_LIMIT=4t` rejects 4-32 TiB probes so `dyld` places macOS frameworks inside Direct-VA while still allowing the Darwin commpage and `0x10_0000_0000` stack mappings, cutting boot/launch latency and idle memory significantly.
+- **Graphics thunks (`CRAFT64_GRAPHICS_THUNKS=0`)**: macOS `OpenGL.framework` requires Desktop OpenGL rather than GLES-only host EGL drivers; keep `CRAFT64_GRAPHICS_THUNKS=0` so Darling uses guest Mesa/OpenGL cleanly.
 - **X11 / Xwayland display backend**: Force X11 (`DISPLAY="${DISPLAY:-:0}"`, `XDG_SESSION_TYPE=x11`, `unset WAYLAND_DISPLAY`) so Darling's `CGSWindowX11` presents Cocoa windows reliably on X11 and Wayland/Xwayland compositors.
 - **Minimal Fontconfig (`FONTCONFIG_FILE`)**: Always supply a dedicated minimal `fonts.conf` pointing only to Darling's `$DPREFIX/System/Library/Fonts` and `/usr/share/fonts/truetype/dejavu`. Without it, `CoreText` / `libfreetype` scans all host system fonts (including large CJK `.ttc` collections) synchronously on the UI thread, delaying first-frame paint by minutes.
 - **File descriptor limit (`ulimit -n 65536`)**: macOS GUI applications load hundreds of Mach-O frameworks and `.dylib` files; raise soft `RLIMIT_NOFILE` before starting `darlingserver` to avoid `Too many open files` (`EMFILE`) during `mmap`.
@@ -32,8 +34,8 @@ Download the matching `host-arm64.tar.xz` and `macho.tar.xz` archives from the o
 mkdir -p "$HOME/Applications/darling/darling-dist" "$HOME/Applications/darling/bin"
 
 # Unpack host-arm64 (aarch64 Linux ELF binaries) and macho (universal arm64 macOS frameworks)
-tar -xf darling-*-host-arm64.tar.xz -C "$HOME/Applications/darling/darling-dist" --strip-components=1
-tar -xf darling-*-macho.tar.xz -C "$HOME/Applications/darling/darling-dist" --strip-components=1
+tar -xf darling-*-host-arm64.tar.xz -C "$HOME/Applications/darling/darling-dist" --strip-components=3
+tar -xf darling-*-macho.tar.xz -C "$HOME/Applications/darling/darling-dist" --strip-components=3
 ```
 
 ### 3.2 Add Missing ARM64 Desktop Rootfs Libraries
@@ -70,6 +72,8 @@ ROOTFS="${CRAFT64_ROOTFS:-$HOME/Applications/desktop-rootfs}"
 
 export DARLING_NONROOT=1
 export DPREFIX="${DPREFIX:-$DARLING_ROOT/prefix}"
+export CRAFT64_VA_LIMIT="${CRAFT64_VA_LIMIT:-4t}"
+export CRAFT64_GRAPHICS_THUNKS="${CRAFT64_GRAPHICS_THUNKS:-0}"
 export FONTCONFIG_FILE="${FONTCONFIG_FILE:-$DARLING_ROOT/fonts.conf}"
 export DISPLAY="${DISPLAY:-:0}"
 export XDG_SESSION_TYPE=x11
@@ -133,6 +137,7 @@ Register each Darling-hosted macOS GUI application under `$HOME/Applications/<id
 		"post_quit": "cleanup.sh"
 	},
 	"env": {
+		"CRAFT64_VA_LIMIT": "4t",
 		"CRAFT64_GRAPHICS_THUNKS": "0"
 	},
 	"icon": "icon.png",

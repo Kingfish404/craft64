@@ -90,6 +90,8 @@ void c64_vm_shared_index_link(c64_vm *vm, c64_page *p) {
 /* Only mapped descriptors participate in alias rings. Futex pins can retain
 	an unlinked descriptor after the guest mapping disappears. */
 void c64_page_unlink(c64_vm *vm, c64_page *p) {
+	if (p->slab_owned)
+		return;
 	if (p->alias_next) {
 		c64_page *next = p->alias_next;
 		if (next != p) {
@@ -188,7 +190,7 @@ void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version) {
 			if (p->number > last)
 				last = p->number;
 		}
-		p = p->alias_next;
+		p = p->slab_owned ? nullptr : p->alias_next;
 	} while (p && p != page);
 	if (code)
 		c64_vm_bump_code_epoch_kind(vm, first, last, static_changed);

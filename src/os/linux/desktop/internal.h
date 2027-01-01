@@ -23,6 +23,7 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl);
 void c64_vfork_flush_exit(c64_process *p);
 void c64_vfork_wait_parent(c64_process *p, int read_fd, bool share_vm);
 bool c64_desktop_fast_syscall(void *opaque, c64_engine *e, uint16_t svc);
+void c64_desktop_maybe_trim_idle(c64_process *p);
 
 /* A futex key must stay unique and stable across the first write, even if
 	the guest has so far only read a lazy zero page. */

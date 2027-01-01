@@ -528,7 +528,7 @@ typedef struct {
 	int tid;
 } startup;
 
-static const uint64_t C64_IDLE_JIT_TTL_NS = UINT64_C(30) * 1000000000u;
+static const uint64_t C64_IDLE_JIT_TTL_NS = UINT64_C(10) * 1000000000u;
 
 static unsigned idle_jit_cap(void) {
 	uint64_t avail = c64_host_memory_available();
@@ -536,11 +536,7 @@ static unsigned idle_jit_cap(void) {
 		return 1;
 	if (avail && avail < (UINT64_C(2) << 30))
 		return 2;
-	if (avail && avail < (UINT64_C(4) << 30))
-		return 4;
-	if (avail && avail < (UINT64_C(8) << 30))
-		return 8;
-	return 16;
+	return 4;
 }
 
 static unsigned jit_pool_evict_stale(c64_process *p, uint64_t now_ns, c64_jit *reclaim[16],
@@ -558,6 +554,51 @@ static unsigned jit_pool_evict_stale(c64_process *p, uint64_t now_ns, c64_jit *r
 	}
 	p->jit_pool_count = kept;
 	return reclaim_n;
+}
+
+void c64_desktop_maybe_trim_idle(c64_process *p) {
+	if (!p || !p->desktop || !p->locks_ready)
+		return;
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) != 0)
+		return;
+	uint64_t now_ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+	static thread_local uint64_t tls_last_trim_ns;
+	if (now_ns > tls_last_trim_ns && now_ns - tls_last_trim_ns >= UINT64_C(5) * 1000000000u) {
+		tls_last_trim_ns = now_ns;
+		c64_host_scratch_trim();
+	}
+	uint64_t prev = __atomic_load_n(&p->last_idle_trim_ns, __ATOMIC_RELAXED);
+	if (now_ns <= prev || now_ns - prev < UINT64_C(10) * 1000000000u)
+		return;
+	if (!__atomic_compare_exchange_n(&p->last_idle_trim_ns, &prev, now_ns, false, __ATOMIC_ACQ_REL,
+									__ATOMIC_RELAXED))
+		return;
+	if (__atomic_load_n(&p->exited, __ATOMIC_ACQUIRE))
+		return;
+	c64_jit *reclaim[16];
+	unsigned reclaim_n = 0;
+	bool detached = false;
+	pthread_mutex_lock(&p->thread_lock);
+	if (p->fork_pool_stale) {
+		detached = true;
+		while (p->jit_pool_count && reclaim_n < 16u)
+			reclaim[reclaim_n++] = p->jit_pool[--p->jit_pool_count];
+		p->fork_pool_stale = false;
+	} else if (!p->fork_child && p->jit_pool_count) {
+		reclaim_n = jit_pool_evict_stale(p, c64_monotonic_ns(), reclaim, 0);
+	}
+	pthread_mutex_unlock(&p->thread_lock);
+	for (unsigned ri = 0; ri < reclaim_n; ++ri) {
+		if (detached)
+			c64_jit_destroy_detached(reclaim[ri]);
+		else
+			c64_jit_destroy(reclaim[ri]);
+	}
+	(void)c64_arena_pool_trim(1);
+#ifdef __GLIBC__
+	(void)malloc_trim(0);
+#endif
 }
 
 static void *worker(void *opaque) {
@@ -674,8 +715,12 @@ static void *worker(void *opaque) {
 	c64_engine_destroy(dead_engine);
 	for (unsigned ri = 0; ri < reclaim_n; ++ri)
 		c64_jit_destroy(reclaim[ri]);
-	if (reclaim_n)
-		(void)c64_arena_pool_trim(4);
+	if (reclaim_n) {
+		(void)c64_arena_pool_trim(2);
+#ifdef __GLIBC__
+		(void)malloc_trim(0);
+#endif
+	}
 	return nullptr;
 }
 

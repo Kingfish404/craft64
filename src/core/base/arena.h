@@ -20,6 +20,7 @@ static inline void c64_arena_reset(c64_arena *arena) { arena->used = 0; }
 
 void *c64_host_scratch_push(size_t bytes, size_t *mark);
 void c64_host_scratch_pop(void *ptr, size_t mark);
+void c64_host_scratch_trim(void);
 #ifdef __linux__
 /* Raw process clones must invalidate MADV_DONTFORK storage just like fork(). */
 void c64_host_scratch_fork_child(void);

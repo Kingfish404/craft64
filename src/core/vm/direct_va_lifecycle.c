@@ -74,6 +74,7 @@ static void restore_parent_alias(c64_direct_va *d, uint64_t ap) {
 
 bool c64_direct_materialize_memfd(c64_vm *vm) {
 	c64_direct_va *d = &vm->direct;
+	c64_hi_win_close(vm, true);
 	if (!d->mapping)
 		return true;
 	if (!c64_direct_ensure_memfd(vm))

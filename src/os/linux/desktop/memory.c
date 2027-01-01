@@ -45,6 +45,49 @@ size_t c64_sparse_next(const c64_process *p, uint64_t addr) {
 	return lo;
 }
 
+static const uint64_t C64_SPARSE_ANON_MAX = UINT64_C(256) << 20;
+
+static uint64_t sparse_seq_begin(c64_process *p) {
+	uint64_t ep = __atomic_load_n(&p->sparse_epoch, __ATOMIC_RELAXED);
+	__atomic_store_n(&p->sparse_epoch, ep + 1u, __ATOMIC_RELEASE);
+	return ep;
+}
+
+static void sparse_seq_end(c64_process *p, uint64_t ep) {
+	__atomic_store_n(&p->sparse_epoch, ep + 2u, __ATOMIC_RELEASE);
+}
+
+static uint8_t *sparse_alloc_anon(const c64_process *p, uint64_t start, uint64_t end,
+								uint8_t perm) {
+#ifdef __linux__
+	if (!p || !p->desktop || !p->vm || p->vm->remote || !(perm & C64_PERM_WRITE))
+		return nullptr;
+	if (end <= start || start < c64_vm_aperture(p->vm) || end - start > C64_SPARSE_ANON_MAX)
+		return nullptr;
+	if (c64_hi_win_covers_range(p->vm, start, end))
+		return nullptr;
+	void *h = mmap(nullptr, (size_t)(end - start), PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return h == MAP_FAILED ? nullptr : (uint8_t *)h;
+#else
+	(void)p;
+	(void)start;
+	(void)end;
+	(void)perm;
+	return nullptr;
+#endif
+}
+
+static void sparse_unmap_anon(uint8_t *base, uint64_t len) {
+#ifdef __linux__
+	if (base && len)
+		(void)munmap(base, (size_t)len);
+#else
+	(void)base;
+	(void)len;
+#endif
+}
+
 bool c64_sparse_room(c64_process *p) {
 	/* Inserting a sub-extent with different permissions can split one extent into three. */
 	if (p->sparse_capacity - p->sparse_count >= 3)
@@ -52,23 +95,31 @@ bool c64_sparse_room(c64_process *p) {
 	size_t cap = p->sparse_capacity ? p->sparse_capacity * 2 : 16;
 	if (cap < p->sparse_capacity || cap > SIZE_MAX / sizeof(*p->sparse))
 		return false;
-	c64_sparse_extent *v = realloc(p->sparse, cap * sizeof(*v));
+	c64_sparse_extent *v = malloc(cap * sizeof(*v));
 	if (!v)
 		return false;
-	p->sparse = v;
+	if (p->sparse_count)
+		memcpy(v, p->sparse, p->sparse_count * sizeof(*v));
+	uint64_t ep = sparse_seq_begin(p);
+	c64_sparse_extent *old = p->sparse;
+	__atomic_store_n(&p->sparse, v, __ATOMIC_RELEASE);
 	p->sparse_capacity = cap;
+	sparse_seq_end(p, ep);
+	free(old);
 	return true;
 }
 
 static void sparse_replace_flags(c64_process *p, uint64_t start, uint64_t end, bool insert,
 								uint8_t perm, uint8_t fork_flags, c64_sparse_file *file,
-								uint64_t file_offset) {
+								uint64_t file_offset, uint8_t *anon_host, bool transfer_anon) {
 	if (start >= end)
 		return;
+	uint64_t orig_start = start, orig_end = end;
 	size_t i = c64_sparse_next(p, start);
 	size_t j = i;
 	while (j < p->sparse_count && p->sparse[j].start < end)
 		++j;
+	size_t orig_i = i, orig_j = j;
 	c64_sparse_extent parts[3];
 	size_t count = 0;
 	if (insert) {
@@ -78,6 +129,7 @@ static void sparse_replace_flags(c64_process *p, uint64_t start, uint64_t end, b
 		uint8_t left_ff = has_left ? p->sparse[i].fork_flags : 0;
 		c64_sparse_file *left_file = has_left ? p->sparse[i].file : nullptr;
 		uint64_t left_off = has_left ? p->sparse[i].file_offset : 0;
+		uint8_t *left_anon = has_left ? p->sparse[i].anon_host : nullptr;
 		bool has_right = i != j && p->sparse[j - 1].end > end;
 		uint64_t right_end = has_right ? p->sparse[j - 1].end : 0;
 		uint8_t right_perm = has_right ? p->sparse[j - 1].perm : 0;
@@ -85,57 +137,108 @@ static void sparse_replace_flags(c64_process *p, uint64_t start, uint64_t end, b
 		c64_sparse_file *right_file = has_right ? p->sparse[j - 1].file : nullptr;
 		uint64_t right_off =
 			has_right && right_file ? p->sparse[j - 1].file_offset + (end - p->sparse[j - 1].start) : 0;
+		uint8_t *right_anon =
+			has_right && p->sparse[j - 1].anon_host
+				? p->sparse[j - 1].anon_host + (end - p->sparse[j - 1].start)
+				: nullptr;
 		if (!file) {
-			if (has_left && !left_file && left_perm == perm && left_ff == fork_flags) {
+			if (has_left && !left_file && left_perm == perm && left_ff == fork_flags &&
+				((!left_anon && !anon_host) ||
+				(left_anon && anon_host && left_anon + (start - left_start) == anon_host))) {
+				anon_host = left_anon;
 				start = left_start;
 				has_left = false;
 			}
-			if (has_right && !right_file && right_perm == perm && right_ff == fork_flags) {
+			if (has_right && !right_file && right_perm == perm && right_ff == fork_flags &&
+				((!anon_host && !right_anon) ||
+				(anon_host && right_anon && anon_host + (end - start) == right_anon))) {
 				end = right_end;
 				has_right = false;
 			}
 			if (!has_left && i && !p->sparse[i - 1].file && p->sparse[i - 1].end == start &&
-				p->sparse[i - 1].perm == perm && p->sparse[i - 1].fork_flags == fork_flags)
-				start = p->sparse[--i].start;
+				p->sparse[i - 1].perm == perm && p->sparse[i - 1].fork_flags == fork_flags &&
+				((!p->sparse[i - 1].anon_host && !anon_host) ||
+				(p->sparse[i - 1].anon_host && anon_host &&
+				p->sparse[i - 1].anon_host + (start - p->sparse[i - 1].start) == anon_host))) {
+				anon_host = p->sparse[--i].anon_host;
+				start = p->sparse[i].start;
+			}
 			if (!has_right && j < p->sparse_count && !p->sparse[j].file && p->sparse[j].start == end &&
-				p->sparse[j].perm == perm && p->sparse[j].fork_flags == fork_flags)
+				p->sparse[j].perm == perm && p->sparse[j].fork_flags == fork_flags &&
+				((!anon_host && !p->sparse[j].anon_host) ||
+				(anon_host && p->sparse[j].anon_host &&
+				anon_host + (end - start) == p->sparse[j].anon_host)))
 				end = p->sparse[j++].end;
 		}
 		if (has_left)
 			parts[count++] = (c64_sparse_extent){left_start, start, left_perm, left_ff,
-												sparse_file_ref(left_file), left_off};
+												sparse_file_ref(left_file), left_off, left_anon};
 		parts[count++] = (c64_sparse_extent){start, end, perm, fork_flags, sparse_file_ref(file),
-											file_offset};
+											file_offset, anon_host};
 		if (has_right)
 			parts[count++] = (c64_sparse_extent){end, right_end, right_perm, right_ff,
-												sparse_file_ref(right_file), right_off};
+												sparse_file_ref(right_file), right_off, right_anon};
 	} else if (i != j) {
 		if (p->sparse[i].start < start)
 			parts[count++] = (c64_sparse_extent){p->sparse[i].start, start, p->sparse[i].perm,
 												p->sparse[i].fork_flags,
 												sparse_file_ref(p->sparse[i].file),
-												p->sparse[i].file_offset};
+												p->sparse[i].file_offset, p->sparse[i].anon_host};
 		if (p->sparse[j - 1].end > end) {
 			c64_sparse_file *rf = p->sparse[j - 1].file;
 			uint64_t roff = rf ? p->sparse[j - 1].file_offset + (end - p->sparse[j - 1].start) : 0;
+			uint8_t *ra = p->sparse[j - 1].anon_host
+								? p->sparse[j - 1].anon_host + (end - p->sparse[j - 1].start)
+								: nullptr;
 			parts[count++] = (c64_sparse_extent){end, p->sparse[j - 1].end, p->sparse[j - 1].perm,
-												p->sparse[j - 1].fork_flags, sparse_file_ref(rf), roff};
+												p->sparse[j - 1].fork_flags, sparse_file_ref(rf),
+												roff, ra};
 		}
 	} else
 		return;
-	for (size_t k = i; k < j; ++k)
+	uint64_t ep = sparse_seq_begin(p);
+	for (size_t k = orig_i; k < orig_j; ++k) {
+		if (!transfer_anon && p->sparse[k].anon_host) {
+			uint64_t ov_s = p->sparse[k].start > orig_start ? p->sparse[k].start : orig_start;
+			uint64_t ov_e = p->sparse[k].end < orig_end ? p->sparse[k].end : orig_end;
+			if (ov_e > ov_s)
+				sparse_unmap_anon(p->sparse[k].anon_host + (ov_s - p->sparse[k].start),
+								ov_e - ov_s);
+		}
 		sparse_file_unref(p->sparse[k].file);
+	}
 	memmove(p->sparse + i + count, p->sparse + j, (p->sparse_count - j) * sizeof(*parts));
 	memcpy(p->sparse + i, parts, count * sizeof(*parts));
 	__atomic_store_n(&p->sparse_count, p->sparse_count - (j - i) + count, __ATOMIC_RELEASE);
+	sparse_seq_end(p, ep);
 }
 
 void c64_sparse_edit(c64_process *p, uint64_t start, uint64_t end, bool insert) {
-	sparse_replace_flags(p, start, end, insert, 0, 0, nullptr, 0);
+	sparse_replace_flags(p, start, end, insert, 0, 0, nullptr, 0, nullptr, false);
 }
 
 void c64_sparse_set(c64_process *p, uint64_t start, uint64_t end, uint8_t perm) {
-	sparse_replace_flags(p, start, end, true, perm, 0, nullptr, 0);
+	uint8_t *ah = sparse_alloc_anon(p, start, end, perm);
+	sparse_replace_flags(p, start, end, true, perm, 0, nullptr, 0, ah, false);
+}
+
+void c64_sparse_protect(c64_process *p, uint64_t start, uint64_t end, uint8_t perm) {
+	for (uint64_t cur = start; cur < end;) {
+		size_t i = c64_sparse_next(p, cur);
+		if (i >= p->sparse_count || p->sparse[i].start >= end)
+			break;
+		if (p->sparse[i].start > cur)
+			cur = p->sparse[i].start;
+		c64_sparse_extent ext = p->sparse[i];
+		uint64_t part_end = ext.end < end ? ext.end : end;
+		if (!ext.file && c64_sparse_room(p)) {
+			uint8_t *ah = ext.anon_host ? ext.anon_host + (cur - ext.start)
+										: sparse_alloc_anon(p, cur, part_end, perm);
+			sparse_replace_flags(p, cur, part_end, true, perm, ext.fork_flags, nullptr, 0, ah,
+								ext.anon_host != nullptr);
+		}
+		cur = part_end;
+	}
 }
 
 bool c64_sparse_set_fork_flags(c64_process *p, uint64_t start, uint64_t end, uint8_t set_mask,
@@ -155,8 +258,10 @@ bool c64_sparse_set_fork_flags(c64_process *p, uint64_t start, uint64_t end, uin
 			if (!c64_sparse_room(p))
 				return false;
 			uint64_t foff = ext.file ? ext.file_offset + (cur - ext.start) : 0;
+			uint8_t *ah = ext.anon_host ? ext.anon_host + (cur - ext.start) : nullptr;
 			c64_sparse_file *sf = sparse_file_ref(ext.file);
-			sparse_replace_flags(p, cur, part_end, true, ext.perm, nf, sf, foff);
+			sparse_replace_flags(p, cur, part_end, true, ext.perm, nf, sf, foff, ah,
+								ext.anon_host != nullptr);
 			sparse_file_unref(sf);
 		}
 		cur = part_end;
@@ -175,20 +280,47 @@ bool c64_sparse_set_shared_file(c64_process *p, uint64_t start, uint64_t end, ui
 		return false;
 	}
 	*f = (c64_sparse_file){.fd = dup_fd, .refs = 1};
-	sparse_replace_flags(p, start, end, true, perm, 0, f, file_offset);
+	sparse_replace_flags(p, start, end, true, perm, 0, f, file_offset, nullptr, false);
 	sparse_file_unref(f);
 	return true;
+}
+
+void c64_sparse_madvise_dontneed(c64_process *p, uint64_t start, uint64_t end) {
+#ifdef __linux__
+	for (uint64_t cur = start; cur < end;) {
+		size_t i = c64_sparse_next(p, cur);
+		if (i >= p->sparse_count || p->sparse[i].start >= end)
+			break;
+		if (p->sparse[i].start > cur)
+			cur = p->sparse[i].start;
+		c64_sparse_extent ext = p->sparse[i];
+		uint64_t part_end = ext.end < end ? ext.end : end;
+		if (ext.anon_host)
+			(void)madvise(ext.anon_host + (cur - ext.start), (size_t)(part_end - cur),
+						MADV_DONTNEED);
+		cur = part_end;
+	}
+#else
+	(void)p;
+	(void)start;
+	(void)end;
+#endif
 }
 
 void c64_vm_apply_fork_advice(c64_process *p) {
 	if (!p || !p->vm || !p->vm->has_fork_advice)
 		return;
-	/* Remove MADV_DONTFORK sparse extents first. */
+	/* Remove MADV_DONTFORK sparse extents and wipe MADV_WIPEONFORK backed extents. */
 	for (size_t i = 0; i < p->sparse_count;) {
 		if (p->sparse[i].fork_flags & C64_FORK_DONTFORK) {
 			uint64_t s = p->sparse[i].start, e = p->sparse[i].end;
 			c64_sparse_edit(p, s, e, false);
 		} else {
+#ifdef __linux__
+			if ((p->sparse[i].fork_flags & C64_FORK_WIPEONFORK) && p->sparse[i].anon_host)
+				(void)madvise(p->sparse[i].anon_host, (size_t)(p->sparse[i].end - p->sparse[i].start),
+							MADV_DONTNEED);
+#endif
 			++i;
 		}
 	}
@@ -246,12 +378,19 @@ void c64_vm_apply_fork_advice(c64_process *p) {
 }
 
 void c64_sparse_destroy(c64_process *p) {
-	for (size_t i = 0; i < p->sparse_count; ++i)
-		sparse_file_unref(p->sparse[i].file);
-	free(p->sparse);
-	p->sparse = nullptr;
+	uint64_t ep = sparse_seq_begin(p);
+	c64_sparse_extent *old = p->sparse;
+	size_t old_count = p->sparse_count;
+	__atomic_store_n(&p->sparse, nullptr, __ATOMIC_RELEASE);
 	__atomic_store_n(&p->sparse_count, 0u, __ATOMIC_RELEASE);
 	p->sparse_capacity = 0;
+	sparse_seq_end(p, ep);
+	for (size_t i = 0; i < old_count; ++i) {
+		if (old[i].anon_host)
+			sparse_unmap_anon(old[i].anon_host, old[i].end - old[i].start);
+		sparse_file_unref(old[i].file);
+	}
+	free(old);
 }
 
 static bool access_permitted(uint8_t perm, c64_access access) {
@@ -264,8 +403,8 @@ static bool access_permitted(uint8_t perm, c64_access access) {
 	return (perm & C64_PERM_READ) != 0;
 }
 
-static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ext,
-									uint64_t chunk_start, uint64_t chunk_end) {
+static bool materialize_extent_slice_perm(c64_process *p, const c64_sparse_extent *ext,
+										uint64_t chunk_start, uint64_t chunk_end, uint8_t perm) {
 	uint64_t len = chunk_end - chunk_start;
 	if (!c64_sparse_room(p))
 		return false;
@@ -281,7 +420,7 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 			len = file_end - off;
 			chunk_end = chunk_start + len;
 		}
-		if (c64_vm_map_shared(p->vm, (c64_guest_range){{chunk_start}, {len}}, ext->perm,
+		if (c64_vm_map_shared(p->vm, (c64_guest_range){{chunk_start}, {len}}, perm,
 								ext->file->fd, off, true) != C64_OK)
 			return false;
 		if (ext->fork_flags) {
@@ -292,9 +431,18 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 		c64_sparse_edit(p, chunk_start, chunk_end, false);
 		return true;
 	}
-	if (!c64_backing_fits(p->vm, len, 0) ||
-		c64_exec_map(p->vm, (c64_guest_range){{chunk_start}, {len}}, ext->perm) != C64_OK)
+	bool transferred = false;
+	if (ext->anon_host && !p->vm->remote && chunk_start >= c64_vm_aperture(p->vm)) {
+		uint8_t *chunk_host = ext->anon_host + (chunk_start - ext->start);
+		if (!c64_backing_fits(p->vm, len, 0) ||
+			c64_vm_map_anon_host(p->vm, (c64_guest_range){{chunk_start}, {len}}, perm,
+								chunk_host) != C64_OK)
+			return false;
+		transferred = true;
+	} else if (!c64_backing_fits(p->vm, len, 0) ||
+				c64_exec_map(p->vm, (c64_guest_range){{chunk_start}, {len}}, perm) != C64_OK) {
 		return false;
+	}
 	const c64_vma *vma = c64_vma_at(p, chunk_start);
 	uint64_t mid = vma && vma->mapping_id ? vma->mapping_id : p->vm->mapping_epoch;
 	size_t pos = c64_page_position(p->vm, chunk_start / C64_PAGE_SIZE);
@@ -304,8 +452,103 @@ static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ex
 		pg->dont_fork = (ext->fork_flags & C64_FORK_DONTFORK) != 0;
 		pg->wipe_on_fork = (ext->fork_flags & C64_FORK_WIPEONFORK) != 0;
 	}
-	c64_sparse_edit(p, chunk_start, chunk_end, false);
+	sparse_replace_flags(p, chunk_start, chunk_end, false, 0, 0, nullptr, 0, nullptr, transferred);
 	return true;
+}
+
+static bool materialize_extent_slice(c64_process *p, const c64_sparse_extent *ext,
+									uint64_t chunk_start, uint64_t chunk_end) {
+	return materialize_extent_slice_perm(p, ext, chunk_start, chunk_end, ext->perm);
+}
+
+bool c64_sparse_materialize_slice(c64_process *p, uint64_t start, uint64_t end, uint8_t perm) {
+	size_t i = c64_sparse_next(p, start);
+	if (i >= p->sparse_count || p->sparse[i].start > start || p->sparse[i].end < end)
+		return false;
+	c64_sparse_extent ext = p->sparse[i];
+	return materialize_extent_slice_perm(p, &ext, start, end, perm);
+}
+
+bool c64_sparse_move(c64_process *p, uint64_t old_addr, uint64_t old_size, uint64_t dst,
+					uint64_t new_size, uint8_t perm, uint8_t fork_flags, bool dontunmap) {
+	size_t i = c64_sparse_next(p, old_addr);
+	if (i >= p->sparse_count || p->sparse[i].file || p->sparse[i].start > old_addr ||
+		old_size > p->sparse[i].end - old_addr)
+		return false;
+	c64_sparse_extent ext = p->sparse[i];
+	if (!ext.anon_host) {
+		if (!dontunmap)
+			c64_sparse_edit(p, old_addr, old_addr + old_size, false);
+		c64_sparse_set(p, dst, dst + new_size, perm);
+		if (fork_flags)
+			(void)c64_sparse_set_fork_flags(p, dst, dst + new_size, fork_flags, 0);
+		return true;
+	}
+#ifdef __linux__
+	uint64_t copy_len = old_size < new_size ? old_size : new_size;
+	uint8_t *src_host = ext.anon_host + (old_addr - ext.start);
+	uint64_t ap = c64_vm_aperture(p->vm);
+	if (dst >= ap) {
+		if (!c64_sparse_room(p))
+			return false;
+		if (!dontunmap) {
+			if (old_size > copy_len)
+				sparse_unmap_anon(src_host + copy_len, old_size - copy_len);
+			sparse_replace_flags(p, old_addr, old_addr + old_size, false, 0, 0, nullptr, 0,
+								nullptr, true);
+		} else {
+			uint8_t *fresh = sparse_alloc_anon(p, old_addr, old_addr + old_size, perm);
+			sparse_replace_flags(p, old_addr, old_addr + old_size, true, perm, fork_flags, nullptr,
+								0, fresh, true);
+		}
+		if (!c64_sparse_room(p)) {
+			sparse_unmap_anon(src_host, copy_len);
+			return false;
+		}
+		sparse_replace_flags(p, dst, dst + copy_len, true, perm, fork_flags, nullptr, 0, src_host,
+							false);
+		if (new_size > copy_len) {
+			if (!c64_sparse_room(p))
+				return false;
+			c64_sparse_set(p, dst + copy_len, dst + new_size, perm);
+			if (fork_flags)
+				(void)c64_sparse_set_fork_flags(p, dst + copy_len, dst + new_size, fork_flags, 0);
+		}
+		return true;
+	}
+	c64_sparse_set(p, dst, dst + new_size, perm);
+	if (fork_flags)
+		(void)c64_sparse_set_fork_flags(p, dst, dst + new_size, fork_flags, 0);
+	unsigned char vec[4096];
+	for (uint64_t off = 0; off < copy_len;) {
+		uint64_t chunk_pages = (copy_len - off) / C64_PAGE_SIZE;
+		if (chunk_pages > sizeof(vec))
+			chunk_pages = sizeof(vec);
+		if (mincore(src_host + off, (size_t)(chunk_pages * C64_PAGE_SIZE), vec) != 0)
+			memset(vec, 1, (size_t)chunk_pages);
+		for (uint64_t k = 0; k < chunk_pages; ++k) {
+			if (!(vec[k] & 1u))
+				continue;
+			uint64_t gva = dst + off + k * C64_PAGE_SIZE;
+			if (!c64_sparse_materialize_slice(p, gva, gva + C64_PAGE_SIZE,
+											C64_PERM_READ | C64_PERM_WRITE))
+				return false;
+			c64_page *pg = c64_translate_page(p->vm, gva / C64_PAGE_SIZE);
+			if (pg)
+				memcpy(c64_page_data(p->vm, pg), src_host + off + k * C64_PAGE_SIZE, C64_PAGE_SIZE);
+			if (perm != (C64_PERM_READ | C64_PERM_WRITE))
+				(void)c64_exec_protect(p->vm, (c64_guest_range){{gva}, {C64_PAGE_SIZE}}, perm);
+		}
+		off += chunk_pages * C64_PAGE_SIZE;
+	}
+	if (!dontunmap)
+		c64_sparse_edit(p, old_addr, old_addr + old_size, false);
+	else
+		(void)madvise(src_host, (size_t)old_size, MADV_DONTNEED);
+	return true;
+#else
+	return false;
+#endif
 }
 
 static bool grow_stack_down(c64_process *p, uint64_t page, c64_access access, bool *prot_fault) {

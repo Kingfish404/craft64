@@ -515,4 +515,116 @@ void c64_test_vm(void) {
 			unsetenv("CRAFT64_TEST_WIDE_VA");
 	}
 #endif
+	{
+		c64_test_begin("Sv39 high-VA 1 GiB windows: lifecycle, mprotect re-adoption, dontneed, and JIT execution");
+		c64_vm *hv = nullptr;
+		C64_REQUIRE(c64_vm_create(48, &hv) == C64_OK);
+		c64_direct_open(hv, C64_VA_AUTO);
+		const int64_t *empty_tab = c64_hi_win_empty_table();
+		C64_REQUIRE(empty_tab != nullptr);
+		const uint64_t hi_slot = 40u; /* 40 GiB: above 32 GiB Sv39 aperture, inside 4 TiB hi_win */
+		const uint64_t hi_addr = hi_slot << C64_HI_WIN_SHIFT;
+		const uint64_t hi_size = 2u * C64_PAGE_SIZE;
+		C64_REQUIRE(c64_vm_map_zero_slim(hv, (c64_guest_range){{hi_addr}, {hi_size}},
+										C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+		C64_REQUIRE(c64_vm_write(hv, hi_addr + 64, bytes, sizeof(bytes), nullptr) == C64_OK);
+		uint8_t *w_host = nullptr;
+		const uint8_t *w_perm = nullptr;
+		if (c64_hi_win_lookup_slot(hv, hi_slot, &w_host, &w_perm)) {
+			C64_CHECK(!memcmp(w_host + 64, bytes, sizeof(bytes)));
+			C64_CHECK((w_perm[0] & (C64_PERM_READ | C64_PERM_WRITE)) ==
+					(C64_PERM_READ | C64_PERM_WRITE));
+			/* PROT_NONE -> RW must re-adopt into hi_win and preserve contents. */
+			C64_REQUIRE(c64_vm_protect(hv, (c64_guest_range){{hi_addr}, {hi_size}}, 0) == C64_OK);
+			C64_CHECK(w_perm[0] == 0);
+			C64_REQUIRE(c64_vm_protect(hv, (c64_guest_range){{hi_addr}, {hi_size}},
+									C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+			C64_CHECK((w_perm[0] & (C64_PERM_READ | C64_PERM_WRITE)) ==
+					(C64_PERM_READ | C64_PERM_WRITE));
+			memset(out, 0, sizeof(out));
+			C64_REQUIRE(c64_vm_read(hv, hi_addr + 64, out, sizeof(out), nullptr) == C64_OK);
+			C64_CHECK(!memcmp(out, bytes, sizeof(bytes)));
+			/* PROT_EXEC must reflect C64_PERM_EXEC in win->perm for SMC trapping. */
+			C64_REQUIRE(c64_vm_protect(hv, (c64_guest_range){{hi_addr}, {C64_PAGE_SIZE}},
+									C64_PERM_READ | C64_PERM_EXEC) == C64_OK);
+			C64_CHECK((w_perm[0] & C64_PERM_EXEC) != 0);
+			C64_REQUIRE(c64_vm_protect(hv, (c64_guest_range){{hi_addr}, {C64_PAGE_SIZE}},
+									C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+			/* MADV_DONTNEED zeroes high-VA window pages cleanly. */
+			C64_CHECK(c64_hi_win_madvise_dontneed(hv, (c64_guest_range){{hi_addr}, {C64_PAGE_SIZE}}));
+			C64_REQUIRE(c64_vm_read(hv, hi_addr + 64, out, sizeof(out), nullptr) == C64_OK);
+			uint8_t zero8[8] = {0};
+			C64_CHECK(!memcmp(out, zero8, sizeof(zero8)));
+			/* Unmap clears win->perm. */
+			C64_REQUIRE(c64_vm_unmap(hv, (c64_guest_range){{hi_addr}, {hi_size}}) == C64_OK);
+			C64_CHECK(w_perm[0] == 0);
+		}
+		c64_vm_destroy(hv);
+		/* JIT vs interpreter oracle on high-VA scalar 2-way LRU + NEON ldp/uaddl/uaddw/st1 loop. */
+		if (c64_native_available()) {
+			const uint64_t hi_src = UINT64_C(40) << C64_HI_WIN_SHIFT;
+			const uint64_t hi_dst = UINT64_C(41) << C64_HI_WIN_SHIFT;
+			const uint32_t prog[] = {
+				0xf9400004u, /* ldr x4, [x0] */
+				0xf9000024u, /* str x4, [x1] */
+				0xf9400405u, /* ldr x5, [x0, #8] */
+				0xf9000425u, /* str x5, [x1, #8] */
+				0x2d400400u, /* ldp s0, s1, [x0] */
+				0x2e200020u, /* uaddl v0.8h, v1.8b, v0.8b */
+				0x2d408801u, /* ldp s1, s2, [x0, #8] */
+				0x2e211000u, /* uaddw v0.8h, v0.8h, v1.8b */
+				0x2e221000u, /* uaddw v0.8h, v0.8h, v2.8b */
+				0x2f1e0400u, /* ushr v0.4h, v0.4h, #2 */
+				0x0e001800u, /* uzp1 v0.8b, v0.8b, v0.8b */
+				0x0d9f8040u, /* st1 {v0.s}[0], [x2], #4 */
+				0xd4000001u, /* svc #0 */
+			};
+			c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+			c64_engine *jit = nullptr;
+			C64_REQUIRE(ref);
+			ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+			C64_REQUIRE(c64_vm_map_zero_slim(ref->vm, (c64_guest_range){{hi_src}, {C64_PAGE_SIZE}},
+											C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+			C64_REQUIRE(c64_vm_map_zero_slim(ref->vm, (c64_guest_range){{hi_dst}, {C64_PAGE_SIZE}},
+											C64_PERM_READ | C64_PERM_WRITE) == C64_OK);
+			uint8_t src_bytes[32];
+			for (unsigned i = 0; i < sizeof(src_bytes); ++i)
+				src_bytes[i] = (uint8_t)(i * 11u + 7u);
+			C64_REQUIRE(c64_vm_write(ref->vm, hi_src, src_bytes, sizeof(src_bytes), nullptr) == C64_OK);
+			ref->context.x[0] = hi_src;
+			ref->context.x[1] = hi_dst;
+			ref->context.x[2] = hi_dst + 32;
+			C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+			c64_run_config cfg = c64_run_config_default();
+			cfg.engine = C64_ENGINE_JIT;
+			cfg.va_mode = C64_VA_AUTO;
+			cfg.pretranslate = C64_PRETRANSLATE_OFF;
+			cfg.cache_mode = C64_CACHE_OFF;
+			C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+			/* Run 3 times: pass 0 triggers guard->unguard demotion, passes 1-2 run unguarded hi_win. */
+			for (unsigned pass = 0; pass < 3; ++pass) {
+				ref->context.pc.value = jit->context.pc.value = 0x40000;
+				ref->context.x[0] = jit->context.x[0] = hi_src;
+				ref->context.x[1] = jit->context.x[1] = hi_dst;
+				ref->context.x[2] = jit->context.x[2] = hi_dst + 32;
+				c64_report_view rv = c64_engine_run(ref, (c64_budget){false, 0});
+				c64_report_view jv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jv.kind == C64_EXIT_SYSCALL);
+				C64_CHECK(ref->context.x[4] == jit->context.x[4] &&
+						ref->context.x[5] == jit->context.x[5] &&
+						ref->context.x[2] == jit->context.x[2]);
+				uint8_t rb[48] = {0}, jb[48] = {0};
+				C64_REQUIRE(c64_vm_read(ref->vm, hi_dst, rb, sizeof(rb), nullptr) == C64_OK);
+				C64_REQUIRE(c64_vm_read(jit->vm, hi_dst, jb, sizeof(jb), nullptr) == C64_OK);
+				C64_CHECK(!memcmp(rb, jb, sizeof(rb)));
+			}
+			/* Unmapped hi_win slot must cleanly deliver guest fault via hi_win_trap_base. */
+			jit->context.pc.value = 0x40000;
+			jit->context.x[0] = UINT64_C(42) << C64_HI_WIN_SHIFT;
+			c64_report_view fv = c64_engine_run(jit, (c64_budget){false, 0});
+			C64_CHECK(fv.kind == C64_EXIT_FAULT && fv.pc.value == 0x40000);
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
 }

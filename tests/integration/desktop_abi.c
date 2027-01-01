@@ -1129,7 +1129,19 @@ static void test_darling_abi_compat(void) {
 			memcpy(hi + 4096u + 64u, "HI_INIT_DARLING", 15);
 			hi_va = (uint64_t)(uintptr_t)(hi + 4096u + 64u);
 		}
-		uint64_t msg[3] = {(uint64_t)(uintptr_t)(lo + 128u), hi_va, (uint64_t)(uintptr_t)ro};
+		char *hi_sp = mmap((void *)(uintptr_t)0x00001bbcfc000000ULL, 8u << 20,
+							PROT_READ | PROT_WRITE,
+							MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+		char *hi_ro = mmap((void *)(uintptr_t)0x00001bbcfd000000ULL, 8u << 20, PROT_READ,
+							MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+		uint64_t sp_va = hi_sp != MAP_FAILED ? (uint64_t)(uintptr_t)(hi_sp + 0x1b7414u) : 0;
+		uint64_t sp_prot_va = hi_sp != MAP_FAILED ? (uint64_t)(uintptr_t)(hi_sp + 0x300040u) : 0;
+		uint64_t sp_mad_va = hi_sp != MAP_FAILED ? (uint64_t)(uintptr_t)(hi_sp + 0x400080u) : 0;
+		uint64_t ro_sp_va = hi_ro != MAP_FAILED ? (uint64_t)(uintptr_t)(hi_ro + 0x10000u) : 0;
+		uint64_t msg[7] = {
+			(uint64_t)(uintptr_t)(lo + 128u), hi_va, (uint64_t)(uintptr_t)ro,
+			sp_va, sp_prot_va, sp_mad_va, ro_sp_va,
+		};
 		assert(write(c2p[1], msg, sizeof(msg)) == (ssize_t)sizeof(msg));
 		char go = 0;
 		assert(read(p2c[0], &go, 1) == 1 && (go == 'W' || go == 'S'));
@@ -1137,6 +1149,14 @@ static void test_darling_abi_compat(void) {
 			assert(memcmp(lo + 128u, "LOW_PEER_WRITE!", 15) == 0);
 			if (hi_va)
 				assert(memcmp(hi + 4096u + 64u, "HI_PEER_WRITTEN", 15) == 0);
+			if (sp_va) {
+				assert(memcmp(hi_sp + 0x1b7414u, "SPARSE_HI_PEER!", 15) == 0);
+				assert(mprotect(hi_sp + 0x300000u, 4096u, PROT_READ) == 0);
+				assert(memcmp(hi_sp + 0x300040u, "SPARSE_PROT_OK!", 15) == 0);
+				assert(madvise(hi_sp + 0x400000u, 4096u, MADV_DONTNEED) == 0);
+				char z15[15] = {0};
+				assert(memcmp(hi_sp + 0x400080u, z15, 15) == 0);
+			}
 			assert(mprotect(ro, 4096u, PROT_READ | PROT_WRITE) == 0);
 			ro[0] = 0x42;
 			assert(write(c2p[1], "M", 1) == 1);
@@ -1146,7 +1166,7 @@ static void test_darling_abi_compat(void) {
 	}
 	close(c2p[1]);
 	close(p2c[0]);
-	uint64_t addrs[3] = {0, 0, 0};
+	uint64_t addrs[7] = {0};
 	assert(read(c2p[0], addrs, sizeof(addrs)) == (ssize_t)sizeof(addrs));
 	char rbuf[16] = {0};
 	struct iovec liov = {.iov_base = rbuf, .iov_len = 15};
@@ -1168,6 +1188,35 @@ static void test_darling_abi_compat(void) {
 			assert(memcmp(rbuf, "HI_INIT_DARLING", 15) == 0);
 			wiov.iov_base = (void *)"HI_PEER_WRITTEN";
 			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+		}
+		if (addrs[3]) {
+			char z15[15] = {0};
+			memset(rbuf, 0x5a, sizeof(rbuf));
+			riov.iov_base = (void *)(uintptr_t)addrs[3];
+			assert(syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL) == 15);
+			assert(memcmp(rbuf, z15, 15) == 0);
+			wiov.iov_base = (void *)"SPARSE_HI_PEER!";
+			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+			memset(rbuf, 0, sizeof(rbuf));
+			assert(syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL) == 15);
+			assert(memcmp(rbuf, "SPARSE_HI_PEER!", 15) == 0);
+			riov.iov_base = (void *)(uintptr_t)addrs[4];
+			wiov.iov_base = (void *)"SPARSE_PROT_OK!";
+			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+			riov.iov_base = (void *)(uintptr_t)addrs[5];
+			wiov.iov_base = (void *)"SPARSE_MADV_OK!";
+			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == 15);
+		}
+		if (addrs[6]) {
+			char z15[15] = {0};
+			memset(rbuf, 0x5a, sizeof(rbuf));
+			riov.iov_base = (void *)(uintptr_t)addrs[6];
+			assert(syscall(SYS_process_vm_readv, child, &liov, 1UL, &riov, 1UL, 0UL) == 15);
+			assert(memcmp(rbuf, z15, 15) == 0);
+			errno = 0;
+			wiov.iov_base = (void *)"MUST_FAIL_RO_SP";
+			assert(syscall(SYS_process_vm_writev, child, &wiov, 1UL, &riov, 1UL, 0UL) == -1 &&
+					errno == EFAULT);
 		}
 		/* Verify /proc/<child>/maps and smaps report guest VAs and refresh on lseek(0). */
 		char mpath[64], spath[64];
@@ -1276,6 +1325,61 @@ static void test_darling_abi_compat(void) {
 	close(post_dup);
 	close(sv[1]);
 	close(ep);
+
+	/* SA_NOCLDWAIT on SIGCHLD must prevent zombie accumulation (auto-reap). */
+	pid_t reap_tester = fork();
+	assert(reap_tester >= 0);
+	if (reap_tester == 0) {
+		struct sigaction sa, cur;
+		memset(&sa, 0, sizeof(sa));
+		memset(&cur, 0, sizeof(cur));
+		sa.sa_handler = SIG_DFL;
+		sa.sa_flags = SA_NOCLDWAIT;
+		assert(sigaction(SIGCHLD, &sa, NULL) == 0);
+		assert(sigaction(SIGCHLD, NULL, &cur) == 0 && (cur.sa_flags & SA_NOCLDWAIT) != 0);
+		pid_t gc = fork();
+		assert(gc >= 0);
+		if (gc == 0)
+			_exit(0);
+		int wst = 0;
+		errno = 0;
+		pid_t w = waitpid(gc, &wst, 0);
+		if (prc == 15) {
+			/* Native Linux host (not qemu-riscv64 linux-user, which strips SA_NOCLDWAIT). */
+			assert(w == -1 && errno == ECHILD);
+		} else {
+			assert((w == -1 && errno == ECHILD) || w == gc);
+		}
+		_exit(0);
+	}
+	int rst = 0;
+	assert(waitpid(reap_tester, &rst, 0) == reap_tester && WIFEXITED(rst) && WEXITSTATUS(rst) == 0);
+}
+
+static int check_va_limit(void) {
+	errno = 0;
+	void *hi = mmap((void *)(uintptr_t)0x00001bbcfc000000ULL, 4096u, PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	assert(hi == MAP_FAILED && errno == ENOMEM);
+	errno = 0;
+	void *at_cap = mmap((void *)(uintptr_t)0x0000040000000000ULL, 4096u, PROT_READ | PROT_WRITE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	assert(at_cap == MAP_FAILED && errno == ENOMEM);
+	void *ok_low = mmap((void *)(uintptr_t)0x0000000fffffc000ULL, 4096u, PROT_READ | PROT_WRITE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	assert(ok_low != MAP_FAILED);
+	*(volatile uint32_t *)ok_low = 0x5a5a1234u;
+	assert(*(volatile uint32_t *)ok_low == 0x5a5a1234u);
+	void *ok_mid = mmap((void *)(uintptr_t)0x0000001000000000ULL, 4096u, PROT_READ | PROT_WRITE,
+						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	assert(ok_mid != MAP_FAILED);
+	errno = 0;
+	void *rm = mremap(ok_mid, 4096u, 4096u, MREMAP_MAYMOVE | MREMAP_FIXED,
+					(void *)(uintptr_t)0x0000040000000000ULL);
+	assert(rm == MAP_FAILED && errno == EINVAL);
+	assert(munmap(ok_low, 4096u) == 0);
+	assert(munmap(ok_mid, 4096u) == 0);
+	return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1304,6 +1408,8 @@ int main(int argc, char **argv) {
 		return check_sve_sigframe();
 	if (argc == 2 && !strcmp(argv[1], "check-baseline-caps"))
 		return check_baseline_caps();
+	if (argc == 2 && !strcmp(argv[1], "check-va-limit"))
+		return check_va_limit();
 
 	test_threaded_sparse_sig_syscalls();
 	test_sigbus_past_eof();

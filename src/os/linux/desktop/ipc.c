@@ -325,6 +325,9 @@ static int64_t epoll_call(c64_desktop_call *c, uint64_t nr, int fd, const uint64
 	if (skip_wait) {
 		rc = -EINTR;
 	} else {
+		if ((nr == 22 && ((int)a[3] < 0 || (int)a[3] >= 200)) ||
+			(nr == 441 && (!a[3] || timeout.tv_sec > 0 || timeout.tv_nsec >= 200000000L)))
+			c64_desktop_maybe_trim_idle(p);
 #ifdef SYS_epoll_pwait2
 		if (nr == 441)
 			rc = c64_host_result(syscall(SYS_epoll_pwait2, fd, events, (int)a[2],
@@ -418,6 +421,8 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 						(UINT64_C(1) << (SIGBUS - 1)) | (UINT64_C(3) << 31));
 	}
 	struct timespec zero = {0};
+	if (!skip_wait && !invalid && (!timeaddr || timeout.tv_sec > 0 || timeout.tv_nsec >= 200000000L))
+		c64_desktop_maybe_trim_idle(p);
 	int64_t ret = skip_wait ? -EINTR
 							: c64_host_result(syscall(SYS_ppoll, host, nfds,
 														invalid    ? &zero
