@@ -326,12 +326,7 @@ c64_report_view c64_interp_run(c64_engine *e, uint64_t limit) {
 		uint64_t pc = e->context.pc.value;
 		if (check_entry_thunk) {
 			check_entry_thunk = false;
-			uint64_t bh1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
-			uint64_t bh2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
-			unsigned bt1 = (unsigned)(bh1 & 511u), bt2 = (unsigned)(bh2 & 511u);
-			bool maybe_thunk =
-				((__atomic_load_n(&vm->thunk_bloom[bt1 >> 6], __ATOMIC_RELAXED) >> (bt1 & 63u)) & 1u) &&
-				((__atomic_load_n(&vm->thunk_bloom[bt2 >> 6], __ATOMIC_RELAXED) >> (bt2 & 63u)) & 1u);
+			bool maybe_thunk = c64_vm_thunk_bloom_maybe(vm, pc);
 			bool is_ifunc = false;
 			uint16_t tk = maybe_thunk ? c64_thunk_lookup(th, vm, pc, &is_ifunc) : 0u;
 			if (tk && is_ifunc && th) {
@@ -544,12 +539,7 @@ c64_report_view c64_interp_run_cold_tier(c64_engine *e, unsigned max_steps,
 		uint64_t pc = e->context.pc.value;
 		if (check_entry_thunk) {
 			check_entry_thunk = false;
-			uint64_t bh1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
-			uint64_t bh2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
-			unsigned bt1 = (unsigned)(bh1 & 511u), bt2 = (unsigned)(bh2 & 511u);
-			bool maybe_thunk =
-				((__atomic_load_n(&vm->thunk_bloom[bt1 >> 6], __ATOMIC_RELAXED) >> (bt1 & 63u)) & 1u) &&
-				((__atomic_load_n(&vm->thunk_bloom[bt2 >> 6], __ATOMIC_RELAXED) >> (bt2 & 63u)) & 1u);
+			bool maybe_thunk = c64_vm_thunk_bloom_maybe(vm, pc);
 			bool is_ifunc = false;
 			uint16_t tk = maybe_thunk ? c64_thunk_lookup(th, vm, pc, &is_ifunc) : 0u;
 			if (tk && is_ifunc && retired > 0)

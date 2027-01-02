@@ -304,7 +304,9 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	if (base_step && !skip_tier) {
 		int half_step = base_step >= 2 ? (base_step / 2) : base_step;
 		int fast_step = base_step <= 256 ? (base_step * 4) : base_step;
-		if (r->tier_up_mode == 2u) {
+		if (r->tier_up_mode == 4u) {
+			tier_step = tight_back ? 256 : (hot_edge ? 128 : 32);
+		} else if (r->tier_up_mode == 2u) {
 			tier_step = tight_back ? fast_step : (hot_edge ? base_step : half_step);
 		} else if (r->tier_up_mode == 1u && hot_edge) {
 			tier_step = tight_back ? fast_step : half_step;

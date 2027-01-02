@@ -1509,6 +1509,192 @@ static void strict_align_written_sp_fp_load(void) {
 	C64_CHECK(saw_lhu_6);
 }
 
+static void cmn_adds_adc_fusion(void) {
+	c64_test_begin("CMN/ADDS/SUBS + ADC/SBC/ADCS carry fusion emits compact code and matches interpreter");
+	c64_frozen req = {
+		.key = {.abi = C64_NATIVE_ABI,
+				.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_FAST_STORES | C64_DIRECT_VA |
+						C64_GUARD | C64_SCALAR_ISA,
+				.count = 3,
+				.pc = {0x40000},
+				.mapping_epoch = 1,
+				.generation = 1,
+				.source = {0xab01001fu, /* cmn x0, x1 */
+							0x9a030042u, /* adc x2, x2, x3 */
+							0xeb05009fu}}, /* cmp x4, x5 */
+		.profile = c64_profile_default(),
+	};
+	c64_artifact a = {0};
+	c64_guest_pc succ[2] = {0};
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&req, &a, succ, &sc) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	/* Fused CMN + ADC + CMP must not branch or unpack flags into NZCV. */
+	unsigned branches = 0;
+	for (uint32_t i = 0; i < a.word_count; ++i)
+		branches += (a.words[i] & 127u) == RV_BRANCH;
+	C64_CHECK(branches == 0 && a.word_count <= 24);
+	if (!c64_native_available())
+		return;
+	static const uint32_t progs[][4] = {
+		{0xab01001fu, 0x9a030042u, 0xeb05009fu, 0xd4000001u}, /* cmn + adc + cmp */
+		{0xab010000u, 0x9a030042u, 0xeb05009fu, 0xd4000001u}, /* adds x0,x0,x1 + adc + cmp */
+		{0xeb010000u, 0xda030042u, 0xeb05009fu, 0xd4000001u}, /* subs x0,x0,x1 + sbc + cmp */
+		{0x2b010000u, 0x1a030042u, 0xeb05009fu, 0xd4000001u}, /* adds w0,w0,w1 + adc w + cmp */
+		{0xab010000u, 0xba030042u, 0xeb05009fu, 0xd4000001u}, /* adds + adcs (dead flags) + cmp */
+		{0xab010000u, 0xba030042u, 0xd4000001u, 0xd4000001u}, /* adds + adcs (live flags) */
+	};
+	static const uint64_t vals[] = {
+		0, 1, 0x7fffffffu, 0x80000000u, 0xffffffffu, UINT64_C(0x7fffffffffffffff),
+		UINT64_C(0x8000000000000000), UINT64_MAX};
+	for (unsigned p = 0; p < C64_COUNT(progs); ++p) {
+		unsigned n = p == 5 ? 3u : 4u;
+		for (unsigned ia = 0; ia < C64_COUNT(vals); ++ia) {
+			for (unsigned ib = 0; ib < C64_COUNT(vals); ++ib) {
+				c64_engine *ref = c64_test_chain_program(0x40000, progs[p], n), *jit;
+				C64_REQUIRE(ref);
+				ref->context.x[0] = vals[ia];
+				ref->context.x[1] = vals[ib];
+				ref->context.x[2] = vals[(ia + 3u) % C64_COUNT(vals)];
+				ref->context.x[3] = vals[(ib + 5u) % C64_COUNT(vals)];
+				ref->context.x[4] = vals[ia];
+				ref->context.x[5] = vals[ib];
+				C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
+				compare_runs(ref, jit, 32);
+				C64_CHECK(ref->context.nzcv == jit->context.nzcv);
+				for (unsigned g = 0; g < 6; ++g)
+					C64_CHECK(ref->context.x[g] == jit->context.x[g]);
+				c64_engine_destroy(ref);
+				c64_engine_destroy(jit);
+			}
+		}
+	}
+}
+
+static void cmp_ccmp_select_fusion(void) {
+	c64_test_begin("CMP + CCMP + CSET/CSEL fuses branchlessly for both fallback polarities");
+	static const uint32_t prog[] = {
+		0xeb01007fu, /* cmp x3, x1 */
+		0xfa420080u, /* ccmp x4, x2, #0x0, eq */
+		0x1a9f97e5u, /* cset w5, hi (fb=false) */
+		0x9a898107u, /* csel x7, x8, x9, hi (fb=false) */
+		0xeb01007fu, /* cmp x3, x1 */
+		0xfa419000u, /* ccmp x0, x1, #0x0, ls */
+		0x1a9f87e6u, /* cset w6, ls (fb=true) */
+		0x9a89910au, /* csel x10, x8, x9, ls (fb=true) */
+		0xeb05009fu, /* cmp x4, x5 (kills flags) */
+		0xd4000001u, /* svc #0 */
+	};
+	c64_frozen req = {
+		.key = {.abi = C64_NATIVE_ABI,
+				.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_FAST_STORES | C64_DIRECT_VA |
+						C64_GUARD | C64_SCALAR_ISA,
+				.count = C64_COUNT(prog) - 1u,
+				.pc = {0x40000},
+				.mapping_epoch = 1,
+				.generation = 1},
+		.profile = c64_profile_default(),
+	};
+	memcpy(req.key.source, prog, (C64_COUNT(prog) - 1u) * sizeof(uint32_t));
+	c64_artifact a = {0};
+	c64_guest_pc succ[2] = {0};
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&req, &a, succ, &sc) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	unsigned branches = 0;
+	for (uint32_t i = 0; i < a.word_count; ++i)
+		branches += (a.words[i] & 127u) == RV_BRANCH;
+	C64_CHECK(branches == 0);
+	if (!c64_native_available())
+		return;
+	static const uint64_t vals[] = {0, 1, 7, 42, UINT64_C(0x8000000000000000), UINT64_MAX};
+	for (unsigned i0 = 0; i0 < 3; ++i0) {
+		for (unsigned i1 = 0; i1 < 3; ++i1) {
+			for (unsigned i2 = 0; i2 < 3; ++i2) {
+				c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+				C64_REQUIRE(ref);
+				ref->context.x[0] = vals[i0 * 2u];
+				ref->context.x[1] = vals[2];
+				ref->context.x[2] = vals[3];
+				ref->context.x[3] = vals[i1 * 2u];
+				ref->context.x[4] = vals[i2 * 2u + 1u];
+				ref->context.x[8] = UINT64_C(0x1111222233334444);
+				ref->context.x[9] = UINT64_C(0x5555666677778888);
+				C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
+				compare_runs(ref, jit, 32);
+				C64_CHECK(ref->context.nzcv == jit->context.nzcv);
+				C64_CHECK(ref->context.x[5] == jit->context.x[5]);
+				C64_CHECK(ref->context.x[6] == jit->context.x[6]);
+				C64_CHECK(ref->context.x[7] == jit->context.x[7]);
+				C64_CHECK(ref->context.x[10] == jit->context.x[10]);
+				c64_engine_destroy(ref);
+				c64_engine_destroy(jit);
+			}
+		}
+	}
+}
+
+static void cross_block_add_carry_entry(void) {
+	c64_test_begin("cross-block deferred ADDS carry resolves inline in CSET/CSEL/ADC without RV_RESOLVE_FLAGS");
+	/* Block 1 (0x40000): adds x0, x0, x1; b 0x4000c
+		Block 2 (0x4000c): cset x6, cs; cset x7, cc; csel x8, x2, x3, cs; adc x9, x4, x5; adds x10, x0, x1; svc #0 */
+	static const uint32_t prog[] = {
+		0xab010000u, /* 0x40000: adds x0, x0, x1 */
+		0x14000002u, /* 0x40004: b 0x4000c */
+		0xd503201fu, /* 0x40008: nop */
+		0x9a9f37e6u, /* 0x4000c: cset x6, cs */
+		0x9a9f27e7u, /* 0x40010: cset x7, cc */
+		0x9a832048u, /* 0x40014: csel x8, x2, x3, cs */
+		0x9a050089u, /* 0x40018: adc x9, x4, x5 */
+		0xab01000au, /* 0x4001c: adds x10, x0, x1 */
+		0xd4000001u, /* 0x40020: svc #0 */
+	};
+	/* Verify Block 2 compiles without an unconditional entry JALR to RV_RESOLVE_FLAGS. */
+	c64_frozen req = {
+		.key = {.abi = C64_NATIVE_ABI,
+				.flags = C64_CHAIN | C64_OPEN_BUDGET | C64_FAST_STORES | C64_DIRECT_VA |
+						C64_GUARD | C64_SCALAR_ISA,
+				.count = 5,
+				.pc = {0x4000c},
+				.mapping_epoch = 1,
+				.generation = 1},
+		.profile = c64_profile_default(),
+	};
+	memcpy(req.key.source, prog + 3, 5 * sizeof(uint32_t));
+	c64_artifact a = {0};
+	c64_guest_pc succ[2] = {0};
+	unsigned sc = 0;
+	C64_REQUIRE(c64_jit_compile(&req, &a, succ, &sc) == C64_OK);
+	C64_REQUIRE(c64_artifact_validate(&a) == C64_OK);
+	/* Entry must not emit RV_RESOLVE_FLAGS (-28) in the first 6 words. */
+	for (uint32_t i = 0; i < a.word_count && i < 6u; ++i)
+		C64_CHECK(!((a.words[i] & 127u) == RV_JALR &&
+					((int32_t)a.words[i] >> 20) == RV_RESOLVE_FLAGS));
+	if (!c64_native_available())
+		return;
+	static const uint64_t vals[] = {
+		0, 1, UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000), UINT64_MAX};
+	for (unsigned ia = 0; ia < C64_COUNT(vals); ++ia) {
+		for (unsigned ib = 0; ib < C64_COUNT(vals); ++ib) {
+			c64_engine *ref = c64_test_chain_program(0x40000, prog, C64_COUNT(prog)), *jit;
+			C64_REQUIRE(ref);
+			ref->context.x[0] = vals[ia];
+			ref->context.x[1] = vals[ib];
+			ref->context.x[2] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+			ref->context.x[3] = UINT64_C(0x5555555555555555);
+			ref->context.x[4] = vals[(ia + 2u) % C64_COUNT(vals)];
+			ref->context.x[5] = vals[(ib + 1u) % C64_COUNT(vals)];
+			C64_REQUIRE(clone_jit(ref, &jit, C64_VA_AUTO, C64_PRETRANSLATE_OFF, false));
+			compare_runs(ref, jit, 32);
+			C64_CHECK(ref->context.nzcv == jit->context.nzcv);
+			for (unsigned g = 0; g <= 10u; ++g)
+				C64_CHECK(ref->context.x[g] == jit->context.x[g]);
+			c64_engine_destroy(ref);
+			c64_engine_destroy(jit);
+		}
+	}
+}
+
 void c64_test_rv64(void) {
 	formats();
 	scalar_extensions();
@@ -1532,4 +1718,7 @@ void c64_test_rv64(void) {
 	edge_flags_dead_select_preserves_operands();
 	rvv_vset_vxsat_and_checked_gpr();
 	strict_align_written_sp_fp_load();
+	cmn_adds_adc_fusion();
+	cmp_ccmp_select_fusion();
+	cross_block_add_carry_entry();
 }

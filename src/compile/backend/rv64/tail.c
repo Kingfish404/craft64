@@ -552,14 +552,15 @@ unsigned rv_tail_compare_branch(rv_emitter *e, uint32_t flag_op, c64_condition c
 		return cond == C64_MI ? 4u : 5u;
 	}
 	if (p->tag == C64_IR_FLAGS && !p->mode && p->c && (cond == C64_CS || cond == C64_CC)) {
+		c64_value other = rv_add_carry_operand(e->unit, p);
 		unsigned r = rv_input(e, p->c, R_T0);
-		unsigned l = rv_input(e, p->a, R_T1);
+		unsigned l = rv_input(e, other, R_T1);
 		if (p->type == C64_I32) {
 			if (r && !rv_is_zero32(e, p->c)) {
 				rv_extend(e, R_T0, r, 32, false);
 				r = R_T0;
 			}
-			if (l && !rv_is_zero32(e, p->a)) {
+			if (l && !rv_is_zero32(e, other)) {
 				rv_extend(e, R_T1, l, 32, false);
 				l = R_T1;
 			}

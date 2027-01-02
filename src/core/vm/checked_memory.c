@@ -96,9 +96,32 @@ c64_status c64_vm_probe(c64_vm *vm, uint64_t address, size_t size, c64_access ac
 
 uint8_t *c64_vm_host_ptr_locked(c64_vm *vm, uint64_t address, size_t size, c64_access access) {
 	address = c64_vm_untag(address);
+	if (!vm || !size || size > C64_PAGE_SIZE - address % C64_PAGE_SIZE)
+		return nullptr;
+	if (!vm->remote && vm->direct.mapping && (unsigned)access <= C64_ACCESS_WRITE) {
+		uint64_t ap = c64_vm_aperture(vm);
+		uint8_t req = (uint8_t)(access == C64_ACCESS_FETCH
+									? (C64_PERM_EXEC | C64_PERM_READ)
+									: (access == C64_ACCESS_WRITE ? C64_PERM_WRITE : C64_PERM_READ));
+		uint8_t forbid = (uint8_t)(C64_PERM_MAY_BUS |
+									(access == C64_ACCESS_WRITE ? C64_PERM_EXEC : 0u));
+		if (address < ap && size <= ap - address && vm->direct.permissions) {
+			uint8_t p = vm->direct.permissions[address >> 12];
+			if ((p & (req | forbid)) == req)
+				return (uint8_t *)(vm->direct.bias + address);
+		} else if (address >= ap) {
+			uint64_t slot = address >> C64_HI_WIN_SHIFT;
+			uint8_t *whost = nullptr;
+			const uint8_t *wperm = nullptr;
+			if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+				uint64_t off = address - (slot << C64_HI_WIN_SHIFT);
+				if ((wperm[off >> 12] & (req | forbid)) == req)
+					return whost + off;
+			}
+		}
+	}
 	page_span span;
-	if (!size || size > C64_PAGE_SIZE - address % C64_PAGE_SIZE ||
-		resolve_span(vm, address, size, access, 1, nullptr, &span) != C64_OK)
+	if (resolve_span(vm, address, size, access, 1, nullptr, &span) != C64_OK)
 		return nullptr;
 	c64_page *p = span.single;
 	if (p->may_bus || p->private_file)
@@ -186,6 +209,34 @@ static c64_status read_bytes(c64_vm *vm, uint64_t address, void *out, size_t siz
 			guest_copy_from(out, (const void *)(vm->direct.bias + address), size, threaded);
 			c64_vm_rdunlock(vm);
 			return C64_OK;
+		}
+	} else if (!vm->remote && vm->direct.mapping && size && (unsigned)access <= C64_ACCESS_READ &&
+				c64_is_power_of_two(alignment) && address % alignment == 0 && address >= ap &&
+				size <= UINT64_MAX - address) {
+		uint64_t slot = address >> C64_HI_WIN_SHIFT;
+		if (((address + size - 1u) >> C64_HI_WIN_SHIFT) == slot) {
+			uint8_t *whost = nullptr;
+			const uint8_t *wperm = nullptr;
+			if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+				uint8_t mask = (uint8_t)(access == C64_ACCESS_FETCH
+											? (C64_PERM_EXEC | C64_PERM_READ)
+											: C64_PERM_READ);
+				uint8_t check = (uint8_t)(mask | C64_PERM_MAY_BUS);
+				uint64_t off = address - (slot << C64_HI_WIN_SHIFT);
+				uint64_t first = off >> 12, last = (off + size - 1u) >> 12;
+				bool ok = true;
+				for (uint64_t pg = first; pg <= last; ++pg) {
+					if ((wperm[pg] & check) != mask) {
+						ok = false;
+						break;
+					}
+				}
+				if (ok) {
+					guest_copy_from(out, whost + off, size, threaded);
+					c64_vm_rdunlock(vm);
+					return C64_OK;
+				}
+			}
 		}
 	}
 	page_span span;
@@ -320,20 +371,39 @@ c64_status c64_vm_fetch(c64_vm *vm, uint64_t address, uint32_t *word, c64_fault 
 		gate holds the mapping stable, check the same Direct-VA permissions
 		as read_bytes without the variable-length probe and lock round trip. */
 	const unsigned mask = C64_PERM_READ | C64_PERM_EXEC;
-	if (vm && c64_vm_gate_held && !vm->remote && vm->direct.mapping && vm->direct.permissions &&
-		!(address & 3u) && address < c64_vm_aperture(vm)) {
+	if (vm && c64_vm_gate_held && !vm->remote && vm->direct.mapping && !(address & 3u)) {
+		uint64_t ap = c64_vm_aperture(vm);
 		bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
-		uint8_t perm = threaded
-							? __atomic_load_n(&vm->direct.permissions[address / C64_PAGE_SIZE],
-											__ATOMIC_ACQUIRE)
-							: vm->direct.permissions[address / C64_PAGE_SIZE];
-		if ((perm & mask) == mask) {
-			if (threaded)
-				*word = __atomic_load_n((const uint32_t *)(vm->direct.bias + address),
-										__ATOMIC_RELAXED);
-			else
-				*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
-			return C64_OK;
+		if (address < ap && vm->direct.permissions) {
+			uint8_t perm = threaded
+								? __atomic_load_n(&vm->direct.permissions[address / C64_PAGE_SIZE],
+												__ATOMIC_ACQUIRE)
+								: vm->direct.permissions[address / C64_PAGE_SIZE];
+			if ((perm & (mask | C64_PERM_MAY_BUS)) == mask) {
+				if (threaded)
+					*word = __atomic_load_n((const uint32_t *)(vm->direct.bias + address),
+											__ATOMIC_RELAXED);
+				else
+					*word = c64_load_le32((const uint8_t *)(vm->direct.bias + address));
+				return C64_OK;
+			}
+		} else if (address >= ap) {
+			uint64_t slot = address >> C64_HI_WIN_SHIFT;
+			uint8_t *whost = nullptr;
+			const uint8_t *wperm = nullptr;
+			if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+				uint64_t off = address - (slot << C64_HI_WIN_SHIFT);
+				uint8_t perm = threaded ? __atomic_load_n(&wperm[off >> 12], __ATOMIC_ACQUIRE)
+										: wperm[off >> 12];
+				if ((perm & (mask | C64_PERM_MAY_BUS)) == mask) {
+					if (threaded)
+						*word = __atomic_load_n((const uint32_t *)(const void *)(whost + off),
+												__ATOMIC_RELAXED);
+					else
+						*word = c64_load_le32(whost + off);
+					return C64_OK;
+				}
+			}
 		}
 	}
 	uint8_t bytes[4];

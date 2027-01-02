@@ -341,7 +341,8 @@ static pthread_mutex_t thunk_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline void thunk_bloom_add(c64_vm *vm, uint64_t pc, bool is_ifunc) {
 	uint64_t h1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
 	uint64_t h2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
-	unsigned t1 = (unsigned)(h1 & 511u), t2 = (unsigned)(h2 & 511u);
+	unsigned t1 = (unsigned)(h1 & C64_THUNK_BLOOM_MASK);
+	unsigned t2 = (unsigned)(h2 & C64_THUNK_BLOOM_MASK);
 	__atomic_fetch_or(&vm->thunk_bloom[t1 >> 6], UINT64_C(1) << (t1 & 63u), __ATOMIC_RELEASE);
 	__atomic_fetch_or(&vm->thunk_bloom[t2 >> 6], UINT64_C(1) << (t2 & 63u), __ATOMIC_RELEASE);
 	if (is_ifunc) {
@@ -351,12 +352,27 @@ static inline void thunk_bloom_add(c64_vm *vm, uint64_t pc, bool is_ifunc) {
 	}
 }
 
-static inline bool thunk_bloom_maybe(const c64_vm *vm, uint64_t pc) {
-	uint64_t h1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
-	uint64_t h2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
-	unsigned t1 = (unsigned)(h1 & 511u), t2 = (unsigned)(h2 & 511u);
-	return ((__atomic_load_n(&vm->thunk_bloom[t1 >> 6], __ATOMIC_RELAXED) >> (t1 & 63u)) & 1u) &&
-			((__atomic_load_n(&vm->thunk_bloom[t2 >> 6], __ATOMIC_RELAXED) >> (t2 & 63u)) & 1u);
+static void publish_libc_thunk_snap_locked(c64_vm *vm) {
+	unsigned count = vm->libc_thunk_count;
+	c64_libc_thunk_snap *snap = nullptr;
+	if (count && vm->libc_thunks) {
+		snap = malloc(sizeof(*snap) + (size_t)count * sizeof(snap->slots[0]));
+		if (!snap)
+			return;
+		snap->retired_next = nullptr;
+		snap->count = count;
+		memcpy(snap->slots, vm->libc_thunks, (size_t)count * sizeof(snap->slots[0]));
+	}
+	c64_libc_thunk_snap *old = vm->libc_thunk_snap;
+	__atomic_store_n(&vm->libc_thunk_snap, snap, __ATOMIC_RELEASE);
+	if (old) {
+		if (!__atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE)) {
+			free(old);
+		} else {
+			old->retired_next = vm->libc_thunk_retired;
+			vm->libc_thunk_retired = old;
+		}
+	}
 }
 
 static unsigned slot_lower_bound(const c64_libc_slot *slots, unsigned count, uint64_t pc) {
@@ -392,6 +408,7 @@ static void c64_vm_clone_libc_thunks(const c64_vm *src, c64_vm *dst) {
 			memcpy(dst->thunk_bloom, src->thunk_bloom, sizeof(dst->thunk_bloom));
 			memcpy(dst->ifunc_bloom, src->ifunc_bloom, sizeof(dst->ifunc_bloom));
 			__atomic_store_n(&dst->libc_thunk_count, count, __ATOMIC_RELEASE);
+			publish_libc_thunk_snap_locked(dst);
 		}
 	}
 	pthread_mutex_unlock(&thunk_lock);
@@ -452,6 +469,18 @@ void c64_vm_register_thunk_pc(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_if
 		return;
 	pthread_mutex_lock(&thunk_lock);
 	register_slot(vm, pc, kind, is_ifunc);
+	publish_libc_thunk_snap_locked(vm);
+	pthread_mutex_unlock(&thunk_lock);
+}
+
+void c64_vm_register_thunk_batch(c64_vm *vm, const c64_libc_slot *slots, size_t count) {
+	if (!vm || !slots || !count)
+		return;
+	pthread_mutex_lock(&thunk_lock);
+	for (size_t i = 0; i < count; ++i)
+		if (slots[i].pc && slots[i].kind)
+			register_slot(vm, slots[i].pc, slots[i].kind, slots[i].is_ifunc);
+	publish_libc_thunk_snap_locked(vm);
 	pthread_mutex_unlock(&thunk_lock);
 }
 
@@ -617,6 +646,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 					if (pc >= map_addr && pc < map_addr + map_size)
 						register_slot(vm, pc, ce->syms[si].kind, ce->syms[si].is_ifunc);
 				}
+				publish_libc_thunk_snap_locked(vm);
 				pthread_mutex_unlock(&thunk_lock);
 				return;
 			}
@@ -789,6 +819,7 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 				libc_elf_cache[libc_elf_cache_next & (ELF_CACHE_CAP - 1u)] = cached;
 				++libc_elf_cache_next;
 			}
+			publish_libc_thunk_snap_locked(vm);
 			pthread_mutex_unlock(&thunk_lock);
 		} else {
 			(void)c64_host_thunk_register_elf(vm, soname, load_bias, map_addr, map_size, symbuf,
@@ -845,6 +876,7 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 			for (unsigned si = 0; si < ce->count; ++si)
 				register_slot(vm, load_bias + ce->syms[si].st_value, ce->syms[si].kind,
 							ce->syms[si].is_ifunc);
+			publish_libc_thunk_snap_locked(vm);
 			pthread_mutex_unlock(&thunk_lock);
 			return;
 		}
@@ -987,6 +1019,7 @@ void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, ui
 		libc_mem_cache[libc_mem_cache_next & 3u] = cached;
 		++libc_mem_cache_next;
 	}
+	publish_libc_thunk_snap_locked(vm);
 	pthread_mutex_unlock(&thunk_lock);
 }
 
@@ -1006,31 +1039,25 @@ void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size) {
 	}
 	__atomic_store_n(&vm->pending_ifuncs, ifuncs, __ATOMIC_RELEASE);
 	__atomic_store_n(&vm->libc_thunk_count, dst, __ATOMIC_RELEASE);
+	publish_libc_thunk_snap_locked(vm);
 	pthread_mutex_unlock(&thunk_lock);
 }
 
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc) {
 	if (is_ifunc)
 		*is_ifunc = false;
-	if (!vm || !thunk_bloom_maybe(vm, pc))
+	if (!vm || !c64_vm_thunk_bloom_maybe(vm, pc))
 		return C64_LIBC_NONE;
-	unsigned count = __atomic_load_n(&vm->libc_thunk_count, __ATOMIC_ACQUIRE);
-	if (!count)
+	const c64_libc_thunk_snap *snap = __atomic_load_n(&vm->libc_thunk_snap, __ATOMIC_ACQUIRE);
+	if (!snap || !snap->count)
 		return C64_LIBC_NONE;
-	bool threaded = __atomic_load_n(&vm->threaded, __ATOMIC_ACQUIRE);
-	if (threaded) {
-		pthread_mutex_lock(&thunk_lock);
-		count = vm->libc_thunk_count;
-	}
 	uint16_t result = C64_LIBC_NONE;
-	unsigned pos = slot_lower_bound(vm->libc_thunks, count, pc);
-	if (pos < count && vm->libc_thunks[pos].pc == pc) {
+	unsigned pos = slot_lower_bound(snap->slots, snap->count, pc);
+	if (pos < snap->count && snap->slots[pos].pc == pc) {
 		if (is_ifunc)
-			*is_ifunc = vm->libc_thunks[pos].is_ifunc;
-		result = vm->libc_thunks[pos].kind;
+			*is_ifunc = snap->slots[pos].is_ifunc;
+		result = snap->slots[pos].kind;
 	}
-	if (threaded)
-		pthread_mutex_unlock(&thunk_lock);
 	if (result >= C64_LIBC_MALLOC && result <= C64_LIBC_OP_NEW_NOTHROW &&
 		__atomic_load_n(&vm->custom_malloc, __ATOMIC_ACQUIRE) &&
 		!__atomic_load_n(&vm->gmalloc, __ATOMIC_ACQUIRE))
@@ -1044,19 +1071,24 @@ void c64_vm_resolve_libc_ifunc(c64_vm *vm, uint64_t resolver_pc, uint64_t impl_p
 	pthread_mutex_lock(&thunk_lock);
 	uint16_t kind = C64_LIBC_NONE;
 	unsigned pos = slot_lower_bound(vm->libc_thunks, vm->libc_thunk_count, resolver_pc);
+	bool changed = false;
 	if (pos < vm->libc_thunk_count && vm->libc_thunks[pos].pc == resolver_pc &&
 		vm->libc_thunks[pos].is_ifunc) {
 		kind = vm->libc_thunks[pos].kind;
 		vm->libc_thunks[pos].is_ifunc = false;
 		vm->libc_thunks[pos].kind = C64_LIBC_NONE;
 		__atomic_fetch_sub(&vm->pending_ifuncs, 1, __ATOMIC_RELEASE);
+		changed = true;
 	}
 	if (kind && impl_pc && impl_pc != resolver_pc) {
 		register_slot(vm, impl_pc, kind, false);
+		changed = true;
 		c64_page *ip = c64_translate_page(vm, impl_pc / C64_PAGE_SIZE);
 		if (ip && __atomic_load_n(&ip->translated, __ATOMIC_ACQUIRE))
 			c64_vm_bump_code_epoch(vm, impl_pc / C64_PAGE_SIZE, impl_pc / C64_PAGE_SIZE);
 	}
+	if (changed)
+		publish_libc_thunk_snap_locked(vm);
 	pthread_mutex_unlock(&thunk_lock);
 }
 

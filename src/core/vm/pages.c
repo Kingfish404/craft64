@@ -338,6 +338,12 @@ void c64_vm_destroy(c64_vm *vm) {
 	free(vm->pages);
 	free(vm->shared_index);
 	free(vm->libc_thunks);
+	free(vm->libc_thunk_snap);
+	for (c64_libc_thunk_snap *rs = vm->libc_thunk_retired; rs;) {
+		c64_libc_thunk_snap *next = rs->retired_next;
+		free(rs);
+		rs = next;
+	}
 	pthread_rwlock_destroy(&vm->lock);
 	free(vm);
 }

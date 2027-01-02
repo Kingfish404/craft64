@@ -155,6 +155,58 @@ bool c64_shared_arena_maybe_has_range(const c64_shared_arena *sa, uint64_t first
 	return true;
 }
 
+static inline size_t shared_arena_hash_slot(uint64_t key_2m) {
+	return (size_t)((key_2m * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - C64_SHARED_ARENA_HASH_BITS));
+}
+
+static void shared_arena_hash_insert_locked(c64_shared_rx *srx, uint64_t key_2m, size_t idx)
+	C64_REQUIRES(srx->lock) {
+	uint64_t val = (key_2m << 16) | (uint64_t)(idx + 1u);
+	size_t pos = shared_arena_hash_slot(key_2m);
+	for (unsigned step = 0; step < C64_SHARED_ARENA_HASH_PROBES; ++step) {
+		size_t slot = (pos + step) & C64_SHARED_ARENA_HASH_MASK;
+		uint64_t cur = __atomic_load_n(&srx->arena_hash[slot], __ATOMIC_RELAXED);
+		if (cur == val)
+			return;
+		if (!cur) {
+			__atomic_store_n(&srx->arena_hash[slot], val, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+	__atomic_store_n(&srx->arena_hash_overflow, true, __ATOMIC_RELEASE);
+}
+
+static const c64_shared_arena *shared_find_arena_for_pc(const c64_shared_rx *srx, uintptr_t pc) {
+	uint64_t key_2m = (uint64_t)pc >> 21;
+	size_t pos = shared_arena_hash_slot(key_2m);
+	bool exhausted = true;
+	for (unsigned step = 0; step < C64_SHARED_ARENA_HASH_PROBES; ++step) {
+		size_t slot = (pos + step) & C64_SHARED_ARENA_HASH_MASK;
+		uint64_t ent = __atomic_load_n(&srx->arena_hash[slot], __ATOMIC_ACQUIRE);
+		if (!ent) {
+			exhausted = false;
+			break;
+		}
+		if ((ent >> 16) == key_2m) {
+			size_t idx = (size_t)((ent & 0xffffu) - 1u);
+			if (idx < C64_SHARED_ARENA_MAX) {
+				const c64_shared_arena *sa = __atomic_load_n(&srx->arenas[idx], __ATOMIC_ACQUIRE);
+				if (sa && pc >= sa->rx_start && pc < sa->rx_limit)
+					return sa;
+			}
+		}
+	}
+	if (!exhausted && !__atomic_load_n(&srx->arena_hash_overflow, __ATOMIC_ACQUIRE))
+		return nullptr;
+	size_t na = __atomic_load_n(&srx->arena_count, __ATOMIC_ACQUIRE);
+	for (size_t i = 0; i < na; ++i) {
+		const c64_shared_arena *sa = __atomic_load_n(&srx->arenas[i], __ATOMIC_ACQUIRE);
+		if (sa && pc >= sa->rx_start && pc < sa->rx_limit)
+			return sa;
+	}
+	return nullptr;
+}
+
 static c64_shared_arena *shared_new_arena(c64_shared_rx *srx, bool is_hot) C64_REQUIRES(srx->lock) {
 	size_t idx = __atomic_load_n(&srx->arena_count, __ATOMIC_RELAXED);
 	if (idx >= C64_SHARED_ARENA_MAX)
@@ -196,6 +248,11 @@ static c64_shared_arena *shared_new_arena(c64_shared_rx *srx, bool is_hot) C64_R
 	sa->low_min_page = UINT64_MAX;
 	sa->hi_min_page = UINT64_MAX;
 	__atomic_store_n(&srx->arenas[idx], sa, __ATOMIC_RELEASE);
+	uint64_t k0 = (uint64_t)sa->rx_start >> 21;
+	uint64_t k1 = (uint64_t)(sa->rx_limit - 1u) >> 21;
+	shared_arena_hash_insert_locked(srx, k0, idx);
+	if (k1 != k0)
+		shared_arena_hash_insert_locked(srx, k1, idx);
 	__atomic_store_n(&srx->arena_count, idx + 1u, __ATOMIC_RELEASE);
 	srx->total_bytes += C64_SHARED_LINK_BYTES + C64_SHARED_CODE_BYTES;
 	return sa;
@@ -560,39 +617,29 @@ void c64_shared_rx_release(c64_shared_rx *srx) {
 const c64_fault_map *c64_shared_rx_fault_map(const c64_shared_rx *srx, uintptr_t pc) {
 	if (!srx || pc == UINTPTR_MAX)
 		return nullptr;
-	size_t na = __atomic_load_n(&srx->arena_count, __ATOMIC_ACQUIRE);
-	for (size_t i = 0; i < na; ++i) {
-		const c64_shared_arena *sa = __atomic_load_n(&srx->arenas[i], __ATOMIC_ACQUIRE);
-		if (!sa || pc < sa->rx_start || pc >= sa->rx_limit)
-			continue;
-		size_t nb = __atomic_load_n(&sa->block_count, __ATOMIC_ACQUIRE);
-		size_t lo = 0, hi = nb;
-		while (lo < hi) {
-			size_t mid = lo + (hi - lo) / 2;
-			const c64_shared_block *sb = __atomic_load_n(&sa->blocks[mid], __ATOMIC_ACQUIRE);
-			if ((uintptr_t)sb->rx.base <= pc)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-		if (!lo)
-			return nullptr;
-		const c64_shared_block *sb = __atomic_load_n(&sa->blocks[lo - 1], __ATOMIC_ACQUIRE);
-		return pc - (uintptr_t)sb->rx.base < sb->rx.size ? &sb->faults : nullptr;
+	const c64_shared_arena *sa = shared_find_arena_for_pc(srx, pc);
+	if (!sa)
+		return nullptr;
+	size_t nb = __atomic_load_n(&sa->block_count, __ATOMIC_ACQUIRE);
+	size_t lo = 0, hi = nb;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		const c64_shared_block *sb = __atomic_load_n(&sa->blocks[mid], __ATOMIC_ACQUIRE);
+		if ((uintptr_t)sb->rx.base <= pc)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
-	return nullptr;
+	if (!lo)
+		return nullptr;
+	const c64_shared_block *sb = __atomic_load_n(&sa->blocks[lo - 1], __ATOMIC_ACQUIRE);
+	return pc - (uintptr_t)sb->rx.base < sb->rx.size ? &sb->faults : nullptr;
 }
 
 bool c64_shared_rx_contains(const c64_shared_rx *srx, uintptr_t pc) {
 	if (!srx)
 		return false;
-	size_t na = __atomic_load_n(&srx->arena_count, __ATOMIC_ACQUIRE);
-	for (size_t i = 0; i < na; ++i) {
-		const c64_shared_arena *sa = __atomic_load_n(&srx->arenas[i], __ATOMIC_ACQUIRE);
-		if (sa && pc >= sa->rx_start && pc < sa->rx_limit)
-			return true;
-	}
-	return false;
+	return shared_find_arena_for_pc(srx, pc) != nullptr;
 }
 
 bool c64_shared_rx_eligible(const c64_engine *e, const c64_frozen *r, const c64_artifact *a) {
@@ -695,7 +742,7 @@ c64_status c64_shared_rx_publish(c64_engine *e, const c64_frozen *r, const c64_a
 		page2_gen = c64_vm_page_generation(e->vm, p2_addr);
 	}
 
-	bool use_rvc = rv_rvc_enabled();
+	bool use_rvc = !a->is_baseline && rv_rvc_enabled();
 	size_t smark = 0;
 	uint16_t *comp = nullptr, *off_map = nullptr;
 	if (use_rvc) {

@@ -1410,6 +1410,8 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 		}
 	}
 	bool any = false;
+	c64_libc_slot *batch = nullptr;
+	size_t batch_n = 0, batch_cap = 0;
 	for (uint64_t off = 0; off + sym_ent <= sym_sz; off += sym_ent) {
 		const uint8_t *s = symbuf + off;
 		uint32_t st_name = rd32_ht(s);
@@ -1439,13 +1441,24 @@ bool c64_host_thunk_register_elf(c64_vm *vm, const char *soname, uint64_t load_b
 				uint16_t id = alloc_host_slot(
 					hsym, &lib->syms[i], !obs && desc_is_leaf_host(&lib->syms[i], from_cpu), gate);
 				if (id) {
-					c64_vm_register_thunk_pc(vm, pc, id, type == 10u);
+					if (batch_n == batch_cap) {
+						size_t ncap = batch_cap ? batch_cap * 2u : 64u;
+						c64_libc_slot *nb = realloc(batch, ncap * sizeof(*nb));
+						if (nb) { batch = nb; batch_cap = ncap; }
+					}
+					if (batch_n < batch_cap)
+						batch[batch_n++] = (c64_libc_slot){.pc = pc, .kind = id, .is_ifunc = type == 10u};
+					else
+						c64_vm_register_thunk_pc(vm, pc, id, type == 10u);
 					any = true;
 				}
 				break;
 			}
 		}
 	}
+	if (batch_n)
+		c64_vm_register_thunk_batch(vm, batch, batch_n);
+	free(batch);
 	return any;
 }
 

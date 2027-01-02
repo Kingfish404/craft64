@@ -169,23 +169,46 @@ static c64_exit_kind atomic_threaded(c64_exec_state *e, const c64_helper *h, uin
 		return C64_EXIT_BLOCK;
 	}
 	c64_vm_rdlock(vm);
-	c64_status st = c64_vm_probe_locked(vm, addr, size, access, align, fault);
-	if (st != C64_OK) {
-		c64_vm_rdunlock(vm);
-		return C64_EXIT_FAULT;
+	uint8_t *host = nullptr;
+	c64_page *page = nullptr;
+	if (!vm->remote && vm->direct.mapping && (addr % align) == 0 &&
+		(load || !vm->has_aliased)) {
+		uint64_t ap = c64_vm_aperture(vm);
+		uint8_t req = (uint8_t)(load ? C64_PERM_READ : C64_PERM_WRITE);
+		uint8_t check = (uint8_t)(req | C64_PERM_MAY_BUS | (load ? 0u : C64_PERM_EXEC));
+		if (addr < ap && size <= ap - addr && vm->direct.permissions) {
+			if ((vm->direct.permissions[addr >> 12] & check) == req)
+				host = (uint8_t *)(vm->direct.bias + addr);
+		} else if (addr >= ap && !e->on_hi_tlb_fill) {
+			uint64_t slot = addr >> C64_HI_WIN_SHIFT;
+			uint8_t *whost = nullptr;
+			const uint8_t *wperm = nullptr;
+			if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+				uint64_t off = addr - (slot << C64_HI_WIN_SHIFT);
+				if ((wperm[off >> 12] & check) == req)
+					host = whost + off;
+			}
+		}
 	}
-	c64_page *page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
-	if (!load && !c64_page_materialize(vm, page)) {
-		c64_vm_rdunlock(vm);
-		return c64_memory_exit(C64_ERR_NOMEM);
+	if (!host) {
+		c64_status st = c64_vm_probe_locked(vm, addr, size, access, align, fault);
+		if (st != C64_OK) {
+			c64_vm_rdunlock(vm);
+			return C64_EXIT_FAULT;
+		}
+		page = c64_translate_page(vm, addr / C64_PAGE_SIZE);
+		if (!load && !c64_page_materialize(vm, page)) {
+			c64_vm_rdunlock(vm);
+			return c64_memory_exit(C64_ERR_NOMEM);
+		}
+		if (!c64_vm_probe_bus_locked(vm, page, addr, size, access, fault)) {
+			c64_vm_rdunlock(vm);
+			return C64_EXIT_FAULT;
+		}
+		if (addr >= c64_vm_aperture(vm) && e->on_hi_tlb_fill)
+			e->on_hi_tlb_fill(e->hook_opaque, page, true);
+		host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 	}
-	if (!c64_vm_probe_bus_locked(vm, page, addr, size, access, fault)) {
-		c64_vm_rdunlock(vm);
-		return C64_EXIT_FAULT;
-	}
-	if (addr >= c64_vm_aperture(vm) && e->on_hi_tlb_fill)
-		e->on_hi_tlb_fill(e->hook_opaque, page, true);
-	uint8_t *host = c64_page_data(vm, page) + addr % C64_PAGE_SIZE;
 	uint64_t old = 0;
 	bool ok = true;
 	switch (size) {
@@ -208,7 +231,7 @@ static c64_exit_kind atomic_threaded(c64_exec_state *e, const c64_helper *h, uin
 		bool stored = ok && (h->id != C64_H_CAS || old == (rs & c64_low_mask(8 * size)));
 		/* Only code pages and multiply mapped file pages have observers of
 			their version: translations and alias rings. */
-		if (stored && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page))) {
+		if (stored && page && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page))) {
 			c64_vm_mutated(vm);
 			c64_vm_publish_write(vm, page, __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED));
 		}
@@ -267,7 +290,7 @@ static c64_exit_kind casp_exec(c64_exec_state *e, const c64_helper *h, uint64_t 
 			}
 			pthread_mutex_unlock(&casp128_lock);
 		}
-		if (stored && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page))) {
+		if (stored && page && ((page->permissions & C64_PERM_EXEC) || c64_page_aliased(page))) {
 			c64_vm_mutated(vm);
 			c64_vm_publish_write(vm, page, __atomic_load_n(&vm->mutation, __ATOMIC_RELAXED));
 		}

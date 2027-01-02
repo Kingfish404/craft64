@@ -8,7 +8,7 @@
 
 #if C64_NATIVE
 enum {
-	C64_SHARED_ARENA_MAX = 384,
+	C64_SHARED_ARENA_MAX = 512,
 	C64_SHARED_ARENA_MAX_BLOCKS = 16384,
 	C64_SHARED_PC_BITS = 18,
 	C64_SHARED_PC_BUCKETS = 1u << C64_SHARED_PC_BITS,
@@ -20,7 +20,11 @@ enum {
 	C64_SHARED_LINK_BYTES = 512u << 10,
 	C64_SHARED_CODE_BYTES = 2048u << 10,
 	C64_SHARED_ISLAND_CACHE = 64,
-	C64_SHARED_DEFER_CAP = 128
+	C64_SHARED_DEFER_CAP = 128,
+	C64_SHARED_ARENA_HASH_BITS = 12,
+	C64_SHARED_ARENA_HASH_SIZE = 1u << C64_SHARED_ARENA_HASH_BITS,
+	C64_SHARED_ARENA_HASH_MASK = C64_SHARED_ARENA_HASH_SIZE - 1u,
+	C64_SHARED_ARENA_HASH_PROBES = 32
 };
 
 typedef struct c64_shared_block {
@@ -78,6 +82,8 @@ struct c64_shared_rx {
 	uint64_t inval_epoch;
 	size_t arena_count;
 	c64_shared_arena *arenas[C64_SHARED_ARENA_MAX];
+	uint64_t arena_hash[C64_SHARED_ARENA_HASH_SIZE];
+	bool arena_hash_overflow;
 	c64_shared_arena *active_arena C64_MEMBER_GUARDED_BY(lock);
 	c64_shared_arena *hot_arena C64_MEMBER_GUARDED_BY(lock);
 	c64_shared_block **pc_buckets C64_MEMBER_PT_GUARDED_BY(lock);

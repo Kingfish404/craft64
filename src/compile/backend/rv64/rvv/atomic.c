@@ -39,16 +39,89 @@ static void atomic_stamp_write(rv_emitter *e, bool skip_gen) {
 		rv_addi(e, R_T4, R_T4, 1);
 }
 
+static bool adcs_flags_dead(const rv_emitter *e, unsigned origin) {
+	if (!e->chain)
+		return false;
+	const c64_ir *u = e->unit;
+	uint32_t scanned = origin + 1;
+	for (uint32_t j = 0; j < u->count; ++j) {
+		const c64_ir_op *q = &u->ops[j];
+		if (q->origin <= origin)
+			continue;
+		while (scanned < q->origin) {
+			if (u->origins[scanned].opcode == C64_OP_SIMD) {
+				c64_helper sh;
+				if (!rv_origin_classify(e, scanned, &sh) || sh.count ||
+					sh.id == C64_H_ISB || rv_atomic_form(&sh, e->art->key.flags) ||
+					(sh.effects.read_state & (C64_H_NZCV | C64_H_FPCR | C64_H_MEM)) ||
+					(sh.effects.write_state & C64_H_MEM))
+					return false;
+				if (sh.effects.write_state & C64_H_NZCV)
+					return true;
+			}
+			++scanned;
+		}
+		if (q->tag == C64_IR_FLAGS || q->tag == C64_IR_LOGIC_FLAGS)
+			return true;
+		if (q->tag == C64_IR_COND_FLAGS || q->tag == C64_IR_SELECT ||
+			q->tag == C64_IR_SIDE_EXIT || q->tag == C64_IR_LOAD || q->tag == C64_IR_STORE)
+			return false;
+	}
+	while (scanned < u->instructions) {
+		if (u->origins[scanned].opcode == C64_OP_SIMD) {
+			c64_helper sh;
+			if (!rv_origin_classify(e, scanned, &sh) || sh.count ||
+				sh.id == C64_H_ISB || rv_atomic_form(&sh, e->art->key.flags) ||
+				(sh.effects.read_state & (C64_H_NZCV | C64_H_FPCR | C64_H_MEM)) ||
+				(sh.effects.write_state & C64_H_MEM))
+				return false;
+			if (sh.effects.write_state & C64_H_NZCV)
+				return true;
+		}
+		++scanned;
+	}
+	return false;
+}
+
 static bool atomic_emit_sys_barrier(rv_emitter *e, const c64_helper *h, unsigned i) {
 	if (h->id == C64_H_HINT || h->id == C64_H_PRFUM || h->id == C64_H_PRFM_REG)
 		return true;
 	if (h->id == C64_H_ADC || h->id == C64_H_ADCS || h->id == C64_H_SBC || h->id == C64_H_SBCS) {
 		bool wide = (h->word >> 31) != 0;
 		bool sub = h->id == C64_H_SBC || h->id == C64_H_SBCS;
-		bool set = h->id == C64_H_ADCS || h->id == C64_H_SBCS;
-		if (e->incoming_compare)
-			rv_vector_flush(e);
-		rv_predicate(e, C64_CS);
+		bool set = (h->id == C64_H_ADCS || h->id == C64_H_SBCS) && !adcs_flags_dead(e, i);
+		if (e->simd_flag[i] > 0) {
+			rv_compare_predicate(e, &e->unit->ops[e->simd_flag[i] - 1], C64_CS);
+		} else {
+			if (e->incoming_compare && !e->chain)
+				rv_vector_flush(e);
+			rv_predicate(e, C64_CS);
+		}
+		if (!set) {
+			unsigned cin = rv_bool(e);
+			if (cin == R_A0) {
+				rv_move(e, R_A2, cin);
+				cin = R_A2;
+			}
+			unsigned a = rv_v_gpr(e, h->rn, R_T0, false);
+			unsigned b = rv_v_gpr(e, h->rm, R_T1, false);
+			if (sub) {
+				rv_put(e, rv_i(RV_IMM, R_T1, 4, b, -1));
+				b = R_T1;
+			}
+			unsigned dst = (h->rd < 31 && e->art->host[h->rd]) ? e->art->host[h->rd] : R_A3;
+			if (wide) {
+				rv_alu(e, R_A0, 0, a, b, 0);
+				rv_alu(e, dst, 0, R_A0, cin, 0);
+			} else {
+				rv_put(e, rv_r(RV_OPW, R_A0, 0, a, b, 0));
+				rv_put(e, rv_r(RV_OPW, R_A0, 0, R_A0, cin, 0));
+				rv_extend(e, dst, R_A0, 32, false);
+			}
+			if (h->rd < 31 && !e->art->host[h->rd])
+				rv_v_write_gpr(e, h->rd, dst);
+			return true;
+		}
 		rv_move(e, R_A2, rv_bool(e));
 		unsigned a = rv_v_gpr(e, h->rn, R_T0, false);
 		rv_move(e, R_T0, a);
@@ -66,35 +139,33 @@ static bool atomic_emit_sys_barrier(rv_emitter *e, const c64_helper *h, unsigned
 			rv_move(e, R_A3, R_A1);
 		else
 			rv_extend(e, R_A3, R_A1, 32, false);
-		if (set) {
-			unsigned top = wide ? 63u : 31u;
-			if (wide) {
-				rv_alu(e, R_T2, 3, R_A0, R_T0, 0); /* ab < a */
-				rv_alu(e, R_A2, 3, R_A1, R_A0, 0); /* sum < ab */
-				rv_alu(e, R_T2, 6, R_T2, R_A2, 0); /* carry */
-			} else {
-				rv_shift_i(e, R_T2, R_A1, 32, C64_SHIFT_LSR);
-			}
-			rv_alu(e, R_A0, 4, R_T0, R_T1, 0); /* a ^ b */
-			rv_put(e, rv_i(RV_IMM, R_A0, 4, R_A0, -1)); /* ~(a ^ b) */
-			rv_alu(e, R_T0, 4, R_T0, R_A3, 0); /* a ^ res */
-			rv_alu(e, R_A0, 7, R_A0, R_T0, 0);
-			rv_shift_i(e, R_A0, R_A0, top, C64_SHIFT_LSR);
-			rv_put(e, rv_i(RV_IMM, R_A0, 7, R_A0, 1));
-			rv_shift_i(e, R_A0, R_A0, 28, C64_SHIFT_LSL); /* V */
-			rv_shift_i(e, R_T2, R_T2, 29, C64_SHIFT_LSL); /* C */
-			rv_alu(e, R_A0, 6, R_A0, R_T2, 0);
-			rv_shift_i(e, R_T0, R_A3, top, C64_SHIFT_LSR);
-			rv_shift_i(e, R_T0, R_T0, 31, C64_SHIFT_LSL); /* N */
-			rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
-			rv_put(e, rv_i(RV_IMM, R_T0, 3, R_A3, 1)); /* Z */
-			rv_shift_i(e, R_T0, R_T0, 30, C64_SHIFT_LSL);
-			rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
-			rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, offsetof(c64_guest_context, nzcv)));
-			rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
-			rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
-			e->incoming_compare = false;
+		unsigned top = wide ? 63u : 31u;
+		if (wide) {
+			rv_alu(e, R_T2, 3, R_A0, R_T0, 0); /* ab < a */
+			rv_alu(e, R_A2, 3, R_A1, R_A0, 0); /* sum < ab */
+			rv_alu(e, R_T2, 6, R_T2, R_A2, 0); /* carry */
+		} else {
+			rv_shift_i(e, R_T2, R_A1, 32, C64_SHIFT_LSR);
 		}
+		rv_alu(e, R_A0, 4, R_T0, R_T1, 0); /* a ^ b */
+		rv_put(e, rv_i(RV_IMM, R_A0, 4, R_A0, -1)); /* ~(a ^ b) */
+		rv_alu(e, R_T0, 4, R_T0, R_A3, 0); /* a ^ res */
+		rv_alu(e, R_A0, 7, R_A0, R_T0, 0);
+		rv_shift_i(e, R_A0, R_A0, top, C64_SHIFT_LSR);
+		rv_put(e, rv_i(RV_IMM, R_A0, 7, R_A0, 1));
+		rv_shift_i(e, R_A0, R_A0, 28, C64_SHIFT_LSL); /* V */
+		rv_shift_i(e, R_T2, R_T2, 29, C64_SHIFT_LSL); /* C */
+		rv_alu(e, R_A0, 6, R_A0, R_T2, 0);
+		rv_shift_i(e, R_T0, R_A3, top, C64_SHIFT_LSR);
+		rv_shift_i(e, R_T0, R_T0, 31, C64_SHIFT_LSL); /* N */
+		rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
+		rv_put(e, rv_i(RV_IMM, R_T0, 3, R_A3, 1)); /* Z */
+		rv_shift_i(e, R_T0, R_T0, 30, C64_SHIFT_LSL);
+		rv_alu(e, R_A0, 6, R_A0, R_T0, 0);
+		rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A0, offsetof(c64_guest_context, nzcv)));
+		rv_addi(e, R_T0, 0, RV_FLAGS_PACKED);
+		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_T0, offsetof(c64_native_frame, flag_kind)));
+		e->incoming_compare = false;
 		if (h->rd < 31)
 			rv_v_write_gpr(e, h->rd, R_A3);
 		return true;

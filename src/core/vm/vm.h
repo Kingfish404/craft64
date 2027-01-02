@@ -11,6 +11,18 @@ typedef struct {
 	bool is_ifunc;
 } c64_libc_slot;
 
+typedef struct c64_libc_thunk_snap {
+	struct c64_libc_thunk_snap *retired_next;
+	unsigned count;
+	c64_libc_slot slots[];
+} c64_libc_thunk_snap;
+
+enum {
+	C64_THUNK_BLOOM_BITS = 4096u,
+	C64_THUNK_BLOOM_MASK = C64_THUNK_BLOOM_BITS - 1u,
+	C64_THUNK_BLOOM_WORDS = C64_THUNK_BLOOM_BITS / 64u,
+};
+
 typedef struct {
 	uint64_t epoch;
 	uint64_t first;
@@ -50,10 +62,12 @@ struct c64_vm {
 	bool wall_clock;
 	uint32_t strict_fp_budget;
 	c64_libc_slot *libc_thunks;
+	c64_libc_thunk_snap *libc_thunk_snap;
+	c64_libc_thunk_snap *libc_thunk_retired;
 	unsigned libc_thunk_count;
 	unsigned libc_thunk_cap;
 	unsigned pending_ifuncs;
-	uint64_t thunk_bloom[8];
+	uint64_t thunk_bloom[C64_THUNK_BLOOM_WORDS];
 	uint64_t ifunc_bloom[4];
 	bool has_aliased C64_MEMBER_GUARDED_BY(lock);
 	bool has_high_va;
@@ -243,9 +257,18 @@ void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t ma
 								uint64_t map_size);
 void c64_vm_register_libc_memory(c64_vm *vm, const uint8_t *elf, size_t size, uint64_t load_bias);
 void c64_vm_register_thunk_pc(c64_vm *vm, uint64_t pc, uint16_t kind, bool is_ifunc);
+void c64_vm_register_thunk_batch(c64_vm *vm, const c64_libc_slot *slots, size_t count);
 void c64_vm_unregister_libc_range(c64_vm *vm, uint64_t start, uint64_t size);
 uint16_t c64_vm_lookup_libc_thunk(const c64_vm *vm, uint64_t pc, bool *is_ifunc);
 void c64_vm_resolve_libc_ifunc(c64_vm *vm, uint64_t resolver_pc, uint64_t impl_pc);
+static inline bool c64_vm_thunk_bloom_maybe(const c64_vm *vm, uint64_t pc) {
+	uint64_t h1 = (pc >> 2) ^ (pc >> 14) ^ (pc >> 26);
+	uint64_t h2 = (pc >> 5) ^ (pc >> 17) ^ (pc >> 29);
+	unsigned t1 = (unsigned)(h1 & C64_THUNK_BLOOM_MASK);
+	unsigned t2 = (unsigned)(h2 & C64_THUNK_BLOOM_MASK);
+	return ((__atomic_load_n(&vm->thunk_bloom[t1 >> 6], __ATOMIC_RELAXED) >> (t1 & 63u)) & 1u) &&
+			((__atomic_load_n(&vm->thunk_bloom[t2 >> 6], __ATOMIC_RELAXED) >> (t2 & 63u)) & 1u);
+}
 static inline bool c64_vm_maybe_pending_ifunc(const c64_vm *vm, uint64_t pc) {
 	if (!__atomic_load_n(&vm->pending_ifuncs, __ATOMIC_RELAXED))
 		return false;

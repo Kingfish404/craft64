@@ -73,52 +73,77 @@ static void resolve_call(rv_emitter *e) {
 }
 
 void rv_predicate(rv_emitter *e, c64_condition cond) {
+	if (cond >= C64_AL) {
+		rv_li(e, rv_bool(e), 1);
+		return;
+	}
 	if (!e->incoming_compare) {
 		packed_predicate(e, cond);
 		return;
 	}
 	bool sign = cond >= C64_GE;
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
-	uint32_t narrow = rv_edge(e, rv_b(5, R_T0, 0, 0));
-	rv_addi(e, R_A4, R_T0, -RV_FLAGS_PACKED);
+	bool carry = cond == C64_CS || cond == C64_CC;
+	unsigned out = rv_bool(e);
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
+	uint32_t narrow = rv_edge(e, rv_b(5, R_A3, 0, 0));
+	rv_addi(e, R_A4, R_A3, -RV_FLAGS_PACKED);
 	uint32_t known = rv_edge(e, rv_b(0, R_A4, 0, 0));
-	rv_addi(e, R_A4, R_T0, -RV_FLAGS_SUB_X);
+	uint32_t add_x = UINT32_MAX;
+	if (carry) {
+		rv_addi(e, R_A4, R_A3, -RV_FLAGS_ADD_X);
+		add_x = rv_edge(e, rv_b(0, R_A4, 0, 0));
+	}
+	rv_addi(e, R_A4, R_A3, -RV_FLAGS_SUB_X);
 	uint32_t other = rv_edge(e, rv_b(1, R_A4, 0, 0));
-	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+	rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
 	if (!sign)
 		rv_bind(e, narrow, rv_offset(e));
-	rv_put(e, rv_i(RV_LOAD, R_T1, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
+	rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
 	if (sign) {
 		uint32_t wide = rv_edge(e, rv_j(0, 0));
 		rv_bind(e, narrow, rv_offset(e));
-		rv_extend(e, R_T0, R_T0, 32, true);
-		rv_put(e, rv_i(RV_LOAD, R_T1, 2, R_FRAME, offsetof(c64_native_frame, flag_right)));
+		rv_extend(e, R_A3, R_A3, 32, true);
+		rv_put(e, rv_i(RV_LOAD, R_A2, 2, R_FRAME, offsetof(c64_native_frame, flag_right)));
 		rv_bind(e, wide, rv_offset(e));
 	}
-	unsigned out = rv_bool(e);
 	if (cond <= C64_NE) {
-		rv_alu(e, out, 4, R_T0, R_T1, 0);
+		rv_alu(e, out, 4, R_A3, R_A2, 0);
 		if (cond == C64_EQ)
 			rv_put(e, rv_i(RV_IMM, out, 3, out, 1));
 		else
 			rv_alu(e, out, 3, 0, out, 0);
 	} else {
 		bool swap = cond == C64_GT || cond == C64_LE || cond == C64_HI || cond == C64_LS;
-		rv_alu(e, out, sign ? 2u : 3u, swap ? R_T1 : R_T0, swap ? R_T0 : R_T1, 0);
+		rv_alu(e, out, sign ? 2u : 3u, swap ? R_A2 : R_A3, swap ? R_A3 : R_A2, 0);
 		if (cond == C64_CS || cond == C64_LS || cond == C64_GE || cond == C64_LE)
 			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
 	}
 	uint32_t done = rv_edge(e, rv_j(0, 0));
+	uint32_t done_add = UINT32_MAX;
+	if (carry) {
+		rv_bind(e, add_x, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_A3, 3, R_FRAME, offsetof(c64_native_frame, flag_left)));
+		rv_put(e, rv_i(RV_LOAD, R_A2, 3, R_FRAME, offsetof(c64_native_frame, flag_right)));
+		rv_alu(e, R_A2, 0, R_A3, R_A2, 0);
+		rv_alu(e, out, 3u, R_A2, R_A3, 0);
+		if (cond == C64_CC)
+			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
+		done_add = rv_edge(e, rv_j(0, 0));
+	}
 	rv_bind(e, other, rv_offset(e));
 	if (e->chain) {
+		rv_move(e, R_A0, R_T0);
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, ras_exit)));
 		rv_put(e, rv_i(RV_JALR, R_T0, 0, R_T0, RV_RESOLVE_FLAGS));
+		rv_move(e, R_T0, R_A0);
 	} else {
 		resolve_call(e);
 	}
 	rv_bind(e, known, rv_offset(e));
 	packed_predicate(e, cond);
 	rv_bind(e, done, rv_offset(e));
+	if (done_add != UINT32_MAX)
+		rv_bind(e, done_add, rv_offset(e));
 }
 
 void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond) {
@@ -161,18 +186,19 @@ void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond
 		return;
 	}
 	if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c && (cond == C64_CS || cond == C64_CC)) {
-		unsigned r = rv_input(e, fp->c, R_A3), l = rv_input(e, fp->a, R_A4);
+		c64_value other = rv_add_carry_operand(e->unit, fp);
+		unsigned r = rv_input(e, fp->c, R_A3), l = rv_input(e, other, R_A4);
 		if (fp->type == C64_I32) {
 			if (r && !rv_is_zero32(e, fp->c)) {
 				rv_extend(e, R_A3, r, 32, false);
 				r = R_A3;
 			}
-			if (l && !rv_is_zero32(e, fp->a)) {
+			if (l && !rv_is_zero32(e, other)) {
 				rv_extend(e, R_A4, l, 32, false);
 				l = R_A4;
 			}
 		}
-		rv_alu(e, out, 3u, r, l, 0); /* sltu out, result, a */
+		rv_alu(e, out, 3u, r, l, 0); /* sltu out, result, other */
 		if (cond == C64_CC)
 			rv_put(e, rv_i(RV_IMM, out, 4, out, 1));
 		return;
@@ -321,6 +347,7 @@ void rv_flags(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b, unsigne
 		rv_put(e, rv_s(RV_STORE, 3, R_FRAME, R_A3, offsetof(c64_native_frame, flag_kind)));
 	}
 	rv_put(e, rv_s(RV_STORE, 2, rv_ctx(e), R_A4, offsetof(c64_guest_context, nzcv)));
+	e->incoming_compare = false;
 }
 
 /* Arithmetic flags may cross native edges, including a faulting successor.
@@ -370,21 +397,37 @@ void c64_native_resolve_flags(c64_native_frame *f) {
 	f->flag_kind = (uint64_t)RV_FLAGS_PACKED;
 }
 
+static bool simple_incoming_cond(c64_condition cond) {
+	return cond <= C64_CC || (cond >= C64_HI && cond <= C64_LE);
+}
+
 void rv_resolve_entry_flags(rv_emitter *e) {
 	const c64_ir *u = e->unit;
-	bool read = u->term.tag == C64_CONDITIONAL;
-	c64_condition cond = u->term.condition;
-	bool simple = !u->vector_prefix && read && (cond <= C64_CC || (cond >= C64_HI && cond <= C64_LE));
+	bool read = false, killed = false;
+	bool simple = e->chain;
 	uint32_t first_flag_origin = u->instructions;
 	for (uint32_t i = 0; i < u->count; ++i) {
-		c64_ir_tag tag = u->ops[i].tag;
-		if (tag == C64_IR_SIDE_EXIT && u->ops[i].mode)
+		const c64_ir_op *p = &u->ops[i];
+		c64_ir_tag tag = p->tag;
+		if (tag == C64_IR_SIDE_EXIT && p->mode)
 			continue;
-		if (tag == C64_IR_SELECT || tag >= C64_IR_FLAGS) {
-			simple = false;
-			read = tag == C64_IR_SELECT || tag == C64_IR_COND_FLAGS || tag == C64_IR_SIDE_EXIT;
-			first_flag_origin = u->ops[i].origin;
+		if (tag == C64_IR_FLAGS || tag == C64_IR_LOGIC_FLAGS) {
+			killed = true;
+			first_flag_origin = p->origin;
 			break;
+		}
+		if (tag == C64_IR_COND_FLAGS) {
+			read = true;
+			simple = false;
+			first_flag_origin = p->origin;
+			break;
+		}
+		if (tag == C64_IR_SELECT || tag == C64_IR_SIDE_EXIT) {
+			if (p->condition < C64_AL) {
+				read = true;
+				if (!simple_incoming_cond(p->condition))
+					simple = false;
+			}
 		}
 	}
 	if (u->vector_prefix) {
@@ -392,21 +435,32 @@ void rv_resolve_entry_flags(rv_emitter *e) {
 			if (u->origins[o].opcode != C64_OP_SIMD)
 				continue;
 			c64_helper h;
-			if (!rv_origin_helper(e, o, &h) ||
-				(h.effects.read_state & C64_H_NZCV)) {
+			if (!rv_origin_helper(e, o, &h)) {
 				simple = false;
 				read = true;
 				break;
 			}
+			if (h.effects.read_state & C64_H_NZCV) {
+				read = true;
+				if (h.id != C64_H_ADC && h.id != C64_H_ADCS && h.id != C64_H_SBC &&
+					h.id != C64_H_SBCS) {
+					simple = false;
+					break;
+				}
+			}
 			if (h.effects.write_state & C64_H_NZCV) {
-				simple = false;
-				read = false;
+				killed = true;
 				break;
 			}
 		}
 	}
-	e->incoming_compare = simple;
-	if (!read || simple)
+	if (!killed && u->term.tag == C64_CONDITIONAL) {
+		read = true;
+		if (!simple_incoming_cond(u->term.condition))
+			simple = false;
+	}
+	e->incoming_compare = read && simple;
+	if (!read || e->incoming_compare)
 		return;
 	rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_FRAME, offsetof(c64_native_frame, flag_kind)));
 	rv_addi(e, R_T0, R_T0, -RV_FLAGS_PACKED);

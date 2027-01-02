@@ -121,7 +121,10 @@ void c64_gate_leave_shared(c64_thread *t) {
 	__atomic_exchange_n(&t->in_gate, 0u, __ATOMIC_SEQ_CST);
 #else
 	__atomic_store_n(&t->in_gate, 0u, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (c64_host_membarrier_ready())
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+	else
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 	c64_process *p = t->process;
 	if (p && __builtin_expect(__atomic_load_n(&p->gate_writers, __ATOMIC_ACQUIRE) != 0, 0)) {
@@ -560,7 +563,7 @@ void c64_desktop_maybe_trim_idle(c64_process *p) {
 	if (!p || !p->desktop || !p->locks_ready)
 		return;
 	static thread_local unsigned tls_trim_calls;
-	if ((tls_trim_calls++ & 63u) != 0u)
+	if ((tls_trim_calls++ & 1023u) != 0u)
 		return;
 	struct timespec ts;
 	if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) != 0)

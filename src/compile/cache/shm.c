@@ -19,7 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(1024) << 20; /* 1024 MiB automatic cap */
+static const uint64_t SHM_DEFAULT_MAX_CAP = UINT64_C(768) << 20; /* 768 MiB automatic cap */
 
 static pthread_mutex_t shm_lock = PTHREAD_MUTEX_INITIALIZER;
 static shm_region shm = {.fd = -1};
@@ -200,10 +200,8 @@ static uint64_t shm_choose_capacity(int dir_fd, uint64_t requested) {
 	uint64_t cap = requested;
 	if (!cap) {
 		uint64_t avail = c64_host_memory_available();
-		if (avail >= (UINT64_C(32) << 30))
+		if (avail >= (UINT64_C(16) << 30))
 			cap = SHM_DEFAULT_MAX_CAP;
-		else if (avail >= (UINT64_C(16) << 30))
-			cap = UINT64_C(768) << 20;
 		else if (avail >= (UINT64_C(8) << 30))
 			cap = UINT64_C(512) << 20;
 		else if (avail >= (UINT64_C(4) << 30))

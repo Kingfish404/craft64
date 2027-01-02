@@ -149,13 +149,20 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 		if (e->simd_flag[o] <= 0)
 			continue;
 		const c64_ir_op *fp = &u->ops[e->simd_flag[o] - 1];
-		c64_condition cond = (c64_condition)((u->origins[o].word >> 12) & 15);
-		++e->uses[fp->a - 1];
-		if (fp->b)
-			++e->uses[fp->b - 1];
-		if (fp->c && ((!fp->mode && (cond <= C64_NE || cond == C64_CS || cond == C64_CC)) ||
-					cond == C64_MI || cond == C64_PL))
+		c64_helper h;
+		c64_condition cond = (rv_origin_classify(e, o, &h) && h.id == C64_H_FCSEL)
+								? (c64_condition)((u->origins[o].word >> 12) & 15)
+								: C64_CS;
+		if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c && (cond == C64_CS || cond == C64_CC)) {
+			++e->uses[rv_add_carry_operand(u, fp) - 1];
 			++e->uses[fp->c - 1];
+		} else {
+			++e->uses[fp->a - 1];
+			if (fp->b)
+				++e->uses[fp->b - 1];
+			if (fp->c && ((!fp->mode && cond <= C64_NE) || cond == C64_MI || cond == C64_PL))
+				++e->uses[fp->c - 1];
+		}
 	}
 	for (uint32_t found = 0; e->chain && found < u->count; ++found) {
 		if (e->flag_mode[found] != 2)
@@ -217,13 +224,18 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 		}
 		if (e->side_flag[i] > 0) {
 			const c64_ir_op *fp = &u->ops[e->side_flag[i] - 1];
-			++e->uses[fp->a - 1];
-			if (fp->b)
-				++e->uses[fp->b - 1];
-			if (fp->c && ((!fp->mode && (p->condition <= C64_NE || p->condition == C64_CS ||
-										p->condition == C64_CC)) ||
-							p->condition == C64_MI || p->condition == C64_PL))
+			if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c &&
+				(p->condition == C64_CS || p->condition == C64_CC)) {
+				++e->uses[rv_add_carry_operand(u, fp) - 1];
 				++e->uses[fp->c - 1];
+			} else {
+				++e->uses[fp->a - 1];
+				if (fp->b)
+					++e->uses[fp->b - 1];
+				if (fp->c && ((!fp->mode && p->condition <= C64_NE) ||
+							p->condition == C64_MI || p->condition == C64_PL))
+					++e->uses[fp->c - 1];
+			}
 			if (p->tag == C64_IR_SIDE_EXIT)
 				continue;
 		}
@@ -333,13 +345,18 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			}
 			if (e->side_flag[i] > 0) {
 				const c64_ir_op *fp = &u->ops[e->side_flag[i] - 1];
-				e->last[fp->a - 1] = i;
-				if (fp->b)
-					e->last[fp->b - 1] = i;
-				if (fp->c && ((!fp->mode && (p->condition <= C64_NE || p->condition == C64_CS ||
-											p->condition == C64_CC)) ||
-								p->condition == C64_MI || p->condition == C64_PL))
+				if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c &&
+					(p->condition == C64_CS || p->condition == C64_CC)) {
+					e->last[rv_add_carry_operand(u, fp) - 1] = i;
 					e->last[fp->c - 1] = i;
+				} else {
+					e->last[fp->a - 1] = i;
+					if (fp->b)
+						e->last[fp->b - 1] = i;
+					if (fp->c && ((!fp->mode && p->condition <= C64_NE) ||
+								p->condition == C64_MI || p->condition == C64_PL))
+						e->last[fp->c - 1] = i;
+				}
 				if (p->tag == C64_IR_SIDE_EXIT)
 					continue;
 			}
@@ -363,22 +380,32 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			if (e->simd_flag[o] <= 0)
 				continue;
 			const c64_ir_op *fp = &u->ops[e->simd_flag[o] - 1];
-			c64_condition cond = (c64_condition)((u->origins[o].word >> 12) & 15);
+			c64_helper h;
+			c64_condition cond = (rv_origin_classify(e, o, &h) && h.id == C64_H_FCSEL)
+									? (c64_condition)((u->origins[o].word >> 12) & 15)
+									: C64_CS;
 			uint32_t end_op = u->count;
 			for (uint32_t j = 0; j < u->count; ++j)
 				if (u->ops[j].origin >= o) {
 					end_op = j;
 					break;
 				}
-			if (end_op > e->last[fp->a - 1])
-				e->last[fp->a - 1] = end_op;
-			if (fp->b && end_op > e->last[fp->b - 1])
-				e->last[fp->b - 1] = end_op;
-			if (fp->c &&
-				((!fp->mode && (cond <= C64_NE || cond == C64_CS || cond == C64_CC)) ||
-				cond == C64_MI || cond == C64_PL) &&
-				end_op > e->last[fp->c - 1])
-				e->last[fp->c - 1] = end_op;
+			if (fp->tag == C64_IR_FLAGS && !fp->mode && fp->c &&
+				(cond == C64_CS || cond == C64_CC)) {
+				c64_value other = rv_add_carry_operand(u, fp);
+				if (end_op > e->last[other - 1])
+					e->last[other - 1] = end_op;
+				if (end_op > e->last[fp->c - 1])
+					e->last[fp->c - 1] = end_op;
+			} else {
+				if (end_op > e->last[fp->a - 1])
+					e->last[fp->a - 1] = end_op;
+				if (fp->b && end_op > e->last[fp->b - 1])
+					e->last[fp->b - 1] = end_op;
+				if (fp->c && ((!fp->mode && cond <= C64_NE) || cond == C64_MI || cond == C64_PL) &&
+					end_op > e->last[fp->c - 1])
+					e->last[fp->c - 1] = end_op;
+			}
 		}
 		if (u->term.value) {
 			if (u->term.tag == C64_COMPARE_ZERO && e->omit[u->term.value - 1]) {

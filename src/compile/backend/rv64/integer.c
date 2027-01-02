@@ -262,7 +262,7 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 			(p->mode == C64_SELECT && a == b) || (p->mode == C64_NEGATE && !a && !b)))
 			return a;
 		if (!sf->op && !p->imm && p->mode == C64_SELECT && p->condition <= C64_NE &&
-			rv_has(e, C64_ZICOND) && e->side_flag[op] > 0 &&
+			rv_has(e, C64_ZICOND) && e->side_flag[op] > 0 && !e->ccmp_flag[op] &&
 			e->pred_flag_op != (uint32_t)e->side_flag[op]) {
 			const c64_ir_op *fp = &e->unit->ops[e->side_flag[op] - 1];
 			unsigned test = select_test(e, fp);
@@ -273,7 +273,7 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 		bool invert_cond = !sf->op && p->mode == C64_INCREMENT && a == b && p->condition < C64_AL;
 		bool swap_sel = false;
 		if (!sf->op && !p->imm && p->mode == C64_SELECT && e->side_flag[op] > 0 &&
-			p->condition < C64_AL &&
+			!e->ccmp_flag[op] && p->condition < C64_AL &&
 			!(e->pred_flag_op == (uint32_t)e->side_flag[op] && e->pred_cond == p->condition)) {
 			if (e->pred_flag_op == (uint32_t)e->side_flag[op] &&
 				e->pred_cond == (c64_condition)(p->condition ^ 1u)) {
@@ -319,7 +319,21 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 		c64_condition cond =
 			(invert_cond || swap_sel) ? (c64_condition)(p->condition ^ 1u) : p->condition;
 		uint32_t start = e->art->word_count;
-		if (e->side_flag[op] > 0) {
+		if (e->ccmp_flag[op] > 0) {
+			const c64_ir_op *fp1 = &e->unit->ops[e->ccmp_flag[op] - 1];
+			const c64_ir_op *cc = &e->unit->ops[e->side_flag[op] - 1];
+			unsigned out = rv_bool(e);
+			rv_compare_predicate(e, fp1, cc->condition);
+			rv_move(e, R_A0, out);
+			rv_compare_predicate(e, cc, cond);
+			if (c64_condition_holds(cond, (uint32_t)cc->fallback << 28)) {
+				rv_put(e, rv_i(RV_IMM, R_A0, 4, R_A0, 1));
+				rv_alu(e, out, 6, R_A0, out, 0);
+			} else {
+				rv_alu(e, out, 7, R_A0, out, 0);
+			}
+			e->pred_flag_op = 0;
+		} else if (e->side_flag[op] > 0) {
 			if (e->pred_flag_op != (uint32_t)e->side_flag[op] || e->pred_cond != cond) {
 				rv_compare_predicate(e, &e->unit->ops[e->side_flag[op] - 1], cond);
 				e->pred_flag_op = (uint32_t)e->side_flag[op];
@@ -364,7 +378,8 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 			if (invert_cond) {
 				if (a)
 					rv_alu(e, rd, 0, a, rv_bool(e), 0);
-				else if (!p->imm && !e->incoming_compare && e->art->word_count > start) {
+				else if (!p->imm && (!e->incoming_compare || e->side_flag[op] > 0) &&
+						e->art->word_count > start) {
 					/* CSET: send the final boolean ALU instruction straight to rd.
 						The old predicate register no longer holds a reusable result. */
 					uint32_t *last = &e->art->words[e->art->word_count - 1];

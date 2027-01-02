@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 #include "bridge/graphics/internal.h"
 #include "core/base/monotonic.h"
+#if defined(__riscv) && __riscv_xlen == 64
+#include "core/abi/isa.h"
+#include "core/host/linux/host.h"
+#endif
 #include <inttypes.h>
 #include <stdio.h>
 #include <sys/ipc.h>
@@ -29,6 +33,7 @@ typedef struct {
 	void *gc;
 	bool shm_tried;
 	bool shm_attached;
+	bool prev_slot_full;
 	c64_host_xshm_info shm_info;
 	c64_host_ximage *shm_ximg;
 	unsigned int shm_w, shm_h;
@@ -123,6 +128,7 @@ static void surf_destroy_shm_locked(egl_surf_entry *s) {
 			c64_gfx_api.x_sync(s->host_x11, 0);
 	}
 	s->shm_attached = false;
+	s->prev_slot_full = false;
 	if (s->events && s->pending)
 		bridge_poll(s);
 	s->pending = s->slot = 0;
@@ -340,6 +346,7 @@ static bool promote_surf_to_pbuffer_locked(egl_surf_entry *s, unsigned w, unsign
 		c64_gfx_api.egl_destroy_surface(s->egl_dpy, s->pbuffer);
 	s->repaint = true;
 	s->pbuffer_valid = false;
+	s->prev_slot_full = false;
 	s->has_damage = false;
 	s->pbuffer = pb;
 	s->width = w;
@@ -634,29 +641,154 @@ static present_rect damage_bounds(const int32_t *rects, int32_t count, unsigned 
 	return (present_rect){left, bottom, right - left, top - bottom};
 }
 
-static void copy_flip_rect(const uint8_t *src_buf, uint8_t *dst_base, size_t dst_stride,
-							unsigned int rx, unsigned int dst_y0, unsigned int rw, unsigned int rh,
-							bool is_bgra) {
+#if defined(__riscv) && __riscv_xlen == 64
+static int present_rvv_state = -1;
+
+static inline bool present_has_rvv(void) {
+	int s = __atomic_load_n(&present_rvv_state, __ATOMIC_RELAXED);
+	if (__builtin_expect(s < 0, 0)) {
+		s = (c64_host_capabilities().probed_isa & C64_RVV) != 0 ? 1 : 0;
+		__atomic_store_n(&present_rvv_state, s, __ATOMIC_RELAXED);
+	}
+	return s != 0;
+}
+
+static bool present_rvv_copy_cmp_m8(uint8_t *dst, const uint8_t *src, const uint8_t *prev,
+									size_t n) {
+	size_t vl;
+	long diff = -1;
+	__asm__ volatile(
+		".option push\n"
+		".option arch, +v\n"
+		"1:\n"
+		"vsetvli %0, %4, e8, m8, ta, ma\n"
+		"vle8.v v0, (%2)\n"
+		"vle8.v v8, (%3)\n"
+		"vse8.v v0, (%1)\n"
+		"vmsne.vv v16, v0, v8\n"
+		"vfirst.m %5, v16\n"
+		"add %1, %1, %0\n"
+		"add %2, %2, %0\n"
+		"add %3, %3, %0\n"
+		"sub %4, %4, %0\n"
+		"bgez %5, 2f\n"
+		"bnez %4, 1b\n"
+		"2:\n"
+		".option pop\n"
+		: "=&r"(vl), "+&r"(dst), "+&r"(src), "+&r"(prev), "+&r"(n), "=&r"(diff)
+		:
+		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+		"v12", "v13", "v14", "v15", "v16");
+	if (diff < 0)
+		return false;
+	if (n)
+		memcpy(dst, src, n);
+	return true;
+}
+#endif
+
+static void copy_flip_rect(const uint8_t *src_buf, uint8_t *dst_base, const uint8_t *prev_base,
+							size_t dst_stride, unsigned int rx, unsigned int dst_y0,
+							unsigned int rw, unsigned int rh, bool is_bgra,
+							unsigned int *dirty_top_out, unsigned int *dirty_bot_out) {
 	size_t rect_stride = (size_t)rw * 4u;
 	size_t dst_xoff = (size_t)rx * 4u;
+	unsigned int dtop = rh, dbot = 0;
+#if defined(__riscv) && __riscv_xlen == 64
+	bool use_rvv = is_bgra && rect_stride >= 64u && present_has_rvv();
+#endif
 	if (is_bgra) {
-		for (unsigned int row = 0; row < rh; ++row) {
-			const uint8_t *src = src_buf + (size_t)(rh - 1u - row) * rect_stride;
-			uint8_t *dst = dst_base + (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
-			memcpy(dst, src, rect_stride);
+		if (prev_base) {
+			for (unsigned int row = 0; row < rh; ++row) {
+				const uint8_t *src = src_buf + (size_t)(rh - 1u - row) * rect_stride;
+				size_t doff = (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
+				uint8_t *dst = dst_base + doff;
+				const uint8_t *prev = prev_base + doff;
+				bool changed;
+#if defined(__riscv) && __riscv_xlen == 64
+				if (use_rvv)
+					changed = present_rvv_copy_cmp_m8(dst, src, prev, rect_stride);
+				else
+#endif
+				{
+					changed = memcmp(src, prev, rect_stride) != 0;
+					memcpy(dst, src, rect_stride);
+				}
+				if (changed) {
+					dtop = row;
+					dbot = row;
+					break;
+				}
+			}
+			if (dtop < rh) {
+				for (unsigned int row = rh; row-- > dtop + 1u;) {
+					const uint8_t *src = src_buf + (size_t)(rh - 1u - row) * rect_stride;
+					size_t doff = (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
+					uint8_t *dst = dst_base + doff;
+					const uint8_t *prev = prev_base + doff;
+					bool changed;
+#if defined(__riscv) && __riscv_xlen == 64
+					if (use_rvv)
+						changed = present_rvv_copy_cmp_m8(dst, src, prev, rect_stride);
+					else
+#endif
+					{
+						changed = memcmp(src, prev, rect_stride) != 0;
+						memcpy(dst, src, rect_stride);
+					}
+					if (changed) {
+						dbot = row;
+						break;
+					}
+				}
+				/* Middle dirty band needs only a 2-stream write-only copy (no prev read). */
+				for (unsigned int row = dtop + 1u; row < dbot; ++row) {
+					const uint8_t *src = src_buf + (size_t)(rh - 1u - row) * rect_stride;
+					size_t doff = (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
+					memcpy(dst_base + doff, src, rect_stride);
+				}
+			}
+		} else {
+			dtop = 0;
+			dbot = rh ? rh - 1u : 0;
+			for (unsigned int row = 0; row < rh; ++row) {
+				const uint8_t *src = src_buf + (size_t)(rh - 1u - row) * rect_stride;
+				size_t doff = (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
+				memcpy(dst_base + doff, src, rect_stride);
+			}
 		}
+		if (dirty_top_out)
+			*dirty_top_out = dtop;
+		if (dirty_bot_out)
+			*dirty_bot_out = dbot;
 		return;
 	}
 	for (unsigned int row = 0; row < rh; ++row) {
 		const uint32_t *src = (const uint32_t *)(const void *)(src_buf + (size_t)(rh - 1u - row) *
 																rect_stride);
-		uint32_t *dst =
-			(uint32_t *)(void *)(dst_base + (size_t)(dst_y0 + row) * dst_stride + dst_xoff);
+		size_t doff = (size_t)(dst_y0 + row) * dst_stride + dst_xoff;
+		uint32_t *dst = (uint32_t *)(void *)(dst_base + doff);
+		const uint32_t *prev =
+			prev_base ? (const uint32_t *)(const void *)(prev_base + doff) : nullptr;
+		bool changed = !prev;
 		for (unsigned int col = 0; col < rw; ++col) {
 			uint32_t px = src[col];
-			dst[col] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+			uint32_t out_px =
+				(px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
+			dst[col] = out_px;
+			if (prev && out_px != prev[col])
+				changed = true;
+		}
+		if (changed) {
+			if (dtop == rh)
+				dtop = row;
+			dbot = row;
 		}
 	}
+	if (dirty_top_out)
+		*dirty_top_out = dtop;
+	if (dirty_bot_out)
+		*dirty_bot_out = dbot;
 }
 
 static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_damage) {
@@ -817,6 +949,7 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			/* Wait for an available XShm slot only after glReadPixels has
 				finished, overlapping X server blit completion with GPU readback. */
 			bool destroyed_mid = false;
+			bool can_diff = false;
 			if (use_shm && s->events) {
 				uint64_t t_wait = trace ? c64_monotonic_ns() : 0;
 				pthread_mutex_lock(&c64_gfx_lock);
@@ -828,6 +961,9 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 					destroyed_mid = s->destroyed;
 					s->pending = 0;
 				}
+				can_diff = !destroyed_mid && s->completion > 0 && full_frame && w >= 64u &&
+						h >= 64u && s->prev_slot_full && !s->repaint && !resize &&
+						s->expose_seq == pre_expose;
 				pthread_mutex_unlock(&c64_gfx_lock);
 				if (trace)
 					wait_ns = c64_monotonic_ns() - t_wait;
@@ -836,9 +972,14 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			size_t stride = use_shm ? (size_t)s->shm_ximg->bytes_per_line : (size_t)w * 4u;
 			uint8_t *dst = use_shm ? (uint8_t *)s->shm_info.shmaddr + s->slot * stride * h
 									: s->ximg_buf;
+			const uint8_t *prev_buf =
+				can_diff ? (const uint8_t *)s->shm_info.shmaddr + (s->slot ^ 1u) * stride * h
+						: nullptr;
+			unsigned int dirty_top = 0, dirty_bot = area.h ? area.h - 1u : 0u;
 			uint64_t t_flip = trace ? c64_monotonic_ns() : 0;
 			if (!destroyed_mid)
-				copy_flip_rect(s->read_buf, dst, stride, area.x, y, area.w, area.h, bgra);
+				copy_flip_rect(s->read_buf, dst, prev_buf, stride, area.x, y, area.w, area.h, bgra,
+							&dirty_top, &dirty_bot);
 			if (trace)
 				flip_ns = c64_monotonic_ns() - t_flip;
 			pthread_mutex_lock(&c64_gfx_lock);
@@ -847,10 +988,21 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 			uint64_t t_put = trace ? c64_monotonic_ns() : 0;
 			if (!destroyed_mid && !s->destroyed) {
 				if (use_shm) {
+					unsigned int put_x = area.x, put_y = y, put_w = area.w, put_h = area.h;
+					if (can_diff && !s->repaint && s->expose_seq == pre_expose) {
+						if (dirty_top < area.h && dirty_top <= dirty_bot) {
+							put_y = y + dirty_top;
+							put_h = dirty_bot - dirty_top + 1u;
+						} else {
+							put_w = 1u;
+							put_h = 1u;
+						}
+					}
 					s->shm_ximg->data = (char *)dst;
 					bool async = s->completion > 0;
 					if (c64_gfx_api.xshm_put_image(s->host_x11, s->xid, s->gc, s->shm_ximg,
-								(int)area.x, (int)y, (int)area.x, (int)y, area.w, area.h, async)) {
+								(int)put_x, (int)put_y, (int)put_x, (int)put_y, put_w, put_h,
+								async)) {
 						if (async) {
 							s->slot ^= 1u;
 							++s->pending;
@@ -873,10 +1025,15 @@ static uint64_t egl_swap_common(c64_native_frame *f, void *host_sym, bool with_d
 				if (presented && c64_gfx_api.x_flush)
 					c64_gfx_api.x_flush(s->host_x11);
 			}
-			if (!presented)
+			if (!presented) {
 				s->repaint = true;
-			else if (full_frame && s->expose_seq == pre_expose)
+				s->prev_slot_full = false;
+			} else if (full_frame && s->expose_seq == pre_expose) {
 				s->repaint = false;
+				s->prev_slot_full = use_shm && s->completion > 0 && !resize;
+			} else {
+				s->prev_slot_full = false;
+			}
 			if (trace)
 				put_ns = c64_monotonic_ns() - t_put;
 			uint64_t total_px = (uint64_t)w * (uint64_t)h;

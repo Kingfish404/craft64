@@ -517,10 +517,12 @@ static c64_rx_arena *new_arena(c64_jit *j) {
 c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_links, bool tier1) {
 	c64_rx_arena **slot = tier1 ? &j->tier1_arena : &j->arena;
 	c64_rx_arena *a = *slot;
+	size_t huge_thresh = j->arena_count >= 2u ? (32u << 10) : (128u << 10);
 	if (a && (c64_arena_hot_avail(a) < need_code ||
 				(a->hot_off && c64_arena_cold_avail(a) < 16384u) ||
 				a->max_cells - a->cells < need_links)) {
-		if (a->huge_state < 2u && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
+		if (a->huge_state < 2u && a->code_bytes >= (2u << 20) &&
+			(a->used + a->cold_used) >= huge_thresh) {
 			a->huge_state = 2u;
 			if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes))
 				j->icache_dirty = true;
@@ -535,7 +537,8 @@ c64_rx_slab *c64_arena_new_slab(c64_jit *j, size_t need_code, unsigned need_link
 		if (!a)
 			return nullptr;
 		*slot = a;
-	} else if (a->huge_state == 0 && a->code_bytes >= (2u << 20) && a->used >= (256u << 10)) {
+	} else if (a->huge_state == 0 && a->code_bytes >= (2u << 20) &&
+				(a->used + a->cold_used) >= huge_thresh) {
 		if (c64_rx_mem_collapse_huge(a->rx, a->code_bytes)) {
 			a->huge_state = 2u;
 			j->icache_dirty = true;

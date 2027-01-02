@@ -463,6 +463,9 @@ c64_status c64_jit_freeze_discover_decoded(c64_engine *e, c64_guest_pc pc, c64_f
 c64_status c64_jit_freeze_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
 											c64_cfg_node *node, c64_decoded *predecoded,
 											bool *used_single);
+c64_status c64_jit_freeze_dyn_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *request,
+												c64_cfg_node *node, c64_decoded *predecoded,
+												bool *used_single);
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *request);
 c64_status c64_jit_install(c64_engine *e, const c64_frozen *request, const c64_artifact *a,
 							c64_jit_block *block);

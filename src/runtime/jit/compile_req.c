@@ -482,17 +482,12 @@ static bool peek_kills_flags_fast(c64_engine *e, c64_guest_pc pc) {
 		return false;
 	uint64_t ap = c64_vm_aperture(vm);
 	uint64_t cur = pc.value;
-	if (__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_RELAXED) > 0) {
-		uint64_t bh1 = (cur >> 2) ^ (cur >> 14) ^ (cur >> 26);
-		uint64_t bh2 = (cur >> 5) ^ (cur >> 17) ^ (cur >> 29);
-		unsigned bt1 = (unsigned)(bh1 & 511u), bt2 = (unsigned)(bh2 & 511u);
-		if (((__atomic_load_n(&vm->thunk_bloom[bt1 >> 6], __ATOMIC_RELAXED) >> (bt1 & 63u)) & 1u) &&
-			((__atomic_load_n(&vm->thunk_bloom[bt2 >> 6], __ATOMIC_RELAXED) >> (bt2 & 63u)) & 1u)) {
-			bool is_ifunc = false;
-			if (c64_thunk_lookup(__atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE), vm, cur,
-								&is_ifunc))
-				return false;
-		}
+	if (__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_RELAXED) > 0 &&
+		c64_vm_thunk_bloom_maybe(vm, cur)) {
+		bool is_ifunc = false;
+		if (c64_thunk_lookup(__atomic_load_n(&vm->thunk_hooks, __ATOMIC_ACQUIRE), vm, cur,
+							&is_ifunc))
+			return false;
 	}
 	bool allow_mem = __atomic_load_n(&vm->no_fault_sig, __ATOMIC_ACQUIRE);
 	return peek_kills_flags_walk(vm, cur, ap, allow_mem, 24u, true);
@@ -637,10 +632,11 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
 	int bl_mode = baseline_mode();
 	bool allow_shared_bl = threaded && e->jit->shared != nullptr && shared_tier_enabled();
+	bool allow_dyn_bl = threaded && !allow_shared_bl;
 	bool want_baseline =
-		!seed && limit == 1u && use_predec && !e->jit->exact && (!threaded || allow_shared_bl) &&
+		!seed && limit == 1u && use_predec && !e->jit->exact &&
 		!e->jit->region_diagnostics && !e->jit->mesh_diagnostics && bl_mode != 0 &&
-		(allow_shared_bl || bl_mode == 2 || e->jit->host_count >= 256u) &&
+		(allow_shared_bl || allow_dyn_bl || bl_mode == 2 || e->jit->host_count >= 256u) &&
 		!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0 &&
 		(e->jit->flags & (C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD)) ==
 			(C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD) &&
@@ -684,22 +680,24 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 								? predec_pool + predec_used
 								: nullptr;
 		if (want_baseline && i == 0) {
-			if (!e->jit->tier_counts) {
-				e->jit->tier_counts = calloc(C64_TIER_SLOTS, sizeof(*e->jit->tier_counts));
-				if (e->jit->tier_counts)
-					e->jit->tier_counts_mid = e->jit->tier_counts + C64_TIER_SLOTS / 2u;
-			}
-			if (!e->jit->tier2_bits)
-				e->jit->tier2_bits = calloc(1024u, sizeof(*e->jit->tier2_bits));
 			bool used_single = false;
-			status[i] = c64_jit_freeze_baseline_decoded(e, node->pc, &requests[i], node, pd,
-														&used_single);
+			status[i] = allow_dyn_bl
+							? c64_jit_freeze_dyn_baseline_decoded(e, node->pc, &requests[i], node, pd,
+																&used_single)
+							: c64_jit_freeze_baseline_decoded(e, node->pc, &requests[i], node, pd,
+																&used_single);
 			if (status[i] == C64_OK && used_single && !requests[i].libc_thunk &&
 				!requests[i].plt_target) {
+				if (!e->jit->tier_counts) {
+					e->jit->tier_counts = calloc(C64_TIER_SLOTS, sizeof(*e->jit->tier_counts));
+					if (e->jit->tier_counts)
+						e->jit->tier_counts_mid = e->jit->tier_counts + C64_TIER_SLOTS / 2u;
+				}
+				if (!e->jit->tier2_bits)
+					e->jit->tier2_bits = calloc(1024u, sizeof(*e->jit->tier2_bits));
 				requests[i].baseline = true;
-				if (allow_shared_bl) {
-					requests[i].tier_up_mode =
-						(!e->jit->tier_counts || e->jit->tier2_promotions >= 4096u) ? 0u : 2u;
+				if (allow_shared_bl || allow_dyn_bl) {
+					requests[i].tier_up_mode = e->jit->tier_counts ? 4u : 0u;
 				} else {
 					requests[i].tier_up_mode =
 						(!e->jit->tier_counts || e->jit->host_count >= 8192u ||
@@ -949,17 +947,15 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 			return true;
 		}
 	}
-	unsigned promo_limit = use_shared ? 4096u : 96u;
-	if (!use_shared) {
-		c64_jit_block *root_b = find(e, (c64_guest_pc){pc});
-		if (root_b && !root_b->negative && !root_b->baseline)
-			return true;
-	}
-	if (e->jit->tier2_promotions >= promo_limit && e->jit->host_count >= 3072u)
+	c64_jit_block *root_b = find(e, (c64_guest_pc){pc});
+	if (root_b && !root_b->negative && !root_b->baseline)
+		return true;
+	if (!threaded && e->jit->tier2_promotions >= 96u && e->jit->host_count >= 3072u)
 		return false;
 	++e->jit->tier2_promotions;
 	enum { PROMOTE_CAP = 12 };
-	unsigned cap = use_shared ? 1u : (e->jit->host_count >= 3072u ? 4u : (unsigned)PROMOTE_CAP);
+	unsigned cap = threaded ? ((root_b && root_b->shared) ? 4u : 1u)
+							: (e->jit->host_count >= 3072u ? 4u : (unsigned)PROMOTE_CAP);
 	uint64_t queue[PROMOTE_CAP];
 	unsigned qhead = 0, qtail = 0;
 	queue[qtail++] = pc;

@@ -872,8 +872,16 @@ static void shared_rx_direct_jal_patching(void) {
 	C64_REQUIRE(!pthread_create(&worker, nullptr, thread_call, peer));
 	C64_CHECK(!thread_call(e));
 	C64_REQUIRE(!pthread_join(worker, &result) && !result);
-	const c64_chain_entry *a = rv_chain_find(e->jit->table, 0x40044), *b = rv_chain_find(peer->jit->table, 0x40044);
-	C64_CHECK(a && b && a->entry == b->entry && c64_shared_rx_contains(e->jit->shared, (uintptr_t)a->entry));
+	const c64_chain_entry *a0 = rv_chain_find(e->jit->table, 0x40000),
+						*b0 = rv_chain_find(peer->jit->table, 0x40000);
+	C64_CHECK(a0 && b0 && a0->entry == b0->entry &&
+			c64_shared_rx_contains(e->jit->shared, (uintptr_t)a0->entry));
+	/* Either thread may reach 0x40044 purely via 0x40000's shared monomorphic PIC without
+		installing a private L1 entry; any installed L1 entries must share the same RX block. */
+	const c64_chain_entry *a = rv_chain_find(e->jit->table, 0x40044),
+						*b = rv_chain_find(peer->jit->table, 0x40044);
+	C64_CHECK((a || b) && (!a || !b || a->entry == b->entry) &&
+			c64_shared_rx_contains(e->jit->shared, (uintptr_t)(a ? a->entry : b->entry)));
 	for (unsigned pass = 0; pass < 5; ++pass) {
 		if (pass == 2) {
 			C64_REQUIRE(c64_vm_protect(e->vm, range, 7) == C64_OK && write_word(e, 0x40050, 0x9100dc00));

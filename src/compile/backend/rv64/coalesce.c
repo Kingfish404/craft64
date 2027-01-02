@@ -344,6 +344,16 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				e->low_only[u->term.value - 1] = false;
 			}
 		}
+		for (uint32_t o = 0; u->vector_prefix && o < u->instructions; ++o) {
+			if (e->simd_flag[o] <= 0)
+				continue;
+			const c64_ir_op *fp = &u->ops[e->simd_flag[o] - 1];
+			e->low_only[fp->a - 1] = false;
+			if (fp->b)
+				e->low_only[fp->b - 1] = false;
+			if (fp->c)
+				e->low_only[fp->c - 1] = false;
+		}
 		for (uint32_t i = u->count; i--;) {
 			const c64_ir_op *p = &u->ops[i];
 			if (p->tag == C64_IR_FLAGS && p->mode == 1 && p->type == C64_I32)

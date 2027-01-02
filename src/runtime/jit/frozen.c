@@ -180,7 +180,7 @@ static bool can_inline_leaf_bl(c64_engine *e, const c64_frozen *r, c64_guest_pc 
 }
 
 static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *r,
-								c64_cfg_node *n, c64_decoded *predecoded, bool single_block,
+								c64_cfg_node *n, c64_decoded *predecoded, uint8_t single_mode,
 								bool *used_single) {
 	c64_block_key *k = &r->key;
 	r->profile = e->profile;
@@ -216,6 +216,7 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 	}
 	uint64_t page_gen = 0;
 	r->static_code = c64_vm_mark_translated_ex(e->vm, pc.value, &page_gen);
+	bool single_block = single_mode == 1u || (single_mode == 2u && !r->static_code);
 	k->pc = pc;
 	k->mapping_epoch = e->vm->mapping_epoch;
 	k->generation = page_gen;
@@ -620,7 +621,7 @@ done:
 }
 
 c64_status c64_jit_freeze_flags(c64_engine *e, c64_guest_pc pc, unsigned flags, c64_frozen *r) {
-	return freeze_impl(e, pc, flags, r, nullptr, nullptr, false, nullptr);
+	return freeze_impl(e, pc, flags, r, nullptr, nullptr, 0u, nullptr);
 }
 
 c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *r) {
@@ -628,16 +629,22 @@ c64_status c64_jit_freeze(c64_engine *e, c64_guest_pc pc, c64_frozen *r) {
 }
 
 c64_status c64_jit_freeze_discover(c64_engine *e, c64_guest_pc pc, c64_frozen *r, c64_cfg_node *n) {
-	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, nullptr, false, nullptr);
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, nullptr, 0u, nullptr);
 }
 
 c64_status c64_jit_freeze_discover_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *r,
 											c64_cfg_node *n, c64_decoded *predecoded) {
-	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, false, nullptr);
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, 0u, nullptr);
 }
 
 c64_status c64_jit_freeze_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *r,
 											c64_cfg_node *n, c64_decoded *predecoded,
 											bool *used_single) {
-	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, true, used_single);
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, 1u, used_single);
+}
+
+c64_status c64_jit_freeze_dyn_baseline_decoded(c64_engine *e, c64_guest_pc pc, c64_frozen *r,
+												c64_cfg_node *n, c64_decoded *predecoded,
+												bool *used_single) {
+	return freeze_impl(e, pc, c64_jit_pc_flags(e, pc.value), r, n, predecoded, 2u, used_single);
 }

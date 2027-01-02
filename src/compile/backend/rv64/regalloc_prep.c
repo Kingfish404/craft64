@@ -112,6 +112,15 @@ static bool side_cond_fuses(const c64_ir *u, const c64_ir_op *fp, c64_condition 
 	return cond <= C64_NE || sign || (sub && order) || add_carry || cmn_const_signed(u, fp, cond);
 }
 
+static bool simd_flag_fuses(const c64_ir *u, const c64_ir_op *fp, const c64_helper *h) {
+	if (h->id == C64_H_FCSEL)
+		return (h->size == 4 || h->size == 8) &&
+				side_cond_fuses(u, fp, (c64_condition)((h->word >> 12) & 15));
+	if (h->id == C64_H_ADC || h->id == C64_H_ADCS || h->id == C64_H_SBC || h->id == C64_H_SBCS)
+		return side_cond_fuses(u, fp, C64_CS);
+	return false;
+}
+
 static bool addr_updates_same_gpr(const c64_ir *u, uint32_t load_idx, const c64_ir_op *addr) {
 	if (!addr->a || !addr->dst)
 		return false;
@@ -362,8 +371,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 							break;
 						}
 						if (h.effects.read_state & C64_H_NZCV) {
-							if (h.id == C64_H_FCSEL && (h.size == 4 || h.size == 8) &&
-								side_cond_fuses(u, fp, (c64_condition)((h.word >> 12) & 15))) {
+							if (simd_flag_fuses(u, fp, &h)) {
 								simd_consumers[scount++] = scanned;
 							} else {
 								read = true;
@@ -420,8 +428,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 						read = true;
 					else {
 						if (h.effects.read_state & C64_H_NZCV) {
-							if (h.id == C64_H_FCSEL && (h.size == 4 || h.size == 8) &&
-								side_cond_fuses(u, fp, (c64_condition)((h.word >> 12) & 15))) {
+							if (simd_flag_fuses(u, fp, &h)) {
 								simd_consumers[scount++] = scanned;
 							} else {
 								read = true;
@@ -511,7 +518,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 	}
 	if (consumers)
 		c64_host_scratch_pop(consumers, cmark);
-	/* Fuse CMP + CCMP + B.cond side-exit into 2 direct RV64 branches. */
+	/* Fuse CMP + CCMP + B.cond side-exit or CSET/CSEL into direct RV64 ops. */
 	if (has_ccmp) {
 		uint32_t side_total = 0;
 		for (uint32_t j = 0; j < u->count; ++j)
@@ -521,6 +528,8 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			if (cc->tag != C64_IR_COND_FLAGS || e->side_flag[k] <= 0 || e->dead_flags[k])
 				continue;
 			uint32_t exit_op = UINT32_MAX;
+			uint32_t sel_ops[8];
+			uint32_t sel_count = 0;
 			bool read = false, killed = false, saw_effect = false;
 			uint32_t scanned = cc->origin + 1;
 			for (uint32_t j = k + 1; j < u->count && !read && !killed; ++j) {
@@ -551,8 +560,11 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				if (q->tag == C64_IR_FLAGS || q->tag == C64_IR_LOGIC_FLAGS) {
 					killed = true;
 				} else if (q->tag == C64_IR_SIDE_EXIT && !q->mode && exit_op == UINT32_MAX &&
-							!saw_effect && side_cond_fuses(u, cc, q->condition)) {
+							!sel_count && !saw_effect && side_cond_fuses(u, cc, q->condition)) {
 					exit_op = j;
+				} else if (q->tag == C64_IR_SELECT && exit_op == UINT32_MAX && !saw_effect &&
+							sel_count < 8u && side_cond_fuses(u, cc, q->condition)) {
+					sel_ops[sel_count++] = j;
 				} else if (q->tag == C64_IR_SELECT || q->tag == C64_IR_COND_FLAGS ||
 							(q->tag == C64_IR_SIDE_EXIT && !q->mode)) {
 					read = true;
@@ -581,7 +593,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				}
 			}
 			if (!killed && u->term.tag == C64_CONDITIONAL) {
-				if (exit_op == UINT32_MAX && !read && !saw_effect && !e->fused &&
+				if (exit_op == UINT32_MAX && !sel_count && !read && !saw_effect && !e->fused &&
 					e->flag_mode[e->side_flag[k] - 1] == 2 &&
 					side_cond_fuses(u, cc, u->term.condition) &&
 					side_total + 3 <= C64_LINKS) {
@@ -599,7 +611,21 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				}
 				read = true;
 			}
-			if (!read && exit_op != UINT32_MAX) {
+			bool exit_dead = !killed && !saw_effect && !e->art->key.exact &&
+				((u->term.tag == C64_FALLTHROUGH && rv_has(e, C64_DEAD_NEXT)) ||
+				(u->term.tag == C64_DIRECT && rv_has(e, C64_DEAD_TAKEN)) ||
+				(u->term.tag == C64_COMPARE_ZERO && rv_has(e, C64_DEAD_TAKEN) &&
+				rv_has(e, C64_DEAD_NEXT)));
+			if (!read && !saw_effect && (killed || exit_dead) && sel_count &&
+				exit_op == UINT32_MAX) {
+				e->flag_mode[k] = 2;
+				e->has_deferred_flags = true;
+				e->dead_flags[k] = true;
+				for (uint32_t c = 0; c < sel_count; ++c) {
+					e->side_flag[sel_ops[c]] = (int32_t)(k + 1);
+					e->ccmp_flag[sel_ops[c]] = e->side_flag[k];
+				}
+			} else if (!read && exit_op != UINT32_MAX) {
 				bool fb_taken = c64_condition_holds(u->ops[exit_op].condition,
 													(uint32_t)cc->fallback << 28);
 				if (!fb_taken || side_total + 1 <= C64_LINKS - 2) {

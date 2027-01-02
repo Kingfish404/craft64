@@ -444,7 +444,7 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 	if ((a->key.flags & (C64_SCALAR_ISA | C64_RVV | C64_EXT_ISA) & ~isa) ||
 		(!locally_compiled && !c64_baseline_matches(a)))
 		return C64_ERR_FORMAT;
-	bool use_rvc = off_map != nullptr && rv_rvc_enabled();
+	bool use_rvc = off_map != nullptr && rv_rvc_enabled() && !(a->is_baseline && j && j->shared);
 	size_t cmark = 0;
 	uint16_t *comp = use_rvc ? c64_host_scratch_push((size_t)a->word_count * sizeof(*comp), &cmark) : nullptr;
 	if (use_rvc && !comp)

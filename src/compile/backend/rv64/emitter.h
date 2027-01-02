@@ -356,6 +356,39 @@ unsigned rv_integer(rv_emitter *e, const c64_ir_op *p, unsigned rd, unsigned a, 
 void rv_flags(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b, unsigned result);
 void rv_predicate(rv_emitter *e, c64_condition cond);
 void rv_compare_predicate(rv_emitter *e, const c64_ir_op *fp, c64_condition cond);
+static inline c64_value rv_add_carry_operand(const c64_ir *u, const c64_ir_op *fp) {
+	if (!fp->b || !fp->c)
+		return fp->a;
+	const c64_ir_op *da = &u->ops[u->definitions[fp->a - 1]];
+	const c64_ir_op *db = &u->ops[u->definitions[fp->b - 1]];
+	if (db->tag == C64_IR_CONST)
+		return fp->a;
+	if (da->tag == C64_IR_CONST)
+		return fp->b;
+	uint32_t c_def = u->definitions[fp->c - 1];
+	unsigned dst_g = 32;
+	for (uint32_t k = c_def + 1; k < u->count && u->ops[k].origin == fp->origin; ++k) {
+		if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].a == fp->c) {
+			dst_g = u->ops[k].reg;
+			break;
+		}
+	}
+	if (dst_g >= 32)
+		return fp->a;
+	bool a_is_dst = da->tag == C64_IR_IMPORT && da->reg == dst_g;
+	bool b_is_dst = db->tag == C64_IR_IMPORT && db->reg == dst_g;
+	if (!a_is_dst) {
+		for (uint32_t k = u->definitions[fp->a - 1] + 1; k < c_def; ++k)
+			if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].reg == dst_g)
+				a_is_dst = u->ops[k].a == fp->a;
+	}
+	if (!b_is_dst) {
+		for (uint32_t k = u->definitions[fp->b - 1] + 1; k < c_def; ++k)
+			if (u->ops[k].tag == C64_IR_WRITE && u->ops[k].reg == dst_g)
+				b_is_dst = u->ops[k].a == fp->b;
+	}
+	return (a_is_dst && !b_is_dst) ? fp->b : fp->a;
+}
 void rv_memory_cold(rv_emitter *e);
 void rv_memory(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigned b);
 unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 33]);
