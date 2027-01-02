@@ -553,7 +553,7 @@ static bool before_store(const rv_emitter *e, unsigned i, uint32_t *reserved, ui
 	for (unsigned k = i + 1; k < e->last_simd; ++k) {
 		c64_helper h;
 		if (e->diamond_join[k] || e->unit->origins[k].opcode != C64_OP_SIMD ||
-			!rv_classify_helper(e->unit->origins[k].word, &h))
+			!rv_origin_classify(e, k, &h))
 			return false;
 		if (e->vec_indexed[k] == 8) {
 			if (k == i + 1 && !h.load)
@@ -659,7 +659,7 @@ static void plan_batch(rv_emitter *e, const c64_helper *h, unsigned i) {
 		dsts |= writes;
 		if (++k == e->unit->instructions || e->diamond_join[k] ||
 			e->unit->origins[k].opcode != C64_OP_SIMD ||
-			!c64_helper_classify(e->unit->origins[k].word, &next))
+			!rv_origin_helper(e, k, &next))
 			break;
 		c64_helper snh;
 		unsigned spg;

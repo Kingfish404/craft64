@@ -120,7 +120,7 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 				for (uint32_t o = def->origin + 1; o < p->origin && alive; ++o) {
 					c64_helper h;
 					if (u->origins[o].opcode == C64_OP_SIMD &&
-						(!c64_helper_classify(u->origins[o].word, &h) ||
+						(!rv_origin_helper(e, o, &h) ||
 						(h.effects.write_gpr & (UINT32_C(1) << def->reg))))
 						alive = false;
 				}
@@ -139,7 +139,7 @@ static void direct_access(rv_emitter *e, const c64_ir_op *p, unsigned a, unsigne
 					for (uint32_t o = u->ops[m].origin + 1; o < p->origin && alive; ++o) {
 						c64_helper h;
 						if (u->origins[o].opcode == C64_OP_SIMD &&
-							(!c64_helper_classify(u->origins[o].word, &h) ||
+							(!rv_origin_helper(e, o, &h) ||
 							(h.effects.write_gpr & (UINT32_C(1) << g))))
 							alive = false;
 					}

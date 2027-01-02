@@ -943,6 +943,32 @@ static void neon_64bit_skip_zero_and_unzip_regression(void) {
 	C64_CHECK(rmem == jmem);
 	c64_engine_destroy(ref);
 	c64_engine_destroy(jit);
+	/* High-pressure regression: dirty all 32 V-registers before direct-rd UZP1/UZP2
+		so rv_v_scratch() must spill a dirty register without clobbering rv_v_half_config(). */
+	uint32_t pressure[36];
+	unsigned pn = 0;
+	for (unsigned r = 0; r < 32u; ++r)
+		pressure[pn++] = 0x4e208400u | (r << 5) | r; /* add vR.16b, vR.16b, v0.16b */
+	pressure[pn++] = 0x4e031825u; /* uzp1 v5.16b, v1.16b, v3.16b (odd srcs, direct_rd) */
+	pressure[pn++] = 0x4e845847u; /* uzp2 v7.4s, v2.4s, v4.4s (direct_rd, sh=32) */
+	pressure[pn++] = 0x0e4618a8u; /* uzp1 v8.4h, v5.4h, v6.4h (64-bit, direct_rd) */
+	pressure[pn++] = 0xd4200000u; /* brk #0 */
+	ref = c64_test_chain_program(0x41000, pressure, pn);
+	C64_REQUIRE(ref);
+	ref->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+	for (unsigned r = 0; r < 32u; ++r)
+		ref->context.v[r] = (c64_vector128){
+			UINT64_C(0x0102030405060708) * (r + 1u),
+			UINT64_C(0x1112131415161718) * (r + 3u)};
+	jit = nullptr;
+	C64_REQUIRE(c64_engine_clone(ref, &jit) == C64_OK);
+	C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+	r0 = c64_engine_run(ref, (c64_budget){true, 64});
+	j0 = c64_engine_run(jit, (c64_budget){false, 0});
+	C64_CHECK(r0.kind == C64_EXIT_BREAKPOINT && j0.kind == C64_EXIT_BREAKPOINT);
+	C64_CHECK(!memcmp(ref->context.v, jit->context.v, sizeof(ref->context.v)));
+	c64_engine_destroy(ref);
+	c64_engine_destroy(jit);
 }
 
 static void baseline_dead_flags_simd_and_peephole_regression(void) {

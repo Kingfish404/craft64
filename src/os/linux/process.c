@@ -11,7 +11,27 @@
 #include "runtime/executor/executor.h"
 #include "core/host/linux/host.h"
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <unistd.h>
+
+void c64_desktop_raise_host_nofile(uint64_t min_cur) {
+#ifdef __linux__
+	struct rlimit rl = {0};
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+		return;
+	rlim_t want = (rlim_t)min_cur;
+	if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max)
+		want = rl.rlim_max;
+	if (rl.rlim_cur < want) {
+		rl.rlim_cur = want;
+		(void)setrlimit(RLIMIT_NOFILE, &rl);
+	}
+#else
+	(void)min_cur;
+#endif
+}
 
 void c64_gate_init(c64_process *p) {
 	pthread_mutex_init(&p->gate_writer_lock, nullptr);
@@ -109,6 +129,9 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 		p->vm->anon_free = p->desktop ? c64_desktop_gmalloc_free : c64_linux_gmalloc_free_unlocked;
 		p->vm->anon_ctx = p;
 	}
+	p->fd_table = calloc(1, sizeof(*p->fd_table));
+	if (p->fd_table)
+		p->fd_table->users = 1;
 	c64_linux_register_thunk_hooks();
 	c64_graphics_register_thunks();
 	for (unsigned i = 0; i < 3; ++i) {
@@ -116,7 +139,7 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 			int fd = fcntl((int)i, F_GETFD) == 0 ? fcntl((int)i, F_DUPFD_CLOEXEC, 3) : -1;
 			if (fd >= 0) {
 				if (c64_desktop_install(p, fd, false, i) >= 0)
-					p->initial_stdio[i] = p->fds[i].file;
+					p->initial_stdio[i] = p->fd_table->slots[i].file;
 				else
 					close(fd);
 			}
@@ -124,10 +147,12 @@ void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t hea
 		}
 		p->stdio[i] = (c64_file){.host = -1, .refs = 1, .flags = i ? 1u : 0u,
 								.kind = i == 0 ? C64_INPUT : i == 1 ? C64_OUTPUT : C64_ERROR};
-		p->fds[i].file = &p->stdio[i];
+		if (p->fd_table)
+			p->fd_table->slots[i].file = &p->stdio[i];
 	}
 	c64_process_capture_auxv(p, c64_engine_context(engine)->sp);
 	if (p->desktop) {
+		c64_desktop_raise_host_nofile((uint64_t)C64_FD_LIMIT * 4u);
 #ifdef __linux__
 		c64_peer_vm_publish(p);
 #endif
@@ -210,6 +235,8 @@ void c64_process_destroy(c64_process *p) {
 	}
 	p->jit_pool_count = 0;
 	c64_fds_destroy(p);
+	free(p->fd_table);
+	p->fd_table = nullptr;
 	c64_sparse_destroy(p);
 	if (p->owns_exe_fd && p->exe_fd >= 0) {
 		close(p->exe_fd);

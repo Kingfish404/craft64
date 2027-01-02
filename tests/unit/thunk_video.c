@@ -34,7 +34,7 @@ static void check_memfd_error(c64_process *p, unsigned long op) {
 		Check the exact error observed on the same descriptor and opcode. */
 	alignas(8) unsigned char data[512] = {0};
 	C64_REQUIRE(_IOC_SIZE(op) <= sizeof(data));
-	int rc = ioctl(p->fds[VIDEO_FD].file->host, op, data);
+	int rc = ioctl(p->fd_table->slots[VIDEO_FD].file->host, op, data);
 	int err = errno;
 	C64_REQUIRE(rc == -1 && (err == ENOTTY || err == ENOSYS));
 	C64_CHECK(request(p, op, ARG) == -(int64_t)err);
@@ -83,7 +83,7 @@ static void ioctl_errors(c64_process *p) {
 	PUT(NESTED, planes);
 	PUT(ARG, buf);
 	C64_CHECK(request(p, VIDIOC_QBUF, ARG) == -EBADF);
-	C64_CHECK(p->fds[VIDEO_FD].file->refs == 1);
+	C64_CHECK(p->fd_table->slots[VIDEO_FD].file->refs == 1);
 
 	struct v4l2_ext_controls list = {.count = 65, .controls = (void *)BAD};
 	PUT(ARG, list);
@@ -199,16 +199,16 @@ static void ioctl_roundtrip(c64_process *p, int host) {
 	PUT(ARG, eb);
 	C64_CHECK(c64_linux_v4l2_ioctl(host, VIDIOC_EXPBUF, ARG, mock_ioctl) == 0);
 	GET(ARG, eb);
-	C64_REQUIRE(eb.fd >= 0 && eb.fd < C64_FD_LIMIT && p->fds[eb.fd].file);
-	C64_CHECK(!p->fds[eb.fd].cloexec && eb.flags == 0);
-	C64_CHECK(fcntl(p->fds[eb.fd].file->host, F_GETFD) == FD_CLOEXEC);
+	C64_REQUIRE(eb.fd >= 0 && eb.fd < C64_FD_LIMIT && p->fd_table->slots[eb.fd].file);
+	C64_CHECK(!p->fd_table->slots[eb.fd].cloexec && eb.flags == 0);
+	C64_CHECK(fcntl(p->fd_table->slots[eb.fd].file->host, F_GETFD) == FD_CLOEXEC);
 	C64_CHECK(c64_fd_close(p, (unsigned)eb.fd) == 0);
 	eb.index = 1;
 	PUT(ARG, eb);
 	C64_CHECK(c64_linux_v4l2_ioctl(host, VIDIOC_EXPBUF, ARG, mock_ioctl) == -EFAULT);
-	C64_CHECK(fcntl(failed_export, F_GETFD) < 0 && errno == EBADF && !p->fds[eb.fd].file);
+	C64_CHECK(fcntl(failed_export, F_GETFD) < 0 && errno == EBADF && !p->fd_table->slots[eb.fd].file);
 	C64_CHECK(c64_vm_protect(p->vm, (c64_guest_range){{ARG}, {4096}}, 3) == C64_OK);
-	C64_CHECK(p->fds[VIDEO_FD].file->refs == 1 && !c64_current_thread->active_call);
+	C64_CHECK(p->fd_table->slots[VIDEO_FD].file->refs == 1 && !c64_current_thread->active_call);
 }
 
 static void device_mapping(c64_process *p) {
@@ -227,7 +227,7 @@ static void device_mapping(c64_process *p) {
 	C64_CHECK(c64_vm_unmap(p->vm, (c64_guest_range){{(uint64_t)addr}, {size}}) == C64_OK);
 	C64_CHECK(c64_fd_close(p, (unsigned)guest) == 0);
 	c64_test_begin("MAP_SHARED buffer offset selects the requested host page");
-	int fd = p->fds[VIDEO_FD].file->host;
+	int fd = p->fd_table->slots[VIDEO_FD].file->host;
 	C64_REQUIRE(ftruncate(fd, 8192) == 0);
 	addr = c64_mmap(p, (uint64_t[6]){0, 4096, 3, MAP_SHARED, VIDEO_FD, 4096});
 	C64_REQUIRE(addr > 0);
@@ -272,8 +272,8 @@ static void real_v4l2(c64_process *p, c64_native_frame *f, int host) {
 	f->ctx->x[0] = VIDEO_FD;
 	C64_REQUIRE(c64_host_thunk_dispatch(f, dup_kind));
 	uint64_t fd = f->ctx->x[0];
-	C64_REQUIRE(fd < C64_FD_LIMIT && fd != VIDEO_FD && p->fds[fd].file);
-	C64_CHECK(!p->fds[fd].cloexec);
+	C64_REQUIRE(fd < C64_FD_LIMIT && fd != VIDEO_FD && p->fd_table->slots[fd].file);
+	C64_CHECK(!p->fd_table->slots[fd].cloexec);
 	*f->ctx = (c64_guest_context){.x = {fd, VIDIOC_QUERYCAP, ARG}};
 	C64_CHECK(c64_host_thunk_dispatch(f, ioctl_kind) && f->ctx->x[0] == UINT64_MAX);
 	uint32_t word = 0xaabbccdd;
@@ -291,7 +291,7 @@ static void real_v4l2(c64_process *p, c64_native_frame *f, int host) {
 	C64_REQUIRE(addr != UINT64_MAX && addr >= C64_APERTURE);
 	f->ctx->x[0] = fd;
 	C64_CHECK(c64_host_thunk_dispatch(f, close_kind) && !f->ctx->x[0]);
-	C64_CHECK(!p->fds[fd].file && fcntl(host, F_GETFD) >= 0);
+	C64_CHECK(!p->fd_table->slots[fd].file && fcntl(host, F_GETFD) >= 0);
 	word = 123;
 	PUT(addr, word);
 	word = 0;
@@ -407,7 +407,7 @@ static void mock_va(c64_process *p, c64_native_frame *f) {
 	uint64_t rc;
 	FAKE("vaGetDisplayDRM", mock_display, VIDEO_FD);
 	uint64_t token = rc;
-	C64_REQUIRE(token && token != (uintptr_t)mock_data && display_fd != p->fds[VIDEO_FD].file->host);
+	C64_REQUIRE(token && token != (uintptr_t)mock_data && display_fd != p->fd_table->slots[VIDEO_FD].file->host);
 	c64_va_helpers saved = c64_va_api;
 	c64_va_api.unmap = mock_unmap;
 	c64_va_api.terminate = mock_terminate;
@@ -539,6 +539,9 @@ static void graphics_tests(c64_process *p, int host) {
 void c64_test_video(void) {
 	c64_test_begin("Video guest fd and memory setup");
 	c64_process p = {.desktop = true, .mmap_cursor = 0x80000000};
+	p.fd_table = calloc(1, sizeof(*p.fd_table));
+	C64_REQUIRE(p.fd_table != nullptr);
+	p.fd_table->users = 1;
 	C64_REQUIRE(c64_vm_create(48, &p.vm) == C64_OK);
 	C64_REQUIRE(c64_vm_map(p.vm, (c64_guest_range){{ARG}, {8192}}, 3) == C64_OK);
 	C64_REQUIRE(!pthread_mutex_init(&p.fd_lock, nullptr));
@@ -557,6 +560,7 @@ void c64_test_video(void) {
 #endif
 	c64_current_thread = previous;
 	c64_fds_destroy(&p);
+	free(p.fd_table);
 	c64_sparse_destroy(&p);
 	c64_vma_destroy_all(&p);
 	pthread_mutex_destroy(&p.fd_lock);

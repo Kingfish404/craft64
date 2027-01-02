@@ -950,6 +950,11 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 		}
 	}
 	unsigned promo_limit = use_shared ? 4096u : 96u;
+	if (!use_shared) {
+		c64_jit_block *root_b = find(e, (c64_guest_pc){pc});
+		if (root_b && !root_b->negative && !root_b->baseline)
+			return true;
+	}
 	if (e->jit->tier2_promotions >= promo_limit && e->jit->host_count >= 3072u)
 		return false;
 	++e->jit->tier2_promotions;

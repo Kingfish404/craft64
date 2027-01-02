@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -429,6 +430,19 @@ static void test_mdwe_rlimits_rseq_sve(void) {
 	if (child == 0) {
 		struct rlimit rl = {0};
 		assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+		if (rl.rlim_cur >= 1200) {
+			int many[1100];
+			for (int i = 0; i < 1100; ++i) {
+				many[i] = dup(0);
+				assert(many[i] >= 0);
+			}
+			struct pollfd pfds[80];
+			for (int i = 0; i < 80; ++i)
+				pfds[i] = (struct pollfd){.fd = many[i], .events = POLLOUT};
+			assert(poll(pfds, 80, 0) >= 0);
+			for (int i = 0; i < 1100; ++i)
+				close(many[i]);
+		}
 		int probe = dup(0);
 		assert(probe >= 3);
 		close(probe);

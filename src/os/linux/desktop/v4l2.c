@@ -317,15 +317,6 @@ int64_t c64_desktop_v4l2_ioctl(c64_desktop_call *c, int fd, unsigned long op, ui
 	return dispatch(c, fd, op, arg, ioctl);
 }
 
-static void finish_video_call(c64_desktop_call *call) {
-	if (call->count)
-		__atomic_store_n(&c64_current_thread->active_call, nullptr, __ATOMIC_RELEASE);
-	while (call->count)
-		c64_file_release(call->p, call->files[--call->count]);
-	if (call->scratch_fd >= 0)
-		close(call->scratch_fd);
-}
-
 int c64_linux_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char *, int, ...)) {
 	c64_thread *thread = c64_current_thread;
 	int mode = c64_open_flags(flags);
@@ -339,7 +330,7 @@ int c64_linux_v4l2_open(uint64_t path, unsigned flags, int (*invoke)(const char 
 	int rc = c64_desktop_path(&call, C64_AT_FDCWD, path, !(mode & O_NOFOLLOW), name);
 	int fd = rc ? -1 : invoke(name, mode | O_CLOEXEC);
 	int saved = rc ? -rc : errno;
-	finish_video_call(&call);
+	c64_desktop_call_release(&call);
 	errno = saved;
 	return fd;
 }
@@ -350,7 +341,7 @@ int64_t c64_linux_v4l2_ioctl(int fd, unsigned long op, uint64_t arg, video_ioctl
 		return -EBADF;
 	c64_desktop_call call = {.p = thread->process, .scratch_fd = -1};
 	int64_t rc = dispatch(&call, fd, op, arg, invoke);
-	finish_video_call(&call);
+	c64_desktop_call_release(&call);
 	return rc;
 }
 #endif

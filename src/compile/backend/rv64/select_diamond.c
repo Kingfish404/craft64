@@ -215,7 +215,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 				if (u->origins[o].opcode != C64_OP_SIMD)
 					continue;
 				c64_helper h;
-				if (!c64_helper_classify(u->origins[o].word, &h) || h.id == C64_H_ISB ||
+				if (!rv_origin_helper(e, o, &h) || h.id == C64_H_ISB ||
 					rv_atomic_form(&h, e->art->key.flags) ||
 					(h.effects.write_state & C64_H_FPCR)) {
 					bad = true;
@@ -256,7 +256,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 		for (uint32_t o = o_dst; !bad && written_in_skip && o < u->instructions; ++o) {
 			if (u->origins[o].opcode == C64_OP_SIMD) {
 				c64_helper h;
-				if (!c64_helper_classify(u->origins[o].word, &h) ||
+				if (!rv_origin_helper(e, o, &h) ||
 					(h.effects.read_gpr & written_in_skip)) {
 					bad = true;
 					break;
@@ -321,7 +321,7 @@ void rv_plan_diamonds(rv_emitter *e, const c64_ir *u) {
 				while (u->vector_prefix && simd_o < q->origin) {
 					if (u->origins[simd_o].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!c64_helper_classify(u->origins[simd_o].word, &h) ||
+						if (!rv_origin_helper(e, simd_o, &h) ||
 							(h.effects.read_state & C64_H_NZCV)) {
 							saw_unproven_mem = true;
 							break;

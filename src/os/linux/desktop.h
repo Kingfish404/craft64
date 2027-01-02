@@ -11,8 +11,8 @@ typedef struct c64_thread {
 	c64_fd_table *files;
 	struct c64_desktop_call *active_call;
 	c64_file *active_fast_file;
-	uint64_t futex_cache_epoch, futex_cache_pg;
-	c64_page *futex_cache_page;
+	uint64_t futex_cache_epoch[4], futex_cache_pg[4];
+	c64_page *futex_cache_page[4];
 	uintptr_t futex_host_addr;
 	struct c64_thread *futex_prev, *futex_next;
 	pthread_t host;
@@ -40,13 +40,15 @@ extern thread_local c64_thread *c64_current_thread;
 	Guest close/dup can proceed while another thread sleeps in poll or read. */
 typedef struct c64_desktop_call {
 	c64_process *p;
-	c64_file *files[C64_FD_LIMIT];
-	size_t count;
+	c64_file **files;
+	c64_file *inline_files[16];
+	size_t count, cap;
 	int scratch_fd; /* Host descriptor closed when the syscall finishes, or -1. */
 	uint8_t proc_maps_kind;
 	pid_t proc_maps_pid;
 	uint64_t proc_maps_epoch;
 } c64_desktop_call;
+void c64_desktop_call_release(c64_desktop_call *call);
 c64_fd_table *c64_fd_table_copy(c64_fd_table *source);
 void c64_fd_table_release(c64_process *p, c64_fd_table *table);
 int64_t c64_host_result(long result);

@@ -553,7 +553,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			for (uint32_t i = 0; u->vector_prefix && i < u->instructions; ++i) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
-					(!rv_classify_helper(u->origins[i].word, &h) ||
+					(!rv_origin_classify(e, i, &h) ||
 					(h.effects.write_state & C64_H_FPCR))) {
 					writes_fpcr = true;
 					break;
@@ -582,7 +582,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 					bool pure_fast_fp =
 						!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
 						!rv_has(e, C64_FP_FZ) &&
-						rv_classify_helper(u->origins[o].word, &h) && !h.count &&
+						rv_origin_classify(e, o, &h) && !h.count &&
 						rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
 						!((h.effects.read_state | h.effects.write_state) &
 						(C64_H_NZCV | C64_H_MEM));
@@ -606,7 +606,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 			for (uint32_t i = 0; u->vector_prefix && i < u->instructions && !has_atomic; ++i) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
-					rv_classify_helper(u->origins[i].word, &h)) {
+					rv_origin_classify(e, i, &h)) {
 					if (rv_atomic_form(&h, e->art->key.flags)) {
 						if (h.id == C64_H_LDXR || h.id == C64_H_LDAXR || h.id == C64_H_STXR ||
 							h.id == C64_H_STLXR || h.id == C64_H_LDXP || h.id == C64_H_STXP ||
@@ -668,7 +668,7 @@ void rv_select(rv_emitter *e, const c64_ir *u) {
 				e->a0_val = 0;
 				e->t0_hi_live = false;
 				c64_helper h;
-				bool classified = c64_helper_classify(u->origins[i].word, &h);
+				bool classified = rv_origin_helper(e, i, &h);
 				if (classified) {
 					e->checked_gpr &= ~h.effects.write_gpr;
 					e->aligned_bases &= ~h.effects.write_gpr;

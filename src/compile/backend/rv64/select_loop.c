@@ -22,7 +22,7 @@ static bool indexed_word_loop(const rv_emitter *e, const c64_ir *u, uint32_t wri
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!rv_classify_helper(u->origins[i].word, &h) ||
+		if (!rv_origin_classify(e, i, &h) ||
 			((h.effects.read_state | h.effects.write_state) & C64_H_NZCV) ||
 			rv_atomic_form(&h, e->art->key.flags))
 			return false;
@@ -66,7 +66,7 @@ static bool vector_loop_flag_safe(const rv_emitter *e, const c64_ir *u, unsigned
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!rv_classify_helper(u->origins[i].word, &h) ||
+		if (!rv_origin_classify(e, i, &h) ||
 			((h.effects.read_state | h.effects.write_state) & C64_H_NZCV) ||
 			rv_atomic_form(&h, e->art->key.flags) || (h.effects.write_gpr & watch))
 			return false;
@@ -361,7 +361,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!rv_classify_helper(u->origins[i].word, &h) || h.id == C64_H_ISB)
+		if (!rv_origin_classify(e, i, &h) || h.id == C64_H_ISB)
 			return;
 		bool native_crypto = rv_v_crypto_native(&h, e->art->key.flags);
 		if (rv_atomic_form(&h, e->art->key.flags) && !native_crypto) {
@@ -500,7 +500,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 					if (!rv_has(e, C64_FAST_FP) && rv_sfp_batchable(h.id) && i + 1 < u->instructions &&
 						u->origins[i + 1].opcode == C64_OP_SIMD) {
 						c64_helper nh = {0};
-						if (rv_classify_helper(u->origins[i + 1].word, &nh) &&
+						if (rv_origin_classify(e, i + 1, &nh) &&
 							rv_v_scalar_fp_form(&nh) && rv_sfp_batchable(nh.id) &&
 							nh.size == h.size)
 							sfp_no_pin |= wv;
@@ -574,7 +574,7 @@ void rv_plan_vector_loop(rv_emitter *e, const c64_ir *u) {
 			if (u->origins[i].opcode != C64_OP_SIMD)
 				continue;
 			c64_helper h;
-			if (!c64_helper_classify(u->origins[i].word, &h) || h.count ||
+			if (!rv_origin_helper(e, i, &h) || h.count ||
 				!rv_v_scalar_fp_form(&h) ||
 				((h.effects.read_state | h.effects.write_state) & (C64_H_MEM | C64_H_FPCR)) ||
 				!rv_sfp_batchable(h.id)) {

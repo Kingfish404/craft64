@@ -48,7 +48,7 @@ typedef struct {
 	uint8_t *data;
 	size_t size, capacity;
 } c64_buffer;
-enum { C64_FD_LIMIT = 1024, C64_SCRATCH_LIMIT = 64, C64_PIPE_SIZE = 4096 };
+enum { C64_FD_LIMIT = 4096, C64_SCRATCH_LIMIT = 64, C64_PIPE_SIZE = 4096 };
 typedef struct {
 	uint8_t data[C64_PIPE_SIZE];
 	size_t size, head;
@@ -163,10 +163,7 @@ struct c64_process {
 	bool vfork_share_vm;
 	uint64_t vfork_base_mut;
 	bool owns_exe_fd, owns_exe_path;
-	union {
-		c64_fd_table fd_table;
-		c64_fd_slot fds[C64_FD_LIMIT];
-	};
+	c64_fd_table *fd_table;
 	c64_file stdio[3];
 	c64_scratch *scratch;
 	char name[16];
@@ -198,6 +195,7 @@ struct c64_run_report {
 
 void c64_process_init(c64_process *p, c64_engine *engine, int root, uint64_t heap,
 						const c64_run_config *config);
+void c64_desktop_raise_host_nofile(uint64_t min_cur);
 void c64_process_capture_auxv(c64_process *p, uint64_t sp);
 void c64_process_destroy(c64_process *p);
 void c64_process_run(c64_process *p, c64_budget budget, c64_run_report *report);

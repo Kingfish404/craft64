@@ -2,6 +2,7 @@
 #include "compile/backend/rv64/rv64.h"
 #include "runtime/jit/jit.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__riscv) && __riscv_xlen == 64
@@ -466,6 +467,130 @@ static void wide_vlen_inline_str(unsigned vlenb) {
 	printf("RVV VLEN=%u wide-VLEN inline string probe passed\n", vlenb * 8u);
 }
 
+static void wide_vlen_bulk_thunk_mem(unsigned vlenb) {
+	c64_test_begin("wide-VLEN bulk RVV e8/m8 C thunks (memcpy/memmove/memset/bzero/memcmp)");
+	const uint32_t prog[] = {
+		0x94000002u, /* 0x40000: bl 0x40008 (thunk target) */
+		0xd4000001u, /* 0x40004: svc #0 */
+		0xd65f03c0u, /* 0x40008: ret */
+	};
+	const uint16_t kinds[] = {C64_LIBC_MEMCPY, C64_LIBC_MEMMOVE, C64_LIBC_MEMSET,
+								C64_LIBC_BZERO, C64_LIBC_MEMCMP};
+	const size_t sizes[] = {64, 65, 255, 256, 257, 4096, 5123, 12289};
+	const uint64_t base = 0x60000;
+	const size_t buf_len = 32768u;
+	uint8_t *ref = malloc(buf_len);
+	uint8_t *got = malloc(buf_len);
+	C64_REQUIRE(ref && got);
+	for (unsigned ki = 0; ki < C64_COUNT(kinds); ++ki) {
+		uint16_t kind = kinds[ki];
+		c64_engine *jit = c64_test_chain_program(0x40000, prog, C64_COUNT(prog));
+		C64_REQUIRE(jit);
+		jit->profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
+		C64_REQUIRE(c64_vm_map(jit->vm, (c64_guest_range){{base}, {buf_len}}, 3) == C64_OK);
+		c64_vm_register_thunk_pc(jit->vm, 0x40008, kind, false);
+		c64_run_config cfg = c64_run_config_default();
+		cfg.engine = C64_ENGINE_JIT;
+		cfg.va_mode = C64_VA_AUTO;
+		cfg.cache_mode = C64_CACHE_OFF;
+		cfg.pretranslate = C64_PRETRANSLATE_OFF;
+		cfg.jit_stats = false;
+		C64_REQUIRE(c64_engine_configure(jit, &cfg) == C64_OK);
+		for (unsigned si = 0; si < C64_COUNT(sizes); ++si) {
+			size_t n = sizes[si];
+			for (size_t i = 0; i < buf_len; ++i)
+				ref[i] = (uint8_t)(0x21u + (i * 29u + si * 7u) % 223u);
+			if (kind == C64_LIBC_MEMCPY) {
+				/* Force cross-page copy (offset 4093 -> spans page boundary for all n >= 64). */
+				size_t src_off = 4093u;
+				size_t dst_off = 16387u;
+				C64_REQUIRE(c64_vm_write(jit->vm, base, ref, buf_len, nullptr) == C64_OK);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + dst_off;
+				jit->context.x[1] = base + src_off;
+				jit->context.x[2] = n;
+				poison_rvv_upper_lanes(si & 1u ? 0xffu : 0xa5u);
+				c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == base + dst_off);
+				C64_REQUIRE(c64_vm_read(jit->vm, base, got, buf_len, nullptr) == C64_OK);
+				memcpy(ref + dst_off, ref + src_off, n);
+				C64_CHECK(!memcmp(ref, got, buf_len));
+			} else if (kind == C64_LIBC_MEMMOVE) {
+				/* Test backward overlap (+1, +17) and forward overlap (-17) across page boundary. */
+				const int deltas[3] = {1, 17, -17};
+				for (unsigned di = 0; di < 3u; ++di) {
+					for (size_t i = 0; i < buf_len; ++i)
+						ref[i] = (uint8_t)(0x11u + (i * 31u + di * 13u) % 229u);
+					size_t src_off = 4093u;
+					size_t dst_off = (size_t)((ptrdiff_t)src_off + deltas[di]);
+					C64_REQUIRE(c64_vm_write(jit->vm, base, ref, buf_len, nullptr) == C64_OK);
+					jit->context = (c64_guest_context){.pc = {0x40000}};
+					jit->context.x[0] = base + dst_off;
+					jit->context.x[1] = base + src_off;
+					jit->context.x[2] = n;
+					poison_rvv_upper_lanes(di & 1u ? 0x5au : 0xffu);
+					c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+					C64_CHECK(rv.kind == C64_EXIT_SYSCALL && jit->context.x[0] == base + dst_off);
+					C64_REQUIRE(c64_vm_read(jit->vm, base, got, buf_len, nullptr) == C64_OK);
+					memmove(ref + dst_off, ref + src_off, n);
+					C64_CHECK(!memcmp(ref, got, buf_len));
+				}
+			} else if (kind == C64_LIBC_MEMSET || kind == C64_LIBC_BZERO) {
+				size_t dst_off = 4093u;
+				uint8_t fill = kind == C64_LIBC_BZERO ? 0u : (uint8_t)(0x63u ^ si);
+				C64_REQUIRE(c64_vm_write(jit->vm, base, ref, buf_len, nullptr) == C64_OK);
+				jit->context = (c64_guest_context){.pc = {0x40000}};
+				jit->context.x[0] = base + dst_off;
+				if (kind == C64_LIBC_BZERO) {
+					jit->context.x[1] = n;
+				} else {
+					jit->context.x[1] = fill;
+					jit->context.x[2] = n;
+				}
+				poison_rvv_upper_lanes(si & 1u ? 0xffu : 0xa5u);
+				c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+				C64_CHECK(rv.kind == C64_EXIT_SYSCALL);
+				if (kind == C64_LIBC_MEMSET)
+					C64_CHECK(jit->context.x[0] == base + dst_off);
+				C64_REQUIRE(c64_vm_read(jit->vm, base, got, buf_len, nullptr) == C64_OK);
+				memset(ref + dst_off, fill, n);
+				C64_CHECK(!memcmp(ref, got, buf_len));
+			} else {
+				size_t a_off = 4093u;
+				size_t b_off = 16387u;
+				const size_t diffs[4] = {n, 0, n / 2u, n - 1u};
+				for (unsigned di = 0; di < 4u; ++di) {
+					memcpy(ref + b_off, ref + a_off, n);
+					ref[b_off + n] = (uint8_t)(ref[a_off + n] ^ 0xffu);
+					int expected = 0;
+					if (diffs[di] < n) {
+						uint8_t a = ref[a_off + diffs[di]];
+						uint8_t b = (uint8_t)(a ^ 0x37u);
+						ref[b_off + diffs[di]] = b;
+						expected = (int)a - (int)b;
+					}
+					C64_REQUIRE(c64_vm_write(jit->vm, base, ref, buf_len, nullptr) == C64_OK);
+					jit->context = (c64_guest_context){.pc = {0x40000}};
+					jit->context.x[0] = base + a_off;
+					jit->context.x[1] = base + b_off;
+					jit->context.x[2] = n;
+					poison_rvv_upper_lanes(di & 1u ? 0xffu : 0xa5u);
+					c64_report_view rv = c64_engine_run(jit, (c64_budget){false, 0});
+					C64_CHECK(rv.kind == C64_EXIT_SYSCALL);
+					int res = (int)(int64_t)jit->context.x[0];
+					C64_CHECK((expected == 0 && res == 0) ||
+								(expected < 0 && res < 0) ||
+								(expected > 0 && res > 0));
+				}
+			}
+		}
+		c64_engine_destroy(jit);
+	}
+	free(ref);
+	free(got);
+	printf("RVV VLEN=%u wide-VLEN bulk e8/m8 C-thunk probe passed\n", vlenb * 8u);
+}
+
 void c64_test_rvv_wide(unsigned vlenb) {
 #if defined(__riscv) && __riscv_xlen == 64
 	c64_test_begin("wide-VLEN poison fills all bytes after a short vector operation");
@@ -477,4 +602,5 @@ void c64_test_rvv_wide(unsigned vlenb) {
 	wide_vlen_fault_vstart();
 	wide_vlen_small_mem(vlenb);
 	wide_vlen_inline_str(vlenb);
+	wide_vlen_bulk_thunk_mem(vlenb);
 }

@@ -14,7 +14,7 @@ enum {
 	SHM_CHUNK_BYTES = 2u << 20,         /* 2 MiB fallocate growth chunks */
 	SHM_MIN_CAP = 8u << 20,             /* 8 MiB minimum capacity (fits 62.5 MiB container /dev/shm) */
 	SHM_MAX_CHAIN = 64u,                /* bounded probe length */
-	SHM_FD_FLOOR = 1024,                /* keep host shm fd above C64_FD_LIMIT */
+	SHM_FD_FLOOR = 4096,                /* keep host shm fd above C64_FD_LIMIT */
 	SHM_VERSION = 6u,
 	SHM_STALE_SEC = 600,                /* sweep old-fingerprint files >10 min old */
 };

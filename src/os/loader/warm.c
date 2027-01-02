@@ -395,6 +395,8 @@ c64_status c64_loader_prepare(const c64_image_config *image, const c64_run_confi
 		c64_loader_destroy(loader);
 		return C64_ERR_NOMEM;
 	}
+	if (run->desktop)
+		c64_desktop_raise_host_nofile((uint64_t)C64_FD_LIMIT * 4u);
 	c64_guest_profile profile = c64_profile_default();
 	profile.features |= C64_FEATURE_FP | C64_FEATURE_NEON;
 	if (image->rootfs) {

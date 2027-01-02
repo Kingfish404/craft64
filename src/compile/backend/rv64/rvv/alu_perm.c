@@ -63,6 +63,7 @@ void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 		unsigned sh = h->id == C64_H_UZP2 ? h->size * 8u : 0u;
 		bool direct_rd = h->rn != h->rm && h->rd != h->rn && h->rd != h->rm;
 		unsigned first = direct_rd ? h->rd : rv_v_scratch(e, &reserved);
+		unsigned second = h->rn == h->rm ? 0u : rv_v_scratch(e, &reserved);
 		rv_v_set_word(e, rv_v_half_config(h->size), 0);
 		if (h->rn == h->rm) {
 			if (sh >= 32u) {
@@ -77,7 +78,6 @@ void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 			rv_v_op(e, 14, VI, h->rd, first, h->length / (2u * h->size));
 			return;
 		}
-		unsigned second = rv_v_scratch(e, &reserved);
 		if (sh >= 32u) {
 			rv_li(e, R_A0, sh);
 			rv_v_op(e, 44, VX, first, h->rn, R_A0); /* vnsrl.wx */

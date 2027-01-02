@@ -170,7 +170,7 @@ static unsigned vector_index_guards(rv_emitter *e, const c64_ir *u, uint32_t wri
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!c64_helper_classify(u->origins[i].word, &h)) {
+		if (!rv_origin_helper(e, i, &h)) {
 			e->status = C64_ERR_FORMAT;
 			return 0;
 		}
@@ -665,7 +665,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 	bool indexed = false, fp64 = false;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
-		if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h)) {
+		if (u->origins[i].opcode == C64_OP_SIMD && rv_origin_helper(e, i, &h)) {
 			vec_writes |= h.effects.write_gpr;
 			indexed |= h.id == C64_H_V_INDEXED;
 			fp64 |= full_double_op(&h);
@@ -749,7 +749,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 		for (uint32_t i = 0; u->vector_prefix && i < u->instructions; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode != C64_OP_SIMD ||
-				!c64_helper_classify(u->origins[i].word, &h) || !h.count)
+				!rv_origin_helper(e, i, &h) || !h.count)
 				continue;
 			if (!h.register_post && h.address_mode != C64_ADDR_REGISTER) {
 				if (((!rv_has(e, C64_BIASED) && (int64_t)h.offset >= -2048 &&
@@ -1069,7 +1069,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 					if (u->origins[i].opcode != C64_OP_SIMD)
 						continue;
 					c64_helper h;
-					if (!c64_helper_classify(u->origins[i].word, &h) || h.count ||
+					if (!rv_origin_helper(e, i, &h) || h.count ||
 						!rv_v_scalar_fp_form(&h) ||
 						((h.effects.read_state | h.effects.write_state) & C64_H_MEM) ||
 						!rv_sfp_batchable(h.id)) {
@@ -1109,7 +1109,7 @@ unsigned rv_entry_guards(rv_emitter *e, const c64_ir *u, uint32_t exits[static 3
 				if (u->origins[i].opcode != C64_OP_SIMD)
 					continue;
 				c64_helper h;
-				if (!c64_helper_classify(u->origins[i].word, &h) ||
+				if (!rv_origin_helper(e, i, &h) ||
 					(h.effects.write_state & C64_H_FPCR)) {
 					writes_fpcr = true;
 					break;

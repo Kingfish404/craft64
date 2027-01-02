@@ -907,7 +907,7 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 							if (e->unit->origins[j].opcode != C64_OP_SIMD)
 								continue;
 							c64_helper nh;
-							if (rv_classify_helper(e->unit->origins[j].word, &nh) &&
+							if (rv_origin_classify(e, j, &nh) &&
 								nh.id == C64_H_V_INDEXED && nh.rn == h->rn) {
 								can_hoist_idx_base = true;
 								break;

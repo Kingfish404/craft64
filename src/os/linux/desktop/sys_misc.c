@@ -50,11 +50,12 @@ static int64_t virtual_prlimit(c64_process *p, pid_t pid, unsigned resource, uin
 					pthread_mutex_unlock(&p->fd_lock);
 					return -EPERM;
 				}
-				__atomic_store_n(&p->rlimit_nofile_cur,
-								next[0] > C64_FD_LIMIT ? C64_FD_LIMIT : next[0], __ATOMIC_RELEASE);
-				__atomic_store_n(&p->rlimit_nofile_max,
-								next[1] > C64_FD_LIMIT ? C64_FD_LIMIT : next[1], __ATOMIC_RELEASE);
+				uint64_t cur = next[0] > C64_FD_LIMIT ? C64_FD_LIMIT : next[0];
+				uint64_t max = next[1] > C64_FD_LIMIT ? C64_FD_LIMIT : next[1];
+				__atomic_store_n(&p->rlimit_nofile_cur, cur, __ATOMIC_RELEASE);
+				__atomic_store_n(&p->rlimit_nofile_max, max, __ATOMIC_RELEASE);
 				__atomic_store_n(&p->rlimit_nofile_set, true, __ATOMIC_RELEASE);
+				c64_desktop_raise_host_nofile(cur + 1024u);
 			}
 		} else {
 			if (__atomic_load_n(&p->rlimit_as_set, __ATOMIC_ACQUIRE)) {

@@ -1168,6 +1168,8 @@ c64_report_view c64_jit_dispatch(c64_engine *e, uint64_t limit, bool open_budget
 				}
 				if (c64_jit_promote_tier2(e, f.source_pc) && e->context.pc.value == f.source_pc)
 					continue;
+				if (j->tier_counts && e->context.pc.value == f.source_pc)
+					continue;
 			}
 			if (!exact && result == C64_GUARD_EXIT) {
 				if (c64_jit_unguard(e, f.source_pc) && e->context.pc.value == f.source_pc)

@@ -301,7 +301,7 @@ void rv_chain_tail(rv_emitter *e, const c64_ir *u) {
 						bool pure_fast_fp =
 							!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
 							!rv_has(e, C64_FP_FZ) &&
-							rv_classify_helper(u->origins[o].word, &h) && !h.count &&
+							rv_origin_classify(e, o, &h) && !h.count &&
 							rv_v_scalar_fp_form(&h) && rv_sfp_batchable(h.id) &&
 							!((h.effects.read_state | h.effects.write_state) &
 							(C64_H_NZCV | C64_H_MEM));
@@ -545,7 +545,7 @@ void rv_fault_defer_flags_origin(rv_emitter *e, uint32_t orig) {
 			for (uint32_t o = u->ops[k].origin + 1; u->vector_prefix && o < orig; ++o) {
 				c64_helper h;
 				if (u->origins[o].opcode == C64_OP_SIMD &&
-					c64_helper_classify(u->origins[o].word, &h) &&
+					rv_origin_helper(e, o, &h) &&
 					(h.effects.write_state & C64_H_NZCV)) {
 					simd_kill = true;
 					break;
@@ -574,7 +574,7 @@ void rv_fault_defer_flags(rv_emitter *e, uint32_t fop) {
 			for (uint32_t o = u->ops[k].origin + 1; u->vector_prefix && o < f_orig; ++o) {
 				c64_helper h;
 				if (u->origins[o].opcode == C64_OP_SIMD &&
-					c64_helper_classify(u->origins[o].word, &h) &&
+					rv_origin_helper(e, o, &h) &&
 					(h.effects.write_state & C64_H_NZCV)) {
 					simd_kill = true;
 					break;

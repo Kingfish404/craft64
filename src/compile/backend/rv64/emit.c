@@ -218,11 +218,13 @@ rv_emitter *rv_emitter_alloc(const c64_ir *u, c64_artifact *a, size_t *mark) {
 	size_t nvals = u->values ? (size_t)u->values : 1u;
 	size_t dyn_bytes = 0;
 	/* Order by decreasing alignment (8 -> 4 -> 2 -> 1) so every slice is naturally aligned. */
-	size_t off_vec_cold = 0;
+	size_t off_vec_cold = 0, off_origin_helpers = 0, off_origin_hidx = 0;
 	if (u->vector_prefix) {
 		off_vec_cold = dyn_bytes;
 		dyn_bytes = (dyn_bytes + (size_t)C64_BLOCK_INSNS * sizeof(*((rv_emitter *)0)->vec_cold) + 7u) &
 					~(size_t)7u;
+		off_origin_helpers = dyn_bytes;
+		dyn_bytes = (dyn_bytes + (size_t)u->vector_prefix * sizeof(c64_helper) + 7u) & ~(size_t)7u;
 	}
 	size_t off_patterns = dyn_bytes;
 	dyn_bytes = (dyn_bytes + nops * sizeof(struct rv_pattern) + 7u) & ~(size_t)7u;
@@ -255,6 +257,10 @@ rv_emitter *rv_emitter_alloc(const c64_ir *u, c64_artifact *a, size_t *mark) {
 	dyn_bytes += nops * sizeof(uint16_t);
 	size_t off_ddst = dyn_bytes;
 	dyn_bytes += nops * sizeof(uint16_t);
+	if (u->vector_prefix) {
+		off_origin_hidx = dyn_bytes;
+		dyn_bytes += (size_t)u->instructions * sizeof(uint16_t);
+	}
 	size_t off_fmode = dyn_bytes;
 	dyn_bytes += nops * sizeof(uint8_t);
 	size_t off_op_bools = dyn_bytes;
@@ -278,6 +284,18 @@ rv_emitter *rv_emitter_alloc(const c64_ir *u, c64_artifact *a, size_t *mark) {
 	ep->unit = u;
 	ep->chain = (a->key.flags & C64_CHAIN) != 0;
 	ep->vec_cold = u->vector_prefix ? (struct rv_vec_cold *)(void *)(dyn + off_vec_cold) : nullptr;
+	ep->origin_helpers = u->vector_prefix ? (c64_helper *)(void *)(dyn + off_origin_helpers) : nullptr;
+	ep->origin_helper_idx = u->vector_prefix ? (uint16_t *)(void *)(dyn + off_origin_hidx) : nullptr;
+	if (u->vector_prefix) {
+		uint16_t nh = 0;
+		for (uint32_t i = 0; i < u->instructions && nh < u->vector_prefix; ++i) {
+			if (u->origins[i].opcode == C64_OP_SIMD &&
+				c64_helper_classify(u->origins[i].word, &ep->origin_helpers[nh])) {
+				ep->origin_helper_idx[i] = (uint16_t)(nh + 1u);
+				++nh;
+			}
+		}
+	}
 	ep->patterns = (struct rv_pattern *)(void *)(dyn + off_patterns);
 	ep->sel_fold = (struct rv_sel_fold *)(void *)(dyn + off_sel_fold);
 	ep->address_base = (c64_value *)(void *)(dyn + off_addr_base);

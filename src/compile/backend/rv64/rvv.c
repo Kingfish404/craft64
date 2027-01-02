@@ -452,9 +452,12 @@ unsigned rv_v_scratch(rv_emitter *e, uint32_t *reserved) {
 				: nonpin   ? (unsigned)__builtin_ctz(nonpin)
 							: (unsigned)__builtin_ctz(~*reserved);
 	if (e->q_dirty & rv_v_bit(q)) {
+		uint32_t saved_vset = !e->q_size ? e->vset_word : 0u;
 		if (!e->q_size)
 			rv_v_config(e, 1);
 		rv_v_context_mem(e, true, q);
+		if (saved_vset)
+			rv_v_set_word(e, saved_vset, 0);
 	}
 	e->q_loaded &= ~rv_v_bit(q);
 	e->q_dirty &= ~rv_v_bit(q);
@@ -516,7 +519,7 @@ void rv_v_flush_deferred_zext(rv_emitter *e, unsigned origin, bool inclusive) {
 	/* The out-of-line vector stub also serves FPCR, fflags and tininess
 		failures. Mark register-only retries here, before the shared return. */
 	c64_helper h;
-	if (!inclusive && c64_helper_classify(e->unit->origins[origin].word, &h) &&
+	if (!inclusive && rv_origin_helper(e, origin, &h) &&
 		!h.count && !rv_atomic_form(&h, e->art->key.flags)) {
 		rv_li(e, R_T0, C64_REPLAY_EXIT);
 		rv_put(e, rv_s(RV_STORE, 2, R_FRAME, R_T0, offsetof(c64_native_frame, replay_exit)));
@@ -594,7 +597,7 @@ bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_writ
 	if (i + 1u >= u->instructions || u->origins[i].opcode != C64_OP_SIMD)
 		return false;
 	c64_helper h0;
-	if (!c64_helper_classify(u->origins[i].word, &h0))
+	if (!rv_origin_helper(e, i, &h0))
 		return false;
 	bool from_gpr = h0.id == C64_H_X_TO_D || h0.id == C64_H_W_TO_S;
 	unsigned cnt_i = from_gpr ? i + 1u : i;
@@ -606,7 +609,7 @@ bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_writ
 		return false;
 	c64_helper hcnt, haddv;
 	if (from_gpr) {
-		if (!c64_helper_classify(u->origins[cnt_i].word, &hcnt))
+		if (!rv_origin_helper(e, cnt_i, &hcnt))
 			return false;
 	} else {
 		hcnt = h0;
@@ -615,7 +618,7 @@ bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_writ
 		(from_gpr ? (hcnt.length != 8u || hcnt.rn != h0.rd || hcnt.rd != h0.rd)
 				: (hcnt.length != 8u && hcnt.length != 16u)))
 		return false;
-	if (!c64_helper_classify(u->origins[addv_i].word, &haddv) ||
+	if (!rv_origin_helper(e, addv_i, &haddv) ||
 		haddv.id != C64_H_ADDV || haddv.size != 1u || haddv.length != hcnt.length ||
 		haddv.rn != hcnt.rd || haddv.rd != hcnt.rd)
 		return false;
@@ -661,7 +664,7 @@ bool rv_try_vector_popcnt(rv_emitter *e, unsigned *originp, uint32_t *extra_writ
 	if (addv_i + 1u < u->instructions && !e->diamond_join[addv_i + 1u] &&
 		u->origins[addv_i + 1u].opcode == C64_OP_SIMD) {
 		c64_helper hout;
-		if (c64_helper_classify(u->origins[addv_i + 1u].word, &hout) && hout.rn == dst_v &&
+		if (rv_origin_helper(e, addv_i + 1u, &hout) && hout.rn == dst_v &&
 			((hout.id == C64_H_UMOV && hout.size == 1u && hout.lane_index == 0u &&
 			(hout.word & (1u << 12))) ||
 			hout.id == C64_H_S_TO_W || hout.id == C64_H_D_TO_X)) {
@@ -683,7 +686,7 @@ void rv_vector_emit(rv_emitter *e, unsigned i) {
 		rv_v_bcast_clear(e);
 	}
 	c64_helper h;
-	if (!c64_helper_classify(e->unit->origins[i].word, &h)) {
+	if (!rv_origin_helper(e, i, &h)) {
 		e->status = C64_ERR_FORMAT;
 		return;
 	}

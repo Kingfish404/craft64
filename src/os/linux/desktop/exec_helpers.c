@@ -92,7 +92,9 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 	struct {
 		int saved, flags, source;
 		bool changed;
-	} map[C64_FD_LIMIT];
+	} *map = calloc(C64_FD_LIMIT, sizeof(*map));
+	if (!map)
+		return -ENOMEM;
 	int ret = 0;
 	DIR *fddir = opendir("/proc/self/fd");
 	for (int i = 0; i < C64_FD_LIMIT; ++i) {
@@ -249,6 +251,7 @@ static int remap_exec(c64_fd_slot *slots, const char *program, char *const argv[
 		if (map[i].saved >= 0)
 			close(map[i].saved);
 	}
+	free(map);
 	return ret;
 }
 

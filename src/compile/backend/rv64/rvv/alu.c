@@ -978,7 +978,7 @@ bool rv_v_can_skip_zero_hi(rv_emitter *e, unsigned d, unsigned i) {
 			continue;
 		}
 		c64_helper nh = {0};
-		if (!rv_classify_helper(e->unit->origins[k].word, &nh) || nh.count ||
+		if (!rv_origin_classify(e, k, &nh) || nh.count ||
 			((nh.effects.read_state | nh.effects.write_state) & C64_H_MEM))
 			break;
 		if (k == i + 1u && rv_vector_form(&nh) && nh.length == 16 && nh.rd == d &&

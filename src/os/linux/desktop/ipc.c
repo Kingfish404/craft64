@@ -380,13 +380,26 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 		return -EFAULT;
 	uint64_t sets[3][C64_FD_LIMIT / 64] = {{0}};
 	size_t bytes = ((nfds + 63) / 64) * 8;
-	struct pollfd guest[C64_FD_LIMIT], host[C64_FD_LIMIT];
+	struct pollfd guest_inline[64], host_inline[64];
+	struct pollfd *heap_pfds = nullptr;
+	struct pollfd *guest = guest_inline, *host = host_inline;
+	if (nfds > 64) {
+		heap_pfds = malloc((size_t)nfds * 2u * sizeof(*heap_pfds));
+		if (!heap_pfds)
+			return -ENOMEM;
+		guest = heap_pfds;
+		host = heap_pfds + nfds;
+	}
 	if (select) {
 		for (unsigned k = 0; k < 3; ++k)
-			if (a[k + 1] && !c64_desktop_read(p, a[k + 1], sets[k], bytes))
+			if (a[k + 1] && !c64_desktop_read(p, a[k + 1], sets[k], bytes)) {
+				free(heap_pfds);
 				return -EFAULT;
-	} else if (!c64_desktop_read(p, a[0], guest, nfds * sizeof(*guest)))
+			}
+	} else if (nfds && !c64_desktop_read(p, a[0], guest, nfds * sizeof(*guest))) {
+		free(heap_pfds);
 		return -EFAULT;
+	}
 	bool invalid = false;
 	for (unsigned i = 0; i < nfds; ++i) {
 		if (select) {
@@ -405,8 +418,10 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 			continue;
 		host[i].fd = c64_desktop_fd(c, (unsigned)guest[i].fd);
 		if (host[i].fd < 0) {
-			if (select)
+			if (select) {
+				free(heap_pfds);
 				return -EBADF;
+			}
 			invalid = true;
 		}
 	}
@@ -462,10 +477,11 @@ static int64_t poll_call(c64_desktop_call *c, const uint64_t a[6], bool select) 
 					ret = -EFAULT;
 					break;
 				}
-		} else if (c64_copyout(p, a[0], guest, nfds * sizeof(*guest))) {
+		} else if (nfds && c64_copyout(p, a[0], guest, nfds * sizeof(*guest))) {
 			ret = -EFAULT;
 		}
 	}
+	free(heap_pfds);
 	if (use_mask)
 		return c64_desktop_temp_mask_leave(t, mask, saved_guest, saved_host, ret);
 	return ret;

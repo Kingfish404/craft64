@@ -214,15 +214,17 @@ static c64_status freeze_impl(c64_engine *e, c64_guest_pc pc, unsigned flags, c6
 		if (tk && !is_ifunc && (!is_math || !c64_vm_strict_fp(e->vm)))
 			r->libc_thunk = tk;
 	}
-	r->static_code = c64_vm_mark_translated(e->vm, pc.value);
-	*k = (c64_block_key){.pc = pc,
-						.abi = C64_NATIVE_ABI,
-						.profile = e->jit->profile,
-						.image = e->jit->image,
-						.exact = e->jit->exact,
-						.flags = flags,
-						.mapping_epoch = e->vm->mapping_epoch,
-						.generation = c64_vm_page_generation(e->vm, pc.value)};
+	uint64_t page_gen = 0;
+	r->static_code = c64_vm_mark_translated_ex(e->vm, pc.value, &page_gen);
+	k->pc = pc;
+	k->mapping_epoch = e->vm->mapping_epoch;
+	k->generation = page_gen;
+	k->profile = e->jit->profile;
+	k->image = e->jit->image;
+	k->abi = C64_NATIVE_ABI;
+	k->exact = e->jit->exact;
+	k->count = 0;
+	k->flags = flags;
 	size_t vmark = 0;
 	c64_guest_pc *visited = c64_host_scratch_push(C64_BLOCK_INSNS * sizeof(*visited), &vmark);
 	if (!visited)

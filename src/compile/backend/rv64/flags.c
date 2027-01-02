@@ -392,7 +392,7 @@ void rv_resolve_entry_flags(rv_emitter *e) {
 			if (u->origins[o].opcode != C64_OP_SIMD)
 				continue;
 			c64_helper h;
-			if (!c64_helper_classify(u->origins[o].word, &h) ||
+			if (!rv_origin_helper(e, o, &h) ||
 				(h.effects.read_state & C64_H_NZCV)) {
 				simple = false;
 				read = true;

@@ -23,7 +23,7 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 	if (u->vector_prefix) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
-			if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h))
+			if (u->origins[i].opcode == C64_OP_SIMD && rv_origin_helper(e, i, &h))
 				vec_writes |= h.effects.write_gpr;
 		}
 	}
@@ -74,7 +74,7 @@ static void loop_alignment(rv_emitter *e, const c64_ir *u) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&
-				rv_classify_helper(u->origins[i].word, &h) &&
+				rv_origin_classify(e, i, &h) &&
 				((!h.load && h.count > 1) || (strict_align && h.count && h.size > 1)) &&
 				h.rn == 31 && !h.register_post && h.address_mode != C64_ADDR_REGISTER) {
 				unsigned req = (!h.load && h.count > 1)
@@ -270,7 +270,7 @@ static unsigned regalloc_setup_pool_and_guards(rv_emitter *e, const c64_ir *u,
 					--simd_scanned;
 					c64_helper h;
 					if (u->origins[simd_scanned].opcode == C64_OP_SIMD &&
-						(!c64_helper_classify(u->origins[simd_scanned].word, &h) ||
+						(!rv_origin_helper(e, simd_scanned, &h) ||
 						h.id == C64_H_ISB ||
 						rv_atomic_form(&h, e->art->key.flags) ||
 						(h.effects.read_state & C64_H_NZCV) ||
@@ -357,7 +357,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				while (scanned < q->origin) {
 					if (u->origins[scanned].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!rv_classify_helper(u->origins[scanned].word, &h)) {
+						if (!rv_origin_classify(e, scanned, &h)) {
 							read = true;
 							break;
 						}
@@ -416,7 +416,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 			while (!read && !killed && scanned < u->instructions) {
 				if (u->origins[scanned].opcode == C64_OP_SIMD) {
 					c64_helper h;
-					if (!rv_classify_helper(u->origins[scanned].word, &h))
+					if (!rv_origin_classify(e, scanned, &h))
 						read = true;
 					else {
 						if (h.effects.read_state & C64_H_NZCV) {
@@ -529,7 +529,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 					while (scanned < q->origin) {
 						if (u->origins[scanned].opcode == C64_OP_SIMD) {
 							c64_helper h;
-							if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+							if (!rv_origin_helper(e, scanned, &h) ||
 								(h.effects.read_state & C64_H_NZCV)) {
 								read = true;
 								break;
@@ -565,7 +565,7 @@ static void regalloc_plan_deferred_flags(rv_emitter *e, const c64_ir *u) {
 				while (!read && !killed && scanned < u->instructions) {
 					if (u->origins[scanned].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!c64_helper_classify(u->origins[scanned].word, &h) ||
+						if (!rv_origin_helper(e, scanned, &h) ||
 							(h.effects.read_state & C64_H_NZCV))
 							read = true;
 						else {

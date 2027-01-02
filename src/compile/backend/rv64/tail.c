@@ -237,9 +237,9 @@ void rv_tail_cold(rv_emitter *e) {
 		/* Bimorphic slot 1 (cell[1], offset +64) with RVWMO syntactic address dependency
 			and independent jr t2 for BR so bimorphic targets avoid BTB aliasing. */
 		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 80)); /* cell[1].pc */
-		rv_alu(e, R_T0, 4, R_T0, R_A1, 0);           /* xor t0, t0, a1 */
-		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T0, 0, 0));
-		rv_alu(e, R_T1, 0, R_T1, R_T0, 0);           /* syntactic address dep */
+		rv_alu(e, R_T2, 4, R_T0, R_A1, 0);           /* xor t2, t0, a1 */
+		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T2, 0, 0));
+		rv_alu(e, R_T1, 0, R_T1, R_T2, 0);           /* syntactic address dep */
 		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 72)); /* cell[1].entry */
 		uint32_t null_miss1 = rv_edge(e, rv_b(0, R_T2, 0, 0));
 		if (e->pic_cold.call)
@@ -247,8 +247,7 @@ void rv_tail_cold(rv_emitter *e) {
 		else
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 		rv_bind(e, pic_miss1, rv_offset(e));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 80)); /* cell[1].pc == 1 means unfilled slot(s) */
-		rv_addi(e, R_T0, R_T0, -1);
+		rv_addi(e, R_T0, R_T0, -1); /* cell[1].pc == 1 means unfilled slot(s) */
 		uint32_t do_fill = rv_edge(e, rv_b(0, R_T0, 0, 0));
 		rv_bind(e, e->pic_cold.null_miss, rv_offset(e));
 		rv_bind(e, null_miss1, rv_offset(e));
@@ -670,7 +669,7 @@ void rv_side_exit(rv_emitter *e, const c64_ir_op *p) {
 					e->unit->vector_prefix && o < p->origin; ++o) {
 					c64_helper h;
 					if (e->unit->origins[o].opcode == C64_OP_SIMD &&
-						c64_helper_classify(e->unit->origins[o].word, &h) &&
+						rv_origin_helper(e, o, &h) &&
 						(h.effects.write_state & C64_H_NZCV)) {
 						simd_kill = true;
 						break;

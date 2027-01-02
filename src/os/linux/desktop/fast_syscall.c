@@ -45,17 +45,42 @@ static inline int64_t raw_syscall3(long nr, long a0, long a1, long a2) {
 	__asm__ volatile("ecall" : "+r"(x_a0) : "r"(x_a1), "r"(x_a2), "r"(x_a7) : "memory");
 	return (int64_t)x_a0;
 }
+static inline int64_t raw_syscall6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+	register long x_a0 __asm__("a0") = a0;
+	register long x_a1 __asm__("a1") = a1;
+	register long x_a2 __asm__("a2") = a2;
+	register long x_a3 __asm__("a3") = a3;
+	register long x_a4 __asm__("a4") = a4;
+	register long x_a5 __asm__("a5") = a5;
+	register long x_a7 __asm__("a7") = nr;
+	__asm__ volatile("ecall"
+					: "+r"(x_a0)
+					: "r"(x_a1), "r"(x_a2), "r"(x_a3), "r"(x_a4), "r"(x_a5), "r"(x_a7)
+					: "memory");
+	return (int64_t)x_a0;
+}
 #endif
+
+static inline int64_t fast_sys_futex(void *u, uint64_t op, uint64_t val, uintptr_t arg3,
+									uintptr_t arg4, uint64_t arg5) {
+#if defined(__riscv) && __riscv_xlen == 64
+	return raw_syscall6(SYS_futex, (long)(uintptr_t)u, (long)op, (long)val, (long)arg3, (long)arg4,
+						(long)arg5);
+#else
+	return c64_host_result(syscall(SYS_futex, u, op, val, arg3, arg4, arg5));
+#endif
+}
 
 static inline c64_page *fast_futex_page(c64_thread *t, c64_vm *vm, uint64_t addr) {
 	uint64_t pgno = addr >> 12;
-	if (t->futex_cache_epoch == vm->mapping_epoch && t->futex_cache_pg == pgno)
-		return t->futex_cache_page;
+	unsigned slot = (unsigned)(pgno & 3u);
+	if (t->futex_cache_epoch[slot] == vm->mapping_epoch && t->futex_cache_pg[slot] == pgno)
+		return t->futex_cache_page[slot];
 	c64_page *pg = c64_futex_page(vm, pgno, C64_PERM_READ);
 	if (pg) {
-		t->futex_cache_epoch = vm->mapping_epoch;
-		t->futex_cache_pg = pgno;
-		t->futex_cache_page = pg;
+		t->futex_cache_epoch[slot] = vm->mapping_epoch;
+		t->futex_cache_pg[slot] = pgno;
+		t->futex_cache_page[slot] = pg;
 		return pg;
 	}
 	return nullptr;
@@ -206,6 +231,19 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 					a[0] = (uint64_t)(int64_t)-EAGAIN;
 					return true;
 				}
+			} else {
+				uint64_t hslot = a[0] >> C64_HI_WIN_SHIFT;
+				uint8_t *whost = nullptr;
+				const uint8_t *wperm = nullptr;
+				if (c64_hi_win_lookup_slot(vm, hslot, &whost, &wperm)) {
+					uint64_t hoff = a[0] - (hslot << C64_HI_WIN_SHIFT);
+					if ((wperm[hoff >> 12] & C64_PERM_READ) &&
+						__atomic_load_n((const uint32_t *)(const void *)(whost + hoff),
+										__ATOMIC_ACQUIRE) != (uint32_t)a[2]) {
+						a[0] = (uint64_t)(int64_t)-EAGAIN;
+						return true;
+					}
+				}
 			}
 		}
 		c64_page *pg = fast_futex_page(t, vm, a[0]);
@@ -213,8 +251,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			return false;
 		void *u = c64_page_data(vm, pg) + (a[0] % C64_PAGE_SIZE);
 		if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
-			a[0] = (uint64_t)c64_host_result(
-				syscall(SYS_futex, u, a[1], a[2], a[3], (uintptr_t)0, a[5]));
+			a[0] = (uint64_t)fast_sys_futex(u, a[1], a[2], (uintptr_t)a[3], 0, a[5]);
 			return true;
 		}
 		if (cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP) {
@@ -225,8 +262,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			if (!pg2)
 				return false;
 			void *u2 = c64_page_data(vm, pg2) + (a[4] % C64_PAGE_SIZE);
-			a[0] = (uint64_t)c64_host_result(
-				syscall(SYS_futex, u, a[1], a[2], a[3], u2, a[5]));
+			a[0] = (uint64_t)fast_sys_futex(u, a[1], a[2], (uintptr_t)a[3], (uintptr_t)u2, a[5]);
 			return true;
 		}
 		if (__atomic_load_n((const uint32_t *)u, __ATOMIC_ACQUIRE) != (uint32_t)a[2]) {
@@ -267,8 +303,7 @@ static bool fast_syscall_body(c64_thread *t, c64_process *p, c64_engine *e, uint
 			c64_gate_leave_shared(t);
 			if (!a[3] || ts.tv_sec > 0 || ts.tv_nsec >= 200000000L)
 				c64_desktop_maybe_trim_idle(p);
-			rc = c64_host_result(
-				syscall(SYS_futex, u, a[1], a[2], a[3] ? (uintptr_t)&ts : 0, (uintptr_t)0, a[5]));
+			rc = fast_sys_futex(u, a[1], a[2], a[3] ? (uintptr_t)&ts : 0, 0, a[5]);
 			if (had_direct)
 				c64_desktop_futex_wait_unregister(p, t);
 			bool evacuated = was_borrowed &&

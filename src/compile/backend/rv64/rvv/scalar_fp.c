@@ -12,7 +12,7 @@ void rv_plan_scalar_fp(rv_emitter *e, const c64_ir *u) {
 		if (u->origins[i].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!rv_classify_helper(u->origins[i].word, &h))
+		if (!rv_origin_classify(e, i, &h))
 			continue;
 		if (h.count) {
 			bool is_ldst = h.id == C64_H_LDST2 || h.id == C64_H_LDST3 || h.id == C64_H_LDST4;
@@ -448,7 +448,7 @@ static bool fcmp_kills_nzcv(const rv_emitter *e, uint32_t start, bool allow_mem,
 	for (uint32_t o = start; o < u->instructions; ++o) {
 		if (u->origins[o].opcode == C64_OP_SIMD) {
 			c64_helper nh;
-			if (!rv_classify_helper(u->origins[o].word, &nh) || (nh.effects.read_state & C64_H_NZCV))
+			if (!rv_origin_classify(e, o, &nh) || (nh.effects.read_state & C64_H_NZCV))
 				return false;
 			if (nh.effects.write_state & C64_H_NZCV)
 				return true;
@@ -539,7 +539,7 @@ static bool scalar_fp_emit_cmp_cvt(rv_emitter *e, const c64_helper *h, unsigned 
 					break;
 				}
 				c64_helper ih;
-				if (!rv_classify_helper(u->origins[b_orig].word, &ih) || ih.count ||
+				if (!rv_origin_classify(e, b_orig, &ih) || ih.count ||
 					((ih.effects.read_state | ih.effects.write_state) &
 					(C64_H_NZCV | C64_H_MEM | C64_H_FPCR))) {
 					b_orig = u->instructions;
@@ -802,7 +802,7 @@ static unsigned scalar_batch_end(rv_emitter *e, const c64_helper *h, unsigned i)
 		dsts |= writes;
 		if (!e->f_reg[op->rd] || ++k == e->unit->instructions || e->diamond_join[k] ||
 			e->unit->origins[k].opcode != C64_OP_SIMD ||
-			!rv_classify_helper(e->unit->origins[k].word, &next))
+			!rv_origin_classify(e, k, &next))
 			break;
 		op = &next;
 	}

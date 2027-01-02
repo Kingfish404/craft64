@@ -9,23 +9,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
-#include <threads.h>
 #include <time.h>
 #include <wchar.h>
 
 static_assert(sizeof(wchar_t) == 4);
 
 #if defined(__riscv) && __riscv_xlen == 64
-static once_flag thunk_rvv_once = ONCE_FLAG_INIT;
-static bool thunk_rvv_ready;
-
-static void thunk_rvv_init(void) {
-	thunk_rvv_ready = (c64_host_capabilities().probed_isa & C64_RVV) != 0;
-}
+static int thunk_rvv_state = -1;
 
 static inline bool thunk_has_rvv(void) {
-	call_once(&thunk_rvv_once, thunk_rvv_init);
-	return thunk_rvv_ready;
+	int s = __atomic_load_n(&thunk_rvv_state, __ATOMIC_RELAXED);
+	if (__builtin_expect(s < 0, 0)) {
+		s = (c64_host_capabilities().probed_isa & C64_RVV) != 0 ? 1 : 0;
+		__atomic_store_n(&thunk_rvv_state, s, __ATOMIC_RELAXED);
+	}
+	return s != 0;
 }
 
 static void thunk_rvv_memcpy_m8(void *dst, const void *src, size_t n) {
@@ -47,6 +45,115 @@ static void thunk_rvv_memcpy_m8(void *dst, const void *src, size_t n) {
 		: "=&r"(vl), "+&r"(d), "+&r"(s), "+&r"(n)
 		:
 		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+}
+
+static void thunk_rvv_memmove_m8(void *dst, const void *src, size_t n) {
+	uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src;
+	if (du == su || !n)
+		return;
+	if (du < su || du - su >= n) {
+		thunk_rvv_memcpy_m8(dst, src, n);
+		return;
+	}
+	uint8_t *d = (uint8_t *)dst + n;
+	const uint8_t *s = (const uint8_t *)src + n;
+	size_t vl;
+	__asm__ volatile(
+		".option push\n"
+		".option arch, +v\n"
+		"1:\n"
+		"vsetvli %0, %3, e8, m8, ta, ma\n"
+		"sub %2, %2, %0\n"
+		"sub %1, %1, %0\n"
+		"vle8.v v0, (%2)\n"
+		"vse8.v v0, (%1)\n"
+		"sub %3, %3, %0\n"
+		"bnez %3, 1b\n"
+		".option pop\n"
+		: "=&r"(vl), "+&r"(d), "+&r"(s), "+&r"(n)
+		:
+		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+}
+
+static void thunk_rvv_memset_m8(void *dst, int byte, size_t n) {
+	uint8_t *d = dst;
+	size_t vl;
+	unsigned fill = (unsigned)(byte & 0xff);
+	__asm__ volatile(
+		".option push\n"
+		".option arch, +v\n"
+		"vsetvli %0, %2, e8, m8, ta, ma\n"
+		"vmv.v.x v0, %3\n"
+		"j 2f\n"
+		"1:\n"
+		"vsetvli %0, %2, e8, m8, ta, ma\n"
+		"2:\n"
+		"vse8.v v0, (%1)\n"
+		"add %1, %1, %0\n"
+		"sub %2, %2, %0\n"
+		"bnez %2, 1b\n"
+		".option pop\n"
+		: "=&r"(vl), "+&r"(d), "+&r"(n)
+		: "r"(fill)
+		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+}
+
+static int thunk_rvv_memcmp_m8(const void *a, const void *b, size_t n) {
+	const uint8_t *pa = a;
+	const uint8_t *pb = b;
+	size_t vl;
+	ssize_t idx;
+	__asm__ volatile(
+		".option push\n"
+		".option arch, +v\n"
+		"1:\n"
+		"vsetvli %0, %3, e8, m8, ta, ma\n"
+		"vle8.v v0, (%1)\n"
+		"vle8.v v8, (%2)\n"
+		"vmsne.vv v16, v0, v8\n"
+		"vfirst.m %4, v16\n"
+		"bgez %4, 2f\n"
+		"add %1, %1, %0\n"
+		"add %2, %2, %0\n"
+		"sub %3, %3, %0\n"
+		"bnez %3, 1b\n"
+		"2:\n"
+		".option pop\n"
+		: "=&r"(vl), "+&r"(pa), "+&r"(pb), "+&r"(n), "=&r"(idx)
+		:
+		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+		"v12", "v13", "v14", "v15", "v16");
+	return idx >= 0 ? (int)pa[idx] - (int)pb[idx] : 0;
+}
+
+static inline void thunk_fast_memmove(void *dst, const void *src, size_t n) {
+	if (n >= 64u && thunk_has_rvv())
+		thunk_rvv_memmove_m8(dst, src, n);
+	else
+		memmove(dst, src, n);
+}
+
+static inline void thunk_fast_memset(void *dst, int byte, size_t n) {
+	if (n >= 64u && thunk_has_rvv())
+		thunk_rvv_memset_m8(dst, byte, n);
+	else
+		memset(dst, byte, n);
+}
+
+static inline int thunk_fast_memcmp(const void *a, const void *b, size_t n) {
+	if (n >= 64u && thunk_has_rvv())
+		return thunk_rvv_memcmp_m8(a, b, n);
+	return memcmp(a, b, n);
+}
+#else
+static inline void thunk_fast_memmove(void *dst, const void *src, size_t n) {
+	memmove(dst, src, n);
+}
+static inline void thunk_fast_memset(void *dst, int byte, size_t n) {
+	memset(dst, byte, n);
+}
+static inline int thunk_fast_memcmp(const void *a, const void *b, size_t n) {
+	return memcmp(a, b, n);
 }
 #endif
 
@@ -419,13 +526,13 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 				} else if (((c64_libc_kind)kind == C64_LIBC_MEMCPY || is_pcpy) &&
 							(dst.host + x2 <= src.host || src.host + x2 <= dst.host)) {
 #if defined(__riscv) && __riscv_xlen == 64
-					if (x2 >= 64u && x2 <= 8192u && thunk_has_rvv())
+					if (x2 >= 64u && thunk_has_rvv())
 						thunk_rvv_memcpy_m8(dst.host, src.host, (size_t)x2);
 					else
 #endif
 						memcpy(dst.host, src.host, (size_t)x2);
 				} else {
-					memmove(dst.host, src.host, (size_t)x2);
+					thunk_fast_memmove(dst.host, src.host, (size_t)x2);
 				}
 			} else if (dst_va != src_va) {
 				bool backward = dst_va > src_va && dst_va - src_va < x2;
@@ -457,7 +564,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 							soff -= chunk;
 						uint8_t *dcur = dp ? dp : c64_page_data(vm, vm->pages[di]) + doff;
 						const uint8_t *scur = sp ? sp : c64_page_data(vm, vm->pages[si]) + soff;
-						memmove(dcur, scur, chunk);
+						thunk_fast_memmove(dcur, scur, chunk);
 						rem -= chunk;
 						if (!dp && !doff && rem) {
 							doff = C64_PAGE_SIZE;
@@ -487,7 +594,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 							if (!c64_host_bus_memmove(dcur, scur, chunk, false))
 								return 0;
 						} else {
-							memmove(dcur, scur, chunk);
+							thunk_fast_memmove(dcur, scur, chunk);
 						}
 						rem -= chunk;
 						if (dp) {
@@ -532,7 +639,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 					if (!c64_host_bus_memset(dst.host, byte, (size_t)x2))
 						return 0;
 				} else {
-					memset(dst.host, byte, (size_t)x2);
+					thunk_fast_memset(dst.host, byte, (size_t)x2);
 				}
 			} else {
 				uint64_t rem = x2;
@@ -547,7 +654,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 						if (!c64_host_bus_memset(dcur, byte, chunk))
 							return 0;
 					} else {
-						memset(dcur, byte, chunk);
+						thunk_fast_memset(dcur, byte, chunk);
 					}
 					rem -= chunk;
 					doff = 0;
@@ -574,7 +681,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 					if (!c64_host_bus_memcmp(a.host, b.host, (size_t)x2, &r))
 						return 0;
 				} else {
-					r = memcmp(a.host, b.host, (size_t)x2);
+					r = thunk_fast_memcmp(a.host, b.host, (size_t)x2);
 				}
 			} else {
 				uint64_t rem = x2;
@@ -594,7 +701,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 						if (!c64_host_bus_memcmp(acur, bcur, chunk, &r))
 							return 0;
 					} else {
-						r = memcmp(acur, bcur, chunk);
+						r = thunk_fast_memcmp(acur, bcur, chunk);
 					}
 					if (r)
 						break;
@@ -638,7 +745,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 				if (!c64_host_bus_memset(dst.host, 0, (size_t)x1))
 					return 0;
 			} else {
-				memset(dst.host, 0, (size_t)x1);
+				thunk_fast_memset(dst.host, 0, (size_t)x1);
 			}
 			if (f->reservation)
 				c64_reservation_clear((c64_reservation *)f->reservation);

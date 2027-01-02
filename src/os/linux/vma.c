@@ -33,7 +33,7 @@ c64_vma_backing *c64_vma_backing_create(int host_fd, bool shared, bool is_file, 
 	b->writable = writable;
 #ifdef __linux__
 	if (host_fd >= 0) {
-		int dup_fd = fcntl(host_fd, F_DUPFD_CLOEXEC, 1024);
+		int dup_fd = fcntl(host_fd, F_DUPFD_CLOEXEC, C64_FD_LIMIT);
 		if (dup_fd < 0)
 			dup_fd = fcntl(host_fd, F_DUPFD_CLOEXEC, 3);
 		if (dup_fd < 0) {

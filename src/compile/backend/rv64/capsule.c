@@ -21,7 +21,7 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 	uint32_t first_simd_origin = u->instructions;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
-		if (u->origins[i].opcode != C64_OP_SIMD || !c64_helper_classify(u->origins[i].word, &h))
+		if (u->origins[i].opcode != C64_OP_SIMD || !rv_origin_helper(e, i, &h))
 			continue;
 		if (first_simd_origin == u->instructions)
 			first_simd_origin = i;
@@ -150,7 +150,7 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 		for (uint32_t i = 0; u->vector_prefix && i < u->instructions && mem_ops < 4u; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&
-				c64_helper_classify(u->origins[i].word, &h) && h.count)
+				rv_origin_helper(e, i, &h) && h.count)
 				++mem_ops;
 		}
 		if ((loop && mem_ops >= 2u) || mem_ops >= 4u || (rv_a7_free(e) && mem_ops >= 2u)) {
@@ -199,7 +199,7 @@ void rv_capsule_plan(rv_emitter *e, const c64_ir *u) {
 			for (uint32_t i = 0; i < u->instructions && hi_ops < 6u; ++i) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
-					c64_helper_classify(u->origins[i].word, &h) && h.count)
+					rv_origin_helper(e, i, &h) && h.count)
 					++hi_ops;
 			}
 		}

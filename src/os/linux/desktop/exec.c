@@ -313,8 +313,8 @@ static int exec_arm64_in_process(c64_process *p, int fd, const char *path, const
 	cur->robust_head = 0;
 	cur->rseq_area = 0;
 	cur->rseq_sig = 0;
-	cur->futex_cache_epoch = 0;
-	cur->futex_cache_page = nullptr;
+	memset(cur->futex_cache_epoch, 0, sizeof(cur->futex_cache_epoch));
+	memset(cur->futex_cache_page, 0, sizeof(cur->futex_cache_page));
 	if (p->owns_exe_fd && p->exe_fd >= 0)
 		close(p->exe_fd);
 	p->exe_fd = new_exe_fd;

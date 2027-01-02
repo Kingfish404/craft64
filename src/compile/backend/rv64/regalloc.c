@@ -178,7 +178,7 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 			for (uint32_t o = fp->origin + 1; o < kill_orig; ++o) {
 				if (u->origins[o].opcode == C64_OP_SIMD) {
 					c64_helper h;
-					if (!c64_helper_classify(u->origins[o].word, &h) || h.count ||
+					if (!rv_origin_helper(e, o, &h) || h.count ||
 						h.id == C64_H_ISB ||
 						(h.effects.read_state & (C64_H_FPCR | C64_H_MEM)) ||
 						(h.effects.write_state & C64_H_MEM)) {
@@ -408,7 +408,7 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 							bool pure_fast_fp =
 								!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
 								!rv_has(e, C64_FP_FZ) &&
-								c64_helper_classify(u->origins[o].word, &sh) && !sh.count &&
+								rv_origin_helper(e, o, &sh) && !sh.count &&
 								rv_v_scalar_fp_form(&sh) && rv_sfp_batchable(sh.id) &&
 								!((sh.effects.read_state | sh.effects.write_state) &
 								(C64_H_NZCV | C64_H_MEM));
@@ -429,7 +429,7 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 								bool pure_fast_fp =
 									!e->art->key.exact && rv_has(e, C64_FAST_FP) &&
 									!rv_has(e, C64_FP_FZ) &&
-									c64_helper_classify(u->origins[o].word, &sh) && !sh.count &&
+									rv_origin_helper(e, o, &sh) && !sh.count &&
 									rv_v_scalar_fp_form(&sh) && rv_sfp_batchable(sh.id) &&
 									!((sh.effects.read_state | sh.effects.write_state) &
 									(C64_H_NZCV | C64_H_MEM));
@@ -482,7 +482,7 @@ static void regalloc_compute_uses_and_coalesce(rv_emitter *e, const c64_ir *u,
 				for (uint32_t o = fp->origin + 1; o < kill_orig; ++o) {
 					if (u->origins[o].opcode == C64_OP_SIMD) {
 						c64_helper h;
-						if (!c64_helper_classify(u->origins[o].word, &h)) {
+						if (!rv_origin_helper(e, o, &h)) {
 							last_mem = u->count;
 							break;
 						}
@@ -524,7 +524,7 @@ static void reuse_guest_registers(rv_emitter *e, const c64_ir *u, uint32_t *avai
 		if (u->origins[o].opcode != C64_OP_SIMD)
 			continue;
 		c64_helper h;
-		if (!c64_helper_classify(u->origins[o].word, &h) ||
+		if (!rv_origin_helper(e, o, &h) ||
 			(h.id != C64_H_ADC && h.id != C64_H_ADCS && h.id != C64_H_SBC && h.id != C64_H_SBCS))
 			return;
 		reserved |= h.effects.read_gpr | h.effects.write_gpr;
@@ -667,7 +667,7 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 							for (uint32_t o = u->ops[i].origin + 1; o <= to; ++o) {
 								c64_helper h;
 								if (u->origins[o].opcode == C64_OP_SIMD &&
-									(!c64_helper_classify(u->origins[o].word, &h) ||
+									(!rv_origin_helper(e, o, &h) ||
 									(h.effects.write_gpr & (UINT32_C(1) << g)))) {
 									clob = true;
 									break;
@@ -838,7 +838,7 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 		for (uint32_t i = 0; u->vector_prefix && i < u->instructions && mem_ops < 2; ++i) {
 			c64_helper h;
 			if (u->origins[i].opcode == C64_OP_SIMD &&
-				rv_classify_helper(u->origins[i].word, &h) && h.count)
+				rv_origin_classify(e, i, &h) && h.count)
 				++mem_ops;
 		}
 		if (mem_ops > 1 || (mem_ops && self)) {
@@ -876,7 +876,7 @@ static void regalloc_assign_registers(rv_emitter *e, const c64_ir *u, uint32_t *
 			for (uint32_t i = 0; i < u->instructions && hi_vec < 3; ++i) {
 				c64_helper h;
 				if (u->origins[i].opcode == C64_OP_SIMD &&
-					rv_classify_helper(u->origins[i].word, &h) && h.count)
+					rv_origin_classify(e, i, &h) && h.count)
 					++hi_vec;
 			}
 		}
@@ -942,7 +942,7 @@ static void allocate_scalar_fp(rv_emitter *e, const c64_ir *u) {
 	uint32_t sfp_ops = 0;
 	for (uint32_t i = 0; i < u->instructions; ++i) {
 		c64_helper h;
-		if (u->origins[i].opcode != C64_OP_SIMD || !c64_helper_classify(u->origins[i].word, &h))
+		if (u->origins[i].opcode != C64_OP_SIMD || !rv_origin_helper(e, i, &h))
 			continue;
 		bool transfer = (h.size == 4 || h.size == 8) && (h.id == C64_H_VLDR_LITERAL ||
 						(h.count && h.count <= 2 && !h.lane && h.id != C64_H_LDST2 && h.id != C64_H_LD1R));

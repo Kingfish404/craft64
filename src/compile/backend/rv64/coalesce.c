@@ -10,7 +10,7 @@ static void word_imports(rv_emitter *e, const c64_ir *u) {
 	if (u->vector_prefix) {
 		for (uint32_t i = 0; i < u->instructions; ++i) {
 			c64_helper h;
-			if (u->origins[i].opcode == C64_OP_SIMD && c64_helper_classify(u->origins[i].word, &h))
+			if (u->origins[i].opcode == C64_OP_SIMD && rv_origin_helper(e, i, &h))
 				vec_writes |= h.effects.write_gpr;
 		}
 	}
@@ -41,7 +41,7 @@ static void word_imports(rv_emitter *e, const c64_ir *u) {
 			while (scanned < p->origin) {
 				c64_helper h;
 				if (u->origins[scanned].opcode == C64_OP_SIMD &&
-					c64_helper_classify(u->origins[scanned].word, &h))
+					rv_origin_helper(e, scanned, &h))
 					known &= ~h.effects.write_gpr;
 				++scanned;
 			}
@@ -70,7 +70,7 @@ void rv_dead_writes(rv_emitter *e, const c64_ir *u) {
 				c64_helper h;
 				if (u->origins[scanned].opcode != C64_OP_SIMD)
 					continue;
-				if (!c64_helper_classify(u->origins[scanned].word, &h)) {
+				if (!rv_origin_helper(e, scanned, &h)) {
 					overwritten = 0;
 					overwritten_mem = 0;
 					continue;
@@ -589,7 +589,7 @@ void rv_coalesce(rv_emitter *e, const c64_ir *u) {
 				--scanned;
 				c64_helper h;
 				if (u->origins[scanned].opcode != C64_OP_SIMD ||
-					!c64_helper_classify(u->origins[scanned].word, &h))
+					!rv_origin_helper(e, scanned, &h))
 					continue;
 				uint64_t w = h.effects.write_gpr;
 				while (w) {

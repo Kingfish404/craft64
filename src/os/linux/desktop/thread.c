@@ -559,6 +559,9 @@ static unsigned jit_pool_evict_stale(c64_process *p, uint64_t now_ns, c64_jit *r
 void c64_desktop_maybe_trim_idle(c64_process *p) {
 	if (!p || !p->desktop || !p->locks_ready)
 		return;
+	static thread_local unsigned tls_trim_calls;
+	if ((tls_trim_calls++ & 63u) != 0u)
+		return;
 	struct timespec ts;
 	if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) != 0)
 		return;
@@ -737,8 +740,9 @@ c64_report_view c64_desktop_run(c64_process *p, c64_budget budget) {
 	p->vm->before_direct_unmap_ctx = p;
 	c64_thread *previous = c64_current_thread;
 	c64_current_thread = &main;
-	p->fd_table.users = 1;
-	main.files = &p->fd_table;
+	if (p->fd_table)
+		p->fd_table->users = 1;
+	main.files = p->fd_table;
 	p->threads = &main;
 	__atomic_store_n(&p->live_threads, 1, __ATOMIC_RELEASE);
 	futex_thread_attach(p, &main);
@@ -1064,8 +1068,10 @@ int64_t c64_desktop_clone_task(c64_process *p, const struct clone_args *cl) {
 				had_others = true;
 				if (other->active_call) {
 					c64_desktop_call *call = other->active_call;
-					for (size_t i = 0; i < call->count; ++i)
+					for (size_t i = 0; call->files && i < call->count; ++i)
 						c64_file_release(p, call->files[i]);
+					if (call->files && call->files != call->inline_files)
+						free(call->files);
 				}
 				if (other->active_fast_file)
 					c64_file_release(p, other->active_fast_file);

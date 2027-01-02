@@ -237,6 +237,7 @@ void c64_page_free(c64_page *p);
 void c64_pages_free(c64_page *const *pages, size_t count);
 void c64_page_unlink(c64_vm *vm, c64_page *p) C64_REQUIRES(vm->lock);
 bool c64_vm_mark_translated(c64_vm *vm, uint64_t address);
+bool c64_vm_mark_translated_ex(c64_vm *vm, uint64_t address, uint64_t *generation_out);
 void c64_vm_publish_write(c64_vm *vm, c64_page *page, uint64_t version);
 void c64_vm_register_libc_elf(c64_vm *vm, int fd, uint64_t map_addr, uint64_t map_off,
 								uint64_t map_size);

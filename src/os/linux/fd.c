@@ -16,11 +16,12 @@ c64_fd_slot *c64_fd_slots(c64_process *p) {
 	if (p->desktop && c64_current_thread && c64_current_thread->process == p && c64_current_thread->files)
 		return c64_current_thread->files->slots;
 #endif
-	return p->fds;
+	return p->fd_table ? p->fd_table->slots : nullptr;
 }
 
 c64_file *c64_fd_get(c64_process *p, uint64_t guest) {
-	return guest < C64_FD_LIMIT ? c64_fd_slots(p)[guest].file : nullptr;
+	c64_fd_slot *slots = c64_fd_slots(p);
+	return slots && guest < C64_FD_LIMIT ? slots[guest].file : nullptr;
 }
 
 unsigned c64_fd_limit(const c64_process *p) {
@@ -33,6 +34,8 @@ unsigned c64_fd_limit(const c64_process *p) {
 
 int c64_fd_reserve(c64_process *p, unsigned minimum) {
 	c64_fd_slot *slots = c64_fd_slots(p);
+	if (!slots)
+		return -C64_ENOMEM;
 	unsigned limit = c64_fd_limit(p);
 	for (unsigned i = minimum; i < limit; ++i) {
 		if (!slots[i].file && !slots[i].reserved) {
@@ -124,9 +127,12 @@ void c64_file_release(c64_process *p, c64_file *f) {
 
 void c64_fds_destroy(c64_process *p) {
 	p->destroying_fds = true;
-	for (unsigned i = 0; i < C64_FD_LIMIT; ++i)
-		if (c64_fd_slots(p)[i].file)
-			(void)c64_fd_close(p, i);
+	c64_fd_slot *slots = c64_fd_slots(p);
+	if (slots) {
+		for (unsigned i = 0; i < C64_FD_LIMIT; ++i)
+			if (slots[i].file)
+				(void)c64_fd_close(p, i);
+	}
 	c64_files_drain_retired(p);
 	if (p->scratch)
 		for (unsigned i = 0; i < C64_SCRATCH_LIMIT; ++i)

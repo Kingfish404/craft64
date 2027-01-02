@@ -158,6 +158,8 @@ typedef struct {
 	c64_upper *upper;
 	int *locations;
 	uint32_t *exits;
+	c64_helper *origin_helpers;
+	uint16_t *origin_helper_idx;
 	/* Uninitialized tail: initialized on demand by producers. */
 	uint16_t fault_zext_ops[RV_SPARSE_FAULT_OPS], dead_const_ops[RV_SPARSE_FAULT_OPS];
 	uint16_t tramp_from[RV_COLD_TRAMPS], tramp_to[RV_COLD_TRAMPS];
@@ -382,5 +384,28 @@ static inline unsigned rv_aperture_bits(const rv_emitter *e) {
 }
 static inline uint64_t rv_aperture(const rv_emitter *e) {
 	return c64_aperture_from_flags(e->art->key.flags);
+}
+static inline bool rv_origin_helper(const rv_emitter *e, uint32_t origin, c64_helper *out) {
+	if (e->origin_helper_idx && origin < e->unit->instructions) {
+		uint16_t idx = e->origin_helper_idx[origin];
+		if (!idx)
+			return false;
+		*out = e->origin_helpers[idx - 1u];
+		return true;
+	}
+	return c64_helper_classify(e->unit->origins[origin].word, out);
+}
+static inline bool rv_origin_classify(const rv_emitter *e, uint32_t origin, c64_helper *out) {
+	if (!rv_origin_helper(e, origin, out))
+		return false;
+	if (out->id == C64_H_SVE_FP || out->id == C64_H_SVE_INT ||
+		out->id == C64_H_SVE_LOAD || out->id == C64_H_SVE_STORE) {
+		c64_helper nh;
+		unsigned pg;
+		uint16_t pmask;
+		if (rv_sve_as_neon(out, &nh, &pg, &pmask))
+			*out = nh;
+	}
+	return true;
 }
 #endif

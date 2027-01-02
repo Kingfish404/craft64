@@ -5,6 +5,7 @@
 #ifdef __linux__
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,7 +32,7 @@ void c64_fd_table_release(c64_process *p, c64_fd_table *table) {
 			c64_file_release(p, table->slots[i].file);
 		table->slots[i] = (c64_fd_slot){0};
 	}
-	if (table != &p->fd_table)
+	if (table != p->fd_table)
 		free(table);
 }
 
@@ -57,6 +58,26 @@ int c64_desktop_fd(c64_desktop_call *call, uint64_t guest) {
 	c64_file *file = c64_fd_get(call->p, guest);
 	int host = -1;
 	if (file && file->host >= 0 && call->count < C64_FD_LIMIT) {
+		if (!call->files) {
+			call->files = call->inline_files;
+			call->cap = sizeof(call->inline_files) / sizeof(*call->inline_files);
+		}
+		if (call->count == call->cap) {
+			size_t next_cap = call->cap * 2u;
+			if (next_cap > C64_FD_LIMIT)
+				next_cap = C64_FD_LIMIT;
+			c64_file **grown = call->files == call->inline_files
+								? malloc(next_cap * sizeof(*grown))
+								: realloc(call->files, next_cap * sizeof(*grown));
+			if (!grown) {
+				pthread_mutex_unlock(&call->p->fd_lock);
+				return -1;
+			}
+			if (call->files == call->inline_files)
+				memcpy(grown, call->inline_files, call->count * sizeof(*grown));
+			call->files = grown;
+			call->cap = next_cap;
+		}
 		host = file->host;
 		__atomic_add_fetch(&file->refs, 1, __ATOMIC_RELAXED);
 		if (!call->count && c64_current_thread && c64_current_thread->process == call->p)
@@ -121,7 +142,7 @@ int c64_desktop_install(c64_process *p, int fd, bool cloexec, unsigned minimum) 
 	return slot;
 }
 
-static void release_call(c64_desktop_call *call) {
+void c64_desktop_call_release(c64_desktop_call *call) {
 	c64_thread *t = c64_current_thread;
 	if (call->count) {
 		if (t && t->process == call->p)
@@ -129,14 +150,23 @@ static void release_call(c64_desktop_call *call) {
 		while (call->count)
 			c64_file_release(call->p, call->files[--call->count]);
 	}
-	if (call->scratch_fd >= 0)
+	if (call->files && call->files != call->inline_files) {
+		free(call->files);
+		call->files = nullptr;
+		call->cap = 0;
+	}
+	if (call->scratch_fd >= 0) {
 		close(call->scratch_fd);
+		call->scratch_fd = -1;
+	}
 }
 
 int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6], bool *handled) {
 	c64_desktop_call call;
 	call.p = p;
+	call.files = call.inline_files;
 	call.count = 0;
+	call.cap = sizeof(call.inline_files) / sizeof(*call.inline_files);
 	call.scratch_fd = -1;
 	call.proc_maps_kind = C64_PROC_MAPS_NONE;
 	call.proc_maps_pid = 0;
@@ -153,7 +183,7 @@ int64_t c64_desktop_syscall(c64_process *p, uint64_t number, const uint64_t a[6]
 		if (*handled)
 			break;
 	}
-	release_call(&call);
+	c64_desktop_call_release(&call);
 	if (!c64_vm_gate_held &&
 		__atomic_load_n(&p->retired_file_count, __ATOMIC_RELAXED) >= 512u) {
 		c64_gate_exclusive(p);
@@ -264,7 +294,7 @@ static int linux_thunk_open_guest_file(uint64_t address, bool write) {
 		int flags = write ? O_RDWR | O_CREAT | O_TRUNC : O_RDONLY;
 		fd = open(path, flags | O_CLOEXEC, 0666);
 	}
-	release_call(&call);
+	c64_desktop_call_release(&call);
 	return fd;
 }
 
