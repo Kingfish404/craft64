@@ -24,6 +24,17 @@ static int baseline_mode(void) {
 	return s;
 }
 
+static bool shared_tier_enabled(void) {
+	static int state = -1;
+	int s = __atomic_load_n(&state, __ATOMIC_RELAXED);
+	if (s < 0) {
+		const char *env = getenv("CRAFT64_SHARED_TIER");
+		s = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+		__atomic_store_n(&state, s, __ATOMIC_RELAXED);
+	}
+	return s != 0;
+}
+
 static bool can_import(const c64_frozen *r) {
 	return r->static_code && !r->libc_thunk && !r->plt_target;
 }
@@ -350,24 +361,39 @@ static bool peek_kills_flags(c64_engine *e, c64_guest_pc pc) {
 	return false;
 }
 
+static inline const uint8_t *peek_exec_page(const c64_vm *vm, uint64_t addr, uint64_t ap) {
+	if (addr < ap) {
+		uint64_t pnum = addr >> 12;
+		if (!(vm->direct.permissions[pnum] & C64_PERM_EXEC))
+			return nullptr;
+		return (const uint8_t *)(vm->direct.bias + (pnum << 12));
+	}
+	uint64_t slot = addr >> C64_HI_WIN_SHIFT;
+	uint8_t *whost = nullptr;
+	const uint8_t *wperm = nullptr;
+	if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
+		uint64_t off = addr - (slot << C64_HI_WIN_SHIFT);
+		if (wperm[off >> 12] & C64_PERM_EXEC)
+			return whost + (off & ~(uint64_t)(C64_PAGE_SIZE - 1u));
+	}
+	return nullptr;
+}
+
 static bool peek_kills_flags_walk(const c64_vm *vm, uint64_t cur, uint64_t ap,
 								bool allow_mem, unsigned max_steps, bool allow_fork) {
-	if (cur >= ap)
-		return false;
 	uint64_t pnum = cur >> 12;
-	if (!(vm->direct.permissions[pnum] & C64_PERM_EXEC))
+	const uint8_t *page = peek_exec_page(vm, cur, ap);
+	if (!page)
 		return false;
-	uintptr_t bias = vm->direct.bias;
 	for (unsigned step = 0; step < max_steps; ++step) {
 		if ((cur >> 12) != pnum) {
-			if (cur >= ap)
-				return false;
 			pnum = cur >> 12;
-			if (!(vm->direct.permissions[pnum] & C64_PERM_EXEC))
+			page = peek_exec_page(vm, cur, ap);
+			if (!page)
 				return false;
 		}
 		uint32_t w;
-		memcpy(&w, (const void *)(bias + cur), sizeof(w));
+		memcpy(&w, page + (cur & (C64_PAGE_SIZE - 1u)), sizeof(w));
 		/* Unconditional NZCV writers (no NZCV read, no memory access). */
 		if ((w & 0x3f800000u) == 0x31000000u) /* ADDS/SUBS imm */
 			return true;
@@ -381,6 +407,8 @@ static bool peek_kills_flags_walk(const c64_vm *vm, uint64_t cur, uint64_t ap,
 			return true;
 		if ((w & 0x7f800000u) == 0x72000000u && ((w & (1u << 31)) || !((w >> 22) & 1u)) &&
 			((w >> 10) & 0x3fu) < 62u) /* ANDS imm (conservative) */
+			return true;
+		if ((w & 0xff20fc07u) == 0x1e202000u && ((w >> 22) & 3u) <= 1u) /* FCMP/FCMPE */
 			return true;
 		/* Safe pass-through instructions that neither read nor write NZCV. */
 		if ((w & 0xfffff01fu) == 0xd503201fu ||         /* NOP / BTI / HINT */
@@ -425,7 +453,7 @@ static bool peek_kills_flags_walk(const c64_vm *vm, uint64_t cur, uint64_t ap,
 		if ((w & 0x7c000000u) == 0x14000000u) { /* B / BL imm26 */
 			int64_t off = ((int64_t)((int32_t)(w << 6)) >> 6) * 4;
 			uint64_t nxt = (uint64_t)((int64_t)cur + off);
-			if (nxt < ap && nxt != cur) {
+			if (nxt != cur) {
 				cur = nxt;
 				continue;
 			}
@@ -454,8 +482,6 @@ static bool peek_kills_flags_fast(c64_engine *e, c64_guest_pc pc) {
 		return false;
 	uint64_t ap = c64_vm_aperture(vm);
 	uint64_t cur = pc.value;
-	if (cur >= ap)
-		return false;
 	if (__atomic_load_n(&vm->libc_thunk_count, __ATOMIC_RELAXED) > 0) {
 		uint64_t bh1 = (cur >> 2) ^ (cur >> 14) ^ (cur >> 26);
 		uint64_t bh2 = (cur >> 5) ^ (cur >> 17) ^ (cur >> 29);
@@ -468,7 +494,7 @@ static bool peek_kills_flags_fast(c64_engine *e, c64_guest_pc pc) {
 				return false;
 		}
 	}
-	bool allow_mem = __atomic_load_n(&vm->no_fault_sig, __ATOMIC_RELAXED);
+	bool allow_mem = __atomic_load_n(&vm->no_fault_sig, __ATOMIC_ACQUIRE);
 	return peek_kills_flags_walk(vm, cur, ap, allow_mem, 24u, true);
 }
 
@@ -610,10 +636,11 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 	bool use_predec = !e->jit->backend->pool && !e->jit->backend->demand_worker.path;
 	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
 	int bl_mode = baseline_mode();
+	bool allow_shared_bl = threaded && e->jit->shared != nullptr && shared_tier_enabled();
 	bool want_baseline =
-		!seed && limit == 1u && use_predec && !e->jit->exact && !threaded &&
+		!seed && limit == 1u && use_predec && !e->jit->exact && (!threaded || allow_shared_bl) &&
 		!e->jit->region_diagnostics && !e->jit->mesh_diagnostics && bl_mode != 0 &&
-		(bl_mode == 2 || e->jit->host_count >= 256u) &&
+		(allow_shared_bl || bl_mode == 2 || e->jit->host_count >= 256u) &&
 		!e->jit->backend->bundle.count && e->jit->backend->disk.dir < 0 &&
 		(e->jit->flags & (C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD)) ==
 			(C64_CHAIN | C64_DIRECT_VA | C64_FAST_STORES | C64_GUARD) &&
@@ -670,11 +697,16 @@ c64_status c64_jit_compile_batch(c64_engine *e, c64_guest_pc pc, unsigned limit,
 			if (status[i] == C64_OK && used_single && !requests[i].libc_thunk &&
 				!requests[i].plt_target) {
 				requests[i].baseline = true;
-				requests[i].tier_up_mode =
-					(!e->jit->tier_counts || e->jit->host_count >= 8192u ||
-					e->jit->tier2_promotions >= 96u)
-						? 0u
-						: (e->jit->host_count < 3072u ? 2u : 1u);
+				if (allow_shared_bl) {
+					requests[i].tier_up_mode =
+						(!e->jit->tier_counts || e->jit->tier2_promotions >= 4096u) ? 0u : 2u;
+				} else {
+					requests[i].tier_up_mode =
+						(!e->jit->tier_counts || e->jit->host_count >= 8192u ||
+						e->jit->tier2_promotions >= 96u)
+							? 0u
+							: (e->jit->host_count < 3072u ? 2u : 1u);
+				}
 			}
 		} else {
 			status[i] = c64_jit_freeze_discover_decoded(e, node->pc, &requests[i], node, pd);
@@ -902,11 +934,27 @@ bool c64_jit_unguard(c64_engine *e, uint64_t pc) {
 
 bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 	c64_chain_sync(e);
-	if (e->jit->tier2_promotions >= 96u && e->jit->host_count >= 3072u)
+	bool threaded = __atomic_load_n(&e->vm->threaded, __ATOMIC_RELAXED);
+	bool use_shared = threaded && e->jit->shared != nullptr && !e->jit->exact;
+	if (!e->jit->tier2_bits)
+		e->jit->tier2_bits = calloc(1024u, sizeof(*e->jit->tier2_bits));
+	if (use_shared) {
+		uint64_t gen = c64_vm_page_generation(e->vm, pc);
+		unsigned flags = c64_jit_pc_flags(e, pc);
+		c64_jit_block shared_blk = {0};
+		if (gen && c64_shared_rx_lookup(e, (c64_guest_pc){pc}, gen, flags, &shared_blk) &&
+			!shared_blk.baseline) {
+			c64_jit_mark_tier2(e->jit, pc);
+			c64_jit_install_slot(e, &shared_blk);
+			return true;
+		}
+	}
+	unsigned promo_limit = use_shared ? 4096u : 96u;
+	if (e->jit->tier2_promotions >= promo_limit && e->jit->host_count >= 3072u)
 		return false;
 	++e->jit->tier2_promotions;
 	enum { PROMOTE_CAP = 12 };
-	unsigned cap = e->jit->host_count >= 3072u ? 4u : (unsigned)PROMOTE_CAP;
+	unsigned cap = use_shared ? 1u : (e->jit->host_count >= 3072u ? 4u : (unsigned)PROMOTE_CAP);
 	uint64_t queue[PROMOTE_CAP];
 	unsigned qhead = 0, qtail = 0;
 	queue[qtail++] = pc;
@@ -965,6 +1013,14 @@ bool c64_jit_promote_tier2(c64_engine *e, uint64_t pc) {
 	unsigned ncand = 0;
 	for (unsigned q = 0; q < qtail; ++q) {
 		c64_jit_block *b = find(e, (c64_guest_pc){queue[q]});
+		if (!b && q == 0 && use_shared) {
+			uint64_t gen = c64_vm_page_generation(e->vm, queue[q]);
+			unsigned flags = c64_jit_pc_flags(e, queue[q]);
+			c64_jit_block shared_blk = {0};
+			if (gen && c64_shared_rx_lookup(e, (c64_guest_pc){queue[q]}, gen, flags, &shared_blk) &&
+				shared_blk.baseline)
+				b = c64_jit_install_slot(e, &shared_blk);
+		}
 		if (!b || b->negative || !b->baseline)
 			continue;
 		nodes[ncand] = (c64_cfg_node){.pc = {queue[q]}};

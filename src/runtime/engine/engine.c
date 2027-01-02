@@ -1,5 +1,7 @@
 #include "core/base/checked.h"
+#include "runtime/engine/engine.h"
 #include "runtime/interpreter/interpreter.h"
+#include "runtime/jit/hi_tlb.h"
 #include "runtime/jit/jit.h"
 #include <stdlib.h>
 #include <string.h>
@@ -262,4 +264,19 @@ c64_status c64_engine_call(c64_engine *e, c64_guest_pc target, c64_call_frame *f
 	if (out_exit)
 		*out_exit = last;
 	return C64_OK;
+}
+
+void c64_engine_hi_tlb_fill(c64_native_frame *f, uint64_t page_num, const uint8_t *host_page,
+							bool writable) {
+	if (!f || !f->jit || !f->vm || !host_page)
+		return;
+	c64_jit *j = f->jit;
+	const c64_vm *vm = f->vm;
+	if (j->exact || c64_vm_in_aperture(vm, page_num))
+		return;
+	bool fast = (j->flags & C64_FAST_STORES) != 0;
+	unsigned flags = C64_HI_READ | ((writable && fast) ? C64_HI_FAST_WRITE : 0u);
+	c64_hi_tlb_fill_host(j, vm, page_num, host_page, fast, flags);
+	if (j->hi_tlb)
+		f->hi_tlb = j->hi_tlb;
 }

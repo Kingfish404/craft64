@@ -60,8 +60,9 @@ void rv_v_pairwise(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 }
 void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 	if (h->size <= 4u) {
-		unsigned first = rv_v_scratch(e, &reserved);
 		unsigned sh = h->id == C64_H_UZP2 ? h->size * 8u : 0u;
+		bool direct_rd = h->rn != h->rm && h->rd != h->rn && h->rd != h->rm;
+		unsigned first = direct_rd ? h->rd : rv_v_scratch(e, &reserved);
 		rv_v_set_word(e, rv_v_half_config(h->size), 0);
 		if (h->rn == h->rm) {
 			if (sh >= 32u) {
@@ -71,7 +72,8 @@ void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 				rv_v_op(e, 44, VI, first, h->rn, sh); /* vnsrl.wi */
 			}
 			rv_v_config(e, h->size);
-			rv_v_op(e, 23, VV, h->rd, 0, first);
+			if (!direct_rd)
+				rv_v_op(e, 23, VV, h->rd, 0, first);
 			rv_v_op(e, 14, VI, h->rd, first, h->length / (2u * h->size));
 			return;
 		}
@@ -86,7 +88,8 @@ void rv_v_unzip(rv_emitter *e, const c64_helper *h, uint32_t reserved) {
 		}
 		rv_v_config(e, h->size);
 		rv_v_op(e, 14, VI, first, second, h->length / (2u * h->size));
-		rv_v_op(e, 23, VV, h->rd, 0, first);
+		if (!direct_rd)
+			rv_v_op(e, 23, VV, h->rd, 0, first);
 		return;
 	}
 	unsigned index = rv_v_scratch(e, &reserved), first = rv_v_scratch(e, &reserved), second = rv_v_scratch(e, &reserved);

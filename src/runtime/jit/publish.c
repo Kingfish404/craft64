@@ -580,9 +580,11 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 		uint32_t m_jump = use_rvc ? (uint32_t)off_map[l.jump / 4u] : l.jump;
 		uint32_t m_check = use_rvc ? (uint32_t)off_map[l.check / 4u] : l.check;
 		if (l.target.value == UINT64_MAX) {
+			bool companion = i > 0 && a->links[i - 1u].target.value == UINT64_MAX &&
+							a->links[i - 1u].address == l.address;
 			uint8_t *anchor_rx = split_ptr(rx_base, cold_rx, hot_n, m_addr);
 			uint8_t *anchor_rw = split_ptr(rw_base, cold_rw, hot_n, m_addr);
-			if (!(a->key.flags & (C64_OPEN_BUDGET | C64_SINGLE_PIC))) {
+			if (companion || !(a->key.flags & (C64_OPEN_BUDGET | C64_SINGLE_PIC))) {
 				*cell = (c64_bound_link){.count = UINT64_MAX,
 										.entry = nullptr,
 										.pc = 0u,
@@ -610,11 +612,13 @@ c64_status c64_publish_links_mapped(const c64_artifact *a, c64_jit *j, bool loca
 										.admit_delta = mega_delta,
 										.meta = C64_LINK_IS_PIC | (is_call ? C64_LINK_IS_CALL : 0u)};
 			}
-			intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
-			int low = (int)((delta + 2048) & 4095) - 2048;
-			unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;
-			c64_store_le32(anchor_rw, rv_u(RV_AUIPC, R_T1, high));
-			c64_store_le32(anchor_rw + 4, rv_i(RV_IMM, R_T1, 0, R_T1, low));
+			if (!companion) {
+				intptr_t delta = (intptr_t)((uintptr_t)cell - (uintptr_t)anchor_rx);
+				int low = (int)((delta + 2048) & 4095) - 2048;
+				unsigned high = (unsigned)((delta - low) / 4096) & 0xfffff;
+				c64_store_le32(anchor_rw, rv_u(RV_AUIPC, R_T1, high));
+				c64_store_le32(anchor_rw + 4, rv_i(RV_IMM, R_T1, 0, R_T1, low));
+			}
 			continue;
 		}
 		intptr_t delta_words = ((intptr_t)m_addr - (intptr_t)m_jump) / 4;

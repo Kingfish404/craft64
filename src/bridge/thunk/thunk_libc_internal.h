@@ -15,12 +15,21 @@ typedef struct {
 } c64_thunk_range;
 
 const uint8_t *c64_thunk_readable_page_slow(c64_vm *vm, uint64_t addr);
+const uint8_t *c64_thunk_readable_page_slow_fill(c64_native_frame *f, c64_vm *vm, uint64_t addr);
 
 static inline const uint8_t *readable_page_ptr(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
 												uint64_t addr) {
 	if (__builtin_expect(addr < c64_vm_aperture(vm), 1))
 		return (perm[addr >> 12] & C64_PERM_READ) ? (const uint8_t *)(bias + addr) : nullptr;
 	return c64_thunk_readable_page_slow(vm, addr);
+}
+
+static inline const uint8_t *readable_page_ptr_fill(c64_native_frame *f, c64_vm *vm,
+													const uint8_t *perm, uintptr_t bias,
+													uint64_t addr) {
+	if (__builtin_expect(addr < c64_vm_aperture(vm), 1))
+		return (perm[addr >> 12] & C64_PERM_READ) ? (const uint8_t *)(bias + addr) : nullptr;
+	return c64_thunk_readable_page_slow_fill(f, vm, addr);
 }
 
 bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,

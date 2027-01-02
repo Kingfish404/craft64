@@ -4,6 +4,8 @@
 
 void c64_hi_tlb_reset(c64_jit *j, uint64_t epoch, bool fast_stores);
 void c64_hi_tlb_fill(c64_jit *j, const c64_vm *vm, c64_page *p, bool fast_stores, unsigned flags);
+void c64_hi_tlb_fill_host(c64_jit *j, const c64_vm *vm, uint64_t page_num, const uint8_t *host_page,
+						bool fast_stores, unsigned flags);
 
 static inline c64_hi_tlb_entry *c64_hi_tlb_sync(c64_jit *j, uint64_t epoch, bool fast_stores) {
 	if (j->hi_tlb_mapping_epoch != epoch || j->hi_tlb_fast_stores != fast_stores)

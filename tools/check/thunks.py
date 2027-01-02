@@ -253,7 +253,7 @@ def check_parity(
 		if f"[{kind} - C64_LIBM_FIRST]" not in tbl_block:
 			errors.append(f"missing c64_native_libm_table entry for {kind}")
 
-	emit_src = read_code("src/compile/backend/rv64/emit.c")
+	emit_src = read_code("src/compile/backend/rv64/mem_inline.c")
 	wm_block = emit_src[emit_src.index("libc_thunk_writes_mem"):emit_src.index("rv_libm_thunk_prefix")]
 	write_tokens = (
 		"CPY",
@@ -271,7 +271,7 @@ def check_parity(
 		if any(tok in kind for tok in write_tokens) and not re.search(
 			rf"\bcase\s+{re.escape(kind)}\s*:", wm_block
 		):
-			errors.append(f"writing thunk {kind} missing from libc_thunk_writes_mem() in emit.c")
+			errors.append(f"writing thunk {kind} missing from libc_thunk_writes_mem() in mem_inline.c")
 
 	chk_3arg = {
 		"C64_LIBC_STRCPY_CHK",
@@ -279,19 +279,19 @@ def check_parity(
 		"C64_LIBC_STRCAT_CHK",
 		"C64_LIBC_EXPLICIT_BZERO_CHK",
 	}
-	prefix_block = emit_src[emit_src.index("rv_libc_thunk_prefix"):emit_src.index("rv_lower_impl")]
+	prefix_block = emit_src[emit_src.index("rv_libc_thunk_prefix"):]
 	m_x3 = re.search(
 		r"else if \(([^)]+)\) \{\s*rv_put\(e, rv_s\(RV_STORE, 3, R_T6, rv_core\[3\]",
 		prefix_block,
 		re.S,
 	)
 	if not m_x3:
-		errors.append("unable to locate rv_core[3] spill block in emit.c")
+		errors.append("unable to locate rv_core[3] spill block in mem_inline.c")
 	else:
 		x3_cond = m_x3.group(1)
 		for kind in libc_kinds:
 			if kind.endswith("_CHK") and kind not in chk_3arg and kind not in x3_cond:
-				errors.append(f"4-arg fortify thunk {kind} missing from rv_core[3] spill in emit.c")
+				errors.append(f"4-arg fortify thunk {kind} missing from rv_core[3] spill in mem_inline.c")
 	return errors
 
 

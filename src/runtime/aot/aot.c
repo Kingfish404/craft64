@@ -8,25 +8,62 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VISITED = 8192, WINDOW = 16 };
+enum { VISITED = 8192, WINDOW = 16, HOT_SPAN = 4096 };
 typedef struct {
 	uint64_t pcs[VISITED];
 	uint16_t slots[2 * VISITED]; /* Queue indices plus one, zero denotes an empty slot. */
+	uint16_t hot[VISITED];       /* LIFO stack of intra-region trace indices (0-based into pcs). */
+	uint8_t dispatched[VISITED]; /* 1 once popped for freeze/submit. */
 	unsigned count;
+	unsigned hot_top;
+	unsigned cold_pos;
 } plan_queue;
 
-static void enqueue(plan_queue *q, uint64_t pc) {
+static bool enqueue_ex(plan_queue *q, uint64_t pc, bool prefer_hot) {
 	if ((pc & 3) || q->count == VISITED)
-		return;
+		return false;
 	uint64_t hash = (pc >> 2) * UINT64_C(0x9e3779b97f4a7c15);
 	unsigned slot = (unsigned)(hash >> 50);
 	while (q->slots[slot]) {
 		if (q->pcs[q->slots[slot] - 1] == pc)
-			return;
+			return false;
 		slot = (slot + 1) % (2 * VISITED);
 	}
-	q->pcs[q->count] = pc;
-	q->slots[slot] = (uint16_t)++q->count;
+	unsigned idx = q->count++;
+	q->pcs[idx] = pc;
+	q->slots[slot] = (uint16_t)(idx + 1u);
+	if (prefer_hot && q->hot_top < VISITED)
+		q->hot[q->hot_top++] = (uint16_t)idx;
+	return true;
+}
+
+static void enqueue(plan_queue *q, uint64_t pc) {
+	(void)enqueue_ex(q, pc, false);
+}
+
+static bool dequeue_next(plan_queue *q, uint64_t *out_pc) {
+	while (q->hot_top > 0u) {
+		unsigned idx = q->hot[--q->hot_top];
+		if (!q->dispatched[idx]) {
+			q->dispatched[idx] = 1;
+			*out_pc = q->pcs[idx];
+			return true;
+		}
+	}
+	while (q->cold_pos < q->count) {
+		unsigned idx = q->cold_pos++;
+		if (!q->dispatched[idx]) {
+			q->dispatched[idx] = 1;
+			*out_pc = q->pcs[idx];
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool is_local_trace_edge(uint64_t from_pc, uint64_t to_pc) {
+	uint64_t delta = to_pc >= from_pc ? (to_pc - from_pc) : (from_pc - to_pc);
+	return delta <= HOT_SPAN;
 }
 typedef struct {
 	c64_record *records;
@@ -74,7 +111,7 @@ c64_status c64_aot_prepare(c64_engine *e, const c64_run_config *run, const uint6
 	c64_jit_stats *stats = &e->jit->stats;
 	uint64_t started = c64_monotonic_ns();
 	plan_queue queue = {0};
-	unsigned pos = 0, submitted = 0, collected = 0;
+	unsigned submitted = 0, collected = 0;
 	enqueue(&queue, e->context.pc.value);
 	for (size_t i = 0; i < count && queue.count < VISITED; ++i)
 		enqueue(&queue, roots[i]);
@@ -117,25 +154,34 @@ c64_status c64_aot_prepare(c64_engine *e, const c64_run_config *run, const uint6
 		slowest member of a wave. Drain outstanding tickets even on error. */
 	c64_ticket *tickets[WINDOW];
 	for (;;) {
-		while (status == C64_OK && pos < queue.count && submitted < C64_AOT_LIMIT &&
-				submitted - collected < WINDOW) {
-			c64_guest_pc pc = {queue.pcs[pos++]};
+		uint64_t next_pc = 0;
+		while (status == C64_OK && submitted < C64_AOT_LIMIT &&
+				submitted - collected < WINDOW && dequeue_next(&queue, &next_pc)) {
+			c64_guest_pc pc = {next_pc};
 			c64_frozen r;
 			c64_status st = c64_jit_freeze(e, pc, &r);
 			if (st == C64_ERR_UNSUPPORTED) {
 				c64_helper h;
 				if (c64_helper_classify(r.key.source[0], &h))
-					enqueue(&queue, pc.value + 4);
+					(void)enqueue_ex(&queue, pc.value + 4, true);
 				continue;
 			}
 			if (st != C64_OK)
 				continue;
 			c64_cfg_node node = {.pc = pc};
 			c64_jit_discover(&r, &node);
-			for (unsigned k = 0; k < node.count; ++k)
-				enqueue(&queue, node.successor[k].value);
-			if ((r.key.source[r.key.count - 1] & UINT32_C(0xffe0001f)) == UINT32_C(0xd4000001))
-				enqueue(&queue, c64_key_pc(&r.key, r.key.count - 1).value + 4);
+			uint32_t last_word = r.key.source[r.key.count - 1];
+			bool is_call = (last_word & UINT32_C(0xfc000000)) == UINT32_C(0x94000000);
+			/* Push taken/branch target before fallthrough on the LIFO hot stack so
+				straight-line local traces and tight loops stay contiguous under C64_AOT_LIMIT,
+				while distant BL callees queue into the cold FIFO tier. */
+			for (unsigned k = 0; k < node.count; ++k) {
+				uint64_t succ = node.successor[k].value;
+				bool hot_edge = is_call ? (k == 1u) : is_local_trace_edge(pc.value, succ);
+				(void)enqueue_ex(&queue, succ, hot_edge);
+			}
+			if ((last_word & UINT32_C(0xffe0001f)) == UINT32_C(0xd4000001))
+				(void)enqueue_ex(&queue, c64_key_pc(&r.key, r.key.count - 1).value + 4, true);
 			/* Keep AOT requests portable and byte-identical between local and
 				process compiler pools (matching c64_freeze_encode). */
 			r = (c64_frozen){.key = r.key, .profile = r.profile};

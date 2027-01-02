@@ -164,12 +164,12 @@ bool c64_icache_patch_coherent(void) {
 	return state > 0;
 }
 
-bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
-						uint8_t **out_rx, uint8_t **out_rw) {
+bool c64_rx_mem_dual_alloc_ex(size_t link_bytes, size_t code_bytes, bool prefer_huge,
+							uint8_t **out_base, uint8_t **out_rx, uint8_t **out_rw) {
 	const size_t huge_align = 2u << 20;
 	size_t total_bytes = link_bytes + code_bytes;
 	uint8_t *base = nullptr;
-	if (code_bytes >= huge_align && c64_icache_fast()) {
+	if (prefer_huge && code_bytes >= huge_align && c64_icache_fast()) {
 		size_t alloc_bytes = total_bytes + huge_align;
 		uint8_t *raw = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
 							MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -191,7 +191,7 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 		if (base == MAP_FAILED)
 			return false;
 	}
-	if (code_bytes >= huge_align && (code_bytes & (huge_align - 1u)) == 0 &&
+	if (prefer_huge && code_bytes >= huge_align && (code_bytes & (huge_align - 1u)) == 0 &&
 		((uintptr_t)(base + link_bytes) & (huge_align - 1u)) == 0 && c64_icache_fast() &&
 		!__atomic_load_n(&hugetlb_blocked, __ATOMIC_RELAXED)) {
 		int hfd = memfd_create("craft64-rx", MFD_CLOEXEC | MFD_HUGETLB);
@@ -238,13 +238,18 @@ bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_b
 		return false;
 	}
 #ifdef MADV_HUGEPAGE
-	if (code_bytes >= huge_align)
+	if (prefer_huge && code_bytes >= huge_align)
 		(void)madvise(base + link_bytes, code_bytes, MADV_HUGEPAGE);
 #endif
 	*out_base = base;
 	*out_rx = base + link_bytes;
 	*out_rw = rw;
 	return true;
+}
+
+bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
+						uint8_t **out_rx, uint8_t **out_rw) {
+	return c64_rx_mem_dual_alloc_ex(link_bytes, code_bytes, true, out_base, out_rx, out_rw);
 }
 
 static bool rx_mem_available_for_huge(void) {
@@ -403,14 +408,20 @@ int c64_icache_flush_thread(void) {
 	return -1;
 }
 
-bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
-						uint8_t **out_rx, uint8_t **out_rw) {
+bool c64_rx_mem_dual_alloc_ex(size_t link_bytes, size_t code_bytes, bool prefer_huge,
+							uint8_t **out_base, uint8_t **out_rx, uint8_t **out_rw) {
 	(void)link_bytes;
 	(void)code_bytes;
+	(void)prefer_huge;
 	(void)out_base;
 	(void)out_rx;
 	(void)out_rw;
 	return false;
+}
+
+bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
+						uint8_t **out_rx, uint8_t **out_rw) {
+	return c64_rx_mem_dual_alloc_ex(link_bytes, code_bytes, true, out_base, out_rx, out_rw);
 }
 
 bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes) {

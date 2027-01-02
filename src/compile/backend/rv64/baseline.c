@@ -299,7 +299,8 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 			hot_edge = true;
 	int base_step = baseline_tier_step();
 	int tier_step = 0;
-	bool skip_tier = lop == C64_OP_BR && !has_simd;
+	bool skip_tier = lop == C64_OP_BR && !has_simd &&
+		(!b_has(b, C64_ASYNC_IRQ) || b_has(b, C64_SINGLE_PIC));
 	if (base_step && !skip_tier) {
 		int half_step = base_step >= 2 ? (base_step / 2) : base_step;
 		int fast_step = base_step <= 256 ? (base_step * 4) : base_step;
@@ -336,7 +337,7 @@ bool rv_baseline_lower(const c64_frozen *r, c64_artifact *a, c64_guest_pc succes
 	bool has_store = false;
 	/* Hoist aperture guards for >= 2 entry-live register-resident base pointers
 		dereferenced unconditionally before the first side exit into one OR+SRLI+BNEZ. */
-	if (b_has(b, C64_GUARD) && body_n >= 2u) {
+	if (b_has(b, C64_GUARD) && !b_use_hi_win(b) && body_n >= 2u) {
 		uint32_t written = 0, hoist = 0;
 		for (uint32_t i = 0; i < body_n; ++i) {
 			const c64_decoded *d = &insns[i];

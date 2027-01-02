@@ -155,6 +155,11 @@ static inline bool b_sp_guarded(const rv_base *b) {
 	return !b_has(b, C64_BIASED);
 }
 
+static inline bool b_use_hi_win(const rv_base *b) {
+	return b_has(b, C64_HI_VA) && b_has(b, C64_FAST_STORES) && !b->r->key.exact &&
+		!(b_has(b, C64_WIDE_APERTURE) && !b_has(b, C64_BIASED));
+}
+
 static inline void b_emit_sp_guard(rv_base *b, unsigned reg, uint32_t orig, bool has_store) {
 	b_srli(b, R_A4, reg, b_aperture_bits(b));
 	if (b->guard_count >= 62u) {

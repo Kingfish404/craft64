@@ -234,10 +234,24 @@ void rv_tail_cold(rv_emitter *e) {
 	}
 	if (e->pic_cold.active && e->pic_cold.shared) {
 		rv_bind(e, e->pic_cold.refill, rv_offset(e));
-		rv_bind(e, e->pic_cold.null_miss, rv_offset(e));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* cell->pc */
+		/* Bimorphic slot 1 (cell[1], offset +64) with RVWMO syntactic address dependency
+			and independent jr t2 for BR so bimorphic targets avoid BTB aliasing. */
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 80)); /* cell[1].pc */
+		rv_alu(e, R_T0, 4, R_T0, R_A1, 0);           /* xor t0, t0, a1 */
+		uint32_t pic_miss1 = rv_edge(e, rv_b(1, R_T0, 0, 0));
+		rv_alu(e, R_T1, 0, R_T1, R_T0, 0);           /* syntactic address dep */
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 72)); /* cell[1].entry */
+		uint32_t null_miss1 = rv_edge(e, rv_b(0, R_T2, 0, 0));
+		if (e->pic_cold.call)
+			rv_bind(e, rv_edge(e, rv_j(0, 0)), e->pic_cold.hit);
+		else
+			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
+		rv_bind(e, pic_miss1, rv_offset(e));
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 80)); /* cell[1].pc == 1 means unfilled slot(s) */
 		rv_addi(e, R_T0, R_T0, -1);
 		uint32_t do_fill = rv_edge(e, rv_b(0, R_T0, 0, 0));
+		rv_bind(e, e->pic_cold.null_miss, rv_offset(e));
+		rv_bind(e, null_miss1, rv_offset(e));
 		misses cold_miss = {0};
 		(void)lookup(e, &cold_miss, false, 0, false);
 		if (e->pic_cold.call)
@@ -435,20 +449,21 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		return;
 	} else if (!known && !e->art->key.exact && rv_has(e, C64_ASYNC_IRQ) &&
 				!rv_has(e, C64_SINGLE_PIC) &&
-				e->art->link_count + (call ? 2u : 1u) <= C64_LINKS) {
-		/* Lock-free RVWMO address-dependent monomorphic PIC for shared_rx indirect
-			BR/BLR, with full hash-table probe and exit split into the cold section. */
+				e->art->link_count + (call ? 3u : 2u) <= C64_LINKS) {
+		/* Lock-free RVWMO address-dependent 2-entry bimorphic PIC for shared_rx indirect
+			BR/BLR: slot 0 stays hot, slot 1 + hash-table probe live in the cold section. */
 		rv_capsule_transfer(e, false);
 		uint32_t irq_miss = rv_edge(e, rv_b(0, R_T3, 0, 0));
-		unsigned pidx = e->art->link_count++;
+		unsigned pidx = e->art->link_count;
+		e->art->link_count += 2u;
 		uint32_t pic_off = rv_offset(e);
 		rv_put(e, rv_u(RV_AUIPC, R_T1, 0));
 		rv_put(e, rv_i(RV_IMM, R_T1, 0, R_T1, 0));
-		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* cell->pc */
+		rv_put(e, rv_i(RV_LOAD, R_T0, 3, R_T1, 16)); /* cell[0].pc */
 		rv_alu(e, R_T0, 4, R_T0, R_A1, 0);           /* xor t0, t0, a1 */
 		uint32_t pic_miss = rv_edge(e, rv_b(1, R_T0, 0, 0));
 		rv_alu(e, R_T1, 0, R_T1, R_T0, 0);           /* syntactic address dep */
-		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8));  /* cell->entry */
+		rv_put(e, rv_i(RV_LOAD, R_T2, 3, R_T1, 8));  /* cell[0].entry */
 		uint32_t null_miss = rv_edge(e, rv_b(0, R_T2, 0, 0));
 		uint32_t pic_hit = rv_offset(e);
 		if (call)
@@ -456,6 +471,8 @@ void rv_tail_edge(rv_emitter *e, unsigned kind, bool known, uint64_t pc, bool ca
 		else
 			rv_put(e, rv_i(RV_JALR, 0, 0, R_T2, 0));
 		e->art->links[pidx] = (c64_direct_link){
+			.target = {UINT64_MAX}, .address = pic_off, .check = pic_off, .jump = pic_off};
+		e->art->links[pidx + 1u] = (c64_direct_link){
 			.target = {UINT64_MAX}, .address = pic_off, .check = pic_off, .jump = pic_off};
 		e->pic_cold.active = true;
 		e->pic_cold.shared = true;

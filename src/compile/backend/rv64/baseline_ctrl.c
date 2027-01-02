@@ -1052,8 +1052,8 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 					continue;
 				if (!h.count && !((h.effects.read_state | h.effects.write_state) &
 								(C64_H_MEM | C64_H_NZCV))) {
-					single_reader = -1;
-					if (pending_term_spill || pending_side_spill >= 0) {
+					if (single_reader >= 0) {
+						single_reader = -1;
 						pending_term_spill = 0;
 						pending_side_spill = -1;
 						flags_live_ctx = true;
@@ -1101,8 +1101,8 @@ void rv_base_plan(rv_base *b, const c64_decoded *insns, uint32_t n, uint32_t bod
 				}
 			} else {
 				/* CBZ/CBNZ/TBZ/TBNZ do not read NZCV; keep flags dead if side exit kills them. */
-				single_reader = -1;
-				if (!side_dead || pending_term_spill || pending_side_spill >= 0) {
+				if (!side_dead || single_reader >= 0) {
+					single_reader = -1;
 					pending_term_spill = 0;
 					pending_side_spill = -1;
 					flags_live_ctx = true;

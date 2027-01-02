@@ -1,15 +1,54 @@
 #define _GNU_SOURCE
 #include "bridge/thunk/thunk_libc_internal.h"
+#include "core/abi/isa.h"
 #include "core/host/linux/fault.h"
+#include "core/host/linux/host.h"
+#include "runtime/engine/engine.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <threads.h>
 #include <time.h>
 #include <wchar.h>
 
 static_assert(sizeof(wchar_t) == 4);
+
+#if defined(__riscv) && __riscv_xlen == 64
+static once_flag thunk_rvv_once = ONCE_FLAG_INIT;
+static bool thunk_rvv_ready;
+
+static void thunk_rvv_init(void) {
+	thunk_rvv_ready = (c64_host_capabilities().probed_isa & C64_RVV) != 0;
+}
+
+static inline bool thunk_has_rvv(void) {
+	call_once(&thunk_rvv_once, thunk_rvv_init);
+	return thunk_rvv_ready;
+}
+
+static void thunk_rvv_memcpy_m8(void *dst, const void *src, size_t n) {
+	uint8_t *d = dst;
+	const uint8_t *s = src;
+	size_t vl;
+	__asm__ volatile(
+		".option push\n"
+		".option arch, +v\n"
+		"1:\n"
+		"vsetvli %0, %3, e8, m8, ta, ma\n"
+		"vle8.v v0, (%2)\n"
+		"vse8.v v0, (%1)\n"
+		"add %1, %1, %0\n"
+		"add %2, %2, %0\n"
+		"sub %3, %3, %0\n"
+		"bnez %3, 1b\n"
+		".option pop\n"
+		: "=&r"(vl), "+&r"(d), "+&r"(s), "+&r"(n)
+		:
+		: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+}
+#endif
 
 static bool pages_readable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint64_t n,
 							bool allow_bus, bool *may_bus_out) {
@@ -114,23 +153,44 @@ static bool pages_writable(const uint8_t *perm, uint64_t ap, uint64_t addr, uint
 	return true;
 }
 
-const uint8_t *c64_thunk_readable_page_slow(c64_vm *vm, uint64_t addr) {
+const uint8_t *c64_thunk_readable_page_slow_fill(c64_native_frame *f, c64_vm *vm, uint64_t addr) {
 	uint64_t slot = addr >> C64_HI_WIN_SHIFT;
 	uint8_t *whost = nullptr;
 	const uint8_t *wperm = nullptr;
 	if (c64_hi_win_lookup_slot(vm, slot, &whost, &wperm)) {
 		uint64_t off = addr - (slot << C64_HI_WIN_SHIFT);
-		if (wperm[off >> 12] & C64_PERM_READ)
+		uint8_t b = wperm[off >> 12];
+		if (b & C64_PERM_READ) {
+			if (f) {
+				bool rw = (b & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS)) ==
+						(C64_PERM_READ | C64_PERM_WRITE);
+				c64_engine_hi_tlb_fill(f, addr >> 12,
+										whost + (off & ~(uint64_t)(C64_PAGE_SIZE - 1u)), rw);
+			}
 			return whost + off;
+		}
 	}
 	c64_page *p = c64_translate_page(vm, addr >> 12);
 	if (!p || p->may_bus || !(p->permissions & C64_PERM_READ))
 		return nullptr;
-	return c64_page_data(vm, p) + (addr & (C64_PAGE_SIZE - 1));
+	uint8_t *page_host = c64_page_data(vm, p);
+	if (f && !c64_page_needs_backing(vm, p)) {
+		bool rw = (p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE &&
+				!c64_page_aliased(p);
+		if (rw)
+			c64_page_mark_dirty(p);
+		c64_engine_hi_tlb_fill(f, p->number, page_host, rw);
+	}
+	return page_host + (addr & (C64_PAGE_SIZE - 1));
 }
 
-static bool validate_range_impl(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
-								uint64_t n, bool write, bool allow_bus, c64_thunk_range *out) {
+const uint8_t *c64_thunk_readable_page_slow(c64_vm *vm, uint64_t addr) {
+	return c64_thunk_readable_page_slow_fill(nullptr, vm, addr);
+}
+
+static bool validate_range_impl(c64_native_frame *f, c64_vm *vm, const uint8_t *perm,
+								uintptr_t bias, uint64_t addr, uint64_t n, bool write,
+								bool allow_bus, c64_thunk_range *out) {
 	out->host = nullptr;
 	out->first_idx = 0;
 	out->may_bus = false;
@@ -159,6 +219,13 @@ static bool validate_range_impl(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
 					: pages_readable(wperm, C64_HI_WIN_SIZE, off, n, allow_bus, &bus)) {
 			out->host = whost + off;
 			out->may_bus = bus;
+			if (f && !bus && (addr >> 12) == ((addr + n - 1u) >> 12)) {
+				uint8_t b = wperm[off >> 12];
+				bool rw = (b & (C64_PERM_READ | C64_PERM_WRITE | C64_PERM_EXEC | C64_PERM_MAY_BUS)) ==
+						(C64_PERM_READ | C64_PERM_WRITE);
+				c64_engine_hi_tlb_fill(f, addr >> 12, whost + (off & ~(uint64_t)(C64_PAGE_SIZE - 1u)),
+										rw);
+			}
 			return true;
 		}
 	}
@@ -196,12 +263,22 @@ static bool validate_range_impl(c64_vm *vm, const uint8_t *perm, uintptr_t bias,
 	out->may_bus = bus;
 	if (contiguous)
 		out->host = base + (addr & (C64_PAGE_SIZE - 1));
+	if (f && !bus && count == 1 && base) {
+		c64_page *p = vm->pages[idx];
+		if (!c64_page_needs_backing(vm, p)) {
+			bool rw = (p->permissions & (C64_PERM_WRITE | C64_PERM_EXEC)) == C64_PERM_WRITE &&
+					!c64_page_aliased(p);
+			if (rw)
+				c64_page_mark_dirty(p);
+			c64_engine_hi_tlb_fill(f, first_num, base, rw);
+		}
+	}
 	return true;
 }
 
 bool c64_thunk_validate_range(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
 							uint64_t n, bool write, c64_thunk_range *out) {
-	return validate_range_impl(vm, perm, bias, addr, n, write, false, out);
+	return validate_range_impl(nullptr, vm, perm, bias, addr, n, write, false, out);
 }
 
 bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, uint64_t addr,
@@ -325,8 +402,8 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 		uint64_t dst_va = is_bcopy ? x1 : x0;
 		uint64_t src_va = is_bcopy ? x0 : x1;
 		c64_thunk_range dst, src;
-		if (!validate_range_impl(vm, perm, bias, dst_va, x2, true, true, &dst) ||
-			!validate_range_impl(vm, perm, bias, src_va, x2, false, true, &src))
+		if (!validate_range_impl(f, vm, perm, bias, dst_va, x2, true, true, &dst) ||
+			!validate_range_impl(f, vm, perm, bias, src_va, x2, false, true, &src))
 			return 0;
 		bool bus = dst.may_bus || src.may_bus;
 		bool overlap = x2 && dst_va != src_va &&
@@ -341,7 +418,12 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 						return 0;
 				} else if (((c64_libc_kind)kind == C64_LIBC_MEMCPY || is_pcpy) &&
 							(dst.host + x2 <= src.host || src.host + x2 <= dst.host)) {
-					memcpy(dst.host, src.host, (size_t)x2);
+#if defined(__riscv) && __riscv_xlen == 64
+					if (x2 >= 64u && x2 <= 8192u && thunk_has_rvv())
+						thunk_rvv_memcpy_m8(dst.host, src.host, (size_t)x2);
+					else
+#endif
+						memcpy(dst.host, src.host, (size_t)x2);
 				} else {
 					memmove(dst.host, src.host, (size_t)x2);
 				}
@@ -441,7 +523,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 		[[fallthrough]];
 	case C64_LIBC_MEMSET: {
 		c64_thunk_range dst;
-		if (!validate_range_impl(vm, perm, bias, x0, x2, true, true, &dst))
+		if (!validate_range_impl(f, vm, perm, bias, x0, x2, true, true, &dst))
 			return 0;
 		if (x2) {
 			int byte = (int)(x1 & 0xffu);
@@ -481,8 +563,8 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 	case C64_LIBC_MEMCMP:
 	case C64_LIBC_BCMP: {
 		c64_thunk_range a, b;
-		if (!validate_range_impl(vm, perm, bias, x0, x2, false, true, &a) ||
-			!validate_range_impl(vm, perm, bias, x1, x2, false, true, &b))
+		if (!validate_range_impl(f, vm, perm, bias, x0, x2, false, true, &a) ||
+			!validate_range_impl(f, vm, perm, bias, x1, x2, false, true, &b))
 			return 0;
 		bool bus = a.may_bus || b.may_bus;
 		int r = 0;
@@ -547,7 +629,7 @@ bool c64_thunk_guest_cstr_len(c64_vm *vm, const uint8_t *perm, uintptr_t bias, u
 		[[fallthrough]];
 	case C64_LIBC_BZERO: {
 		c64_thunk_range dst;
-		if (!validate_range_impl(vm, perm, bias, x0, x1, true, true, &dst))
+		if (!validate_range_impl(f, vm, perm, bias, x0, x1, true, true, &dst))
 			return 0;
 		if (x1) {
 			if (!dst.host)

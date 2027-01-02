@@ -1416,20 +1416,27 @@ static void guarded_lazy_plt_and_shared_pic(void) {
 		p0->context.x[10] = 0x40040;
 		C64_CHECK(run(p0, 0).kind == C64_EXIT_SYSCALL && p0->context.x[0] == 11u);
 	}
-	/* Second target must fall back through the hash table without corrupting PIC. */
-	p1->context.pc.value = 0x40000;
-	p1->context.x[10] = 0x40050;
-	C64_CHECK(run(p1, 0).kind == C64_EXIT_SYSCALL && p1->context.x[0] == 22u);
-	/* Invalidate cached target 0x40040 -> mov x0, #33; svc #0 and confirm PIC unpatches. */
-	C64_REQUIRE(c64_vm_protect(p0->vm, range, 7) == C64_OK && write_word(p0, 0x40040, 0xd2800420));
+	/* Second target populates slot 2 of the 2-entry lock-free shared PIC; alternate both
+		targets across threads, then invalidate each slot and confirm unpatching. */
+	for (unsigned k = 0; k < 4; ++k) {
+		c64_engine *cur = (k & 1u) ? p0 : p1;
+		uint64_t tgt = (k & 1u) ? 0x40040u : 0x40050u;
+		uint64_t expect = (k & 1u) ? 11u : 22u;
+		cur->context.pc.value = 0x40000;
+		cur->context.x[10] = tgt;
+		C64_CHECK(run(cur, 0).kind == C64_EXIT_SYSCALL && cur->context.x[0] == expect);
+	}
+	/* Invalidate cached slot 1 (0x40040 -> #33) and slot 2 (0x40050 -> #44) and confirm PIC unpatches. */
+	C64_REQUIRE(c64_vm_protect(p0->vm, range, 7) == C64_OK &&
+				write_word(p0, 0x40040, 0xd2800420) && write_word(p0, 0x40050, 0xd2800580));
 	C64_REQUIRE(c64_vm_protect(p0->vm, range, 5) == C64_OK);
 	p0->vm->pages[0]->static_code = true;
 	p0->context.pc.value = 0x40000;
 	p0->context.x[10] = 0x40040;
 	C64_CHECK(run(p0, 0).kind == C64_EXIT_SYSCALL && p0->context.x[0] == 33u);
 	p1->context.pc.value = 0x40000;
-	p1->context.x[10] = 0x40040;
-	C64_CHECK(run(p1, 0).kind == C64_EXIT_SYSCALL && p1->context.x[0] == 33u);
+	p1->context.x[10] = 0x40050;
+	C64_CHECK(run(p1, 0).kind == C64_EXIT_SYSCALL && p1->context.x[0] == 44u);
 	dispose_pair(p1, p0);
 }
 

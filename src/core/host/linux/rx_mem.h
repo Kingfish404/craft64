@@ -18,6 +18,8 @@ int c64_icache_syscall_errno(void);
 int c64_icache_flush_global(void *start, void *end);
 int c64_icache_flush_thread(void);
 
+bool c64_rx_mem_dual_alloc_ex(size_t link_bytes, size_t code_bytes, bool prefer_huge,
+							uint8_t **out_base, uint8_t **out_rx, uint8_t **out_rw);
 bool c64_rx_mem_dual_alloc(size_t link_bytes, size_t code_bytes, uint8_t **out_base,
 						uint8_t **out_rx, uint8_t **out_rw);
 bool c64_rx_mem_collapse_huge(void *rx, size_t code_bytes);

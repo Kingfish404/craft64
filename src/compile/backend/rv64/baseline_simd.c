@@ -66,6 +66,29 @@ static void b_write_gpr_idx(rv_base *b, unsigned idx, unsigned val) {
 	}
 }
 
+static unsigned b_emit_hi_win_addr(rv_base *b, unsigned ea_r, uint32_t i, bool has_store) {
+	b_srli(b, R_A4, ea_r, C64_HI_WIN_SHIFT);
+	b_srli(b, R_A3, R_A4, C64_HI_WIN_BITS);
+	if (b->guard_count >= 62u) {
+		b->ok = false;
+		return R_A4;
+	}
+	b->guards[b->guard_count++] =
+		(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A3, 0, 0)), i, has_store};
+	unsigned tbl = b->has_zba ? R_A7 : R_A3;
+	if (!b->has_zba)
+		b_put(b, rv_i(RV_LOAD, tbl, 3, R_FRAME, RV_HI_WIN_OFF));
+	if (b->has_zba)
+		b_put(b, rv_scalar(RV_SH3ADD, R_A3, R_A4, tbl));
+	else {
+		b_shli(b, R_A4, R_A4, 3);
+		b_alu(b, R_A3, 0, tbl, R_A4, 0);
+	}
+	b_put(b, rv_i(RV_LOAD, R_A4, 3, R_A3, 0));
+	b_alu(b, R_A4, 0, ea_r, R_A4, 0);
+	return R_A4;
+}
+
 static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *checked_gpr,
 						uint32_t *zero32_gpr, bool *has_store) {
 	c64_artifact *a = b->a;
@@ -120,7 +143,8 @@ static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *
 			b_emit_sp_guard(b, R_A4, i, *has_store);
 		}
 	}
-	if (!can_skip_guard) {
+	bool use_hi_win = !can_skip_guard && b_use_hi_win(b);
+	if (!can_skip_guard && !use_hi_win) {
 		unsigned chk_r = (guard_win && ea_r == base_r && disp >= -2048 && disp <= 2047)
 							? base_r : ea_r;
 		if (!guard_win && load_disp) {
@@ -160,7 +184,9 @@ static void b_emit_v_mem(rv_base *b, const c64_helper *h, uint32_t i, uint32_t *
 			(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, *has_store};
 	}
 	unsigned mem_r = ea_r;
-	if (b_has(b, C64_BIASED)) {
+	if (use_hi_win) {
+		mem_r = b_emit_hi_win_addr(b, ea_r, i, *has_store);
+	} else if (b_has(b, C64_BIASED)) {
 		b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
 		b_alu(b, R_A4, 0, R_A4, ea_r, 0);
 		mem_r = R_A4;
@@ -493,7 +519,9 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 			b->ok = false;
 			return;
 		}
-		if (addr + h.size > ap_size || addr > UINT64_MAX - h.size) {
+		bool lit_hi = addr + h.size > ap_size || addr > UINT64_MAX - h.size;
+		bool use_hi_win = lit_hi && b_use_hi_win(b);
+		if (lit_hi && !use_hi_win) {
 			b_srli(b, R_A4, R_A0, abits);
 			if (b->guard_count >= 62u) {
 				b->ok = false;
@@ -503,7 +531,9 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 				(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, *has_store};
 		}
 		unsigned mem_r = R_A0;
-		if (b_has(b, C64_BIASED)) {
+		if (use_hi_win) {
+			mem_r = b_emit_hi_win_addr(b, R_A0, i, *has_store);
+		} else if (b_has(b, C64_BIASED)) {
 			b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
 			b_alu(b, R_A4, 0, R_A4, R_A0, 0);
 			mem_r = R_A4;
@@ -546,7 +576,9 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 		unsigned f3 = sz == 8u ? 3u : sz == 4u ? 2u : sz == 2u ? 1u : 0u;
 		unsigned base_r = b_read_gpr_idx(b, h.rn, R_T0, true);
 		unsigned abits = b_aperture_bits(b);
-		if (!(*checked_gpr & (UINT32_C(1) << h.rn))) {
+		bool checked = (*checked_gpr & (UINT32_C(1) << h.rn)) != 0;
+		bool use_hi_win = !checked && b_use_hi_win(b);
+		if (!checked && !use_hi_win) {
 			b_srli(b, R_A4, base_r, abits);
 			if (b->guard_count >= 62u) {
 				b->ok = false;
@@ -571,7 +603,9 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 			return;
 		}
 		unsigned mem_r = base_r;
-		if (b_has(b, C64_BIASED)) {
+		if (use_hi_win) {
+			mem_r = b_emit_hi_win_addr(b, base_r, i, *has_store);
+		} else if (b_has(b, C64_BIASED)) {
 			b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
 			b_alu(b, R_A4, 0, R_A4, base_r, 0);
 			mem_r = R_A4;
@@ -580,17 +614,31 @@ void rv_base_emit_simd(rv_base *b, const c64_decoded *d, uint32_t i, uint32_t *c
 		b->deopt_had_store[di] = *has_store;
 		if (is_store) {
 			unsigned v_r = b_read_gpr_idx(b, h.rd, R_T2, false);
-			b_put(b, rv_fence(0x3, 0x1)); /* fence rw, w */
-			a->deopts[di] = (c64_deopt){
-				.offset = b_off(b),
-				.instruction = i,
-				.element = 0,
-				.access = C64_ACCESS_WRITE,
-				.size = (uint8_t)sz,
-				.reason = C64_DEOPT_MEMORY,
-				.resume = C64_RESUME_GUEST_FAULT,
-				.frontier = C64_BEFORE_INSTRUCTION};
-			b_put(b, rv_s(RV_STORE, f3, mem_r, v_r, 0));
+			if (f3 >= 2u) {
+				a->deopts[di] = (c64_deopt){
+					.offset = b_off(b),
+					.instruction = i,
+					.element = 0,
+					.access = C64_ACCESS_WRITE,
+					.size = (uint8_t)sz,
+					.reason = C64_DEOPT_MEMORY,
+					.resume = C64_RESUME_GUEST_FAULT,
+					.frontier = C64_BEFORE_INSTRUCTION};
+				b_put(b, rv_atomic(0, f3, mem_r, v_r, 1u, true, true));
+			} else {
+				b_put(b, rv_fence(0x3, 0x1)); /* fence rw, w */
+				a->deopts[di] = (c64_deopt){
+					.offset = b_off(b),
+					.instruction = i,
+					.element = 0,
+					.access = C64_ACCESS_WRITE,
+					.size = (uint8_t)sz,
+					.reason = C64_DEOPT_MEMORY,
+					.resume = C64_RESUME_GUEST_FAULT,
+					.frontier = C64_BEFORE_INSTRUCTION};
+				b_put(b, rv_s(RV_STORE, f3, mem_r, v_r, 0));
+				b_put(b, rv_fence(0x3, 0x3)); /* fence rw, rw (RCsc) */
+			}
 			*has_store = true;
 		} else {
 			unsigned l_rd = (h.rd < 31u && rv_core[h.rd]) ? rv_core[h.rd] : R_T2;
@@ -696,7 +744,8 @@ void rv_base_emit_mem(rv_base *b, const c64_decoded *d, uint32_t i, bool sp_guar
 			b_emit_sp_guard(b, R_A4, i, *has_store);
 		}
 	}
-	if (!can_skip_guard) {
+	bool use_hi_win = !can_skip_guard && b_use_hi_win(b);
+	if (!can_skip_guard && !use_hi_win) {
 		unsigned chk_r = (guard_win && ea_r == base_r && disp >= -2048 && disp <= 2047)
 							? base_r : ea_r;
 		if (!guard_win && load_disp) {
@@ -736,7 +785,9 @@ void rv_base_emit_mem(rv_base *b, const c64_decoded *d, uint32_t i, bool sp_guar
 			(typeof(b->guards[0])){b_edge(b, rv_b(1, R_A4, 0, 0)), i, *has_store};
 	}
 	unsigned mem_r = ea_r;
-	if (b_has(b, C64_BIASED)) {
+	if (use_hi_win) {
+		mem_r = b_emit_hi_win_addr(b, ea_r, i, *has_store);
+	} else if (b_has(b, C64_BIASED)) {
 		b_put(b, rv_i(RV_LOAD, R_A4, 3, R_FRAME, offsetof(c64_native_frame, bias)));
 		b_alu(b, R_A4, 0, R_A4, ea_r, 0);
 		mem_r = R_A4;

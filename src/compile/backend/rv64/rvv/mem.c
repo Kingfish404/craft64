@@ -585,16 +585,21 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 					}
 				}
 			} else {
+				bool need_load = false;
 				for (unsigned k = 0; k < h->count; ++k) {
 					unsigned q = c64_transfer_register(h, k);
 					if (e->f_dirty & rv_v_bit(q)) {
 						rv_v_flush_scalar_one(e, q);
 						e->q_loaded &= ~rv_v_bit(q);
 					}
+					if (!(e->q_loaded & rv_v_bit(q)))
+						need_load = true;
 				}
-				rv_v_config(e, q_elem);
-				for (unsigned k = 0; k < h->count; ++k)
-					rv_v_load(e, c64_transfer_register(h, k));
+				if (need_load) {
+					rv_v_config(e, q_elem);
+					for (unsigned k = 0; k < h->count; ++k)
+						rv_v_load(e, c64_transfer_register(h, k));
+				}
 			}
 		} else if (h->id != C64_H_LD1R && h->load && h->count == 2 &&
 					(h->size == 4 || h->size == 8)) {
@@ -610,7 +615,9 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 				bool cached_f = e->f_reg[q] && (h->size == 4 || h->size == 8) &&
 								(e->f_loaded & rv_v_bit(q)) &&
 								(bool)(e->f_double & rv_v_bit(q)) == (h->size == 8);
-				if (!cached_f) {
+				bool cached_q = rv_has(e, C64_RVV) &&
+								(e->q_loaded & rv_v_bit(q)) && !(e->f_dirty & rv_v_bit(q));
+				if (!cached_f && !cached_q) {
 					rv_v_flush_scalar_one(e, q);
 					rv_v_flush_one(e, q);
 				}
@@ -1204,14 +1211,16 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			}
 		} else {
 			if (!h->load) {
-				rv_v_config(e, 1);
 				for (unsigned k = 0; k < h->count; ++k) {
 					unsigned q = c64_transfer_register(h, k);
 					if (e->f_dirty & rv_v_bit(q)) {
 						rv_v_flush_scalar_one(e, q);
 						e->q_loaded &= ~rv_v_bit(q);
 					}
-					rv_v_load(e, q);
+					if (!(e->q_loaded & rv_v_bit(q))) {
+						rv_v_config(e, 1);
+						rv_v_load(e, q);
+					}
 				}
 			}
 			if (h->size == 8)
@@ -1222,9 +1231,11 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 			rv_put(e, rv_vseg(!h->load, h->count, elem, h->rd, R_A0));
 			if (h->load) {
 				if (h->size == 8) {
-					rv_v_config(e, 8);
 					for (unsigned k = 0; k < h->count; ++k) {
 						unsigned q = h->rd + k;
+						if (rv_v_can_skip_zero_hi(e, q, i))
+							continue;
+						rv_v_config(e, 8);
 						rv_v_op(e, 16, MVV, R_T0, q, 0);
 						rv_v_op(e, 23, VI, q, 0, 0);
 						rv_v_op(e, 16, MVX, q, 0, R_T0);
@@ -1337,6 +1348,12 @@ void rv_v_memory_emit(rv_emitter *e, const c64_helper *h, unsigned i) {
 					vec_deopt(e, vc, h, i, k);
 					rv_put(e, rv_s(RV_FSTORE, h->size == 8 ? 3u : 2u, R_A0, e->f_reg[q],
 									(int)(k * h->size)));
+				} else if (rv_has(e, C64_RVV) && (e->q_loaded & rv_v_bit(q)) &&
+							!(e->f_dirty & rv_v_bit(q))) {
+					rv_v_config(e, 8);
+					rv_v_op(e, 16, MVV, R_T0, q, 0);
+					vec_deopt(e, vc, h, i, k);
+					rv_put(e, rv_s(RV_STORE, w, R_A0, R_T0, (int)(k * h->size)));
 				} else {
 					int voff = rv_v_vec_offset(q);
 					rv_v_flush_scalar_one(e, q);

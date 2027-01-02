@@ -195,6 +195,19 @@ void c64_ir_fold(c64_ir *u) {
 			op.tag = C64_IR_CONST;
 			op.a = op.b = 0;
 		}
+		if (op.tag == C64_IR_BITFIELD && !op.imm &&
+			(op.mode == C64_FIELD_UNSIGNED || op.mode == C64_FIELD_SIGNED) &&
+			(op.bits == 7u || op.bits == 15u || op.bits == 31u)) {
+			unsigned ext_bits = (unsigned)op.bits + 1u;
+			unsigned w = c64_ir_width(op.type);
+			if (ext_bits <= w && ext_bits <= c64_ir_width(u->ops[left].type)) {
+				op.tag = C64_IR_EXTEND;
+				op.b = 0;
+				op.bits = (uint8_t)ext_bits;
+				op.mode = op.mode == C64_FIELD_SIGNED ? 1u : 0u;
+				op.imm = 0;
+			}
+		}
 		uint32_t keep = count;
 		if (op.tag == C64_IR_EXTEND && op.a && u->ops[left].tag == C64_IR_EXTEND &&
 			u->ops[left].a) {
@@ -206,6 +219,64 @@ void c64_ir_fold(c64_ir *u) {
 				}
 			} else if (u->ops[left].mode == op.mode && op.type == u->ops[left].type) {
 				keep = left;
+			}
+		}
+		if (keep == count && op.tag == C64_IR_EXTEND && !op.mode && op.a &&
+			u->ops[left].tag == C64_IR_AND && op.type == u->ops[left].type && u->ops[left].b) {
+			const c64_ir_op *lm = &u->ops[new_def[u->ops[left].b - 1u]];
+			if (lm->tag == C64_IR_CONST && (lm->imm & ~c64_low_mask(op.bits)) == 0)
+				keep = left;
+		}
+		if (keep == count && (op.tag == C64_IR_LSL || op.tag == C64_IR_LSR || op.tag == C64_IR_ASR) &&
+			op.a && u->ops[left].tag == op.tag && op.type == u->ops[left].type && u->ops[left].a) {
+			unsigned w = c64_ir_width(op.type);
+			uint64_t total = op.imm + u->ops[left].imm;
+			if (total < w) {
+				op.a = u->ops[left].a;
+				op.imm = total;
+				left = new_def[op.a - 1u];
+			} else if (op.tag == C64_IR_ASR) {
+				op.a = u->ops[left].a;
+				op.imm = w - 1u;
+				left = new_def[op.a - 1u];
+			} else {
+				op.tag = C64_IR_CONST;
+				op.a = op.b = 0;
+				op.imm = 0;
+			}
+		}
+		if (keep == count && op.a && op.b && u->ops[right].tag == C64_IR_CONST &&
+			op.type == u->ops[left].type) {
+			uint64_t c2 = u->ops[right].imm;
+			if (op.tag == C64_IR_AND && u->ops[left].tag == C64_IR_EXTEND && !u->ops[left].mode &&
+				(c2 & c64_low_mask(u->ops[left].bits)) == c64_low_mask(u->ops[left].bits)) {
+				keep = left;
+			} else if (u->ops[left].tag == op.tag && u->ops[left].b &&
+						(op.tag == C64_IR_AND || op.tag == C64_IR_OR || op.tag == C64_IR_XOR)) {
+				const c64_ir_op *lc = &u->ops[new_def[u->ops[left].b - 1u]];
+				if (lc->tag == C64_IR_CONST) {
+					uint64_t c1 = lc->imm;
+					uint64_t mask = c64_low_mask(c64_ir_width(op.type));
+					if (op.tag == C64_IR_AND) {
+						if ((c1 & c2) == c1)
+							keep = left;
+						else if ((c1 & c2) == 0) {
+							op.tag = C64_IR_CONST;
+							op.a = op.b = 0;
+							op.imm = 0;
+						}
+					} else if (op.tag == C64_IR_OR) {
+						if ((c1 | c2) == c1)
+							keep = left;
+						else if (((c1 | c2) & mask) == mask) {
+							op.tag = C64_IR_CONST;
+							op.a = op.b = 0;
+							op.imm = mask;
+						}
+					} else if (op.tag == C64_IR_XOR && c1 == c2 && u->ops[left].a) {
+						keep = new_def[u->ops[left].a - 1u];
+					}
+				}
 			}
 		}
 		if (op.tag == C64_IR_OFFSET && op.a && u->ops[left].tag == C64_IR_OFFSET &&

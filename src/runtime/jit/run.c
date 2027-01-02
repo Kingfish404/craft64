@@ -222,6 +222,11 @@ c64_status c64_jit_enable(c64_engine *e, const c64_run_config *run, const c64_di
 	if (!j->exact) {
 		j->shared = c64_shared_rx_create();
 		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+		if (j->shared && !j->tier_counts) {
+			j->tier_counts = calloc(C64_TIER_SLOTS, sizeof(*j->tier_counts));
+			if (j->tier_counts)
+				j->tier_counts_mid = j->tier_counts + C64_TIER_SLOTS / 2u;
+		}
 	}
 	bool want_shm = run->cache_mode == C64_CACHE_DEFAULT && !j->exact &&
 					run->pretranslate != C64_PRETRANSLATE_AOT;
@@ -323,6 +328,11 @@ c64_status c64_jit_enable_thread(c64_engine *e, const c64_jit *parent) {
 		c64_shared_rx_flush_global(parent->shared);
 		j->shared = c64_shared_rx_retain(parent->shared);
 		j->shared_inval_epoch = c64_shared_rx_inval_epoch(j->shared);
+		if (j->shared && !j->tier_counts) {
+			j->tier_counts = calloc(C64_TIER_SLOTS, sizeof(*j->tier_counts));
+			if (j->tier_counts)
+				j->tier_counts_mid = j->tier_counts + C64_TIER_SLOTS / 2u;
+		}
 	}
 	c64_status st = acquire_trampoline(j);
 	if (st != C64_OK) {

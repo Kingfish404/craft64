@@ -34,7 +34,7 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 	case C64_LIBC_STRLEN: {
 		uint64_t cur = x0;
 		for (;;) {
-			const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+			const uint8_t *p = readable_page_ptr_fill(f, vm, perm, bias, cur);
 			if (!p)
 				return 0;
 			size_t chunk = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
@@ -73,8 +73,8 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 	case C64_LIBC_STRCMP: {
 		uint64_t p1 = x0, p2 = x1;
 		for (;;) {
-			const uint8_t *a = readable_page_ptr(vm, perm, bias, p1);
-			const uint8_t *b = a ? readable_page_ptr(vm, perm, bias, p2) : nullptr;
+			const uint8_t *a = readable_page_ptr_fill(f, vm, perm, bias, p1);
+			const uint8_t *b = a ? readable_page_ptr_fill(f, vm, perm, bias, p2) : nullptr;
 			if (!b)
 				return 0;
 			size_t c1 = C64_PAGE_SIZE - (size_t)(p1 & (C64_PAGE_SIZE - 1));
@@ -94,8 +94,8 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 	case C64_LIBC_STRNCMP: {
 		uint64_t p1 = x0, p2 = x1, rem = x2;
 		while (rem) {
-			const uint8_t *a = readable_page_ptr(vm, perm, bias, p1);
-			const uint8_t *b = a ? readable_page_ptr(vm, perm, bias, p2) : nullptr;
+			const uint8_t *a = readable_page_ptr_fill(f, vm, perm, bias, p1);
+			const uint8_t *b = a ? readable_page_ptr_fill(f, vm, perm, bias, p2) : nullptr;
 			if (!b)
 				return 0;
 			size_t c1 = C64_PAGE_SIZE - (size_t)(p1 & (C64_PAGE_SIZE - 1));
@@ -121,7 +121,7 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 		uint64_t cur = x0;
 		int ch = (int)(x1 & 0xffu);
 		for (;;) {
-			const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+			const uint8_t *p = readable_page_ptr_fill(f, vm, perm, bias, cur);
 			if (!p)
 				return 0;
 			size_t chunk = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
@@ -145,7 +145,7 @@ static uint64_t dispatch_string_scan(c64_native_frame *f, c64_vm *vm, const uint
 		uint64_t cur = x0, rem = x2;
 		int ch = (int)(x1 & 0xffu);
 		while (rem) {
-			const uint8_t *p = readable_page_ptr(vm, perm, bias, cur);
+			const uint8_t *p = readable_page_ptr_fill(f, vm, perm, bias, cur);
 			if (!p)
 				return 0;
 			size_t chunk = C64_PAGE_SIZE - (size_t)(cur & (C64_PAGE_SIZE - 1));
